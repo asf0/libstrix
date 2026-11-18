@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-3.0-only
 """strix port of vLLM's fused GDN MTP decode kernel vs a torch reference."""
 
 import pytest

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 // Grouped int4-weight / int8-activation (W4A8) expert GEMM over vLLM's
 // moe_align_block_size layout, on the iu8 WMMA:
 //   C[sid, n] = sum_g sa[arow, g] * sw[e, n, g] * sum_{k in g} qa[arow, k] * (w[e, n, k] - 8)

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 // D=512 causal prefill with 32 query columns that share one K/V
 // stage (the rdna35-fa layout), bf16 KV, no window, one KV segment.
 //

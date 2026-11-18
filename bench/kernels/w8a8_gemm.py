@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-3.0-only
 """strix::w8a8_wmma_gemm tile sweep on the served 27B INT8 shapes.
 
 The GEMM is 84% of an 8k prefill and 73% of a 32k one, at ~40 TOPS,

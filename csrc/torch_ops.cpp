@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 // The only file that registers ops with torch; kernels stay plain HIP + ATen.
 #include <torch/all.h>
 #include <torch/library.h>

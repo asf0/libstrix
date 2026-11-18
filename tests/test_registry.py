@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-3.0-only
 """The kernel table: coverage of the registered ops, geometry points, ranges."""
 
 import re

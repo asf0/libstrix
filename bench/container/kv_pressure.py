@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-3.0-only
 """KV cache integrity under pressure: preemption, block reuse, draft pools.
 
 Each prompt is a list of numbered records with random code words; the model

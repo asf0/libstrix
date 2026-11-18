@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-3.0-only
 """The MoE plugin's performance gate and tile table. No GPU or vLLM needed.
 
 python/strix_vllm/moe.py imports only torch and strix_vllm.disabled at module

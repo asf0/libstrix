@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-3.0-only
 """Native MXFP4 (e2m1 + e8m0) W4A16 linears on gfx1151.
 
 Quark MXFP4 checkpoints carry `weight` u8 [N, K/2] (two e2m1 values per byte)

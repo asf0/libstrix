@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-3.0-only
 """strix::moe_gemm_fp8 tile sweep at decode batch sizes, Qwen3.6-35B-A3B-FP8.
 
 E=256 experts, top-8, hidden 2048, expert intermediate 512: w13 is

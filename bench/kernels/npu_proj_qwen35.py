@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-3.0-only
 """The Qwen3.8-27B (Qwen3_5) GDN projection on the NPU: two K halves, two chains.
 
 One layer's `in_proj_qkvz` + `in_proj_ba` (16,480 x 5,120) run as two 2,560-wide

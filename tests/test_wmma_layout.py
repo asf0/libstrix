@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-3.0-only
 """The fragment layout every WMMA kernel relies on (csrc/strix_common.h)."""
 
 import pytest

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 // Grouped int8 (W8A16) expert GEMM over vLLM's moe_align_block_size layout:
 //   C[sid, n] = sum_k A[sid / top_k, k] * W[expert(sid), n, k]  (* w[sid])
 // for every valid sorted id `sid`. Same block ownership as moe_gemm_bf16: one

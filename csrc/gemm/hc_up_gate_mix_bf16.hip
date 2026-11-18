@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 // Qwen3.8-Flash-Next hyper-connection mix: the input_mix_weight_up GEMM fused
 // with hc_gate_mix,
 //   y[m, c] = (1/4) sum_s sigmoid(bf16(a[m] . w[s * C + c])) * x[m, s * C + c]

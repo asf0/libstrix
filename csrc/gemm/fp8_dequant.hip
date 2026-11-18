@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 // float8_e4m3fn [N, K] + 128x128 block scales (fp32 [ceil(N/128), K/128]) ->
 // bf16 [N, K], or with per-output-channel scales (fp32 [N]). For prefill M the plugin decodes a block-scaled FP8 weight once
 // and runs hipBLASLt on the bf16 matrix (gfx1151 has no fp8 WMMA).

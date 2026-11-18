@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-3.0-only
 """Per-phase kernel breakdown of a profile_model.py rocprofv3 trace.
 
 Bursts (separated by idle gaps) are matched to the phase labels, last first.

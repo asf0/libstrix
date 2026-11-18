@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-3.0-only
 """GDN prefill front end: causal conv (with conv-state cache) and post-conv
 split/L2 norm/gating, against an fp32 torch reference and vLLM's Triton ops."""
 

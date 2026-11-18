@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 // out = rms_norm(x) * w * act(z) over 128-channel rows (GDN output norm,
 // RMSNormGated with norm_before_gate=True, group_size=None).
 #include <ATen/hip/HIPContext.h>

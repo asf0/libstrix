@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-3.0-only
 """moe_act_quant_i8 + moe_gemm_w4a8: int8 activations x int4 experts (vLLM's
 Triton WNA16 layout, group 128) at Qwen3.8-Flash-Next shapes (top-10, w13
 N=1280 K=2560, w2 N=2560 K=640; 64 of the 512 experts)."""

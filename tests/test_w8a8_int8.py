@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-3.0-only
 """The plugin's int8 dense kernel for compressed-tensors W8A8 checkpoints.
 
 Covers the three silent-failure surfaces: the gate (static input scales or

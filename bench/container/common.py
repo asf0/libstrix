@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-3.0-only
 """Run a docker/recipes recipe the way users do, and talk to it over HTTP.
 
 The container tests (smoke, spec_equiv, kv_pressure, gsm8k) start a recipe

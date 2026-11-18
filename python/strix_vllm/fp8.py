@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-3.0-only
 """Block-scaled FP8 (float8_e4m3fn, 128x128 scales) W8A16 linears on gfx1151.
 
 vLLM's ROCm path for these checkpoints (Qwen3.8-27B-FP8, `quant_method: fp8`)

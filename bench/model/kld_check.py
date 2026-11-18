@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-3.0-only
 """KLD, perplexity and top-1 agreement between two numerics settings, at depth.
 
 Two modes, like state_agreement.py:

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 // MXFP4 W4A16 GEMV for M <= 8: one warp per output row, eight rows per block,
 // A staged in LDS per K chunk and shared by the eight warps. Weights are
 // decoded in registers straight from the packed stream (no LDS staging): each

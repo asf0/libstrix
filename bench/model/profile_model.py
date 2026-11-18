@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-3.0-only
 """Phase-separated vLLM run for per-kernel profiling under rocprofv3.
 
 Each phase is preceded by an idle gap so a kernel trace splits into one burst

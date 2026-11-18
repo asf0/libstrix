@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-3.0-only
 """Teacher-forced top-1 agreement between two numerics settings.
 
 Greedy generation flips on the first near-tie, so "diverges at token 94" says

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 //! C ABI over hipfire's XDNA2 G80 BF16 trunk transport (`railgun::npu::trunk`), for the
 //! Qwen3.8-Flash-Next prefill input projections (GDN in_proj_qkvz + in_proj_ba, QSA
 //! q/k/v + indexer) that libstrix moves to the NPU.

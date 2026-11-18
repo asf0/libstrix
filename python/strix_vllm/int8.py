@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-3.0-only
 """W8A8 int8 linears (compressed-tensors int-quantized) on gfx1151.
 
 vLLM's ROCm fallback is `TritonInt8ScaledMMLinearKernel`: per-channel int8

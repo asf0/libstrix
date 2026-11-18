@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 // Shared gfx1151 (RDNA3.5, wave32) device helpers.
 #pragma once
 

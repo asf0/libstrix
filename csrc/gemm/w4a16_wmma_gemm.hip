@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 // W4A16 GEMM for prefill: C[M, N] = A[M, K] (bf16) x W[N, K]^T, W symmetric
 // int4 (uint4b8) in vLLM's RDNAHybridW4A16 layout (int8 [N, K/2] view of
 // ExLlama-shuffled int32 words: k order 0 2 4 6 1 3 5 7 per nibble) with

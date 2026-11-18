@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-3.0-only
 """qsa_indexer_bf16: QSA indexer scores (4 heads, head_dim 128, one compressed
 KV head, paged) for one request, against the torch reference."""
 

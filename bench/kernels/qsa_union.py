@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-3.0-only
 """strix qsa_union_attn_bf16 vs vLLM's Triton QSA sparse attention (the
 RDNA-tuned per-row kernel), on real selections dumped from
 Qwen3.8-Flash-Next (torch.save of logical_indices, [rows, 2051] int32, -1

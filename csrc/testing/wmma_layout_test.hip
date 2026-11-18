@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 // Pins the WMMA fragment layout in strix_common.h: one wave computes
 // D[16, 16] = A[16, K] @ B[16, K]^T with the shared helpers.
 #include <ATen/hip/HIPContext.h>

@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 // Qwen3.8-Flash-Next QSA: rewrite one layer's visible K/V from the paged cache
 // into compact fp16 arrays indexed by token,
 //   k16[token][kvh * 256 + d], v16[token][kvh * 256 + d]

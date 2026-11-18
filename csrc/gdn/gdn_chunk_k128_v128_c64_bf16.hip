@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 // Gated delta rule, chunked prefill (Qwen3.x GDN layers): head_k = head_v = 128,
 // chunk 64, bf16 q/k/v, fp32 gates and state. Varlen over cu_seqlens.
 //

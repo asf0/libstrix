@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-3.0-only
 """FP8 linear paths on the Qwen3.8-27B-FP8 shapes, by batch size M.
 
 Per M it times the paths python/strix_vllm/fp8.py chooses between: the skinny

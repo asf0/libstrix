@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-3.0-only
 """Native MXFP4 (e2m1 + e8m0) W4A16 GEMM against Quark's own dequantizer.
 
 The reference dequantization is quark.torch.kernel.mx.dq_mxfp4, i.e. the

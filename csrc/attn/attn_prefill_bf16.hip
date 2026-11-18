@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 // Causal paged attention for prefill: head_dim D = 64 (GQA 4, LFM2.5), 128
 // (GQA 8, Flint), 256 (GQA 6 or 8) or 512 (GQA 8, Gemma-4 full-attention
 // layers), bf16 Q/KV, any KV block size. Optional attention sinks (one learned

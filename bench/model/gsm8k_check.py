@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-3.0-only
 """Small GSM8K accuracy check for plugin A/B runs (greedy, thinking off).
 
 STRIX_DISABLE=all python bench/model/gsm8k_check.py --model M

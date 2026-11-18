@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-3.0-only
 """strix moe_gemm_w4a16 vs vLLM's Triton WNA16 expert kernel, same packed
 weights and routing. Defaults are gemma-4-26B-A4B AWQ shapes.
 

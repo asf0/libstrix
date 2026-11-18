@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-3.0-only
 """hc_up_gate_mix_bf16: hyper-connection up projection fused with the gated
 mix, y = mean_s sigmoid(bf16(a @ w_s.T)) * x_s over 4 streams, against the
 unfused torch math (bf16 gate, as the separate GEMM writes it)."""

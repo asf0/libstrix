@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-3.0-only
 """Start each recipe in the image and check it answers.
 
 Per recipe: one text request; one image request (a red square) unless the

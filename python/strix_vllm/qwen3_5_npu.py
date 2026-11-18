@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-3.0-only
 """Qwen3.8-27B (Qwen3_5) prefill with the GDN input projections on the NPU.
 
 STRIX_ENABLE=npu, same scheme as Qwen3.8-Flash-Next (qwen4_exp_npu): a

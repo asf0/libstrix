@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-3.0-only
 """moe_gemm_w4a16: int4 experts in vLLM's Triton WNA16 layout, gemma-4-26B
 shapes (w13 N=1408 K=2816, w2 N=2816 K=704, group 32) and Qwen3.8-Flash-Next
 shapes (E=512, top-10, w13 N=1280 K=2560, w2 N=2560 K=640, group 128)."""

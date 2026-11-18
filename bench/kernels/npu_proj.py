@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-3.0-only
 """NPU input projections (strix_vllm.npu) against references, on real weights.
 
 1. pack_a: the Triton A packer, byte for byte against a NumPy port of hipfire's

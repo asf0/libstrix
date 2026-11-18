@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 // MXFP4 W4A16 GEMM: C[M, N] = A[M, K] (bf16) x W[N, K]^T, W OCP MXFP4
 // (e2m1 nibbles, one e8m0 byte per 32 elements) as Quark checkpoints store it:
 // weight u8 [N, K/2], weight_scale u8 [N, K/32].

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-3.0-only
 """moe_gemm_fp8: float8_e4m3fn experts with 128x128 block scales (fp32
 [E, N/128, K/128], vLLM's block-quantized FP8 MoE layout) or one scale per
 output channel, at Qwen3.6-35B-A3B shapes (w13 N=1024 K=2048, w2 N=2048 K=512)."""

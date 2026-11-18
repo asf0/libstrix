@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-3.0-only
 """Qwen3.8-Flash-Next QSA indexer scoring (qsa_mqa_paged): the tl.dot tile
 kernel against vLLM's one-row-per-program kernel, on one prefill row chunk.
 

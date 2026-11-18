@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-3.0-only
 """GSM8K against a served recipe, with a paired comparison.
 
 Greedy, thinking off, the same instruction as bench/model/gsm8k_check.py.

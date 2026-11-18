@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-3.0-only
 """Greedy generation on fixed prompts; saves token ids for an A/B compare.
 
 STRIX_DISABLE=all python bench/model/e2e_check.py --model M --out base.json

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-3.0-only
 """dense_w8 at 1-8 rows: the int8 skinny GEMM against the bf16 path it replaces.
 
 A speculative verify step runs every dense linear on 1 + K rows (MTP 2: 3,

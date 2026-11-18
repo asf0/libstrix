@@ -190,6 +190,6 @@ development going.
 
 ## License
 
-MIT (`LICENSE`). Three files derived from
+GPL-3.0-only (`LICENSE`). Three files derived from
 [vLLM](https://github.com/vllm-project/vllm) keep its Apache-2.0 license;
 `NOTICE` lists them.

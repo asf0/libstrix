@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-3.0-only
 """attn_prefill32: D=512 prefill with 32 query columns per K/V stage.
 
 Same reference and paged layout as test_attn_prefill; the prototype only

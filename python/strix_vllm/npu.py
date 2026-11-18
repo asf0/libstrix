@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-3.0-only
 """XDNA2 NPU input projections for Qwen3.8-Flash-Next prefill.
 
 The NPU runs W8A8 GEMMs with a BF16 epilogue (hipfire's G80 program and trunk

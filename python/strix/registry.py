@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-3.0-only
 """Kernel table: every entry point, the op it implements and its geometry.
 
 A caller asks `select(op, **geometry)` instead of hard-coding which shapes a

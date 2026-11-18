@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-3.0-only
 """The results store: record/query/has_result and the `has` exit codes (CPU)."""
 
 import subprocess

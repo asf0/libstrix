@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: Apache-2.0
 // SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 // HIP port of vLLM's csrc/gdn/fused_gdn_decode_kernel.cu (CUDA only upstream):
 // GDN speculative decode (MTP) for one request x value head per block: L2

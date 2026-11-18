@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-3.0-only
 """libstrix gated RMSNorm vs vLLM's Triton rmsnorm_fn at GDN output shapes."""
 
 import strix

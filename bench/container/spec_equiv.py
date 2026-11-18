@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-3.0-only
 """Speculative decoding: same greedy output, and what it buys.
 
 For the baseline (no speculation) and each candidate (MTP, DFlash 2, ...):

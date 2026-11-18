@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-3.0-only
 """dense_w8: int8 decode copies of unquantized bf16 linear weights.
 
 Decode on a bf16 model streams every dense weight once per step: on

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-3.0-only
 """ARCH_GATED swaps apply only to the model family they were measured on."""
 
 import pytest

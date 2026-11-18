@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 // Paged attention for decode (one query token per sequence), bf16 Q/KV,
 // optional sliding window, split-KV over key segments, optional attention
 // sinks (one learned logit per query head in every softmax, as in vLLM's

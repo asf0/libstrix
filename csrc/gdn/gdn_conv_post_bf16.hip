@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 // GDN prefill front end (Qwen3.x): the causal depthwise conv over mixed_qkv
 // and the post-conv split into q/k/v with L2 norm and gating.
 //

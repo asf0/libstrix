@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 // Qwen3.8-Flash-Next QSA sparse attention for a single-request prefill, over
 // row unions: every query row attends to its own TOPK selected tokens (the
 // indexer's choice, request-relative positions, -1 padded), and consecutive

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-3.0-only
 """Unquantized MoE on gfx1151.
 
 moe_pad: expert weights get a padded row pitch. Packed rows of 2048 / 512 bf16

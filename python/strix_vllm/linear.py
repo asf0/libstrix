@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-3.0-only
 """W8A16 (compressed-tensors uint8b128) and W4A16 (uint4b8) linears on gfx1151.
 
 Decode (M <= 5) runs strix::w8a16_skinny_gemm on the int8 weights; larger M

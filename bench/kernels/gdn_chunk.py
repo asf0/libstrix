@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-3.0-only
 """strix gdn_chunk_fwd vs vLLM's FLA chunk_gated_delta_rule (one GDN layer).
 
 Shapes: Qwen3.8-27B (Hk=16, Hv=48) and Qwen3.6-35B-A3B (Hk=16, Hv=32).

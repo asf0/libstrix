@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-3.0-only
 # gfx1151 shares host RAM with the GPU; an unbounded test can OOM the machine.
 import torch
 

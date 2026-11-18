@@ -92,7 +92,7 @@ RUN --mount=type=bind,from=strix-vllm-local,target=/mnt/strix-vllm \
     && git -C /src/strix-vllm rev-parse HEAD > /src/strix-vllm.ref
 # The fork clone has no upstream release tags; stamp the release it is based on
 # plus the fork commit instead of setuptools-scm's 0.1.devN fallback.
-ARG VLLM_BASE_VERSION=0.33.0
+ARG VLLM_BASE_VERSION=0.34.0
 RUN cd /src/strix-vllm \
     && VLLM_VERSION_OVERRIDE="$VLLM_BASE_VERSION+strix.g$(cut -c1-10 /src/strix-vllm.ref)" \
        MAX_JOBS=$MAX_JOBS pip install --no-build-isolation --no-deps .
@@ -129,7 +129,7 @@ FROM base AS runtime
 ARG BUILD_DATE
 LABEL org.opencontainers.image.source=https://github.com/asf0/libstrix \
       org.opencontainers.image.description="vLLM (asf0/strix-vllm) with the libstrix plugin for AMD Strix Halo (gfx1151)" \
-      org.opencontainers.image.licenses="Apache-2.0 AND MIT" \
+      org.opencontainers.image.licenses="Apache-2.0 AND GPL-3.0-only" \
       org.opencontainers.image.created=${BUILD_DATE}
 RUN apt-get update && apt-get install -y --no-install-recommends tini \
     && rm -rf /var/lib/apt/lists/*

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-3.0-only
 """strix attn_prefill vs vLLM's Triton unified_attention (prefill).
 
 27B: 24 q / 4 kv heads, KV block 1056; 35B: 16 / 2, block 784 (vLLM enlarges

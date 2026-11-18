@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-3.0-only
 """strix moe_gemm_bf16 vs vLLM's Triton fused_moe_kernel on one geometry.
 
 Defaults are Qwen3.6-35B-A3B shapes; --experts/--topk/--hidden/--inter retarget

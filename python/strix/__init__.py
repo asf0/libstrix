@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-3.0-only
 """gfx1151 (Strix Halo) HIP kernels, exposed as torch.ops.strix.*."""
 
 from pathlib import Path

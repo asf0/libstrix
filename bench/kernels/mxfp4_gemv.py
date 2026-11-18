@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-3.0-only
 """mxfp4_gemv (M <= 8) vs the production MXFP4 WMMA GEMM, decode shapes.
 
 A decode step is a pure weight stream: N*K/2 bytes of fp4 per linear. This

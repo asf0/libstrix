@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-3.0-only
 """moe_gemm_w8a16: int8 experts with one scale per output channel, in the
 layout vLLM's Triton int8 MoE keeps (signed int8 [E, N, K], scales [E, N]),
 at Qwen3.6-35B-A3B shapes (w13 N=1024 K=2048, w2 N=2048 K=512)."""

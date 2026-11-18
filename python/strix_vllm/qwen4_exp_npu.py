@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-3.0-only
 """Qwen3.8-Flash-Next prefill with the layers' input projections on the NPU.
 
 STRIX_ENABLE=npu. A prefill step of N >= STRIX_NPU_MIN_TOKENS tokens -- one

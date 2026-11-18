@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-3.0-only
 """Row-sliced bf16 GEMMs for long K on gfx1151.
 
 hipBLASLt holds ~41 TFLOPS on long-K GEMMs (Qwen3.8-27B MLP down, K=17408)

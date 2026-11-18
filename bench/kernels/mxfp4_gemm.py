@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-3.0-only
 """strix::mxfp4_wmma_gemm tile sweep on the gemma-4-31B-it-MXFP4 shapes.
 
 gemma-4-31B at 5376 hidden / 21504 intermediate: gate_proj [21504, 2688],

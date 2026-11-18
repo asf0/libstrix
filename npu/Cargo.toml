@@ -2,7 +2,7 @@
 name = "strix-npu"
 version = "0.1.0"
 edition = "2021"
-license = "MIT"
+license = "GPL-3.0-only"
 description = "C ABI over hipfire's XDNA2 G80 BF16 trunk transport, for libstrix's NPU prefill projections"
 publish = false
 

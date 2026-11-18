@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 // Qwen3.8-Flash-Next QSA indexer scores for a single-request prefill:
 //   logits[r, c] = sum_h relu(q[r, h] . k[c]) / divisor   for c < visible[r]
 //   visible[r]   = min((pos[r] + 1) / ratio, seq_len / ratio)

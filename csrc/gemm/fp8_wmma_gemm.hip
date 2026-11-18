@@ -1,4 +1,4 @@
-// SPDX-License-Identifier: MIT
+// SPDX-License-Identifier: GPL-3.0-only
 // FP8 W8A16 WMMA GEMM: C[M, N] = A[M, K] (bf16) x W[N, K]^T, W float8_e4m3fn
 // with 128x128 block scales (fp32 [ceil(N/128), K/128]) as block-quantized
 // checkpoints store them. For the batches between the skinny decode kernel

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-3.0-only
 """Converts a torch profiler Chrome trace to rocprofv3's kernel-trace CSV
 columns (Start_Timestamp, End_Timestamp, Kernel_Name; ns) for analyze_trace.py.
 """

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-3.0-only
 """Qwen3.8-Flash-Next QSA sparse attention (vLLM's Triton kernel) at prefill
 shapes, sweeping the launch parameters vLLM hard-codes (tuned on GB300).
 

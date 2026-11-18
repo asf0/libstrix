@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-3.0-only
 """moe_gemm_fp8_raw: float8_e4m3fn experts, fp16 activations, the scale applied to
 the fp32 accumulator. The weights are exact in fp16, so the reference keeps the
 dequantized matrix in fp32 (no bf16 rounding) and the tolerance is tight."""

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-3.0-only
 """Re-derive the attn_prefill per-shape tune table (PrefillTune in
 csrc/attn/attn_prefill_bf16.hip).
 

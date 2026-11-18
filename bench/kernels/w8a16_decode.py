@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-3.0-only
 """Decode GEMM at batch 1..64 across the tile shapes that fit that batch.
 
 The plugin sends M > 5 to the WMMA op, which lands in its BM 32 branch there.

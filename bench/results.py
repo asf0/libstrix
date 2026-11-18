@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-3.0-only
 """One SQLite store for benchmark results, instead of numbers scattered in logs.
 
 The bench scripts (profile_model, kld_check, e2e_check) record the values they

@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-3.0-only
 """Does strix's prefill attention error grow with context length?
 
 The KLD pass shows the plugin's Gemma attention drifting 0.020 nats at ~400

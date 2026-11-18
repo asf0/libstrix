@@ -1,4 +1,4 @@
-# SPDX-License-Identifier: MIT
+# SPDX-License-Identifier: GPL-3.0-only
 """strix GDN causal conv + post-conv prep vs vLLM's Triton versions.
 
 Run plainly for the installed vLLM, or under bench/upstream.sh for upstream.
