@@ -135,7 +135,8 @@ on the host. Build the image under test first:
 - Anything compiled (`csrc/`, CMake, vLLM C++/CUDA): a full
   `docker/build-and-push.sh` (without `PUSH=1`), then `IMAGE=<that tag>`.
 
-`bench/container/` has the tests. Served tests take a target,
+`bench/container/` has the tests and `bench/arch/` the architecture profiler
+(`bench/arch_profile.py`, step 1). Served tests take a target,
 `recipe.yaml[:ENV=VAL,...]`, start it in their own compose project (port
 18200) and stop it afterwards; offline scripts run inside the image through
 `bench/container/run.sh`. All need `MODELS` set. One GPU job at a time: the
@@ -145,19 +146,25 @@ A new checkpoint (or a change that touches one) goes through these steps in
 order; stop and fix before moving on. "Stock" is the same image with
 `STRIX_DISABLE=all`.
 
-1. **Smoke.** `python bench/container/smoke.py <recipe>` starts it, checks a
+1. **Architecture profile**, for a new checkpoint: `python3
+   bench/arch_profile.py inventory /path/to/M` on the host (unclassified
+   tensors and layers with no HIP kernel), then `bench/container/run.sh
+   python bench/arch_profile.py bench /models/M` and `python3
+   bench/arch_profile.py report M` for the gap ranking; see
+   [docs/kernels.md](docs/kernels.md#profiling-an-architecture).
+2. **Smoke.** `python bench/container/smoke.py <recipe>` starts it, checks a
    text answer, an image answer (multimodal), a parsed tool call and parsed
    reasoning (when the recipe sets those parsers), lists the kernel choices
    from the startup log (a layer left on vLLM's path is the first thing to
    fix) and prints the memory numbers for its `docs/docker.md` row.
-2. **Greedy A/B**, plugin off and on:
+3. **Greedy A/B**, plugin off and on:
 
    ```sh
    STRIX_DISABLE=all bench/container/run.sh python bench/model/e2e_check.py --model /models/M --out /work/base.json
    bench/container/run.sh python bench/model/e2e_check.py --model /models/M --out /work/strix.json --compare /work/base.json
    ```
 
-3. **KLD at depth**, 2k and 32k, plus 128k where the context allows; set
+4. **KLD at depth**, 2k and 32k, plus 128k where the context allows; set
    `STRIX_WIKITEXT` to a wikitext-2-raw directory:
 
    ```sh
@@ -167,7 +174,7 @@ order; stop and fix before moving on. "Stock" is the same image with
 
    When stock cannot load the checkpoint (per-channel FP8), the reference is
    an exact bf16 copy of the same weights; say so in "Checkpoint notes".
-4. **GSM8K, paired.** n = 250, stock and plugin, compared per question with
+5. **GSM8K, paired.** n = 250, stock and plugin, compared per question with
    McNemar:
 
    ```sh
@@ -176,7 +183,7 @@ order; stop and fix before moving on. "Stock" is the same image with
    python bench/container/gsm8k.py --compare stock.json strix.json
    ```
 
-5. **Speed by depth**, single stream, bf16 and int8 KV, plugin on and off:
+6. **Speed by depth**, single stream, bf16 and int8 KV, plugin on and off:
 
    ```sh
    bench/container/run.sh python bench/model/profile_model.py --model /models/M \
@@ -187,10 +194,10 @@ order; stop and fix before moving on. "Stock" is the same image with
 
    256k with int8 KV only, at `--gpu-memory-utilization 0.72`. Stock deep
    points take hours; stop stock at 64k unless the deep numbers are needed.
-6. **Batched decode**, 4 and 16 sequences after 2k and 8k of context: the
+7. **Batched decode**, 4 and 16 sequences after 2k and 8k of context: the
    same script with `--prefill "" --decode-batches 4,16 --decode-ctx
    2048,8192 --decode-long-only --decode-steps 64`.
-7. **Speculative decoding** (MTP head or DFlash 2 draft): no speculation,
+8. **Speculative decoding** (MTP head or DFlash 2 draft): no speculation,
    MTP and DFlash 2 at a few draft-token counts, side by side:
 
    ```sh
@@ -204,7 +211,7 @@ order; stop and fix before moving on. "Stock" is the same image with
    no-draft baseline except at the baseline's near-ties. The fastest passing
    setting becomes the recipe default; the table goes into "Speculative
    decoding" in `docs/performance.md`, with the KV tokens per configuration.
-8. **KV under pressure**, for any recipe with a draft model and after any
+9. **KV under pressure**, for any recipe with a draft model and after any
    change to KV cache planning: `python bench/container/kv_pressure.py
    <recipe>` runs each prompt alone, then all at once on a cache sized to
    80 % of what they need together (50 % and 30 % if that does not

@@ -190,6 +190,7 @@ python/strix/   torch.ops.strix bindings and the kernel/geometry table
 python/strix_vllm/  the vLLM plugin: one module per swapped subsystem
 bench/kernels/  per-kernel microbenchmarks against vLLM's own kernels
 bench/model/    model-level checks: phase profiling, KLD, e2e and GSM8K A/B
+bench/arch/     architecture profiler: layers, kernel coverage, per-layer timings (docs/kernels.md#profiling-an-architecture)
 tools/          trace analysis and kernel tuning helpers
 tools/npu/      NPU device tools and bring-up rules (tools/npu/README.md)
 tests/          per-kernel correctness against torch references
