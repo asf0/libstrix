@@ -1080,8 +1080,11 @@ def register() -> None:
                 w13, w2 = _pad_fp8_rows(w13), _pad_fp8_rows(w2)
             return w13, w2, w13_scale, w2_scale
 
+        # __dict__, not getattr: a module-level __getattr__ (torch.utils.mkldnn
+        # builds its ScriptModules there, warning on Python 3.14) must not run.
         for mod in list(sys.modules.values()):
-            if getattr(mod, "convert_to_fp8_moe_kernel_format", None) is convert_orig:
+            namespace = getattr(mod, "__dict__", None) or {}
+            if namespace.get("convert_to_fp8_moe_kernel_format") is convert_orig:
                 mod.convert_to_fp8_moe_kernel_format = _convert
 
     # Opt-in: a bf16-WMMA W8A16 expert GEMM loses to Triton's int8 WMMA on
