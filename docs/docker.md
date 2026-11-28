@@ -121,7 +121,7 @@ exists (`common.yaml`), so it needs no override, only room for the NPU's
 pinned memory:
 
 ```sh
-GPU_UTIL=0.82 docker compose -f qwen3.8-flash-next-dflash2.yaml up -d
+docker compose -f qwen3.8-flash-next-dflash2.yaml up -d   # NPU on, KV pinned
 GPU_UTIL=0.82 docker compose -f qwen3.8-27b.yaml up -d
 ```
 
@@ -132,7 +132,7 @@ why; `STRIX_ENABLE=npu` forces it on anyway, `STRIX_DISABLE=npu` turns it off.
 | --- | --- |
 | kernel 7.4+, `amdxdna` loaded (`/dev/accel/accel0`), the IOMMU enabled with the GPU in a passthrough (identity) group | `common.yaml` bind-mounts `/dev/accel` and allows its character devices (major 261); `amd_iommu=off`, the GPU-only recommendation, keeps the NPU off. On a host without it Docker creates an empty `/dev/accel` and the GPU path runs |
 | `ulimits: memlock: -1` (in `common.yaml`) | weight panels and arenas are pinned host memory |
-| `GPU_UTIL=0.78-0.82` (Flash-Next DFlash 2) | at 0.85 host MemAvailable falls to 9 GiB at the first long prompt, the memory guard's limit; 0.78 keeps 4.59 GiB of KV (203,692 tokens) and served a full benchmark, 0.82 keeps 412,699 KV tokens with the NPU, 471,150 without |
+| a pinned KV cache (Flash-Next DFlash 2) | the recipe sets `STRIX_ENABLE=npu` and `KV_CACHE_BYTES=9234179686`: 8.6 GiB of KV, 530,529 tokens (2.02 requests at 262k), with host MemAvailable ~20 GiB at startup. Sized by `GPU_UTIL` alone, 0.85 would take 17.64 GiB of KV and MemAvailable falls to 6.1 GiB through 129k-token prompts, below the memory guard; 0.78 keeps 4.59 GiB of KV (203,692 tokens) and served a full benchmark, 0.82 keeps 412,699 KV tokens with the NPU, 471,150 without |
 | `GPU_UTIL=0.82` (the 27B) | at 0.85 host MemAvailable falls to 6 GiB at startup, below the memory guard; at 0.82 the NPU opens during the startup profile run and its panels pin ~10.5 GiB before the KV cache is sized: 826,647 KV tokens with the NPU resident (1,121,559 without), 6.31 requests at 131k |
 
 The log shows `libstrix: npu prefill on: 46 layers resident` (Flash-Next) or
