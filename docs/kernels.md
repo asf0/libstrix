@@ -237,14 +237,167 @@ upstream needs to detect ROCm on this APU.
   `-Rpass-analysis=kernel-resource-usage` for scratch: `uint4` arrays spilled.
 - Use `strix::barrier()` for LDS hand-offs (explicit `lgkmcnt(0)`).
 
+## Profiling an architecture
+
+`bench/arch_profile.py` (code in `bench/arch/`) takes a checkpoint folder and
+says which layers the model uses, which strix kernel takes each one or why
+none does, and how fast each distinct layer runs: with the plugin, with vLLM's
+own kernel, and against the hardware floor. It never loads the model in vLLM,
+so it also works for an architecture vLLM cannot serve yet.
+
+| command | runs on | does |
+| --- | --- | --- |
+| `inventory <dir>...` | CPU; plain `python3` on the host | reads `config.json` and the safetensors headers (weights are never read): one row per distinct layer with role, count, shape, format and bytes, the path the plugin gives it at decode and prefill, architecture and checkpoint notes, and every tensor no rule matched |
+| `bench <dir>` | the GPU, inside the image | times every distinct layer shape on synthetic tensors and records each result in `profiles/results.db` (phase `arch`) as it arrives, so an interrupted run keeps what it measured |
+| `report <name>` | CPU | rebuilds the timing tables from the newest `arch` run of the model (`--run RUN_ID` for another, `--from-json` for a `bench --json` file) and adds the step budget, the gap ranking and the check line |
+
+```sh
+python3 bench/arch_profile.py inventory /path/to/models/gemma-4-31B-it
+python3 bench/arch_profile.py inventory --summary /path/to/models/*
+MODELS=/path/to/models bench/container/run.sh python bench/arch_profile.py bench /models/gemma-4-31B-it
+python3 bench/arch_profile.py report gemma-4-31B-it --checkpoint /path/to/models/gemma-4-31B-it
+```
+
+- **Paths need torch.** The decode / prefill path columns come from the
+  kernel table and the plugin's gates (`bench/arch/coverage.py`), which load
+  torch but neither the HIP library nor vLLM. Plain `python3` prints the
+  inventory without them and says so once; for the paths run the same command
+  in the image (`bench/container/run.sh python bench/arch_profile.py inventory
+  /models/<checkpoint>`).
+- **`bench` refuses to run outside a container**: HIP initialization reaches
+  every GPU it can see. `--allow-host` overrides it.
+- **`bench` options**: `--families` (default
+  `linear,moe,attn,gdn,qsa,inkling,conv`), `--rows` (default
+  1,3,4,8,16,2048,8192), `--depths` (attention context, default
+  2048,32768,131072), `--kv-dtypes` (default `bf16,int8_per_token_head`),
+  `--reps` (default 20), `--no-stock`, `--mem-fraction` (the process's GPU
+  memory cap, default 0.3), `--layers REGEX` (layer keys), `--json FILE`. One
+  GPU job at a time.
+
+### Synthetic weights
+
+Every case feeds random tensors of the checkpoint's shapes and format, laid
+out as the plugin's `process_weights_after_loading` leaves them, to the real
+entry points. A kernel's time depends on shape, format and layout, not on the
+values, so no checkpoint is loaded. The values that do matter are generated
+valid: scales finite and in the format's range, MoE routing random top-k over
+the checkpoint's experts. Weights smaller than the 32 MB Infinity Cache rotate
+over copies so each call reads DRAM, and batches of 16 rows or fewer are timed
+under a CUDA graph, as decode runs.
+
+Where this does not hold, the layer is listed but not timed, and the bench
+names the scripts that measure it:
+
+- **QSA** (Qwen3.8-Flash-Next): its cost depends on the real token
+  selections. `bench/kernels/qsa_union.py` (`--indices` takes dumped real
+  selections), `qsa_indexer.py`, `qsa_sparse.py`.
+- **Inkling 2**: the relative attention, the KV convs and the NVFP4 / MXFP8
+  experts need the port's routing plan and caches.
+  `bench/kernels/inkling_rel_decode.py`, `bench_inkling_rel_attn.py`,
+  `nvfp4_moe_wmma.py`, `nvfp4_gemv_experts.py`; the expert rows still carry
+  their floor.
+- **Attention pages**: every case uses vLLM's default 64-token page; the
+  hybrid models serve larger ones.
+
+### Reading the tables
+
+**Backend** (all tables): `hip` is a libstrix kernel; `triton`, `hipblaslt`
+and `vllm` mean no HIP kernel runs the layer at that batch; `none` means no
+path is known.
+
+Layer table (`inventory`):
+
+| column | holds |
+| --- | --- |
+| layer | tensor name with the layer index as `N` and `.weight` dropped (`@<type, format or shape>` when two rows would share it) |
+| role, count | role in its family; how many layers hold it |
+| shape | (N, K) for a linear, (E, N, K) of the up/gate projection for MoE, the main tensor otherwise |
+| format, bytes | weight format from the dtype and companion tensors, cross-checked with `quantization_config`; bytes of all instances |
+| decode path, prefill path | the kernel and backend, or why no HIP kernel takes it: the kernel table's failing constraint, an architecture gate or "no strix op" |
+| note | caveats from the classifier; "not in the step budget" for vision, audio and draft heads |
+
+Timing tables (`bench`, `report`), one per family, one row per layer, batch
+and (attention) depth and KV dtype, or (GDN) sub-op:
+
+| column | holds |
+| --- | --- |
+| strix us | one call on the plugin's path; where the plugin leaves the layer on vLLM's path, vLLM's time with that backend |
+| stock us | one call with `STRIX_DISABLE=all` |
+| floor us | `read`: the bytes the call must move at 243 GB/s, the measured read bandwidth (`READ_GBPS` in `bench/arch/timing.py`), empty for a prefill attention chunk (compute-bound) and for reads under 1 MiB (launch-bound); `hipblaslt`: hipBLASLt bf16 on the same shape and rows, timed in the run (linears above 16 rows) |
+| speedup, vs floor | stock / strix; strix / floor (1.00 is at the floor; a quantized format can go below the hipBLASLt floor) |
+| TFLOPS | strix / stock / floor for prefill linears, strix / stock for prefill attention |
+| kernel, note | the entry point that ran; why a column is empty |
+
+Step budget (`report`, and at the end of `bench`): per row count and per
+attention (depth, KV dtype), the sum over the text and draft layers of one
+call's time times the calls a step makes, per family with its share, plugin
+and stock. A step of R rows is R sequences of one token at 1, 4 and 16 rows,
+one sequence verifying R tokens at the other counts up to 16, and one
+sequence's chunk of R tokens above:
+
+| family | one timed call | calls per step |
+| --- | --- | --- |
+| linear | R activation rows | instances (times loop passes); the LM head counts its 1-row time in a prefill chunk |
+| moe | a whole expert pass of one block for R tokens | MoE blocks a token passes |
+| attn | R sequences x 1 query (decode), 1 x R queries (verify) or a chunk of R queries, at the line's depth | layers of that type |
+| gdn | decode: recurrent step + gated norm; verify: ReplaySSM verify; prefill: chunk + conv + post-conv + gated norm | GDN layers |
+| conv | R sequences (decode) or one sequence (prefill); verify is not timed | instances |
+
+A layer without a time at that row count is listed under the table as "not
+timed" with its bytes and the reason, never counted as zero. Where the
+plugin leaves a layer on vLLM's path the stock time stands in for the
+plugin's. The sum leaves out sampling, embeddings, norms, residual adds, the
+scheduler and Python.
+
+Gap ranking (`report`): per row count, layers sorted by calls per step x
+(time - floor), with the backend: where kernel work pays. Under it, "No HIP
+kernel" lists every layer whose path at that row count is Triton, hipBLASLt or
+vLLM, with its time against the floor when timed and the coverage reason when
+not.
+
+Check line (`report`): when `bench/model/profile_model.py` recorded a
+plugin-on `decode_ms` for the same checkpoint, the predicted 1-row decode step
+(closest depth, same KV dtype) against the newest measured one, with that
+run's commit and depth. The ratio says how much of a real step the synthetic
+sum explains.
+
+### Bringing up a new model
+
+1. `inventory` on the host. A non-empty unclassified section lists what is
+   new in the architecture: extend the rules (below) until it is empty.
+2. `inventory` in the image: the layers whose path is not `hip`, and why, are
+   the candidates.
+3. `bench` in the image, then `report`: the gap ranking and the "No HIP
+   kernel" list say which layer to work on first.
+4. Write or extend the kernel ([Adding a kernel](#adding-a-kernel)), then
+   `bench --families <family> --layers <key regex>` again and compare.
+5. Then the "Testing a model" steps in
+   [AGENTS.md](../AGENTS.md#testing-a-model).
+
+### Adding a format or a family
+
+- **Tensor names**: a row in `RULES` in `bench/arch/inventory.py` (name
+  pattern, kind, role); first match wins.
+- **Format**: its constant in `bench/arch/schema.py`, its companion-tensor
+  layout in `inventory.decode_weight` (or `_moe_geometry` for experts), its
+  verdict in `bench/arch/coverage.py`, and a strix and a stock path in the
+  family module (`linear.py`, `moe.py`).
+- **Family**: a module in `bench/arch/` with `FAMILIES` and `cases(layers,
+  opts)`, a generator that yields one `Timing` per case and a `Timing` with
+  a note instead of raising; add it to `FAMILY_MODULES` in
+  `bench/arch_profile.py`, give it a coverage rule, and a multiplier in
+  `report.multiplier` if one call is not one instance per step.
+
 ## Adding a kernel
 
-1. `csrc/<family>/<entry_point>.hip`, geometry in the name, checks that reject
+1. Profile the checkpoint ([Profiling an architecture](#profiling-an-architecture))
+   and start from its gap ranking and "No HIP kernel" list.
+2. `csrc/<family>/<entry_point>.hip`, geometry in the name, checks that reject
    a mismatch.
-2. Declare and register it in `csrc/torch_ops.cpp`; add a fake impl in
+3. Declare and register it in `csrc/torch_ops.cpp`; add a fake impl in
    `python/strix/__init__.py`.
-3. Add a row to `python/strix/registry.py`.
-4. Test against a torch reference in `tests/`, benchmark against vLLM's
+4. Add a row to `python/strix/registry.py`.
+5. Test against a torch reference in `tests/`, benchmark against vLLM's
    current kernel in `bench/`.
-5. Hook it up in `python/strix_vllm/` behind `select()` with fallback to the
+6. Hook it up in `python/strix_vllm/` behind `select()` with fallback to the
    parent class.
