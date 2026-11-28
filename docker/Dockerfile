@@ -14,9 +14,10 @@
 #
 # Layers, least to most often changed, so an update re-downloads only what
 # changed: ROCm, torch, Triton and the pinned packages (all from the toolchain
-# stage: they change only with the pins), the NPU shim, vLLM, libstrix, then
-# the commit stamps. vLLM and libstrix compile through ccache in a BuildKit
-# cache mount, so a local rebuild recompiles only the files that changed.
+# stage: they change only with the pins), vLLM, libstrix (with the NPU
+# runtime libstrix_npu.so and its core ELFs), then the commit stamps. vLLM and
+# libstrix compile through ccache in a BuildKit cache mount, so a local rebuild
+# recompiles only the files that changed.
 
 ARG UBUNTU=ubuntu:26.04
 # The builder stage starts from this: the local `toolchain` stage by default,
@@ -26,17 +27,31 @@ ARG TOOLCHAIN=toolchain
 # Empty unless --build-context strix-vllm-local=... replaces it.
 FROM scratch AS strix-vllm-local
 
-# The XDNA2 NPU shim (npu/, STRIX_ENABLE=npu): a Rust cdylib over hipfire's
-# trunk transport and G80 program builder, built against hipfire at HIPFIRE_REF.
-# It links only libc and dlopens the HIP runtime torch already loaded.
-FROM rust:1.99-trixie AS npu
-ARG HIPFIRE_REPO=https://github.com/warpfront/hipfire.git
-ARG HIPFIRE_REF=6fded099bf9022ffd431abcfc7ac491e33711c8b
-RUN git clone --filter=blob:none "$HIPFIRE_REPO" /src/hipfire \
-    && git -C /src/hipfire checkout "$HIPFIRE_REF"
-COPY npu /src/libstrix/npu
-RUN cd /src/libstrix/npu && cargo build --release \
-    && install -D target/release/libstrix_npu.so /stage/libstrix_npu.so
+# The programs of the XDNA2 NPU's AIE2P cores for the chain GEMM
+# (csrc/npu/kernels, gemm_chain_{headw,headn,member,tail}.elf): hand-scheduled
+# assembly assembled and linked with llvm-aie ("Peano"), AMD's open-source
+# compiler for those cores, from its pinned nightly wheel (the one mlir-aie
+# pins in utils/peano-requirements.txt). The checked-in assembly is the
+# generator's output: the touch keeps make from regenerating it whatever the
+# checkout's file times, and check-chain runs the generator's schedule through
+# its timing model and compares its output with the checked-in files.
+# libstrix_npu.so embeds the ELFs (builder stage, STRIX_NPU_CHAIN_ELF_DIR).
+FROM python:3.13-slim-trixie AS aie
+ARG LLVM_AIE_VERSION=22.0.0.2026102001+4f5df13d
+ARG LLVM_AIE_SHA256=63c988f06bd7359737f881443b5166ade847efd1e5d27d57d8481ee406e62d41
+RUN apt-get update && apt-get install -y --no-install-recommends make \
+    && rm -rf /var/lib/apt/lists/* \
+    && pip install --no-cache-dir numpy==2.5.4 \
+    && pip install --no-cache-dir --no-deps "llvm-aie @ https://github.com/Xilinx/llvm-aie/releases/download/nightly/llvm_aie-${LLVM_AIE_VERSION}-py3-none-manylinux_2_27_x86_64.manylinux_2_28_x86_64.whl#sha256=${LLVM_AIE_SHA256}"
+COPY csrc/npu/kernels /src/libstrix/csrc/npu/kernels
+RUN cd /src/libstrix/csrc/npu/kernels \
+    && touch gemm_chain_*.S chain_sched.h chain_model.h \
+    && make OUT=/stage/npu-kernels \
+        PEANO="$(python3 -c 'import sysconfig; print(sysconfig.get_paths()["purelib"])')/llvm-aie" \
+        chain check-chain \
+    && find /stage/npu-kernels -type f ! -name 'gemm_chain_*.elf' -delete \
+    && find /stage/npu-kernels -mindepth 1 -type d -empty -delete \
+    && ls -l /stage/npu-kernels
 
 # >>> toolchain: .github/workflows/image.yml keys the prebuilt toolchain image
 # on the text from here to "<<< toolchain" plus docker/constraints.txt, so
@@ -148,11 +163,16 @@ RUN --mount=type=cache,target=/root/.cache/ccache,id=strix-ccache \
        MAX_JOBS=$MAX_JOBS pip install --no-build-isolation --no-deps . \
     && ccache --show-stats | grep -E "Hits|Misses" || true
 # Kernels first, from only the files they compile from: an edit to the docs,
-# recipes, tests or Python does not recompile them.
+# recipes, tests or Python does not recompile them. build.sh builds _C.so and
+# the NPU runtime libstrix_npu.so with the chain core ELFs embedded (the build
+# fails if CMake did not embed them).
 COPY CMakeLists.txt build.sh /src/libstrix/
 COPY csrc /src/libstrix/csrc
+COPY --from=aie /stage/npu-kernels /src/npu-kernels
 RUN --mount=type=cache,target=/root/.cache/ccache,id=strix-ccache \
-    cd /src/libstrix && MAX_JOBS=$MAX_JOBS ./build.sh
+    cd /src/libstrix && MAX_JOBS=$MAX_JOBS STRIX_NPU_CHAIN_ELF_DIR=/src/npu-kernels ./build.sh \
+    && test -s build/strix_npu_chain_elfs.cpp \
+    && install -D build/npu/libstrix_npu.so /stage/strix-lib/libstrix_npu.so
 COPY pyproject.toml LICENSE NOTICE /src/libstrix/
 COPY LICENSES /src/libstrix/LICENSES
 COPY python /src/libstrix/python
@@ -189,10 +209,11 @@ COPY --from=runtime-libs /stage/rocm/ ${SP}/
 COPY --from=runtime-libs /stage/torch ${SP}/torch
 COPY --from=runtime-libs /stage/triton ${SP}/triton
 COPY --from=runtime-libs /opt/venv /opt/venv
-COPY --from=npu /stage/libstrix_npu.so /opt/strix/lib/libstrix_npu.so
 COPY docker/entrypoint.sh /opt/strix/entrypoint.sh
 COPY --from=builder /stage/vllm/ /
 COPY --from=builder /stage/libstrix/ /
+# The NPU runtime, where strix_vllm/npu.py looks for it.
+COPY --from=builder /stage/strix-lib/libstrix_npu.so /opt/strix/lib/libstrix_npu.so
 COPY --from=builder /src/strix-vllm.ref /src/libstrix.ref /opt/strix/
 # Compile, Triton and HF caches go to /cache; the recipes mount a persistent
 # host directory there by default, or a tmpfs for local test runs.
@@ -201,7 +222,7 @@ ENV XDG_CACHE_HOME=/cache \
     TRITON_CACHE_DIR=/cache/triton \
     HF_HOME=/cache/huggingface
 # A check, not a layer of files: no bytecode written.
-RUN cd /tmp && PYTHONDONTWRITEBYTECODE=1 python -c "import vllm, strix, strix_vllm; print('vllm', vllm.__version__, '| strix kernels', len(strix.kernels()))"
+RUN cd /tmp && PYTHONDONTWRITEBYTECODE=1 python -c "import ctypes, vllm, strix, strix_vllm; print('vllm', vllm.__version__, '| strix kernels', len(strix.kernels()), '| npu abi', ctypes.CDLL('/opt/strix/lib/libstrix_npu.so').strix_npu_abi_version())"
 ARG BUILD_DATE
 LABEL org.opencontainers.image.source=https://github.com/asf0/libstrix \
       org.opencontainers.image.description="vLLM (asf0/strix-vllm) with the libstrix plugin for AMD Strix Halo (gfx1151)" \

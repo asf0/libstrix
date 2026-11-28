@@ -35,8 +35,34 @@ Recipes:
   where the host has the XDNA2 NPU and `GPU_UTIL` is at most 0.82:
   `common.yaml` passes `/dev/accel` in when it exists and sets unlimited
   memlock, so the `npu/` overrides are gone. `STRIX_DISABLE=npu` turns it
-  off; `STRIX_ENABLE=npu` forces it above 0.82. Served: +8-9 % prefill on
-  both, KLD against the NPU off 0.0136 (Flash-Next) and 0.002 (27B).
+  off; `STRIX_ENABLE=npu` forces it above 0.82.
+
+NPU:
+
+- NPU prefill runs on libstrix's own NPU stack instead of the Rust shim over
+  hipfire's transport and programs: a C++ runtime (`csrc/npu`,
+  `libstrix_npu.so`, C ABI 2) that drives the `amdxdna` driver and builds the
+  array configuration itself, a
+  whole-array int8 GEMM ("chain" design, 30 cores, int16 output) whose core
+  programs the image builds with llvm-aie (new `aie` stage; no Rust toolchain
+  or hipfire clone any more), and HIP kernels for the activation pack and the
+  epilogue (`npu_chain_pack_a`, `npu_chain_epilogue`); weights and activations
+  are int8 with fp32 max-abs / 127 scales. Served TTFT NPU on
+  against off: 8.0-9.2 % lower on the 27B (8.9k-35k tokens), 7.7-9.5 % on
+  Flash-Next (8.9k-62k). KLD at 16k against the NPU off: 0.00187 on the 27B,
+  0.01447 on Flash-Next (its NPU-off floor 0.01045); GSM8K with 5.5k-token
+  prompts on Flash-Next 246/250 against 245/250 (McNemar p = 1.0).
+- The runtime's pinned memory (2.77 GiB Flash-Next, 4.87 GiB the 27B) is
+  reserved in vLLM's profile run, so the KV cache is sized with it counted;
+  the layers' fused weights are handed to the runtime one at a time instead of
+  all at once (the 27B at `GPU_UTIL=0.80`: 1,028,169 KV tokens with the NPU
+  instead of 839,802).
+- `STRIX_NPU_SHIFT` (the int16 shift, automatic by default) and
+  `STRIX_NPU_DIAG` (saturation count) are new and passed by `common.yaml`; the
+  QSA indexer's projection stays on the GPU unless `STRIX_NPU_INDEXER=1`;
+  `STRIX_NPU_VIEWS` is gone (the epilogue writes into the mixers' tensors).
+- With `/dev/accel/accel0` present but unusable (memlock, library,
+  permissions) the plugin now logs `libstrix: npu prefill off: <reason>`.
 
 Fixes:
 

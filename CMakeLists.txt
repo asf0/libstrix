@@ -23,3 +23,22 @@ target_compile_options(_C PRIVATE
 target_link_libraries(_C PRIVATE ${TORCH_LIBRARIES})
 set_target_properties(_C PROPERTIES PREFIX "" LIBRARY_OUTPUT_DIRECTORY
   ${CMAKE_CURRENT_SOURCE_DIR}/python/strix)
+
+# libstrix_npu.so: the XDNA2 NPU runtime (csrc/npu), loaded by
+# python/strix_vllm/npu.py through ctypes. C++ only: it talks to the amdxdna
+# driver directly and resolves the HIP runtime of the process at run time, so it
+# links neither torch nor ROCm and is not part of _C.
+# With STRIX_NPU_CHAIN_ELF_DIR (the output directory of csrc/npu/kernels) the
+# chain GEMM's core ELFs are embedded for the built-in program provider.
+include(csrc/npu/chain_elfs.cmake)
+set(STRIX_NPU_CHAIN_ELF_DIR "" CACHE PATH "Directory with gemm_chain_*.elf (csrc/npu/kernels output)")
+strix_npu_chain_elfs(STRIX_NPU_CHAIN_ELFS "${STRIX_NPU_CHAIN_ELF_DIR}" ${CMAKE_CURRENT_BINARY_DIR})
+add_library(strix_npu SHARED
+  csrc/npu/c_api.cpp ${STRIX_NPU_RUNTIME_SOURCES} ${STRIX_NPU_CHAIN_ELFS})
+target_include_directories(strix_npu PRIVATE csrc/npu)
+find_package(Threads REQUIRED)
+target_compile_options(strix_npu PRIVATE -Wall -Wextra)
+target_link_libraries(strix_npu PRIVATE Threads::Threads ${CMAKE_DL_LIBS})
+set_target_properties(strix_npu PROPERTIES
+  CXX_VISIBILITY_PRESET hidden VISIBILITY_INLINES_HIDDEN ON
+  LIBRARY_OUTPUT_DIRECTORY ${CMAKE_CURRENT_BINARY_DIR}/npu)

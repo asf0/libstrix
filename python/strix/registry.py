@@ -1139,6 +1139,45 @@ KERNELS: list[Kernel] = [
         {"hc_count": 4, **_BF16, "k_min": Range(lo=64), "rows_min": 512},
         {"block_m": 128, "block_n": 32, "waves": 8},
     ),
+    # --------------------------------------------- XDNA2 NPU chain programs
+    # Not selected by geometry: the NPU path (STRIX_DISABLE=npu) calls them
+    # directly around each chain (csrc/npu/c_api.cpp has the layouts).
+    Kernel(
+        "npu_chain_pack_a",
+        "npu_chain_pack_a",
+        "bf16 activations -> per-row fp32 scale (max|x| / 127, 0 for a zero "
+        "row, NaN for a row with NaN/Inf) and int8 codes clamp(rint(x / s), "
+        "-127, 127), scattered into a chain program's four-stream A layout; "
+        "rows past the live ones packed as zeros",
+        {**_BF16, "k": 2560, "out_dtype": "int8", "row_granularity": 16},
+        {"threads": 512, "block": "one 16-row group, 16-byte stores"},
+    ),
+    Kernel(
+        "npu_chain_pack_a_ptr",
+        "npu_chain_pack_a",
+        "npu_chain_pack_a into a raw device address (the NPU's "
+        "host-registered A arena)",
+        {**_BF16, "k": 2560, "out_dtype": "int8", "row_granularity": 16, "arena": "ptr"},
+        {"threads": 512, "block": "one 16-row group, 16-byte stores"},
+    ),
+    Kernel(
+        "npu_chain_epilogue",
+        "npu_chain_epilogue",
+        "int16 C arena -> bf16(((C16 * 2^shift) * a_scale[row]) * "
+        "b_scale[col]), fp32 left to right, RNE, bit-equal to "
+        "strix_npu_ref_epilogue; into an existing bf16 tensor at a row / "
+        "column offset, optionally accumulated (two K chunks)",
+        {**_BF16, "c_dtype": "int16", "shift": Range(lo=0, hi=31)},
+        {"threads": 256, "columns_per_thread": 8},
+    ),
+    Kernel(
+        "npu_chain_epilogue_ptr",
+        "npu_chain_epilogue",
+        "npu_chain_epilogue from a raw device address (the NPU's "
+        "host-registered C arena)",
+        {**_BF16, "c_dtype": "int16", "shift": Range(lo=0, hi=31), "arena": "ptr"},
+        {"threads": 256, "columns_per_thread": 8},
+    ),
 ]
 
 _selections: dict[tuple, dict[str, Any]] = {}

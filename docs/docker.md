@@ -110,13 +110,12 @@ tries, after 52-251 tokens.
 
 ## NPU prefill
 
-Qwen3.8-Flash-Next and Qwen3.8-27B bf16, on by itself wherever the host has
-the XDNA2 NPU (see [kernels.md](kernels.md#turning-kernels-on-and-off)): the
-NPU computes the input projections of prefill steps of 4,096 tokens or more —
-one request or several — while the GPU runs the rest of the layer: TTFT 7-8 %
-lower from 16k to 100k on Flash-Next, prefill about 7 % faster on the 27B
-(served, 8k-25k prompts; 6.7-7.3 % offline at 8k-16k; bf16 - the FP8, INT8 and
-AWQ checkpoints run the GPU path). Every recipe passes `/dev/accel` in when it
+Qwen3.8-Flash-Next and Qwen3.8-27B bf16 run the input projections of prefill
+steps of 4,096 tokens or more on the XDNA2 NPU while the GPU runs the rest of
+the layer; how it works is in [kernels.md](kernels.md#npu-prefill), speed and
+accuracy in [performance.md](performance.md#npu-prefill). It is on by itself
+wherever the host has the NPU; the FP8, INT8 and AWQ checkpoints and every
+other model run the GPU path. Every recipe passes `/dev/accel` in when it
 exists (`common.yaml`), so it needs no override, only room for the NPU's
 pinned memory:
 
@@ -132,25 +131,38 @@ why; `STRIX_ENABLE=npu` forces it on anyway, `STRIX_DISABLE=npu` turns it off.
 | --- | --- |
 | kernel 7.4+, `amdxdna` loaded (`/dev/accel/accel0`), the IOMMU enabled with the GPU in a passthrough (identity) group | `common.yaml` bind-mounts `/dev/accel` and allows its character devices (major 261); `amd_iommu=off`, the GPU-only recommendation, keeps the NPU off. On a host without it Docker creates an empty `/dev/accel` and the GPU path runs |
 | `ulimits: memlock: -1` (in `common.yaml`) | weight panels and arenas are pinned host memory |
-| a pinned KV cache (Flash-Next DFlash 2) | the recipe sets `STRIX_ENABLE=npu` and `KV_CACHE_BYTES=9234179686`: 8.6 GiB of KV, 530,529 tokens (2.02 requests at 262k), with host MemAvailable ~20 GiB at startup. Sized by `GPU_UTIL` alone, 0.85 would take 17.64 GiB of KV and MemAvailable falls to 6.1 GiB through 129k-token prompts, below the memory guard; 0.78 keeps 4.59 GiB of KV (203,692 tokens) and served a full benchmark, 0.82 keeps 412,699 KV tokens with the NPU, 471,150 without |
-| `GPU_UTIL=0.82` (the 27B) | at 0.85 host MemAvailable falls to 6 GiB at startup, below the memory guard; at 0.82 the NPU opens during the startup profile run and its panels pin ~10.5 GiB before the KV cache is sized: 826,647 KV tokens with the NPU resident (1,121,559 without), 6.31 requests at 131k |
+| a pinned KV cache (Flash-Next DFlash 2) | the recipe sets `STRIX_ENABLE=npu` and `KV_CACHE_BYTES=9234179686` at its default `GPU_UTIL=0.85`: 8.6 GiB of KV, 530,529 tokens (2.02 requests at 262k), with host MemAvailable ~20 GiB at startup. Sized by `GPU_UTIL` alone, 0.85 would take 17.64 GiB of KV and MemAvailable falls to 6.1 GiB through 129k-token prompts, below the [memory guard](#memory-guard) |
+| `GPU_UTIL` <= 0.82 (the 27B, or Flash-Next without the pinned KV cache) | the runtime pins its memory in vLLM's startup profile run and reserves as much there, so the KV cache is sized after it; at 0.82 the lowest host `MemAvailable` (table below) stays above the memory guard's 9 GB |
 
-The log shows `libstrix: npu prefill on: 46 layers resident` (Flash-Next) or
-`libstrix: npu prefill on (Qwen3.5): 47 GDN layers ...` (the 27B) after startup.
+Memory at `GPU_UTIL=0.82` from each recipe's startup log, and the lowest host
+`MemAvailable` over the startup and a 35,356-token prompt:
 
-Steps of several requests take the NPU path too (the banks are token ranges;
-a request straddling the boundary appears in both), and the QSA indexer's
-projection rides the panels unless `STRIX_NPU_INDEXER=0`. A full benchmark
-with the NPU on: 40 of 71 NPU steps were multi-request or ragged packs, with
-the GPU never waiting at a chain. `STRIX_NPU_STATS=<file>` logs per-chain
-relay stats and GPU windows for
-[bench/model/npu_stats.py](../bench/model/npu_stats.py).
-Without the device, the patch is not installed and nothing is logged. With
-the device but no usable NPU (no driver, the memlock limit, no
-`libstrix_npu.so`, `GPU_UTIL` above 0.82) it logs `libstrix: npu prefill off:
-<reason>` once and runs the GPU path, with the full KV cache (471,150 tokens at 0.82). A failed NPU
-chain during a step fails that request and turns the NPU off for later steps.
-Speed and accuracy: [performance.md](performance.md#npu-prefill).
+| recipe | pinned by the NPU | KV cache, NPU on | KV cache, `STRIX_DISABLE=npu` | lowest host `MemAvailable`, NPU on |
+| --- | ---: | ---: | ---: | ---: |
+| `qwen3.8-27b` | 4.87 GiB | 38.12 GiB, 1,100,376 tokens | 42.47 GiB, 1,224,385 tokens | 12.2 GiB |
+| `qwen3.8-flash-next-dflash2` | 2.77 GiB | 14.42 GiB, 888,792 tokens | 15.76 GiB, 971,181 tokens | 12.1 GiB |
+
+The log shows `libstrix: npu prefill on: 46 layers resident ..., <n> GiB
+pinned` (Flash-Next) or `libstrix: npu prefill on (Qwen3.5): 47 GDN layers ...`
+(the 27B) after startup. Flash-Next steps of several requests take the NPU
+path too (the banks are token ranges; a request straddling the boundary
+appears in both). `STRIX_NPU_INDEXER=1` also moves the QSA indexer's
+projection onto the NPU (off by default).
+
+Without the device the patch is not installed and nothing is logged. With
+the device but no usable NPU it logs `libstrix: npu prefill off: <reason>` at
+startup and runs the GPU path with the KV cache of `STRIX_DISABLE=npu`: the
+memlock limit, a missing `libstrix_npu.so` or device permissions are caught
+before the model loads, a driver or firmware failure (or no device under
+`STRIX_ENABLE=npu`) when the runtime opens. A failed NPU chain during a step
+fails that request and turns the NPU off for later steps.
+
+Overrides that `common.yaml` passes through: `STRIX_NPU_SHIFT` (the int16
+shift: empty for the automatic one, `<n>`, `gdn_in=<n>,qsa_in=<m>` or
+`rms:<r>`) and `STRIX_NPU_DIAG=<chains>` (logs the saturated int16 values over
+that many chains). The other `STRIX_NPU_*` switches in
+[kernels.md](kernels.md#npu-prefill) need an `environment:` entry in an
+override file.
 
 ## Memory guard
 
@@ -177,8 +189,9 @@ libstrix change about 10 seconds. The script tags
 
 **Layers and caches.** The image is layered from least to most often changed:
 ROCm, torch, Triton and the pinned Python packages (they change only with
-`docker/constraints.txt` or the toolchain block of the Dockerfile), the NPU
-shim, vLLM, libstrix, then the commit stamps. An update re-downloads only the
+`docker/constraints.txt` or the toolchain block of the Dockerfile), vLLM,
+libstrix (with the NPU runtime `libstrix_npu.so` and its core programs, which
+the `aie` stage builds with llvm-aie), then the commit stamps. An update re-downloads only the
 layers after the first one that changed. vLLM and libstrix compile through
 ccache in a BuildKit cache mount, so a local rebuild recompiles only the
 files that changed, and libstrix's kernels compile from `csrc/`,

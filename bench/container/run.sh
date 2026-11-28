@@ -33,7 +33,7 @@ if [ -n "${STRIX_WIKITEXT:-}" ]; then
   envs+=(-v "$STRIX_WIKITEXT":/wikitext:ro -e STRIX_WIKITEXT=/wikitext)
 fi
 # STRIX_NPU=1 gives the container the XDNA2 NPU and an unlimited memlock limit
-# (its pinned weight panels and arenas are ~3-7 GB).
+# (the NPU runtime pins its weight panels and arenas).
 npu=()
 if [ "${STRIX_NPU:-0}" = 1 ]; then
   npu=(--device /dev/accel/accel0 --ulimit memlock=-1)

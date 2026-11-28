@@ -240,8 +240,14 @@ def register() -> None:
     draft_head.register()
     inkling2.register()
     # On where the XDNA2 NPU is usable (npu.unavailable()); STRIX_DISABLE=npu turns it off.
-    from strix_vllm import gemma4_npu, qwen3_5_npu, qwen4_exp_npu
+    from strix_vllm import gemma4_npu, npu, qwen3_5_npu, qwen4_exp_npu
 
+    # The device is there but not usable in this process (memlock, library,
+    # permissions): say why once; the hooks stay off. No device: nothing logged.
+    if not disabled("npu") and not npu.forced() and os.path.exists(npu.DEVICE):
+        why = npu.unavailable()
+        if why:
+            logger.warning("libstrix: npu prefill off: %s", why)
     qwen4_exp_npu.register()
     qwen3_5_npu.register()
     gemma4_npu.register()

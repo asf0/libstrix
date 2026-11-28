@@ -1,0 +1,25 @@
+/* SPDX-License-Identifier: MIT */
+/* Linker script of a chain GEMM worker (gemm_chain_<variant>.S): program
+ * memory only. The data memory is laid out by chain_abi.h and filled by the
+ * array configuration; the program has no .data of its own. Run through the
+ * C preprocessor with chain_abi.h (see Makefile). */
+#include "chain_abi.h"
+
+MEMORY
+{
+  program (RX) : ORIGIN = 0, LENGTH = 0x4000
+}
+ENTRY(__start)
+SECTIONS
+{
+  . = 0x0;
+  .text : { *(.text*) } > program
+  .comment 0 : { *(.comment*) }
+  .symtab 0 : { *(.symtab) }
+  .shstrtab 0 : { *(.shstrtab) }
+  .strtab 0 : { *(.strtab) }
+  /DISCARD/ : { *(.note.GNU-stack) *(.llvm_addrsig) }
+}
+ASSERT(CHAIN_PARAM_OFFSET + 4 * (CHAIN_TAB_CONV + 2 * CHAIN_KC_MAX) <= CHAIN_C_OFFSET, "the step tables overlap the C slots")
+ASSERT(CHAIN_C_OFFSET + CHAIN_SLOTS * CHAIN_SLOT_BYTES <= CHAIN_B0_OFFSET, "the C slots overlap B buffer 0")
+ASSERT(CHAIN_B1_OFFSET + 64 * CHAIN_TN <= CHAIN_OUT_OFFSET, "B buffer 1 overlaps the staging area")

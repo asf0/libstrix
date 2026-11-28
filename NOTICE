@@ -3,7 +3,8 @@ Copyright (c) 2026 asf0
 
 libstrix is licensed under the MIT License (LICENSE), except for the files
 below, which contain third-party code under the Apache License 2.0
-(LICENSES/Apache-2.0.txt) and keep that license in their header.
+(LICENSES/Apache-2.0.txt) and keep that license in their header. The
+register maps and formats the NPU code implements are listed after them.
 
 From vLLM (https://github.com/vllm-project/vllm), Copyright contributors to
 the vLLM project, including gfx1151 changes from the asf0/strix-vllm fork:
@@ -22,3 +23,24 @@ Copyright (c) 2026 CIRU AI:
 
   csrc/moe/nvfp4_moe_wmma.hip                     derived from
                                                   overlay/vllm/models/inkling2/amd/ops/hip_moe_prefill.hip
+
+Formats and register maps the NPU runtime implements (csrc/npu/aie, MIT files
+written from these sources' headers and documentation; no code is copied):
+
+  Xilinx/aie-rt (https://github.com/Xilinx/aie-rt), Copyright Xilinx, Inc. and
+  Advanced Micro Devices, Inc., under the MIT License (the terms of LICENSE):
+    csrc/npu/aie/device.h, device.cpp             AIE2P register offsets, tile
+                                                  addressing, resource counts, stream
+                                                  switch ports
+    csrc/npu/aie/dma.cpp                          DMA buffer descriptor fields
+    csrc/npu/aie/elf.cpp                          core ELF loading rules
+    csrc/npu/aie/txn.h                            the stream header (xaie_txn.h)
+
+  Xilinx/mlir-aie (https://github.com/Xilinx/mlir-aie), Apache License 2.0
+  with LLVM Exceptions:
+    csrc/npu/aie/txn.h, txn.cpp                   the transaction stream format
+                                                  (TxnEncoding.h)
+
+  Xilinx/bootgen (https://github.com/Xilinx/bootgen), Copyright Xilinx, Inc.,
+  Apache License 2.0:
+    csrc/npu/aie/cdo.h, cdo.cpp                   the CDO and PDI formats

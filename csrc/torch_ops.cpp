@@ -239,6 +239,18 @@ torch::Tensor w4a16_dequant(const torch::Tensor& w, const torch::Tensor& scales,
                             int64_t group_size);
 torch::Tensor mxfp4_gemv(const torch::Tensor& x, const torch::Tensor& w,
                          const torch::Tensor& scales);
+void npu_chain_pack_a(const torch::Tensor& x, torch::Tensor& arena, int64_t padded_rows,
+                      torch::Tensor& a_scale);
+void npu_chain_pack_a_ptr(const torch::Tensor& x, int64_t arena_ptr, int64_t arena_len,
+                          int64_t padded_rows, torch::Tensor& a_scale);
+void npu_chain_epilogue(const torch::Tensor& c16, int64_t pitch, int64_t shift,
+                        const torch::Tensor& a_scale, const torch::Tensor& b_scale,
+                        torch::Tensor& out, int64_t rows, int64_t n, int64_t c_col,
+                        int64_t row_off, int64_t col_off, bool accumulate);
+void npu_chain_epilogue_ptr(int64_t c_ptr, int64_t c_len, int64_t pitch, int64_t shift,
+                            const torch::Tensor& a_scale, const torch::Tensor& b_scale,
+                            torch::Tensor& out, int64_t rows, int64_t n, int64_t c_col,
+                            int64_t row_off, int64_t col_off, bool accumulate);
 }
 
 TORCH_LIBRARY(strix, m) {
@@ -418,6 +430,24 @@ TORCH_LIBRARY(strix, m) {
       "gdn_post_conv_bf16(Tensor(a!) q, Tensor(b!) k, Tensor(c!) v, "
       "Tensor(d!) g, Tensor(e!) beta, Tensor conv, Tensor a, Tensor b, "
       "Tensor a_log, Tensor dt_bias, float eps) -> ()");
+  // XDNA2 NPU chain programs (csrc/npu/c_api.cpp): bf16 activations -> per-row
+  // fp32 scales + int8 codes in the chain A layout, and the int16 C arena ->
+  // bf16 (strix_npu_ref_epilogue). The _ptr forms take the NPU's
+  // host-registered arenas as raw device addresses.
+  m.def(
+      "npu_chain_pack_a(Tensor x, Tensor(a!) arena, int padded_rows, "
+      "Tensor(b!) a_scale) -> ()");
+  m.def(
+      "npu_chain_pack_a_ptr(Tensor x, int arena_ptr, int arena_len, "
+      "int padded_rows, Tensor(a!) a_scale) -> ()");
+  m.def(
+      "npu_chain_epilogue(Tensor c16, int pitch, int shift, Tensor a_scale, "
+      "Tensor b_scale, Tensor(a!) out, int rows, int n, int c_col=0, "
+      "int row_off=0, int col_off=0, bool accumulate=False) -> ()");
+  m.def(
+      "npu_chain_epilogue_ptr(int c_ptr, int c_len, int pitch, int shift, "
+      "Tensor a_scale, Tensor b_scale, Tensor(a!) out, int rows, int n, "
+      "int c_col=0, int row_off=0, int col_off=0, bool accumulate=False) -> ()");
 }
 
 TORCH_LIBRARY_IMPL(strix, CUDA, m) {
@@ -467,4 +497,8 @@ TORCH_LIBRARY_IMPL(strix, CUDA, m) {
   m.impl("w4a16_dequant", &strix::w4a16_dequant);
   m.impl("gdn_causal_conv1d_w4_bf16", &strix::gdn_causal_conv1d_w4_bf16);
   m.impl("gdn_post_conv_bf16", &strix::gdn_post_conv_bf16);
+  m.impl("npu_chain_pack_a", &strix::npu_chain_pack_a);
+  m.impl("npu_chain_pack_a_ptr", &strix::npu_chain_pack_a_ptr);
+  m.impl("npu_chain_epilogue", &strix::npu_chain_epilogue);
+  m.impl("npu_chain_epilogue_ptr", &strix::npu_chain_epilogue_ptr);
 }

@@ -1,183 +1,241 @@
 # SPDX-License-Identifier: MIT
-"""NPU input projections (strix_vllm.npu) against references, on real weights.
+"""One layer's NPU input projection (strix_vllm.npu, chain programs) on real
+weights, against an exact integer model and against the bf16 GPU product.
 
-1. pack_a: the Triton A packer, byte for byte against a NumPy port of hipfire's
-   scalar producer (npu_trunk_pack_a_bf16_old) on 512 rows (two 256-row waves,
-   one partial).
-2. One layer's projection on the NPU (GDN in_proj_qkvz + in_proj_ba, or QSA qkv)
-   against an exact CPU emulation of the W8A8 direct-BF16 contract and against the
-   bf16 GPU product; then the NPU time per chain and what the GPU takes.
+Flash-Next: the GDN in_proj_qkvz + in_proj_ba, or the QSA qkv_proj (layer type
+from config.json). For `--check-rows` rows spread over the kick (first, last,
+and evenly between, so every row group and both bands are hit):
 
-    python bench/kernels/npu_proj.py --model /path/to/Qwen3.8-Flash-Next-AWQ-W4A16 \
-        [--layer 0] [--rows 8192] [--pci 0000:c6:00.0]
+  1. C16 (the NPU's int16 arena) against the integer model of the contract
+     (csrc/npu/c_api.cpp "Chain programs"): weight codes from the layer's
+     b_scale (strix_npu_layer_scales), activation codes from the pack's
+     a_scale, exact int64 sums, (S + 2^(shift-1)) >> shift, saturation.
+     Must be 100 % equal.
+  2. The bf16 output (strix.npu_chain_epilogue) against the model's epilogue,
+     bf16(((C16 * 2^shift) * a_scale) * b_scale) in fp32: must be 100 % equal.
+  3. Against torch.mm in bf16 over all rows: relative Frobenius error, which
+     must stay under --max-rel (W8A8 quantization error plus the shift's).
+  4. The C16 values at +-32767/-32768 (saturation) over all rows.
+Then the time per chain (kick, wait, epilogue, retire) against the GPU's GEMM.
 
-Needs /dev/accel/accel0, a memlock limit of a few GB, and libstrix_npu.so
-(npu/, `cargo build --release`).
+    python bench/kernels/npu_proj.py --model /models/Qwen3.8-Flash-Next-AWQ-W4A16 \\
+        [--layer 0] [--rows 8192] [--shift auto|<n>|rms:<r>] [--outliers 8] [--indexer]
+
+Needs /dev/accel/accel0, unlimited memlock, libstrix_npu.so with the chain
+ELFs embedded (or STRIX_NPU_CHAIN_ELF_DIR) and strix._C with the npu_chain ops.
+Exit status 1 when a check fails.
 """
 
 import argparse
 import json
+import os
+import sys
 import time
 from pathlib import Path
 
 import numpy as np
 import torch
 from safetensors import safe_open
-
 from strix_vllm import npu
 
 K = npu.K
 
 
-def ref_pack_a(x: np.ndarray, padded: int) -> np.ndarray:
-    """hipfire's scalar producer, in float32 like the device."""
-    rows = x.shape[0]
-    kc, waves = K // 64, padded // 256
-    out = np.zeros(padded * 2880, dtype=np.uint8)
-    xs = x.astype(np.float32)
-    am = np.abs(xs).max(axis=1)
-    raw = (am / np.float32(127.0)).astype(np.float32)
-    f, ex = np.frexp(raw)
-    e = ex - 15
-    m = np.ceil((f * np.float32(32768.0)).astype(np.float32)).astype(np.int64)
-    carry = m == 32768
-    m[carry], e[carry] = 16384, e[carry] + 1
-    m[am == 0], e[am == 0] = 0, 0
-    scale = (m.astype(np.float32) * np.exp2(e.astype(np.float32))).astype(np.float32)
-    with np.errstate(divide="ignore"):
-        inv = np.where(am != 0, (np.float32(1.0) / scale).astype(np.float32), np.float32(0))
-    q = np.clip(np.rint((xs * inv[:, None]).astype(np.float32)), -127, 127).astype(np.int8)
-    i = np.arange(K)
-    ch, kb = i // 64, (i % 64) // 8
-    for t in range(padded):
-        wave, rt, pair = t // 256, t % 128, (t % 256) // 128
-        col = pair * 2 + (rt // 8) % 2
-        if t < rows:
-            off = (col * waves * kc + wave * kc + ch) * 4608 + (rt // 16) * 512 + kb * 64 + (rt % 8) * 8 + i % 8
-            out[off] = q[t].view(np.uint8)
-        mm, ee = (int(m[t]), int(e[t])) if t < rows else (0, 0)
-        for c in range(kc):
-            for h in range(2):
-                base = ((pair * 2 + h) * waves * kc + wave * kc + c) * 4608 + 4096
-                out[base + 2 * rt: base + 2 * rt + 2] = np.frombuffer(np.uint16(mm).tobytes(), np.uint8)
-                out[base + 256 + 2 * rt: base + 258 + 2 * rt] = np.frombuffer(np.int16(ee).tobytes(), np.uint8)
-    return out
+def check_rows(rows: int, n: int) -> np.ndarray:
+    """`n` row indices over [0, rows): both ends and evenly between."""
+    return np.unique(np.linspace(0, rows - 1, num=min(n, rows)).round().astype(np.int64))
 
 
-def grid15_up(v: np.ndarray) -> np.ndarray:
-    """Per-row scale on the grid15 (rounded up), as float32 (numpy port of grid15_up)."""
-    f, ex = np.frexp(v.astype(np.float32))
-    m = np.ceil((f * np.float32(32768.0)).astype(np.float32))
-    e = ex - 15
-    carry = m == 32768
-    m[carry], e[carry] = 16384, e[carry] + 1
-    s = (m * np.exp2(e.astype(np.float64))).astype(np.float32)
-    s[v == 0] = 0
-    return s
+def act_codes(x: torch.Tensor) -> tuple[np.ndarray, np.ndarray]:
+    """chain_pack_a.hip's rule in NumPy fp32: (codes [rows, K] as float64,
+    a_scale fp32 [rows]). Finite inputs only."""
+    xf = x.float().cpu().numpy()
+    am = np.abs(xf).max(axis=1)
+    a = (am / np.float32(127.0)).astype(np.float32)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        q = np.where(a[:, None] > 0, np.rint((xf / a[:, None]).astype(np.float32)), 0)
+    return np.clip(q, -127, 127).astype(np.float64), a
 
 
-def emulate(x: torch.Tensor, w: torch.Tensor) -> torch.Tensor:
-    """Exact W8A8 direct-BF16: int8 codes with grid15-up scales, int32 dot, one rounding."""
-    def q(a, multiply):
-        # Activations: x * (1 / s) like the GPU producer; weights: w / s like the packer.
-        a = a.float().cpu().numpy()
-        am = np.abs(a).max(axis=1)
-        s = grid15_up((am.astype(np.float64) / 127.0).astype(np.float32))
-        with np.errstate(divide="ignore", invalid="ignore"):
-            if multiply:
-                inv = np.where(s > 0, (np.float32(1) / s).astype(np.float32), np.float32(0))
-                c = np.rint((a * inv[:, None]).astype(np.float32))
-            else:
-                c = np.where(s[:, None] > 0, np.rint((a / s[:, None]).astype(np.float32)), 0)
-        return torch.from_numpy(np.clip(c, -127, 127).astype(np.float64)), torch.from_numpy(s.astype(np.float64))
-    xq, xs = q(x, True)
-    wq, ws = q(w, False)
-    acc = xq @ wq.T  # exact in float64 (|acc| < 2^53)
-    return (acc * xs[:, None] * ws[None, :]).to(torch.bfloat16)
+def weight_codes(w: torch.Tensor, b_scale: np.ndarray) -> np.ndarray:
+    """The library's weight codes from its column scales (pack.cpp
+    quantize_row): clamp(rint(w / b_scale)), fp32 division; [n, K] float64."""
+    wf = w.float().cpu().numpy()
+    b = b_scale[: wf.shape[0]].astype(np.float32)
+    with np.errstate(divide="ignore", invalid="ignore"):
+        q = np.where(b[:, None] > 0, np.rint((wf / b[:, None]).astype(np.float32)), 0)
+    return np.clip(q, -127, 127).astype(np.float64)
 
 
-def load_weight(model: Path, layer: int, shape: int) -> torch.Tensor:
+def c16_model(codes_a: np.ndarray, codes_w: np.ndarray, shift: int) -> np.ndarray:
+    """int16 C of the contract (|S| < 2^53: float64 sums are exact)."""
+    s = (codes_a @ codes_w.T).astype(np.int64)
+    c = (s + ((1 << shift) >> 1)) >> shift
+    return np.clip(c, -32768, 32767).astype(np.int16)
+
+
+def epilogue_f32(c16: np.ndarray, shift: int, a: np.ndarray, b: np.ndarray) -> np.ndarray:
+    """((C16 * 2^shift) * a_scale[r]) * b_scale[c], fp32, left to right."""
+    v = c16.astype(np.float32) * np.float32(2.0**shift)
+    v = (v * a[:, None].astype(np.float32)).astype(np.float32)
+    return (v * b[None, : c16.shape[1]].astype(np.float32)).astype(np.float32)
+
+
+def bf16(v: np.ndarray) -> torch.Tensor:
+    """fp32 -> bf16, round to nearest even."""
+    return torch.from_numpy(np.ascontiguousarray(v)).to(torch.bfloat16)
+
+
+def equal_frac(got: torch.Tensor, want: torch.Tensor) -> float:
+    """Fraction of bit-equal bf16 values."""
+    return float((got.view(torch.int16) == want.view(torch.int16)).float().mean())
+
+
+def make_x(rows: int, outliers: int, width: int = K, seed: int = 0) -> torch.Tensor:
+    """Gaussian activations [rows, width]; `outliers` channels at 20x, as real
+    hidden states have a few large channels (they lower every other code)."""
+    g = torch.Generator(device="cuda").manual_seed(seed)
+    x = torch.randn(rows, width, device="cuda", generator=g) * 0.5
+    if outliers:
+        ch = torch.randperm(width, device="cuda", generator=g)[:outliers]
+        x[:, ch] *= 20
+    return x.to(torch.bfloat16)
+
+
+def load_weight(model: Path, layer: int, shape: int, indexer: bool = False) -> tuple[torch.Tensor, list[int]]:
+    """The layer's fused projection weight and the widths of its parts (the
+    QSA indexer's index_qk_proj last when `indexer`)."""
     idx = json.loads((model / "model.safetensors.index.json").read_text())["weight_map"]
     pre = f"model.language_model.layers.{layer}."
     names = (
         ["linear_attn.in_proj_qkv", "linear_attn.in_proj_z", "linear_attn.in_proj_b", "linear_attn.in_proj_a"]
         if shape == npu.GDN_IN
         else ["self_attn.q_proj", "self_attn.k_proj", "self_attn.v_proj"]
+        + (["self_attn.indexer.index_qk_proj"] if indexer else [])
     )
     parts = []
     for n in names:
         key = pre + n + ".weight"
         with safe_open(model / idx[key], "pt") as f:
             parts.append(f.get_tensor(key))
-    return torch.cat(parts).to(torch.bfloat16)
+    return torch.cat(parts).to(torch.bfloat16), [t.shape[0] for t in parts]
+
+
+def report_saturation(c16_all: torch.Tensor, what: str = "C16") -> int:
+    sat = int(((c16_all == 32767) | (c16_all == -32768)).sum())
+    print(f"{what} at +-32767/-32768: {sat} of {c16_all.numel()}", flush=True)
+    return sat
+
+
+def common_args(p: argparse.ArgumentParser, rows: int) -> None:
+    p.add_argument("--model", required=True)
+    p.add_argument("--rows", type=int, default=rows)
+    p.add_argument("--rows-max", type=int, help="runtime capacity (default --rows): a smaller --rows runs a row-adaptive program")
+    p.add_argument("--pci", default=None, help="the producer GPU's PCI address (default: the Radeon 8060S, 1002:1586, from sysfs)")
+    p.add_argument("--shift", default=None, help="STRIX_NPU_SHIFT for this run: auto, <n>, gdn_in=<n>,qsa_in=<m> or rms:<r>")
+    p.add_argument("--outliers", type=int, default=0, help="activation channels scaled by 20")
+    p.add_argument("--check-rows", type=int, default=64)
+    p.add_argument("--max-rel", type=float, default=0.05, help="bound on the relative error against bf16 torch.mm")
+    p.add_argument("--reps", type=int, default=10)
+
+
+def setup(a: argparse.Namespace) -> str:
+    """Applies --shift and returns the PCI address to open the runtime with."""
+    if a.shift is not None:
+        os.environ["STRIX_NPU_SHIFT"] = a.shift
+    pci = a.pci or npu.igpu_pci()
+    if not pci:
+        sys.exit("no Radeon 8060S (1002:1586) in /sys/bus/pci/devices: pass --pci")
+    return pci
+
+
+def time_ms(fn, reps: int) -> float:
+    """Wall time per call of fn (enqueue to completion), after one warm call."""
+    fn()
+    torch.cuda.synchronize()
+    t0 = time.perf_counter()
+    for _ in range(reps):
+        fn()
+    torch.cuda.synchronize()
+    return (time.perf_counter() - t0) / reps * 1e3
 
 
 def main() -> None:
     p = argparse.ArgumentParser()
-    p.add_argument("--model", required=True)
+    common_args(p, 8192)
     p.add_argument("--layer", type=int, default=0)
-    p.add_argument("--rows", type=int, default=8192)
-    p.add_argument("--rows-max", type=int, help="runtime capacity (default --rows): a smaller --rows runs a row-adaptive program")
-    p.add_argument("--pci", default="0000:c6:00.0")
-    p.add_argument("--reps", type=int, default=10)
+    p.add_argument("--indexer", action="store_true",
+                   help="QSA layer: the indexer's projection rides the panels and gets its own epilogue "
+                        "destination at its column offset (STRIX_NPU_INDEXER=1)")
     a = p.parse_args()
+    pci = setup(a)
     torch.manual_seed(0)
 
-    # 1. pack_a bytes.
-    x = torch.randn(300, K, device="cuda", dtype=torch.bfloat16) * 3
-    x[5] = 0
-    arena = torch.zeros(512 * 2880, dtype=torch.uint8, device="cuda")
-    npu.pack_a(x, arena, 512)
-    got = arena.cpu().numpy()
-    want = ref_pack_a(x.cpu().float().numpy(), 512)
-    bad = int((got != want).sum())
-    print(f"pack_a: {bad} of {want.size} bytes differ", flush=True)
-
-    # 2. One layer on the NPU.
     model = Path(a.model)
-    layer_type = json.loads((model / "config.json").read_text())
-    lt = layer_type.get("text_config", layer_type)["layer_types"][a.layer]
+    cfg = json.loads((model / "config.json").read_text())
+    lt = cfg.get("text_config", cfg)["layer_types"][a.layer]
     shape = npu.GDN_IN if lt == "linear_attention" else npu.QSA_IN
-    w = load_weight(model, a.layer, shape)
+    w, widths = load_weight(model, a.layer, shape, a.indexer and shape == npu.QSA_IN)
+    n = w.shape[0]
+    # The hook's destinations: one tensor per projection (GDN: qkvz then ba as
+    # one here; QSA: qkv, and the indexer at its column offset).
+    split = [sum(widths[:-1]), widths[-1]] if a.indexer and shape == npu.QSA_IN else [n]
     t0 = time.time()
-    rt = npu.NpuRuntime.open(a.rows_max or a.rows, [(a.layer, shape, w)], a.pci)
-    print(f"layer {a.layer} {lt}: weight {tuple(w.shape)}, open {time.time() - t0:.1f} s", flush=True)
+    rt = npu.NpuRuntime.open(a.rows_max or a.rows, [(a.layer, shape, w)], pci)
+    info = rt.info(shape, a.rows)
+    print(f"layer {a.layer} {lt}: weight {tuple(w.shape)}, open {time.time() - t0:.1f} s; program rows "
+          f"{info.rows}, pitch {info.pitch}, shift {info.shift}", flush=True)
+    ok = True
     try:
-        x = (torch.randn(a.rows, K, device="cuda") * 0.5).to(torch.bfloat16)
+        x = make_x(a.rows, a.outliers)
+        outs = [torch.empty((a.rows, m), dtype=torch.bfloat16, device="cuda") for m in split]
+        dests = [(o, sum(split[:i]), m) for i, (o, m) in enumerate(zip(outs, split))]
         seq = rt.kick(a.layer, shape, x)
-        c = rt.result(shape, a.rows, seq)[:, : w.shape[0]].clone()
+        rt.result_into(seq, dests)
+        c16_all = rt.c16(seq)[:, :n].clone()
+        a_scale = rt.a_scale[0][: a.rows].clone()
         rt.retire(seq)
         torch.cuda.synchronize()
         rt.check()
-        sub = slice(0, 64)
-        emu = emulate(x[sub], w)
-        exact = (c[sub].cpu() == emu).float().mean().item()
+        out = torch.cat(outs, dim=1)
+
+        sel = check_rows(a.rows, a.check_rows)
+        idx = torch.from_numpy(sel).cuda()
+        codes_a, a_np = act_codes(x[idx])
+        a_gpu = a_scale.cpu().numpy()[sel]
+        same_a = int((a_gpu.view(np.uint32) == a_np.view(np.uint32)).sum())
+        print(f"a_scale: {same_a} of {len(sel)} equal to the model", flush=True)
+        b = rt.b_scale[(a.layer, shape)].cpu().numpy()
+        c_want = c16_model(codes_a, weight_codes(w, b), info.shift)
+        c_got = c16_all[idx].cpu().numpy()
+        f_c = float((c_got == c_want).mean())
+        f_y = equal_frac(out[idx].cpu(), bf16(epilogue_f32(c_got, info.shift, a_gpu, b)))
+        print(f"C16 vs the integer model ({len(sel)} rows): {f_c * 100:.4f} % equal", flush=True)
+        print(f"bf16 out vs the model's epilogue of the NPU's C16: {f_y * 100:.4f} % bit-equal", flush=True)
+        ok &= same_a == len(sel) and f_c == 1.0 and f_y == 1.0
+
         wg = w.cuda()
         ref = x @ wg.T
-        rel = ((c.float() - ref.float()).norm() / ref.float().norm()).item()
-        print(f"NPU vs exact W8A8 emulation (64 rows): {exact * 100:.3f} % bit-equal", flush=True)
-        print(f"NPU vs bf16 GPU product: relative error {rel:.4%}", flush=True)
+        rel = float((out.float() - ref.float()).norm() / ref.float().norm())
+        print(f"vs bf16 torch.mm ({a.rows} rows): relative error {rel:.4%} (bound {a.max_rel:.2%})", flush=True)
+        ok &= rel <= a.max_rel
+        report_saturation(c16_all)
 
-        # Timing: NPU chain (kick to result on the stream) and the GPU GEMM.
-        torch.cuda.synchronize()
-        t0 = time.perf_counter()
-        for _ in range(a.reps):
-            seq = rt.kick(a.layer, shape, x)
-            rt.result(shape, a.rows, seq)
-            rt.retire(seq)
-        torch.cuda.synchronize()
-        npu_ms = (time.perf_counter() - t0) / a.reps * 1e3
-        s, e = torch.cuda.Event(enable_timing=True), torch.cuda.Event(enable_timing=True)
-        s.record()
-        for _ in range(a.reps):
-            x @ wg.T
-        e.record()
-        torch.cuda.synchronize()
-        gpu_ms = s.elapsed_time(e) / a.reps
-        flop = 2 * a.rows * K * w.shape[0]
-        print(f"{a.rows} rows: NPU {npu_ms:.1f} ms ({flop / npu_ms / 1e9:.1f} TOPS), GPU {gpu_ms:.1f} ms", flush=True)
+        def chain():
+            s = rt.kick(a.layer, shape, x)
+            rt.result_into(s, dests)
+            rt.retire(s)
+
+        npu_ms = time_ms(chain, a.reps)
+        rt.check()
+        gpu_ms = time_ms(lambda: x @ wg.T, a.reps)
+        flop = 2 * a.rows * K * n
+        print(f"{a.rows} rows: NPU {npu_ms:.1f} ms ({flop / npu_ms / 1e9:.1f} TOPS incl. pack and epilogue), "
+              f"GPU {gpu_ms:.1f} ms", flush=True)
     finally:
         rt.close()
+    print("PASS" if ok else "FAIL", flush=True)
+    sys.exit(0 if ok else 1)
 
 
 if __name__ == "__main__":

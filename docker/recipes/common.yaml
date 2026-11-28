@@ -31,6 +31,10 @@ services:
       SERVED_MODEL_NAME: ${SERVED_MODEL_NAME:-}
       STRIX_DISABLE: ${STRIX_DISABLE:-}
       STRIX_ENABLE: ${STRIX_ENABLE:-}
+      # NPU prefill (python/strix_vllm/npu.py): the int16 C shift (empty: the
+      # automatic one) and the saturation counter over that many chains.
+      STRIX_NPU_SHIFT: ${STRIX_NPU_SHIFT:-}
+      STRIX_NPU_DIAG: ${STRIX_NPU_DIAG:-}
       # Defaults add per-request data to responses so llama-swap's Activity
       # view can show prefill/decode speeds (per-request metrics) and the
       # Cached column (prompt tokens details). Override by setting EXTRA_ARGS
