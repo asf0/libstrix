@@ -7,8 +7,10 @@ Same scheme as Qwen3.8-27B (qwen3_5_npu): a single-request prefill step of
 STRIX_NPU_MIN_TOKENS or more is split into two banks with their own attention
 metadata (qwen4_exp_npu._bank_contexts, here on the attention-only
 DefaultModelState). The NPU program takes K = 2,560, so the projection runs as
-two chains over K columns [0, 2560) and [2560, 5120), summed; the last 256
-columns of K and the rows past the NPU's program sizes are computed on the GPU.
+two chains over K columns [0, 2560) and [2560, 5120): the GPU computes the last
+256 columns of K into the result and the chains' epilogues add to it (the first
+chain writes when there is no tail); the rows past the NPU's program sizes are
+computed on the GPU.
 The 10 full-attention layers (20,480 columns) stay on the GPU.
 
 EXPERIMENTAL, opt-in with STRIX_ENABLE=npu_gemma (needs a usable NPU): its
@@ -66,7 +68,7 @@ def _weight(layer) -> torch.Tensor | None:
     w = getattr(proj, "weight", None)
     if w is None or w.dtype != torch.bfloat16 or w.dim() != 2:
         return None
-    if w.shape[1] < _HALVES * npu.K or w.shape[0] > 16640:
+    if w.shape[1] < _HALVES * npu.K or w.shape[0] > npu.pitch(npu.GDN_IN):
         return None
     return w
 
@@ -89,14 +91,19 @@ def _open(model) -> list | None:
             raise RuntimeError("no bf16 sliding-layer qkv_proj weights")
         pci = shared._pci()
         runtimes = []
-        for c in range(_HALVES):
-            entries = [
-                (idx, npu.GDN_IN, w[:, c * npu.K: (c + 1) * npu.K].contiguous())
-                for idx, w in weights.items()
-            ]
-            runtimes.append(npu.NpuRuntime.open(_ROWS_MAX, entries, pci, banks=2))
-        for rt in runtimes:
-            _warm(rt, min(weights))
+        try:
+            for c in range(_HALVES):
+                entries = [
+                    (idx, npu.GDN_IN, w[:, c * npu.K: (c + 1) * npu.K].contiguous())
+                    for idx, w in weights.items()
+                ]
+                runtimes.append(npu.NpuRuntime.open(_ROWS_MAX, entries, pci, banks=2))
+            for rt in runtimes:
+                _warm(rt, min(weights))
+        except BaseException:
+            shared._close_quietly(*runtimes)
+            raise
+        npu.reserve_for_kv_sizing(sum(rt.pinned_bytes for rt in runtimes))
         _State.layers = {idx: w[:, _HALVES * npu.K:] for idx, w in weights.items()}
         _State.wake_layer = min(weights)
         _State.wake_x = torch.zeros((_SIZES[0], npu.K), dtype=torch.bfloat16, device="cuda")
@@ -120,7 +127,7 @@ def _warm(rt, layer_idx: int) -> None:
         x = torch.zeros((rows, npu.K), dtype=torch.bfloat16, device="cuda")
         for bank in range(2):
             seq = rt.kick(layer_idx, npu.GDN_IN, x, bank)
-            rt.result(npu.GDN_IN, rows, seq, bank)
+            rt.wait(seq, bank)
             rt.retire(seq, bank)
     torch.cuda.synchronize()
     rt.check()
@@ -144,10 +151,8 @@ def _assemble(idx: int, w: torch.Tensor, x: torch.Tensor, k: int, seqs: tuple, b
     tail = _State.layers[idx]
     if tail.shape[1]:
         torch.mm(x[:k, _HALVES * npu.K:], tail.t(), out=out[:k])
-    else:
-        out[:k].zero_()
     for c, rt in enumerate(_State.runtimes):
-        out[:k].add_(rt.result(npu.GDN_IN, k, seqs[c], bank)[:, :n])
+        rt.result_into(seqs[c], [(out[:k], 0, n)], bank, accumulate=c > 0 or tail.shape[1] > 0)
     for c, rt in enumerate(_State.runtimes):
         rt.retire(seqs[c], bank)
     return out
@@ -209,7 +214,7 @@ def forward(model, input_ids, positions, inputs_embeds=None, profile=False):
     hidden = model.embed_input_ids(input_ids) if inputs_embeds is None else inputs_embeds
     aux_layers = set(getattr(model, "aux_hidden_state_layers", ()))
     aux = {0: [hidden.clone()]} if 0 in aux_layers else {}
-    rt_a.result(npu.GDN_IN, _SIZES[0], wake, 0)
+    rt_a.wait(wake, 0)
     rt_a.retire(wake, 0)
 
     ctx = [None, None] if profile else shared._bank_contexts(a, n)

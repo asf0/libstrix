@@ -1,0 +1,1109 @@
+// SPDX-License-Identifier: GPL-3.0-only
+#include "runtime.h"
+
+#include <sys/mman.h>
+
+#include <algorithm>
+#include <cerrno>
+#include <condition_variable>
+#include <cstdio>
+#include <cstdlib>
+#include <cstring>
+#include <deque>
+#include <future>
+#include <map>
+#include <mutex>
+#include <string>
+#include <thread>
+#include <tuple>
+#include <utility>
+
+#include "pack.h"
+#include "xdna_uapi.h"
+
+namespace strix::npu {
+
+namespace {
+
+using Clock = std::chrono::steady_clock;
+
+constexpr std::size_t kSmallPage = 4096;
+constexpr std::size_t kLargePage = std::size_t{2} << 20;
+constexpr std::size_t align_up(std::size_t n, std::size_t a) { return (n + a - 1) / a * a; }
+
+std::uint64_t to_ns(Clock::duration d) {
+  return static_cast<std::uint64_t>(std::chrono::duration_cast<std::chrono::nanoseconds>(d).count());
+}
+
+std::string ticket_name(std::size_t bank, std::uint32_t ticket) {
+  return "bank " + std::to_string(bank) + " ticket " + std::to_string(ticket);
+}
+
+// ---- Memory ----------------------------------------------------------------------
+
+// Anonymous read-write memory, a whole number of 4 KiB pages. From 2 MiB up the
+// mapping is over-sized by 2 MiB and the ends are cut off so that it begins at
+// a 2 MiB-aligned address; MADV_HUGEPAGE before anything touches it lets
+// transparent huge pages (madvise mode) back it with 2 MiB pages, so the IOMMU
+// and the GPU need fewer translations.
+class HostRegion {
+ public:
+  HostRegion(Sys& sys, std::size_t bytes) : sys_(sys), size_(align_up(bytes, kSmallPage)) {
+    const bool large = size_ >= kLargePage;
+    const std::size_t mapped = large ? size_ + kLargePage : size_;
+    void* p = sys_.mmap(nullptr, mapped, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (p == MAP_FAILED) fail(std::string("cannot map arena memory: ") + std::strerror(errno));
+    auto lo = reinterpret_cast<std::uintptr_t>(p);
+    const std::uintptr_t hi = lo + mapped;
+    std::uintptr_t begin = lo;
+    if (large) {
+      begin = align_up(lo, kLargePage);
+      if (begin != lo) sys_.munmap(p, begin - lo);
+      if (hi != begin + size_) sys_.munmap(reinterpret_cast<void*>(begin + size_), hi - begin - size_);
+      sys_.madvise(reinterpret_cast<void*>(begin), size_, MADV_HUGEPAGE);  // advice only
+    }
+    data_ = reinterpret_cast<std::uint8_t*>(begin);
+  }
+  HostRegion(const HostRegion&) = delete;
+  HostRegion& operator=(const HostRegion&) = delete;
+  ~HostRegion() { sys_.munmap(data_, size_); }
+  std::uint8_t* data() const { return data_; }
+  std::size_t size() const { return size_; }
+
+ private:
+  Sys& sys_;
+  std::size_t size_;
+  std::uint8_t* data_ = nullptr;
+};
+
+// A HostRegion the GPU addresses too (hipHostRegister). The registration is
+// dropped before the memory is unmapped.
+class SharedRegion {
+ public:
+  SharedRegion(Sys& sys, Gpu& gpu, std::size_t bytes)
+      : mem_(sys, bytes), gpu_(gpu), gpu_address_(gpu.host_register(mem_.data(), mem_.size())) {}
+  ~SharedRegion() { gpu_.host_unregister(mem_.data()); }
+  std::uint8_t* data() const { return mem_.data(); }
+  std::size_t size() const { return mem_.size(); }
+  std::uint64_t gpu_address() const { return gpu_address_; }
+
+ private:
+  HostRegion mem_;
+  Gpu& gpu_;
+  std::uint64_t gpu_address_;
+};
+
+class GpuEvent {
+ public:
+  explicit GpuEvent(Gpu& gpu) : gpu_(gpu), h_(gpu.event_create()) {}
+  GpuEvent(const GpuEvent&) = delete;
+  GpuEvent& operator=(const GpuEvent&) = delete;
+  ~GpuEvent() { gpu_.event_destroy(h_); }
+  void* get() const { return h_; }
+
+ private:
+  Gpu& gpu_;
+  void* h_;
+};
+
+// ---- Work and verdicts -----------------------------------------------------------
+
+// One kick on its way to the NPU.
+struct Work {
+  std::size_t bank = 0;
+  std::uint32_t ticket = 0;
+  std::size_t slot = 0;  // index of the layer in the runtime's layer list
+  Shape shape = Shape::GdnIn;
+  std::uint32_t rows = 0;  // rows of the program to run
+  void* a_ready = nullptr;
+  Clock::time_point kicked_at;
+};
+
+// How a kick ended.
+struct Verdict {
+  bool ok = false;
+  bool permanent = false;  // clear_error() may not forget it (watchdog, shutdown)
+  std::uint64_t busy_ns = 0;
+  std::uint64_t latency_ns = 0;  // kick to settled
+  std::string why;
+  static Verdict failed(std::string why, bool permanent = false) {
+    Verdict v;
+    v.why = std::move(why);
+    v.permanent = permanent;
+    return v;
+  }
+};
+
+// Index of `value` in `names`, `fallback` when the variable is unset or empty.
+unsigned env_index(const char* var, std::initializer_list<const char*> names, unsigned fallback) {
+  const char* value = std::getenv(var);
+  if (!value || !*value) return fallback;
+  std::string choices;
+  unsigned i = 0;
+  for (const char* n : names) {
+    if (std::strcmp(n, value) == 0) return i;
+    choices += (i ? ", " : "") + std::string(n);
+    ++i;
+  }
+  fail(std::string(var) + ": '" + value + "' is not one of " + choices);
+}
+
+}  // namespace
+
+// ---- Options / Builder -------------------------------------------------------------
+
+Options Options::from_env() {
+  Options o;
+  constexpr unsigned kNone = ~0u;
+  const unsigned power = env_index("STRIX_NPU_POWER", {"default", "low", "medium", "high", "turbo"}, kNone);
+  if (power != kNone) o.power = static_cast<PowerMode>(power);
+  constexpr std::uint32_t kQos[] = {uapi::kQosRealtime, uapi::kQosHigh, uapi::kQosNormal, uapi::kQosLow};
+  const unsigned qos = env_index("STRIX_NPU_PRIORITY", {"realtime", "high", "normal", "low"}, kNone);
+  if (qos != kNone) o.priority = kQos[qos];
+  o.relay_block = env_index("STRIX_NPU_RELAY", {"poll", "block"}, 0) == 1;
+  o.queue = 1 + env_index("STRIX_NPU_QUEUE", {"1", "2", "3", "4"}, 0);
+  return o;
+}
+
+Builder::Builder(std::size_t rows_max) : rows_max_(rows_max) {
+  if (rows_max == 0 || rows_max > 65536) fail("rows_max " + std::to_string(rows_max) + " is not in 1..65536");
+}
+
+void Builder::add_layer(std::size_t layer, Shape shape, const std::uint16_t* weight, std::size_t n_live) {
+  const std::string what = "layer " + std::to_string(layer) + " " + shape_name(shape);
+  if (n_live == 0 || n_live > shape_pitch(shape))
+    fail(what + ": " + std::to_string(n_live) + " output columns, the shape holds 1.." +
+         std::to_string(shape_pitch(shape)));
+  if (std::any_of(layers_.begin(), layers_.end(),
+                  [&](const LayerWeights& l) { return l.layer == layer && l.shape == shape; }))
+    fail(what + " is already in the builder");
+  layers_.push_back({layer, shape, quantize_weight(weight, n_live)});
+}
+
+void Builder::set_shift(Shape shape, int shift) {
+  if (shift < -1 || shift > 31) fail("shift " + std::to_string(shift) + " is not in -1..31");
+  shift_[shape_index(shape)] = shift;
+}
+
+std::uint32_t Builder::shift(Shape shape) const {
+  const int asked = shift_[shape_index(shape)];
+  if (asked >= 0) return static_cast<std::uint32_t>(asked);
+  std::uint64_t widest = 0;
+  for (const LayerWeights& l : layers_)
+    if (l.shape == shape) widest = std::max(widest, l.weight.max_column_l1);
+  return shift_for(127 * widest);
+}
+
+std::uint32_t shift_for(std::uint64_t max_abs) {
+  std::uint32_t s = 0;
+  // Rounding adds up to 2^(s-1) before the shift; the result must stay below 2^15.
+  while (s < 31 && max_abs + ((std::uint64_t{1} << s) >> 1) >= (std::uint64_t{1} << (15 + s))) ++s;
+  return s;
+}
+
+// ---- Ledger: what the host threads and the submit thread share ----------------------
+
+namespace {
+
+class Ledger {
+ public:
+  Ledger(std::size_t banks, std::vector<std::uint32_t*> flags) : open_(banks), flags_(std::move(flags)) {}
+
+  // ---- tickets ----
+  // A new ticket for `bank`. Throws when the runtime is shutting down.
+  void issue(std::size_t bank, std::uint32_t ticket) {
+    std::lock_guard g(mu_);
+    if (shutting_down_) fail("the NPU runtime is closing");
+    open_[bank] = {ticket, std::nullopt};
+  }
+
+  void require(std::size_t bank, std::uint32_t ticket) {
+    std::lock_guard g(mu_);
+    require_locked(bank, ticket);
+  }
+
+  // Blocks until the ticket is settled; throws after `limit`.
+  Verdict await(std::size_t bank, std::uint32_t ticket, Clock::duration limit) {
+    std::unique_lock g(mu_);
+    const auto until = Clock::now() + limit;
+    require_locked(bank, ticket);
+    while (!open_[bank].verdict) {
+      if (settled_.wait_until(g, until) == std::cv_status::timeout && !open_[bank].verdict)
+        fail("no result for " + ticket_name(bank, ticket) + " after " +
+             std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(limit).count()) + " ms");
+      require_locked(bank, ticket);
+    }
+    return *open_[bank].verdict;
+  }
+
+  // Records how the ticket ended and raises the bank's flag word. A ticket is
+  // settled once: a late answer for a ticket already failed (by shutdown) is
+  // dropped. A failure is recorded before the GPU sees the flag.
+  void settle(std::size_t bank, std::uint32_t ticket, Verdict v) {
+    std::lock_guard g(mu_);
+    if (bank >= open_.size() || open_[bank].ticket != ticket || open_[bank].verdict) return;
+    if (!v.ok) remember(ticket_name(bank, ticket) + ": " + v.why, v.permanent);
+    raise_flag(bank, ticket);
+    open_[bank].verdict = std::move(v);
+    settled_.notify_all();
+  }
+
+  // Fails every ticket not settled yet with `why`, raises their flags and stops
+  // further kicks and submissions.
+  void shut_down(const std::string& why) {
+    std::lock_guard g(mu_);
+    shutting_down_ = true;
+    for (std::size_t bank = 0; bank < open_.size(); ++bank) {
+      Open& o = open_[bank];
+      if (o.ticket == 0 || o.verdict) continue;
+      remember(ticket_name(bank, o.ticket) + ": " + why, true);
+      o.verdict = Verdict::failed(why, true);
+      raise_flag(bank, o.ticket);
+    }
+    if (fault_) fault_permanent_ = true;
+    settled_.notify_all();
+    work_cv_.notify_all();
+  }
+
+  bool shutting_down() {
+    std::lock_guard g(mu_);
+    return shutting_down_;
+  }
+
+  // ---- the kept failure ----
+  void throw_fault() {
+    std::lock_guard g(mu_);
+    if (fault_) fail(*fault_);
+  }
+
+  void forgive() {
+    std::lock_guard g(mu_);
+    if (!fault_) return;
+    if (shutting_down_) fail("the runtime is closing; its NPU failure stays: " + *fault_);
+    if (fault_permanent_) fail("this NPU failure cannot be cleared, reopen the runtime: " + *fault_);
+    if (submitted_ || !queue_.empty()) fail("chains are still on the NPU; the failure stays: " + *fault_);
+    for (const Open& o : open_)
+      if (o.ticket && !o.verdict) fail("a kick has no result yet; the failure stays: " + *fault_);
+    fault_.reset();
+    ++amnesty_;
+  }
+
+  // clear_error() calls so far: the submit thread drops its own record of a
+  // failure when this moves past the value it saw.
+  std::uint64_t amnesty() {
+    std::lock_guard g(mu_);
+    return amnesty_;
+  }
+
+  // ---- work queue ----
+  void set_capacity(std::size_t n) { capacity_ = n; }
+
+  bool post(const Work& w) {
+    std::lock_guard g(mu_);
+    if (queue_closed_ || queue_.size() >= capacity_) return false;
+    queue_.push_back(w);
+    work_cv_.notify_all();
+    return true;
+  }
+
+  // The oldest posted work; with `wait`, blocks until there is some or the
+  // queue is closed (then nothing).
+  std::optional<Work> take(bool wait) {
+    std::unique_lock g(mu_);
+    if (wait) work_cv_.wait(g, [&] { return queue_closed_ || !queue_.empty(); });
+    if (queue_.empty()) return std::nullopt;
+    Work w = queue_.front();
+    queue_.pop_front();
+    return w;
+  }
+
+  void close_queue() {
+    std::lock_guard g(mu_);
+    queue_closed_ = true;
+    work_cv_.notify_all();
+  }
+
+  void count_submitted(int delta) {
+    std::lock_guard g(mu_);
+    submitted_ = static_cast<std::size_t>(static_cast<std::ptrdiff_t>(submitted_) + delta);
+  }
+
+  // ---- statistics and the submit thread's exit ----
+  void add_stats(Shape shape, const Verdict& v) {
+    std::lock_guard g(mu_);
+    ShapeStats& s = stats_[shape_index(shape)];
+    ++s.chains;
+    s.npu_busy_ns += v.busy_ns;
+    s.kick_to_done_ns += v.latency_ns;
+  }
+  std::array<ShapeStats, kShapes> take_stats() {
+    std::lock_guard g(mu_);
+    return std::exchange(stats_, {});
+  }
+
+  void mark_thread_gone() {
+    std::lock_guard g(mu_);
+    thread_gone_ = true;
+    settled_.notify_all();
+  }
+  bool wait_thread_gone(Clock::duration limit) {
+    std::unique_lock g(mu_);
+    return settled_.wait_for(g, limit, [&] { return thread_gone_; });
+  }
+
+ private:
+  struct Open {
+    std::uint32_t ticket = 0;
+    std::optional<Verdict> verdict;
+  };
+
+  void require_locked(std::size_t bank, std::uint32_t ticket) const {
+    if (bank >= open_.size()) fail("no bank " + std::to_string(bank));
+    if (ticket == 0 || open_[bank].ticket != ticket)
+      fail(ticket_name(bank, ticket) + " is not the bank's current kick");
+  }
+
+  void remember(std::string text, bool permanent) {
+    if (!fault_) fault_ = "NPU " + std::move(text);
+    if (permanent) fault_permanent_ = true;
+  }
+
+  // The GPU's stream wait compares the flag word with >= the ticket.
+  void raise_flag(std::size_t bank, std::uint32_t ticket) {
+    __atomic_store_n(flags_[bank], ticket, __ATOMIC_RELEASE);
+    flush_cache(flags_[bank], 64);
+  }
+
+  std::mutex mu_;
+  std::condition_variable settled_;  // verdicts, the thread's exit
+  std::condition_variable work_cv_;
+  std::vector<Open> open_;
+  std::vector<std::uint32_t*> flags_;
+  std::optional<std::string> fault_;
+  bool fault_permanent_ = false;
+  std::uint64_t amnesty_ = 0;
+  bool shutting_down_ = false;
+  std::deque<Work> queue_;
+  std::size_t capacity_ = 0;
+  bool queue_closed_ = false;
+  std::size_t submitted_ = 0;  // chains handed to the driver and not yet collected
+  bool thread_gone_ = false;
+  std::array<ShapeStats, kShapes> stats_{};
+};
+
+// ---- The submit thread ---------------------------------------------------------------
+
+struct BankMemory {
+  std::uint8_t* a = nullptr;
+  std::size_t a_size = 0;
+  std::array<std::uint8_t*, kShapes> c{};
+  std::array<std::size_t, kShapes> c_size{};
+};
+
+struct ResidentLayer {
+  Shape shape = Shape::GdnIn;
+  std::vector<std::vector<std::uint8_t>> panels;  // packed; emptied as they move to the NPU
+};
+
+struct SubmitterSetup {
+  Sys* sys = nullptr;
+  std::shared_ptr<Gpu> gpu;
+  std::shared_ptr<ProgramProvider> provider;
+  std::shared_ptr<Ledger> ledger;
+  Options options;
+  std::vector<ResidentLayer> layers;
+  std::vector<BankMemory> banks;
+  std::array<std::uint32_t, kShapes> full_rows{};
+  std::vector<Program> loaded;  // the full-row programs read at open
+  std::promise<void> started;
+};
+
+// Holds every driver object and runs on its own thread: takes posted work,
+// waits for its A, submits its chain, collects the result.
+class Submitter {
+ public:
+  explicit Submitter(SubmitterSetup& s)
+      : ledger_(*s.ledger), gpu_(*s.gpu), provider_(*s.provider), opt_(s.options), nbanks_(s.banks.size()),
+        full_rows_(s.full_rows), loaded_(std::move(s.loaded)), dev_(*s.sys, opt_.device_path) {
+    dev_.map_heap();
+    if (opt_.power) apply_power(*opt_.power);
+    qos_.priority = opt_.priority;
+    // The arenas' BOs are arguments of every command, so they come first.
+    for (const BankMemory& m : s.banks) {
+      a_bos_.push_back(dev_.userptr_bo(m.a, m.a_size));
+      for (std::size_t sh = 0; sh < kShapes; ++sh) c_bos_.push_back(dev_.userptr_bo(m.c[sh], m.c_size[sh]));
+    }
+    // Weight panels go into SHMEM BOs; each host copy is freed once copied.
+    for (ResidentLayer& l : s.layers) {
+      layers_.push_back({l.shape, b_bos_.size(), l.panels.size()});
+      for (auto& panel : l.panels) {
+        Bo bo = dev_.shmem_bo(panel.size());
+        std::memcpy(bo.host(), panel.data(), panel.size());
+        bo.flush();
+        b_bos_.push_back(std::move(bo));
+        std::vector<std::uint8_t>().swap(panel);
+      }
+    }
+    // Build the full-row chain of every layer and bank now, so the first kick
+    // does not pay for it.
+    for (std::size_t l = 0; l < layers_.size(); ++l)
+      for (std::size_t b = 0; b < nbanks_; ++b) chain(l, b, full_rows_[shape_index(layers_[l].shape)], false);
+    base_contexts_ = contexts_.size();
+    // The pages are fresh zeros; write back whatever setup left in the CPU
+    // caches, once.
+    for (const Bo& bo : a_bos_) bo.flush();
+    for (const Bo& bo : c_bos_) bo.flush();
+  }
+
+  void loop() {
+    for (;;) {
+      if (!next_ && running_.size() < opt_.queue) {
+        next_ = ledger_.take(running_.empty());
+        if (!next_ && running_.empty()) return;  // queue closed, nothing left on the NPU
+      }
+      if (next_ && try_submit()) continue;
+      if (!running_.empty()) collect();
+    }
+  }
+
+ private:
+  struct Layer {
+    Shape shape;
+    std::size_t first_b;
+    std::size_t panels;
+  };
+  struct Loaded {
+    Shape shape;
+    std::uint32_t rows;
+    Program info;  // no PDI, no streams
+    std::size_t context;
+    std::vector<Bo> normal, full;
+  };
+  struct BuiltChain {
+    std::vector<std::unique_ptr<Command>> commands;
+    std::unique_ptr<Chain> chain;
+    std::size_t context = 0;
+    bool lean = false;  // its streams assume a clean context
+  };
+  struct Running {
+    Work work;
+    BuiltChain* chain = nullptr;
+    std::uint64_t point = 0;
+    Clock::time_point submitted;
+  };
+
+  void apply_power(PowerMode mode) {
+    try {
+      const PowerMode was = dev_.power_mode();
+      if (was == mode) return;
+      dev_.set_power_mode(mode);
+      power_back_.dev = &dev_;
+      power_back_.mode = was;
+    } catch (const std::exception& e) {
+      std::fprintf(stderr, "strix-npu: power mode %s not set: %s\n", power_mode_name(mode), e.what());
+    }
+  }
+
+  // The hardware context configured with this program's PDI; programs with the
+  // same PDI bytes share one.
+  std::size_t context(const Program& p) {
+    for (std::size_t i = 0; i < contexts_.size(); ++i)
+      if (context_pdi_[i] == p.pdi && context_tiles_[i] == p.num_tiles) return i;
+    if (base_contexts_ && contexts_.size() >= base_contexts_ + kMaxRowVariants)
+      fail("a program for " + std::to_string(p.rows) + " rows would need more than " +
+           std::to_string(kMaxRowVariants) + " extra hardware contexts");
+    Bo pdi = dev_.dev_bo(p.pdi);
+    auto ctx = std::make_unique<HwCtx>(dev_, p.num_tiles, p.max_opc, qos_);
+    ctx->config_cu(pdi);
+    pdi_bos_.push_back(std::move(pdi));
+    context_pdi_.push_back(p.pdi);
+    context_tiles_.push_back(p.num_tiles);
+    // Lean streams are valid on a fresh context only if loading the PDI leaves
+    // the state they assume.
+    needs_full_.push_back(p.streams_lean && !p.lean_after_load);
+    contexts_.push_back(std::move(ctx));
+    return contexts_.size() - 1;
+  }
+
+  Loaded& program(Shape shape, std::uint32_t rows) {
+    for (Loaded& l : programs_)
+      if (l.shape == shape && l.rows == rows) return l;
+    Program p;
+    const auto it = std::find_if(loaded_.begin(), loaded_.end(),
+                                 [&](const Program& q) { return q.shape == shape && q.rows == rows; });
+    if (it != loaded_.end()) {
+      p = std::move(*it);
+      loaded_.erase(it);
+    } else {
+      p = provider_.load(shape, rows);
+    }
+    validate_program(p, shape, rows);
+    Loaded l{shape, rows, {}, context(p), {}, {}};
+    for (const auto& s : p.streams) l.normal.push_back(dev_.dev_bo(s));
+    for (const auto& s : p.recovery) l.full.push_back(dev_.dev_bo(s));
+    p.pdi.clear();
+    p.streams.clear();
+    p.recovery.clear();
+    l.info = std::move(p);
+    programs_.push_back(std::move(l));
+    return programs_.back();
+  }
+
+  // Layer `l`'s chain on `bank` with the program of `rows` rows: per panel one
+  // command over the bank's A, the panel's weights and the panel's columns of
+  // the bank's C. `full` picks the program's recovery streams. Cached.
+  BuiltChain& chain(std::size_t l, std::size_t bank, std::uint32_t rows, bool full) {
+    const auto key = std::make_tuple(l, bank, rows, full);
+    if (const auto it = chains_.find(key); it != chains_.end()) return it->second;
+    const Layer& layer = layers_.at(l);
+    Loaded& prog = program(layer.shape, rows);
+    const Bo& a = a_bos_.at(bank);
+    const Bo& c = c_bos_.at(bank * kShapes + shape_index(layer.shape));
+    if (prog.info.a_bytes > a.size()) fail("the program reads more A than the arena holds");
+    full = full && prog.info.streams_lean;
+    BuiltChain built;
+    built.context = prog.context;
+    built.lean = prog.info.streams_lean && !full;
+    const std::vector<Bo>& streams = full ? prog.full : prog.normal;
+    std::vector<const Command*> order;
+    for (std::size_t p = 0; p < layer.panels; ++p) {
+      const std::uint64_t c_at = prog.info.c_offset.at(p);
+      if (c_at > c.size() || prog.info.c_span > c.size() - c_at) fail("panel output falls outside the C arena");
+      const Bo& b = b_bos_.at(layer.first_b + p);
+      if (b.size() != prog.info.b_bytes) fail("weight panel and program disagree on the panel size");
+      const ArgRef args[3] = {{&a, 0}, {&b, 0}, {&c, c_at}};
+      built.commands.push_back(std::make_unique<Command>(dev_, streams.size() == 1 ? streams[0] : streams.at(p), args));
+      order.push_back(built.commands.back().get());
+    }
+    built.chain = std::make_unique<Chain>(dev_, order);
+    return chains_.emplace(key, std::move(built)).first->second;
+  }
+
+  // Whether the GPU has finished writing A (its event after the writes makes
+  // them visible to the NPU's DMA; nothing else is synchronised). `wait` false
+  // asks once.
+  bool a_written(const Work& w, bool wait) {
+    if (!wait) return gpu_.event_query(w.a_ready);
+    if (opt_.relay_block) {
+      gpu_.event_synchronize(w.a_ready);
+      return true;
+    }
+    while (!gpu_.event_query(w.a_ready)) {
+      if (Clock::now() - w.kicked_at >= kHostWaitLimit) fail("the GPU did not finish writing A within 3 s");
+      if (ledger_.shutting_down()) fail("the runtime closed while the GPU was still writing A");
+      std::this_thread::sleep_for(std::chrono::microseconds(20));
+    }
+    return true;
+  }
+
+  // Hands the staged work to the driver. True when the stage is free again
+  // (submitted, or settled as failed); false when it waits for its A or for a
+  // chain of another context to finish.
+  bool try_submit() {
+    const Work w = *next_;
+    try {
+      if (broken_ && ledger_.amnesty() != broken_amnesty_) broken_.reset();  // clear_error() forgave it
+      if (broken_) fail("not submitted after an earlier failure: " + *broken_);
+      if (ledger_.shutting_down()) fail("the runtime closed before the chain ran");
+      if (!a_written(w, running_.empty())) return false;
+      BuiltChain* c = &chain(w.slot, w.bank, w.rows, false);
+      if (!running_.empty() && running_.back().chain->context != c->context) return false;
+      const std::size_t ctx = c->context;
+      // After a failure, or on a context whose PDI leaves no lean state, this
+      // chain runs the full streams; the next one is lean again.
+      if (c->lean && needs_full_[ctx]) c = &chain(w.slot, w.bank, w.rows, true);
+      Running r{w, c, 0, Clock::now()};
+      ledger_.count_submitted(1);
+      try {
+        r.point = contexts_[ctx]->submit(c->chain->bo(), c->chain->handles());
+      } catch (...) {
+        ledger_.count_submitted(-1);
+        throw;
+      }
+      needs_full_[ctx] = false;
+      running_.push_back(r);
+    } catch (const std::exception& e) {
+      if (!broken_) broken_amnesty_ = ledger_.amnesty();
+      broken_ = e.what();
+      ledger_.settle(w.bank, w.ticket, Verdict::failed(e.what()));
+    }
+    next_.reset();
+    return true;
+  }
+
+  // Waits a while for the oldest running chain. The watchdog runs from the
+  // later of its submission and the previous chain's end.
+  void collect() {
+    Running& r = running_.front();
+    const Clock::time_point began = std::max(r.submitted, previous_end_);
+    const Clock::time_point limit = began + opt_.watchdog;
+    const std::string overdue =
+        "the NPU chain did not finish within the " +
+        std::to_string(std::chrono::duration_cast<std::chrono::milliseconds>(opt_.watchdog).count()) + " ms watchdog";
+    Verdict v;
+    bool overran = false;
+    try {
+      Clock::time_point now = Clock::now();
+      if (now >= limit) {
+        overran = true;
+        fail(overdue);
+      }
+      auto budget = std::chrono::duration_cast<std::chrono::nanoseconds>(limit - now);
+      // While there is more to submit, come back often.
+      if (next_ || running_.size() < opt_.queue) budget = std::min(budget, std::chrono::nanoseconds(200'000));
+      const bool finished = contexts_[r.chain->context]->wait(
+          r.point, static_cast<std::uint64_t>(std::max<std::int64_t>(budget.count(), 1)));
+      now = Clock::now();
+      if (!finished && now < limit) return;  // ask again later
+      if (!finished || now >= limit) {
+        overran = true;
+        fail(overdue);
+      }
+      if (const std::uint32_t st = r.chain->chain->state(); st != ert::kStateCompleted)
+        fail("the NPU chain ended in ERT state " + std::to_string(st) + " at command " +
+             std::to_string(r.chain->chain->error_index()));
+      // The transaction stream ends by syncing the NPU's C writes to memory.
+      v.ok = true;
+      v.busy_ns = to_ns(now - began);
+      v.latency_ns = to_ns(now - r.work.kicked_at);
+    } catch (const std::exception& e) {
+      broken_ = e.what();
+      broken_amnesty_ = ledger_.amnesty();
+      v = Verdict::failed(e.what(), overran);
+      needs_full_[r.chain->context] = true;  // the context may have stopped mid-chain
+    }
+    previous_end_ = Clock::now();
+    if (v.ok) ledger_.add_stats(r.work.shape, v);
+    ledger_.settle(r.work.bank, r.work.ticket, std::move(v));
+    ledger_.count_submitted(-1);
+    running_.pop_front();
+  }
+
+  Ledger& ledger_;
+  Gpu& gpu_;
+  ProgramProvider& provider_;
+  Options opt_;
+  std::size_t nbanks_;
+  std::array<std::uint32_t, kShapes> full_rows_;
+  std::vector<Program> loaded_;
+  Qos qos_;
+  std::vector<Layer> layers_;
+  std::size_t base_contexts_ = 0;
+  std::optional<Work> next_;
+  std::deque<Running> running_;
+  std::optional<std::string> broken_;  // a failure this thread saw; later work fails until forgiven
+  std::uint64_t broken_amnesty_ = 0;
+  Clock::time_point previous_end_{};
+
+  struct PowerBack {
+    Device* dev = nullptr;
+    PowerMode mode = PowerMode::Default;
+    ~PowerBack() {
+      if (!dev) return;
+      try {
+        dev->set_power_mode(mode);
+      } catch (const std::exception& e) {
+        std::fprintf(stderr, "strix-npu: power mode not put back: %s\n", e.what());
+      }
+    }
+  };
+
+  // Members below are destroyed in reverse order, also when the constructor
+  // throws: contexts first (destroying a context ends its jobs, after which the
+  // BOs they reference may go), then chains, BOs and PDIs, the power mode, and
+  // the device last.
+  Device dev_;
+  PowerBack power_back_;
+  std::vector<Bo> pdi_bos_;
+  std::vector<std::vector<std::uint8_t>> context_pdi_;
+  std::vector<std::uint32_t> context_tiles_;
+  std::vector<bool> needs_full_;  // the next chain on that context runs the recovery streams
+  std::deque<Loaded> programs_;
+  std::vector<Bo> a_bos_, c_bos_, b_bos_;
+  std::map<std::tuple<std::size_t, std::size_t, std::uint32_t, bool>, BuiltChain> chains_;
+  std::vector<std::unique_ptr<HwCtx>> contexts_;
+};
+
+void submit_thread(SubmitterSetup setup) {
+  Ledger& ledger = *setup.ledger;
+  std::unique_ptr<Submitter> s;
+  try {
+    setup.gpu->select_device();
+    s = std::make_unique<Submitter>(setup);
+    setup.started.set_value();
+  } catch (...) {
+    s.reset();
+    setup.started.set_exception(std::current_exception());
+  }
+  if (s) {
+    try {
+      s->loop();
+    } catch (const std::exception& e) {
+      ledger.shut_down(std::string("the submit thread failed: ") + e.what());
+    }
+    // Nothing may wait on a flag once the contexts and BOs are gone.
+    ledger.shut_down("the submit thread ended before the chain ran");
+    s.reset();
+  }
+  ledger.mark_thread_gone();
+}
+
+// What the runtime knows about a bank on the host side.
+enum class BankUse {
+  Unused,    // never kicked
+  Kicked,    // its last kick has GPU readers that have not retired
+  Retired,   // retire() was called; the readers may still be running
+  Prepared,  // prepare_bank() ordered the next producer after them
+};
+
+struct BankBuffers {
+  BankBuffers(Sys& sys, Gpu& gpu, std::size_t a_bytes, const std::array<std::size_t, kShapes>& c_bytes)
+      : a(sys, gpu, a_bytes), c{SharedRegion(sys, gpu, c_bytes[0]), SharedRegion(sys, gpu, c_bytes[1])},
+        flag(sys, gpu, kSmallPage), a_ready(gpu), c_read(gpu), readers_done(gpu) {}
+  SharedRegion a;
+  std::array<SharedRegion, kShapes> c;
+  SharedRegion flag;  // first word: the last settled ticket
+  GpuEvent a_ready, c_read, readers_done;
+  BankUse use = BankUse::Unused;
+  std::uint32_t ticket = 0;
+};
+
+Program without_payload(Program p) {
+  p.pdi.clear();
+  p.streams.clear();
+  p.recovery.clear();
+  return p;
+}
+
+}  // namespace
+
+// ---- Runtime ---------------------------------------------------------------------
+
+struct Runtime::Impl {
+  Sys* sys = nullptr;
+  std::shared_ptr<Gpu> gpu;
+  std::shared_ptr<ProgramProvider> provider;
+  Options options;
+  std::size_t rows_max = 0;
+  std::array<std::uint32_t, kShapes> full_rows{};  // 0: no layers of that shape
+  std::size_t a_bytes = 0;
+  std::array<std::size_t, kShapes> c_bytes{};
+  std::vector<std::unique_ptr<BankBuffers>> banks;
+  std::vector<std::pair<std::size_t, Shape>> layers;  // resident (layer, shape), in builder order
+  std::vector<std::vector<float>> scales;             // per entry of `layers`
+  std::shared_ptr<Ledger> ledger;
+  std::thread thread;
+  bool closed = false;
+
+  std::mutex mu;  // banks' host state, row variants, program infos
+  std::vector<std::uint32_t> variants;
+  std::map<std::pair<Shape, std::uint32_t>, bool> available;
+  std::map<std::pair<Shape, std::uint32_t>, Program> infos;
+
+  BankBuffers& bank(std::size_t i) const {
+    if (i >= banks.size()) fail("no bank " + std::to_string(i));
+    return *banks[i];
+  }
+  std::size_t slot(std::size_t layer, Shape shape) const {
+    const auto it = std::find(layers.begin(), layers.end(), std::make_pair(layer, shape));
+    if (it == layers.end()) fail("layer " + std::to_string(layer) + " " + shape_name(shape) + " is not resident");
+    return static_cast<std::size_t>(it - layers.begin());
+  }
+  void setup(Builder&& builder, std::size_t nbanks);
+};
+
+std::unique_ptr<Runtime> Runtime::open(Builder&& builder, std::shared_ptr<Gpu> gpu, Sys& sys,
+                                       std::shared_ptr<ProgramProvider> provider, std::size_t banks,
+                                       const Options& options) {
+  if (options.watchdog <= std::chrono::nanoseconds::zero() || options.watchdog > kHostWaitLimit)
+    fail("the chain watchdog must be more than 0 and at most 3000 ms");
+  if (options.queue < 1 || options.queue > 4) fail("STRIX_NPU_QUEUE must be 1..4");
+  if (banks == 0) fail("the runtime needs one bank or more");
+  if (builder.layers().empty()) fail("the builder holds no layers");
+  if (!gpu || !provider) fail("the runtime needs the GPU interface and a program provider");
+  std::unique_ptr<Runtime> rt(new Runtime());
+  rt->impl_ = std::make_unique<Impl>();
+  Impl& m = *rt->impl_;
+  m.sys = &sys;
+  m.gpu = std::move(gpu);
+  m.provider = std::move(provider);
+  m.options = options;
+  m.setup(std::move(builder), banks);
+  return rt;
+}
+
+void Runtime::Impl::setup(Builder&& builder, std::size_t nbanks) {
+  rows_max = builder.rows_max();
+  // Each shape with layers: its full-row program sets the arena sizes and the
+  // panel count of its layers.
+  std::vector<Program> loaded;
+  std::array<std::size_t, kShapes> which{};
+  for (std::size_t si = 0; si < kShapes; ++si) {
+    const Shape shape = static_cast<Shape>(si);
+    const bool used = std::any_of(builder.layers().begin(), builder.layers().end(),
+                                  [&](const LayerWeights& l) { return l.shape == shape; });
+    if (!used) continue;
+    provider->request_shift(shape, builder.shift(shape));
+    const std::uint32_t rows = provider->padded_rows(shape, static_cast<std::uint32_t>(rows_max));
+    Program p = provider->load(shape, rows);
+    validate_program(p, shape, rows);
+    full_rows[si] = rows;
+    a_bytes = std::max<std::size_t>(a_bytes, p.a_bytes);
+    c_bytes[si] = p.c_bytes;
+    infos[{shape, rows}] = without_payload(p);
+    which[si] = loaded.size();
+    loaded.push_back(std::move(p));
+  }
+  std::vector<ResidentLayer> resident;
+  for (LayerWeights& l : builder.layers()) {
+    const Program& p = loaded[which[shape_index(l.shape)]];
+    if (l.weight.n_live > p.pitch)
+      fail("layer " + std::to_string(l.layer) + " " + shape_name(l.shape) + " has " +
+           std::to_string(l.weight.n_live) + " output columns, its program " + std::to_string(p.pitch));
+    resident.push_back({l.shape, pack_chain_layer(l.weight, p.panels)});
+    layers.emplace_back(l.layer, l.shape);
+    scales.push_back(column_scales(l.weight, p.pitch));
+    std::vector<std::int8_t>().swap(l.weight.codes);  // in the panels now
+  }
+  // A shape without layers still gets a page per bank: every bank then has
+  // the same set of BOs.
+  std::array<std::size_t, kShapes> c_map{};
+  std::size_t per_bank = align_up(a_bytes, kSmallPage);
+  for (std::size_t s = 0; s < kShapes; ++s) {
+    c_map[s] = std::max(c_bytes[s], kSmallPage);
+    per_bank += align_up(c_map[s], kSmallPage);
+  }
+  // The driver pins the arenas against RLIMIT_MEMLOCK: check before mapping.
+  ensure_pin_headroom(*sys, nbanks * per_bank);
+
+  std::vector<std::uint32_t*> flags;
+  SubmitterSetup s;
+  for (std::size_t b = 0; b < nbanks; ++b) {
+    banks.push_back(std::make_unique<BankBuffers>(*sys, *gpu, a_bytes, c_map));
+    const BankBuffers& bb = *banks.back();
+    flags.push_back(reinterpret_cast<std::uint32_t*>(bb.flag.data()));
+    BankMemory mem;
+    mem.a = bb.a.data();
+    mem.a_size = bb.a.size();
+    for (std::size_t sh = 0; sh < kShapes; ++sh) {
+      mem.c[sh] = bb.c[sh].data();
+      mem.c_size[sh] = bb.c[sh].size();
+    }
+    s.banks.push_back(mem);
+  }
+  ledger = std::make_shared<Ledger>(nbanks, std::move(flags));
+  ledger->set_capacity(nbanks);
+  s.sys = sys;
+  s.gpu = gpu;
+  s.provider = provider;
+  s.ledger = ledger;
+  s.options = options;
+  s.layers = std::move(resident);
+  s.full_rows = full_rows;
+  s.loaded = std::move(loaded);
+  std::future<void> started = s.started.get_future();
+  thread = std::thread(submit_thread, std::move(s));
+  started.get();  // the thread's setup error, if any; ~Runtime joins it
+}
+
+Runtime::Runtime() = default;
+
+Runtime::~Runtime() {
+  if (!impl_ || impl_->closed) return;
+  try {
+    close();
+  } catch (const std::exception& e) {
+    std::fprintf(stderr, "strix-npu close: %s\n", e.what());
+  }
+}
+
+ArenaView Runtime::a_arena(std::size_t bank) const {
+  const BankBuffers& b = impl_->bank(bank);
+  return {b.a.gpu_address(), b.a.data(), impl_->a_bytes};
+}
+
+ArenaView Runtime::c_arena(std::size_t bank, Shape shape) const {
+  const SharedRegion& c = impl_->bank(bank).c[shape_index(shape)];
+  return {c.gpu_address(), c.data(), impl_->c_bytes[shape_index(shape)]};
+}
+
+std::uint64_t Runtime::done_word(std::size_t bank) const { return impl_->bank(bank).flag.gpu_address(); }
+
+std::size_t Runtime::chain_rows(Shape shape, std::size_t rows) {
+  Impl& m = *impl_;
+  std::uint32_t full = m.full_rows[shape_index(shape)];
+  if (full == 0) full = m.provider->padded_rows(shape, static_cast<std::uint32_t>(m.rows_max));
+  if (rows == 0 || rows >= full) return full;
+  const std::uint32_t want = m.provider->padded_rows(shape, static_cast<std::uint32_t>(rows));
+  if (want >= full) return full;
+  std::lock_guard g(m.mu);
+  auto [it, fresh] = m.available.try_emplace({shape, want}, false);
+  if (fresh) it->second = m.provider->has(shape, want);
+  if (!it->second) return full;
+  if (std::find(m.variants.begin(), m.variants.end(), want) != m.variants.end()) return want;
+  if (m.variants.size() == kMaxRowVariants) return full;
+  m.variants.push_back(want);
+  return want;
+}
+
+Program Runtime::program_info(Shape shape, std::size_t rows) {
+  Impl& m = *impl_;
+  const auto r = static_cast<std::uint32_t>(chain_rows(shape, rows));
+  {
+    std::lock_guard g(m.mu);
+    if (const auto it = m.infos.find({shape, r}); it != m.infos.end()) return it->second;
+  }
+  Program p = m.provider->load(shape, r);
+  validate_program(p, shape, r);
+  std::lock_guard g(m.mu);
+  return m.infos.emplace(std::make_pair(shape, r), without_payload(std::move(p))).first->second;
+}
+
+const std::vector<float>& Runtime::layer_scales(std::size_t layer, Shape shape) const {
+  return impl_->scales[impl_->slot(layer, shape)];
+}
+
+void Runtime::check_error() { impl_->ledger->throw_fault(); }
+
+void Runtime::clear_error() { impl_->ledger->forgive(); }
+
+std::uint64_t Runtime::wait_host(std::size_t bank, std::uint32_t seq) {
+  const Verdict v = impl_->ledger->await(bank, seq, kHostWaitLimit);
+  if (!v.ok) fail(v.why);
+  return v.busy_ns;
+}
+
+void Runtime::prepare_bank(std::size_t bank, void* stream) {
+  Impl& m = *impl_;
+  BankBuffers& b = m.bank(bank);
+  std::lock_guard g(m.mu);
+  switch (b.use) {
+    case BankUse::Unused:
+      return;
+    case BankUse::Kicked:
+      fail("bank " + std::to_string(bank) + ": the readers of its last kick were not retired");
+    case BankUse::Retired:
+    case BankUse::Prepared:
+      // The last kick has a result (a failure is kept until clear_error), and
+      // the producer's A writes are ordered after the last C reader.
+      m.ledger->await(bank, b.ticket, kHostWaitLimit);
+      m.gpu->stream_wait_event(stream, b.readers_done.get());
+      b.use = BankUse::Prepared;
+  }
+}
+
+std::uint32_t Runtime::kick(std::size_t layer, Shape shape, std::size_t bank, std::size_t rows, void* stream) {
+  Impl& m = *impl_;
+  check_error();
+  if (rows == 0 || rows > m.rows_max)
+    fail("kick of " + std::to_string(rows) + " rows, the runtime takes 1.." + std::to_string(m.rows_max));
+  const std::size_t slot = m.slot(layer, shape);
+  BankBuffers& b = m.bank(bank);
+  const auto program_rows = static_cast<std::uint32_t>(chain_rows(shape, rows));
+  std::lock_guard g(m.mu);
+  // Without prepare_bank, the previous readers must already have finished.
+  if (b.use == BankUse::Kicked || (b.use == BankUse::Retired && !m.gpu->event_query(b.readers_done.get())))
+    fail("bank " + std::to_string(bank) + ": the readers of its last kick were not retired");
+  if (b.use != BankUse::Unused) m.ledger->await(bank, b.ticket, kHostWaitLimit);
+  // Tickets only grow (the GPU compares with >=), so they must not wrap.
+  if (b.ticket >= 0x7FFFFFFFu) fail("bank " + std::to_string(bank) + " has used all its tickets; reopen the runtime");
+  const std::uint32_t ticket = b.ticket + 1;
+  const Clock::time_point now = Clock::now();
+  m.ledger->issue(bank, ticket);
+  // From here the bank counts as used even if posting fails: the caller may
+  // have queued GPU writes to its A arena already.
+  b.ticket = ticket;
+  b.use = BankUse::Kicked;
+  try {
+    m.gpu->event_record(b.a_ready.get(), stream);
+    Work w;
+    w.bank = bank;
+    w.ticket = ticket;
+    w.slot = slot;
+    w.shape = shape;
+    w.rows = program_rows;
+    w.a_ready = b.a_ready.get();
+    w.kicked_at = now;
+    if (!m.ledger->post(w)) fail("the submit queue is full or closed");
+  } catch (const std::exception& e) {
+    m.ledger->settle(bank, ticket, Verdict::failed(e.what()));
+    throw;
+  }
+  return ticket;
+}
+
+void Runtime::wait_gpu(std::size_t bank, std::uint32_t seq, void* stream) {
+  Impl& m = *impl_;
+  m.ledger->require(bank, seq);
+  BankBuffers& b = m.bank(bank);
+  m.gpu->stream_wait_value32(stream, b.flag.gpu_address(), seq);
+  // An event here acquires the NPU's writes before the stream's C reads.
+  m.gpu->event_record(b.c_read.get(), stream);
+}
+
+void Runtime::retire(std::size_t bank, std::uint32_t seq, void* stream) {
+  Impl& m = *impl_;
+  m.ledger->require(bank, seq);
+  BankBuffers& b = m.bank(bank);
+  m.gpu->event_record(b.readers_done.get(), stream);
+  {
+    std::lock_guard g(m.mu);
+    if (b.use == BankUse::Kicked) b.use = BankUse::Retired;
+  }
+  check_error();
+}
+
+std::array<ShapeStats, kShapes> Runtime::take_stats() { return impl_->ledger->take_stats(); }
+
+void Runtime::close() {
+  Impl& m = *impl_;
+  if (m.closed) return;
+  m.closed = true;
+  std::optional<std::string> problem;
+  if (m.ledger) {
+    // Every GPU wait is released before the contexts go away; a chain that
+    // finishes later does not undo that.
+    m.ledger->shut_down("the runtime closed before the chain finished");
+    m.ledger->close_queue();
+    if (m.thread.joinable()) {
+      if (m.ledger->wait_thread_gone(kHostWaitLimit)) {
+        m.thread.join();
+      } else {
+        m.thread.detach();
+        problem = "the submit thread did not return from the NPU driver within 3 s; the arenas stay mapped";
+      }
+    }
+  }
+  const Clock::time_point limit = Clock::now() + kHostWaitLimit;
+  for (std::size_t i = 0; i < m.banks.size() && !problem; ++i) {
+    const BankBuffers& b = *m.banks[i];
+    if (b.use == BankUse::Unused) continue;
+    if (b.use == BankUse::Kicked) {
+      problem = "bank " + std::to_string(i) + " was kicked and its readers never retired";
+      break;
+    }
+    try {
+      while (!m.gpu->event_query(b.readers_done.get())) {
+        if (Clock::now() >= limit) {
+          problem = "bank " + std::to_string(i) + ": the GPU readers did not finish within 3 s";
+          break;
+        }
+        std::this_thread::sleep_for(std::chrono::microseconds(50));
+      }
+    } catch (const std::exception& e) {
+      problem = e.what();
+    }
+  }
+  if (problem) {
+    // Something may still read or write the arenas: keep them, and what they
+    // depend on, for the rest of the process.
+    for (auto& b : m.banks) (void)b.release();
+    (void)new std::shared_ptr<Gpu>(m.gpu);
+    (void)new std::shared_ptr<Ledger>(m.ledger);
+    fail(*problem);
+  }
+  m.banks.clear();
+  if (m.ledger) m.ledger->throw_fault();
+}
+
+}  // namespace strix::npu

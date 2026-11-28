@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Qwen3.8-27B (Qwen3_5) prefill with the GDN input projections on the NPU.
 
-STRIX_ENABLE=npu, same scheme as Qwen3.8-Flash-Next (qwen4_exp_npu): a
+On where the NPU is usable (enabled()), same scheme as Qwen3.8-Flash-Next
+(qwen4_exp_npu): a
 single-request prefill step of N >= STRIX_NPU_MIN_TOKENS tokens is split into two
 row banks with their own attention / GDN metadata (bank B sees bank A as
 context), and from layer 1 on each bank's layer runs while the NPU projects the
@@ -11,13 +12,13 @@ Two differences from Flash-Next:
 
 * **K = 5,120, the NPU program is K = 2,560.** Each projection runs as two chains
   over the K halves, from two runtimes (their arenas and relay threads are
-  independent), and the two C halves are added in bf16. Each half quantizes its
-  activations with its own per-token scale.
+  independent). Each half quantizes its activations with its own per-row
+  scale; half 0's epilogue writes the projection, half 1's adds to it in fp32.
 * **No hyper-connections, no PLE, a dense MLP.** The layer is Qwen3Next's:
   input_layernorm, mixer, post_attention_layernorm, MLP. The bank's next-layer
   norm is computed right after its MLP so the projection can be kicked early.
 
-Only the GDN layers' `in_proj_qkvz` + `in_proj_ba` (16,480 of the shape's 16,640
+Only the GDN layers' `in_proj_qkvz` + `in_proj_ba` (16,480 of the shape's 16,800
 columns) go to the NPU; full-attention layers stay on the GPU. Steps below the
 token threshold, batches of several requests, graph capture and every step of a
 model whose projections are not bf16 in the 27B's shape (K = 5,120) keep the
@@ -48,7 +49,7 @@ from strix_vllm import disabled, npu
 from strix_vllm import qwen4_exp_npu as shared
 
 _MIN_TOKENS = int(os.environ.get("STRIX_NPU_MIN_TOKENS") or "4096")
-_SIZES = tuple(sorted(int(x) for x in (os.environ.get("STRIX_NPU_SIZES") or "2048,3072,4096,6144,7168,8192").split(",")))
+_SIZES = npu.sizes("2048,3072,4096,6144,7168,8192")
 _ROWS_MAX = _SIZES[-1]
 # The bank loop's dense regions (the input norm and the post-mixer tail: scale,
 # post-attention norm, MLP, scale) are torch.compiled; the mixers and the NPU
@@ -95,7 +96,7 @@ def _weight(layer) -> torch.Tensor | None:
     if qkvz.weight.dtype != torch.bfloat16 or ba.weight.dtype != torch.bfloat16:
         return None
     w = torch.cat([qkvz.weight, ba.weight])
-    if w.shape[1] != 2 * npu.K or w.shape[0] > 16640:
+    if w.shape[1] != 2 * npu.K or w.shape[0] > npu.pitch(npu.GDN_IN):
         return None
     return w
 
@@ -109,23 +110,25 @@ def _open(model) -> list | None:
         why = npu.util_blocks()
         if why:
             raise RuntimeError(why)
+        # Fused weights are built one layer at a time inside open_runtimes:
+        # the runtimes open in vLLM's profile run, whose peak memory sizes the
+        # KV cache, so every layer's fused copy at once would take that much KV.
         weights = {}
         for idx, layer in enumerate(model.layers):
-            if idx == 0:
-                continue
-            w = _weight(layer)
-            if w is not None:
-                weights[idx] = w
+            if idx != 0 and _weight(layer) is not None:
+                weights[idx] = lambda layer=layer: _weight(layer)
         if not weights:
             raise RuntimeError("no bf16 GDN projection weights")
         runtimes = open_runtimes(weights)
+        pinned = sum(rt.pinned_bytes for rt in runtimes)
+        npu.reserve_for_kv_sizing(pinned)
         _State.layers = set(weights)
         _State.wake_layer = min(weights)
         _State.wake_x = torch.zeros((_SIZES[0], 2 * npu.K), dtype=torch.bfloat16, device="cuda")
         _State.runtimes = runtimes
         log.info(
-            "libstrix: npu prefill on (Qwen3.5): %d GDN layers, two K halves, two banks of <= %d rows, from %d tokens",
-            len(weights), _ROWS_MAX, _MIN_TOKENS,
+            "libstrix: npu prefill on (Qwen3.5): %d GDN layers, two K halves, two banks of <= %d rows, "
+            "from %d tokens, %.2f GiB pinned", len(weights), _ROWS_MAX, _MIN_TOKENS, pinned / 2**30,
         )
     except Exception as e:  # noqa: BLE001
         _State.failed = True
@@ -138,18 +141,25 @@ def _open(model) -> list | None:
 
 
 def open_runtimes(weights: dict, pci: str | None = None) -> list:
-    """One runtime per K half, `weights` = {layer index: [qkvz | ba] bf16 [n, 2*K]}."""
+    """One runtime per K half, `weights` = {layer index: [qkvz | ba] bf16 [n, 2*K],
+    or a function returning it}; the runtimes take one layer at a time."""
     pci = pci or shared._pci()
     runtimes = []
-    for half in (0, 1):
-        entries = []
+
+    def entries(half: int):
         for idx, w in weights.items():
-            w_half = w[:, half * npu.K: (half + 1) * npu.K].contiguous()
-            entries.append((idx, npu.GDN_IN, w_half))
-        runtimes.append(npu.NpuRuntime.open(_ROWS_MAX, entries, pci, banks=2))
-    _State.layers = set(weights)
-    for rt in runtimes:
-        _warm(rt)
+            w = w() if callable(w) else w
+            yield idx, npu.GDN_IN, w[:, half * npu.K: (half + 1) * npu.K].contiguous()
+
+    try:
+        for half in (0, 1):
+            runtimes.append(npu.NpuRuntime.open(_ROWS_MAX, entries(half), pci, banks=2))
+        _State.layers = set(weights)
+        for rt in runtimes:
+            _warm(rt)
+    except BaseException:
+        shared._close_quietly(*runtimes)
+        raise
     return runtimes
 
 
@@ -161,7 +171,7 @@ def _warm(rt) -> None:
         x = torch.zeros((rows, npu.K), dtype=torch.bfloat16, device="cuda")
         for bank in range(2):
             seq = rt.kick(first, npu.GDN_IN, x, bank)
-            rt.result(npu.GDN_IN, rows, seq, bank)
+            rt.wait(seq, bank)
             rt.retire(seq, bank)
     torch.cuda.synchronize()
     rt.check()
@@ -191,9 +201,9 @@ def _split(n: int) -> int:
 
 
 def _kick(x: torch.Tensor, layer_idx: int, bank: int) -> tuple:
-    """Two chains over x's K halves, each with its own per-token activation scale
-    (measured better than one scale over both halves: KLD 0.0104 against 0.0140);
-    returns the two sequence numbers."""
+    """Two chains over x's K halves, each with its own per-row activation scale
+    (kept by its runtime per bank until the retire); returns the two sequence
+    numbers."""
     a, b = _State.runtimes
     return (
         a.kick(layer_idx, npu.GDN_IN, x[:, : npu.K], bank),
@@ -202,8 +212,9 @@ def _kick(x: torch.Tensor, layer_idx: int, bank: int) -> tuple:
 
 
 def _assemble(ws: tuple, x: torch.Tensor, k: int, seqs: tuple, bank: int) -> tuple:
-    """[in_proj_qkvz | in_proj_ba] for x: rows < k summed from the two NPU halves,
-    the rest computed by the GPU straight into the result."""
+    """[in_proj_qkvz | in_proj_ba] for x: rows < k from the two NPU halves (half
+    0's epilogue writes bf16, half 1's adds its fp32 values and rounds once), the
+    rest computed by the GPU straight into the result."""
     m = x.shape[0]
     out = []
     for w in ws:
@@ -211,15 +222,13 @@ def _assemble(ws: tuple, x: torch.Tensor, k: int, seqs: tuple, bank: int) -> tup
         if k < m:
             torch.mm(x[k:], w.t(), out=full[k:])
         out.append(full)
-    a, b = _State.runtimes
-    c0 = a.result(npu.GDN_IN, k, seqs[0], bank)
-    c1 = b.result(npu.GDN_IN, k, seqs[1], bank)
-    col = 0
+    dests, col = [], 0
     for full in out:
-        w = full.shape[1]
-        full[:k].copy_(c0[:, col: col + w])
-        full[:k].add_(c1[:, col: col + w])
-        col += w
+        dests.append((full[:k], col, full.shape[1]))
+        col += full.shape[1]
+    a, b = _State.runtimes
+    a.result_into(seqs[0], dests, bank)
+    b.result_into(seqs[1], dests, bank, accumulate=True)
     a.retire(seqs[0], bank)
     b.retire(seqs[1], bank)
     return tuple(out)
@@ -343,7 +352,7 @@ def forward(model, input_ids, positions, inputs_embeds=None):
     h, r = layers[0](positions=positions, hidden_states=hidden, residual=None)
     if 1 in aux_layers:
         aux[1] = [h + r]
-    rt_a.result(npu.GDN_IN, _SIZES[0], wake, 0)
+    rt_a.wait(wake, 0)
     rt_a.retire(wake, 0)
 
     ctx = shared._bank_contexts(a, n)

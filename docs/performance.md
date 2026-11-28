@@ -837,43 +837,94 @@ Reading it:
 
 On wherever the host has the XDNA2 NPU and `GPU_UTIL` is at most 0.82
 ([docker.md](docker.md#npu-prefill)); how it works is in
-[kernels.md](kernels.md#turning-kernels-on-and-off). Served, the recipe as it
-ships (DFlash 2, prefix caching on, int8 KV for the 27B, fp8 for Flash-Next) at
-`GPU_UTIL=0.80`, the same image with `STRIX_DISABLE=npu` as the baseline; TTFT
-of the second send of each length (NPU off: two server runs, within 0.1 s of
-each other; NPU on: one run); kernel 7.4.0-rc1.
+[kernels.md](kernels.md#npu-prefill). Served, the recipe as it ships (DFlash 2,
+prefix caching on, int8 KV for the 27B, fp8 for Flash-Next) at
+`GPU_UTIL=0.80`, the same image with `STRIX_DISABLE=npu` as the baseline
+(`bench/container/ttft.py`); TTFT of the second send of each length, one
+server run each; kernel 7.4.0-rc2.
 
 | model | prompt | NPU off | NPU on |
 | --- | ---: | ---: | ---: |
-| Qwen3.8-Flash-Next AWQ | 17,668 tokens | 11.2 s (1,572 tok/s) | 10.4 s (1,697 tok/s, **+8 %**) |
-| | 35,356 tokens | 23.5 s (1,505 tok/s) | 21.7 s (1,632 tok/s, **+8 %**) |
-| Qwen3.8-27B bf16 | 17,668 tokens | 26.6 s (664 tok/s) | 24.6 s (718 tok/s, **+8 %**) |
-| | 35,356 tokens | 57.2 s (618 tok/s) | 52.3 s (676 tok/s, **+9 %**) |
+| Qwen3.8-27B | 8,881 tokens | 13.03 s (682 tok/s) | 11.92 s (745 tok/s, **-8.5 %**) |
+| | 17,668 tokens | 26.71 s (662 tok/s) | 24.56 s (719 tok/s, **-8.0 %**) |
+| | 35,356 tokens | 57.29 s (617 tok/s) | 52.01 s (680 tok/s, **-9.2 %**) |
+| Qwen3.8-Flash-Next AWQ | 8,881 tokens | 5.66 s (1,570 tok/s) | 5.12 s (1,736 tok/s, **-9.5 %**) |
+| | 17,668 tokens | 11.24 s (1,572 tok/s) | 10.38 s (1,702 tok/s, **-7.7 %**) |
+| | 32,277 tokens | 21.34 s (1,512 tok/s) | 19.67 s (1,641 tok/s, **-7.8 %**) |
+| | 61,515 tokens | 41.29 s (1,490 tok/s) | 38.02 s (1,618 tok/s, **-7.9 %**) |
 
-Accuracy, NPU on against off on the same image:
+Accuracy, NPU on against `STRIX_DISABLE=npu` on the same image
+(`bench/model/kld_check.py`, four wikitext sequences, the 512-token tail
+scored, chunked prefill of 8,192 so every step takes the NPU path; Flash-Next
+with fp8 KV and its n-gram table on disk at `--gpu-memory-utilization 0.80`,
+the 27B with int8 KV at 0.60). The floor is a second NPU-off run against the
+first:
 
-| model | KLD at 16k (mean / p95) | top-1 | perplexity | DFlash acceptance, six ~7.5k-token prompts |
-| --- | ---: | ---: | ---: | ---: |
-| Qwen3.8-Flash-Next AWQ | 0.0136 / 0.056 | 96.3 % | +0.10 % | 2.71 -> 2.70 tokens per step |
-| Qwen3.8-27B bf16 | 0.00197 / 0.0068 | 98.2 % | +0.21 % | 3.28 -> 3.51 tokens per step |
+| model | depth | KLD mean / p95 | top-1 | perplexity | floor: KLD mean / top-1 / perplexity |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Qwen3.8-27B | 16,384 | 0.00187 / 0.00722 | 98.3 % | +0.34 % | 0 / 100 % / +0.00 % |
+| Qwen3.8-Flash-Next AWQ | 16,384 | 0.01447 / 0.06494 | 95.5 % | +0.18 % | 0.01045 / 96.4 % / +0.26 % |
+| | 32,768 | 0.01113 / 0.04266 | 95.8 % | +0.39 % | not measured |
+
+GSM8K (250 questions, greedy, thinking off) with a 32-shot prefix from the
+training split in front of every question, so each prompt (5,521-5,631
+tokens) is prefilled in one step of more than 4,096 tokens and takes the NPU
+path; one request at a time and prefix caching off, so no step carries draft
+rows or a cached prefix (the plain `bench/container/gsm8k.py` prompts are far
+below 4,096 tokens and never reach the NPU): Qwen3.8-Flash-Next AWQ 245/250 with
+the NPU off and 246/250 with it on (1 and 2 questions only one side got right,
+McNemar p = 1.0; the NPU-on run at `GPU_UTIL=0.72` and `MAX_MODEL_LEN=16384`,
+which change no arithmetic, to keep 20 GiB of host memory free).
+
+One layer's projection on real weights against an exact integer model of the
+contract and against the bf16 GPU product (`bench/kernels/npu_proj.py`,
+`npu_proj_qwen35.py`, Gaussian activations), and the NPU GEMM alone
+(`npu-gemm`, random int8 data, checked against a CPU reference):
+
+| what | rows | C16 vs integer model | error vs bf16 `torch.mm` | NPU | GPU |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| Qwen3.8-27B GDN, layer 1 (16,480 x 5,120, two chains) | 8,192 | 100 % | 1.31 % | 39.9 ms | 31.4 ms |
+| Qwen3.8-Flash-Next AWQ GDN, layer 0 (16,480 x 2,560) | 8,192 | 100 % | 1.73 % | 18.0 ms | 17.1 ms |
+| Qwen3.8-Flash-Next AWQ QSA + indexer, layer 3 (13,952 x 2,560) | 8,192 | 100 % | 1.82 % | 15.4 ms | 13.9 ms |
+| NPU GEMM alone, GDN shape (16,800 x 2,560, 14 commands) | 8,192 | equal to the CPU reference | | 15.43 ms (45.7 TOPS) | |
+
+The NPU column of the projections includes the activation pack and the
+epilogues on the GPU. The integer and epilogue checks cover 64 rows spread
+over the kick (both bands, every row group), the error and the saturation
+count all rows: no C16 value saturated.
 
 Reading it:
 
 - **Only prefill moves.** Steps below 4,096 tokens, steps carrying draft rows
-  and graph capture keep the GPU path, so decode and short prompts do not
-  change; the six long prompts with their 256-token answers take 78 / 79 s
-  (Flash-Next) and 180 / 191 s (27B) with the NPU on / off.
-- **Accuracy** is the W8A8 projections: the 27B sits at the plugin's own
-  run-to-run floor; Flash-Next at about its floor (0.009 plugin against itself)
-  and below what its fp8 / int8 KV cache costs (0.020-0.023).
-- **The NPU is slower per row but hidden.** A GDN projection of 8,192 rows
-  takes 44.2 ms on the NPU (15.6 TOPS) against 15.8 ms on the GPU; with two
-  banks it runs while the GPU does the other bank's layer.
-- **Memory.** The weight panels and arenas are pinned when the NPU opens in
-  vLLM's startup profile run, so the KV cache is sized after them. Above
+  and graph capture keep the GPU path. One request at a time with DFlash 2,
+  greedy, 16 prompts with up to 384 output tokens each, `GPU_UTIL=0.72` in both arms,
+  generation takes 58.8 ms per token on the 27B with the NPU on and off (per
+  prompt 0.999 +- 0.004 of the NPU-off time) and 19.5 / 19.9 ms on Flash-Next
+  (0.983 +- 0.024). Eight requests at once on Flash-Next with the same KV cache
+  in both arms (46,421 tokens): 62.8 +- 3.2 tok/s with the NPU and 64.3 +- 2.4
+  without, over six waves each. The NPU's pinned memory makes the KV cache
+  smaller at a given `GPU_UTIL`; at 0.72 that cache holds only two Flash-Next
+  requests at a time (83.6 +- 8.2 tok/s with four, from 75,548 tokens), while at
+  0.80-0.82 it holds far more than the recipe's four.
+- **The NPU is not faster per row, it is hidden.** An 8,192-row projection
+  takes 5-27 % longer on the NPU (with the pack and the epilogues) than on the
+  GPU; the gain is that it runs while the GPU does the other bank's layer, so
+  the GPU runs no input projection from the third layer on.
+- **Accuracy** is the W8A8 projections, a change of arithmetic on purpose: the
+  C16 values equal the integer model bit for bit, the bf16 results equal the
+  model's epilogue, and what is left is int8 quantization of weights and
+  activations and the shift's rounding (shift 9, the automatic one, on both
+  models; no C16 value saturated in the 64 chains `STRIX_NPU_DIAG` counted in
+  the KLD runs). The 27B's NPU-off path is deterministic, so its floor is 0;
+  0.00187 is inside the plugin-against-stock range of the Qwen checkpoints
+  (0.001-0.006). On Flash-Next the NPU adds 0.004 to a floor of 0.010, with
+  the perplexity change inside the floor's.
+- **Memory.** The runtime pins its weight panels and arenas (4.87 GiB for the
+  27B's two runtimes) when it opens in vLLM's startup profile run and reserves
+  as much in that run's peak, so `GPU_UTIL` covers the NPU too. Above
   `GPU_UTIL=0.82` the path stays off (`STRIX_NPU_MAX_UTIL`).
 - **Scope.** Flash-Next's GDN and QSA input projections, and the 27B bf16's
-  GDN projections (K = 5,120 as two chunks); the quantized 27B checkpoints and
+  GDN projections (K = 5,120 as two chains); the quantized 27B checkpoints and
   every other model run the GPU path.
 
 ### LFM2.5-24B-A2B

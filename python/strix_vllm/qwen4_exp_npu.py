@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Qwen3.8-Flash-Next prefill with the layers' input projections on the NPU.
 
-STRIX_ENABLE=npu. A prefill step of N >= STRIX_NPU_MIN_TOKENS tokens -- one
+On where the NPU is usable (enabled()). A prefill step of N >=
+STRIX_NPU_MIN_TOKENS tokens -- one
 request or several -- is split into two banks, A (the first ~N/2 tokens) and
 B, each with its own attention / GDN / QSA metadata. The banks are token
 ranges, like DBO microbatches: a request straddling the boundary appears in
@@ -25,16 +26,14 @@ input batches (vllm.v1.worker.gpu.ubatch_utils), cloned so the two do not share
 persistent buffers; after the step the step's own metadata is rebuilt in place
 for the drafter. The step runs eagerly, outside torch.compile.
 
-Numerics: the NPU part is W8A8 (int8 per output row / per token, grid15-up
-scales, one BF16 rounding; strix_vllm.npu), the GDN in_proj_qkvz + in_proj_ba,
-the QSA qkv_proj and, when it rides the QSA panels (the default,
-STRIX_NPU_INDEXER=0 off), the QSA indexer's index_qk_proj. The bank split's
-overheads,
-measured on a 16,384-token step: splitting the MoE costs 4.4 ms per layer
-(W4A8 experts: 48.2 ms as one 16,384-token call, 52.6 ms as two of 8,192),
-copying the NPU's rows out of its arena 2.4 ms at 16k tokens (as fast as
-a device copy) - the GDN layers avoid it: their consumers read the arena
-in place (STRIX_NPU_VIEWS=0 copies).
+Numerics: the NPU part is W8A8 with an int16 C and a bf16 epilogue on the GPU
+(strix_vllm.npu): the GDN in_proj_qkvz + in_proj_ba, the QSA qkv_proj and,
+with STRIX_NPU_INDEXER=1, the QSA indexer's index_qk_proj riding the QSA
+panels. The epilogue writes each projection straight into the tensor its
+mixer reads; the rows of a bank past the NPU's program sizes are computed by
+the GPU into the same tensor. Splitting the MoE into two banks
+costs 4.4 ms per layer, measured on a 16,384-token step (W4A8 experts: 48.2 ms
+as one 16,384-token call, 52.6 ms as two of 8,192).
 """
 
 from __future__ import annotations
@@ -47,13 +46,13 @@ import time
 import torch
 from torch import nn
 
-from strix_vllm import disabled
+from strix_vllm import disabled, npu
 
 _MIN_TOKENS = int(os.environ.get("STRIX_NPU_MIN_TOKENS") or "4096")
-# NPU row counts: the largest is the full program, the others the four
-# row-adaptive programs the transport keeps besides it. A bank's rows past the
-# largest size that fits are projected on the GPU.
-_SIZES = tuple(sorted(int(x) for x in (os.environ.get("STRIX_NPU_SIZES") or "2048,4096,6144,7168,8192").split(",")))
+# NPU row counts (npu.sizes): the largest is the full program, the others the
+# four row-adaptive programs the runtime keeps besides it. A bank's rows past
+# the largest size that fits are projected on the GPU.
+_SIZES = npu.sizes("2048,4096,6144,7168,8192")
 _ROWS_MAX = _SIZES[-1]
 _WAKE_ROWS = _SIZES[0]
 _DEBUG = os.environ.get("STRIX_NPU_DEBUG", "") not in ("", "0")
@@ -62,27 +61,16 @@ _DEBUG = os.environ.get("STRIX_NPU_DEBUG", "") not in ("", "0")
 # window each chain had (events from the kick to the wait), plus per-bank GPU
 # times, all read after the step's closing synchronize so nothing blocks.
 _STATS = os.environ.get("STRIX_NPU_STATS") or ""
-# The QSA indexer's projection rides the QsaIn panels after qkv_proj
-# (13,312 + 640 = 13,952 live columns of the 14,080 pitch: the last panel
-# already runs, so the chain is not longer for it). 0 keeps it on the GPU.
+# STRIX_NPU_INDEXER=1: the QSA indexer's projection rides the QsaIn panels
+# after qkv_proj (13,312 + 640 = 13,952 live columns of the 14,400 pitch: the
+# last panel already runs, so the chain is not longer for it) and gets its own
+# epilogue at its column offset. Unset or 0 keeps it on the GPU.
 _INDEXER = os.environ.get("STRIX_NPU_INDEXER", "") not in ("", "0")
-_QSA_PITCH = 14080  # the shim's QsaIn pitch (11 panels x 1280)
-# GDN banks whose every row the NPU projected can read the C arena in
-# place (their consumers take row pitches) instead of a copy: ~0.5-0.7% of a
-# 16k step, sub-noise on this box. Opt-in: the path's run-to-run execution
-# jitter (see docs/performance.md) is the same size as the change, so the
-# end-to-end numerics gate cannot resolve it until that jitter is root-caused;
-# the direct evidence (conv/norm kernels bit-exact on strided inputs, the
-# arena stable between the wait and the mixer, KLD at the null-pair floor)
-# is all clean.
-_VIEWS = os.environ.get("STRIX_NPU_VIEWS", "") == "1"
 
 
 def enabled() -> bool:
     """On where the NPU is usable (npu.unavailable() is None) or forced with
     STRIX_ENABLE=npu; STRIX_DISABLE=npu turns it off."""
-    from strix_vllm import npu
-
     return not disabled("npu") and (npu.forced() or npu.unavailable() is None)
 
 
@@ -135,14 +123,12 @@ def _indexer_weight(layer) -> torch.Tensor | None:
     w = idx.weight
     if w.dtype != torch.bfloat16 or w.shape[1] != 2560:
         return None
-    if a.qkv_proj.weight.shape[0] + w.shape[0] > _QSA_PITCH:
+    if a.qkv_proj.weight.shape[0] + w.shape[0] > npu.pitch(npu.QSA_IN):
         return None
     return w
 
 
 def _projection_weight(layer) -> tuple[int, torch.Tensor] | None:
-    from strix_vllm import npu
-
     if layer.layer_type == "linear_attention":
         m = layer.linear_attn
         return npu.GDN_IN, torch.cat([m.in_proj_qkvz.weight, m.in_proj_ba.weight])
@@ -166,19 +152,18 @@ def _projection_weights(layer) -> tuple[torch.Tensor, ...]:
 
 
 def _runtime(model):
-    """Opens the NPU transport on first use, with layers 2.. resident, two banks.
-    Any failure (no /dev/accel/accel0, no amdxdna driver, no libstrix_npu.so, no
-    memlock) logs once and leaves every step on the GPU."""
+    """Opens the NPU runtime on first use, with layers 2.. resident, two banks.
+    Any failure (no /dev/accel/accel0, no amdxdna driver, no libstrix_npu.so or
+    its programs, no memlock) logs once and leaves every step on the GPU."""
     if _State.rt is not None or _State.failed:
         return _State.rt
-    from strix_vllm import npu
-
     log = _logger()
+    rt = None
     try:
         why = npu.util_blocks()
         if why:
             raise RuntimeError(why)
-        entries = []
+        resident = []
         for idx, layer in enumerate(model.layers):
             if idx < 2 or layer.ple is not None:
                 continue
@@ -188,28 +173,48 @@ def _runtime(model):
             shape, w = got
             if w.dtype != torch.bfloat16 or w.shape[1] != npu.K:
                 continue
-            entries.append((idx, shape, w))
+            resident.append((idx, shape, layer))
             _State.layers[idx] = shape
-        rt = npu.NpuRuntime.open(_ROWS_MAX, entries, _pci(), banks=2)
+        got = w = None  # drop the last fused copy before the runtime opens
+
+        def entries():
+            # One fused weight at a time: the runtime opens in vLLM's profile
+            # run, whose peak memory sizes the KV cache; holding every layer's
+            # fused copy at once would take that much KV.
+            for idx, shape, layer in resident:
+                yield idx, shape, _projection_weight(layer)[1]
+
+        rt = npu.NpuRuntime.open(_ROWS_MAX, entries(), _pci(), banks=2)
         _warm(rt)
+        npu.reserve_for_kv_sizing(rt.pinned_bytes)
         _State.wake_layer = min(_State.layers)
         _State.wake_x = torch.zeros((_WAKE_ROWS, npu.K), dtype=torch.bfloat16, device="cuda")
         _State.rt = rt
         log.info(
-            "libstrix: npu prefill on: %d layers resident, two banks of <= %d rows, from %d tokens",
-            len(entries), _ROWS_MAX, _MIN_TOKENS,
+            "libstrix: npu prefill on: %d layers resident, two banks of <= %d rows, from %d tokens, "
+            "%.2f GiB pinned", len(resident), _ROWS_MAX, _MIN_TOKENS, rt.pinned_bytes / 2**30,
         )
     except Exception as e:  # noqa: BLE001
         _State.failed = True
         log.warning("libstrix: npu prefill off: %s", e)
+        _close_quietly(rt)
     return _State.rt
+
+
+def _close_quietly(*runtimes) -> None:
+    """Closes runtimes that opened but are not used (a failed warm-up)."""
+    for rt in runtimes:
+        if rt is None:
+            continue
+        try:
+            rt.close()
+        except Exception:  # noqa: BLE001, S110 - the runtime is abandoned either way
+            pass
 
 
 def _warm(rt) -> None:
     """Runs every row-count program once per shape and bank, so their hardware
     contexts exist before a request (a variant's first chain takes ~180 ms)."""
-    from strix_vllm import npu
-
     first = {}
     for idx, shape in _State.layers.items():
         first.setdefault(shape, idx)
@@ -218,7 +223,7 @@ def _warm(rt) -> None:
         for shape, idx in first.items():
             for bank in range(2):
                 seq = rt.kick(idx, shape, x[:rows], bank)
-                rt.result(shape, rows, seq, bank)
+                rt.wait(seq, bank)
                 rt.retire(seq, bank)
     torch.cuda.synchronize()
     rt.check()
@@ -268,44 +273,34 @@ def _run_mixer(layer, block_input, positions, given: tuple[torch.Tensor, ...] | 
 
 
 def _assemble(layer, rt, shape, seq, bank, k, x, ev=None, stats=None):
-    """The projection of a bank's rows x: the first k from the NPU's C arena of
-    `bank`, the rest computed by the GPU straight into the result. With `stats`
-    (and `ev`, the event recorded at the kick), records the chain's relay
-    stats since the last call and the event pair around the wait.
-
-    With STRIX_NPU_VIEWS=1, GDN layers whose every row the NPU projected get
-    views of the arena instead of a copy: their consumers take row pitches
-    (the conv, post-conv and gated-norm kernels all read through stride(0)),
-    so the mixer reads the NPU's output in place. The arena stays valid until
-    the mixer is enqueued; the caller retires the bank after it. QSA layers
-    always copy (~0.5 ms per layer at 16k tokens over both, ~24 ms per step):
-    their prepare kernels want contiguous rows."""
+    """The projection of a bank's rows x, as new tensors (one per projection
+    weight): the first k from the NPU chain of `bank` (the epilogue writes them
+    in place, the QSA indexer as a second destination at its column offset),
+    the rest computed by the GPU straight into the same tensors, enqueued before
+    the wait so it overlaps the chain's end. With `stats` (and `ev`, the event
+    recorded at the kick), records the chain's relay stats since the last call
+    and the event pair around the wait. The caller retires the bank after the
+    mixer is enqueued."""
     ev2 = ev3 = None
+    m = x.shape[0]
+    ws = _projection_weights(layer)
+    out = [torch.empty((m, w.shape[0]), dtype=x.dtype, device=x.device) for w in ws]
+    if k < m:
+        for full, w in zip(out, ws):
+            torch.mm(x[k:], w.t(), out=full[k:])
+    dests, col = [], 0
+    for full, w in zip(out, ws):
+        dests.append((full[:k], col, w.shape[0]))
+        col += w.shape[0]
     if ev is not None:
         ev2 = torch.cuda.Event(enable_timing=True)
         ev2.record()
-    m = x.shape[0]
-    ws = _projection_weights(layer)
-    c = rt.result(shape, k, seq, bank)
-    if ev is not None:
+        rt.wait(seq, bank)
         ev3 = torch.cuda.Event(enable_timing=True)
         ev3.record()
-    if _VIEWS and k == m and layer.layer_type == "linear_attention":
-        out = []
-        col = 0
-        for w in ws:
-            out.append(c[:, col: col + w.shape[0]])
-            col += w.shape[0]
+        rt.result_into(seq, dests, bank, wait=False)
     else:
-        out = [torch.empty((m, w.shape[0]), dtype=x.dtype, device=x.device) for w in ws]
-        if k < m:
-            for full, w in zip(out, ws):
-                torch.mm(x[k:], w.t(), out=full[k:])
-        col = 0
-        for full, w in zip(out, ws):
-            n = w.shape[0]
-            full[:k].copy_(c[:, col: col + n])
-            col += n
+        rt.result_into(seq, dests, bank)
     if _DEBUG:
         _logger().info("libstrix: npu layer %d bank %d rows %d: NPU %.1f ms", layer.layer_idx, bank, k, rt.busy_ms(seq, bank))
     if stats is not None:
@@ -544,7 +539,7 @@ def forward(model, input_ids, positions, query_start_loc, ngram_context, inputs_
         pre[b] = (bi, seq, k, ev)
 
     # The wake chain ran during layers 0-1; retire it before bank 0 is reused.
-    rt.result(_State.layers[_State.wake_layer], _WAKE_ROWS, wake, 0)
+    rt.wait(wake, 0)
     rt.retire(wake, 0)
     if stats is not None:
         # Reset the relay counters: the wake's own delta (if it has completed)
@@ -578,9 +573,9 @@ def forward(model, input_ids, positions, query_start_loc, ngram_context, inputs_
                     hs[b], b_in, inj[b] = layer.mlp_hyper_connection.combine_and_mix(hs[b], attn_out, inj[b])
                     bo[b] = layer.mlp(b_in)
             finally:
-                # The bank's arena is read until the mixer is enqueued (the
-                # GDN layers get views of it); retire it after, so the next
-                # kick of this bank can reuse it.
+                # The epilogues read the bank's C arena and a_scale; retire
+                # after the mixer is enqueued, so the next kick of this bank
+                # can reuse them.
                 if seq is not None:
                     rt.retire(seq, b)
             if stack is not None:
@@ -756,6 +751,4 @@ def register() -> None:
         return orig(self, input_ids, positions, intermediate_tensors, inputs_embeds, **kwargs)
 
     cls.forward = patched
-    from strix_vllm import npu
-
     _logger().info("libstrix: npu prefill patch installed (%s)", "STRIX_ENABLE=npu" if npu.forced() else f"{npu.DEVICE} found")

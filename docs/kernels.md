@@ -22,73 +22,9 @@ another model;
 `STRIX_DISABLE` still wins. `dense_w8` stops adding int8 copies at
 `STRIX_DENSE_W8_MAX_GB` (default 12).
 
-The NPU path (on wherever `/dev/accel/accel0`, `libstrix_npu.so` and an
-unlimited memlock limit are there and `--gpu-memory-utilization` is at most
-`STRIX_NPU_MAX_UTIL`, 0.82; `STRIX_DISABLE=npu` turns it off, `STRIX_ENABLE=npu`
-forces it past the last two checks) moves Qwen3.8-Flash-Next's prefill input
-projections to the XDNA2 NPU (`python/strix_vllm/qwen4_exp_npu.py`, the `npu/`
-shim over hipfire's G80 BF16 trunk transport). A prefill step of N >=
-`STRIX_NPU_MIN_TOKENS` (4,096) tokens — one request or several — is split into
-two banks, the first ~N/2 tokens and the rest, each with its own attention /
-GDN / QSA metadata (the model state's `prepare_attn` on sliced input batches;
-the request slices come from the scheduler's own microbatch slicer, so a
-request straddling the boundary appears in both banks, its query truncated to
-the tokens each owns — bank B's suffix reads the GDN state bank A wrote — and
-whole requests inside a bank are independent; steps carrying draft rows or
-whose scheduled tokens do not line up with the token layout stay on the GPU).
-Each bank gets its own query bound (`max_query_len`), and the GDN state slots
-of the whole step: with prefix caching (and under ReplaySSM) vLLM picks a
-request's state block from its sequence length, which would give bank B the
-block of the step's last token while bank A wrote the block of its own, so
-both banks take the step's (`compute_aligned_state_indices` and
-`mamba_get_block_table_tensor` see the step's sequence lengths during the
-banks' metadata builds).
-Layers 0 and 1 (PLE, a convolution across tokens) run on all rows; from layer 2
-on each layer runs bank A, then bank B, while the NPU computes the other bank's
-input projection (GDN `in_proj_qkvz` + `in_proj_ba`, QSA `qkv_proj` and, riding
-the same panels after it, the QSA indexer's `index_qk_proj` unless
-`STRIX_NPU_INDEXER=0`), so the GPU runs none from layer 3 on. A bank's rows
-past the largest NPU program size (`STRIX_NPU_SIZES`, up to 8,192) are
-projected on the GPU. The NPU part is W8A8 (int8 per output row and per token,
-grid15 scales, one BF16 rounding), bit-equal to an exact CPU model of that
-contract. The step runs eagerly (outside torch.compile); other steps keep the
-compiled path. `STRIX_NPU_STATS` (a JSONL path) records per-chain relay stats
-and the GPU window each chain had (summarized by `bench/model/npu_stats.py`).
-With `STRIX_NPU_VIEWS=1` the GDN banks read the arena in place instead of
-copying (the consumers take row pitches; opt-in - the win is 0.5-0.7% of a
-16k step, below the run-to-run jitter the path carries).
-Docker: [docker.md](docker.md#npu-prefill).
-
-The same option also covers Qwen3.8-27B (`Qwen3_5Model`,
-`python/strix_vllm/qwen3_5_npu.py`): its projections are K = 5,120 wide against
-the NPU program's 2,560, so each runs as two chains over the K halves, from two
-runtimes, summed in bf16; only 47 of the 48 GDN layers' `in_proj_qkvz` +
-`in_proj_ba` go to the NPU (full-attention layers and layer 0 stay on the GPU).
-The bank loop's dense regions (each bank's input norm and post-mixer tail) are
-torch.compiled - the mixers and NPU calls stay eager - which is what makes it
-faster than the compiled base (+8-9 % prefill served at 17k-35k, see
-[performance.md](performance.md#npu-prefill)). The loop records the draft's
-hidden states the way the model does, so it also runs under DFlash 2 (the
-recipe default). The hook patches the Qwen3.5 classes vLLM's registry loads
-(`vllm.models.qwen3_5`, per platform) and the older
-`vllm.model_executor.models.qwen3_5`. The step splits into two banks
-at the boundary that covers the most NPU rows (`STRIX_NPU_SIZES`, default
-2,048 / 3,072 / 4,096 / 6,144 / 7,168 / 8,192): the served engine chunks
-prefill at sizes that do not halve cleanly, and a plain half-split leaves one
-bank over its largest program and the other too small to hide its chain.
-`STRIX_NPU_COMPILE=0` keeps the
-whole loop eager. Quantized checkpoints (FP8, INT8) are not covered: their
-projections are already cheap on the GPU, so the path turns itself off there
-(measured break-even when tried, see
-[performance.md](performance.md#npu-prefill)); a checkpoint with any other
-projection shape turns it off the same way.
-
-gemma-4-31B bf16 (`python/strix_vllm/gemma4_npu.py`, the sliding layers'
-`qkv_proj`, K 5,120 on the NPU and the last 256 on the GPU) is experimental and
-opt-in only (`STRIX_ENABLE=npu_gemma`): its bank loop does not yet match the
-compiled model (KLD 0.17 at 16k with no NPU rows) and runs about 20 % slower
-than it, so auto-detection never turns it on. `STRIX_NPU_GPU_ONLY=1` (debug)
-runs any of these bank loops with every projection on the GPU.
+The NPU path (`npu`) runs the input projections of long prefill steps on the
+XDNA2 NPU; it is on by itself where the NPU is usable, see
+[NPU prefill](#npu-prefill).
 
 | `STRIX_DISABLE` name | kernel | replaces | when |
 | --- | --- | --- | --- |
@@ -125,12 +61,132 @@ runs any of these bank loops with every projection on the GPU.
 | `inkling2_kv_conv` | `inkling2_kv_conv` | the K/V short convolutions of the port's attention prologue, with the K clip, V RMS norm and the KV- and conv-cache writes (prefill batches >= 2048 tokens: 1.15-1.19 -> 0.78-0.85 ms a layer at 5k tokens; every batch for an int8 cache - the port's Triton prologue stores bf16 only), the int8 values with the per-(token, head) scale stored inline in the cache | W = 4 taps (static or dynamic), head 128, bf16 or int8 KV (`int8_per_token_head`), power-of-two KV page and conv block |
 | `inkling2_linear` | `w8a16_skinny_gemm` / vLLM's `wvSplitK_int4_g` | the port's `inkling2_linear` (attention projections) for decode batches: int4-g32 copies for <= 5 rows (`STRIX_INKLING2_W4=0` keeps int8), `dense_w8`'s int8 copies otherwise | needs `dense_w8`; bf16 weights, K % 32 == 0 |
 | `inkling2_draft_head` | `w8a16_skinny_gemm` on `dense_w8` copies | the DSpark draft's base logits and draft-layer GEMMs (`draft_linear`) for skinny batches | needs `dense_w8` |
+| `npu` | the NPU's chain programs (`csrc/npu`), with `npu_chain_pack_a` and `npu_chain_epilogue` on the GPU | the input projections of a prefill step of 4,096 tokens or more (Qwen3.8-Flash-Next: GDN `in_proj_qkvz` + `in_proj_ba`, QSA `qkv_proj`; Qwen3.8-27B bf16: GDN `in_proj_qkvz` + `in_proj_ba`) | a usable NPU, `--gpu-memory-utilization` <= 0.82, bf16 weights with K = 2,560 (Flash-Next) or 5,120 (the 27B); see [NPU prefill](#npu-prefill) |
 
 Some swaps live in code that `torch.compile` traces. vLLM keys its compile
 caches on its own env vars and config only, so the plugin adds
 `STRIX_VLLM_CACHE_KEY` (a digest of `STRIX_DISABLE`, `STRIX_ENABLE` and the
 plugin source) to vLLM's cache key; without it, a graph traced with the plugin
 off could be replayed with it on.
+
+## NPU prefill
+
+On by itself where the NPU is usable (`python/strix_vllm/npu.py`
+`unavailable()`): `/dev/accel/accel0` readable and writable, `libstrix_npu.so`
+found and an unlimited memlock limit, with `--gpu-memory-utilization` at most
+`STRIX_NPU_MAX_UTIL` (0.82). `STRIX_DISABLE=npu` turns it off, `STRIX_ENABLE=npu`
+forces it past the memlock and utilization checks. A device that is there but
+not usable, or anything that fails when the runtime opens (no `amdxdna`
+driver, a library of another ABI, a context the firmware refuses), logs
+`libstrix: npu prefill off: <reason>` and leaves every step on the GPU.
+Docker: [docker.md](docker.md#npu-prefill).
+
+**What runs where.** The NPU runs int8 x int8 GEMMs with K = 2,560 for whole
+layers: Qwen3.8-Flash-Next's GDN `in_proj_qkvz` + `in_proj_ba` (16,480 output
+columns) and QSA `qkv_proj` (13,312), and Qwen3.8-27B bf16's GDN `in_proj_qkvz` +
+`in_proj_ba`. The GPU quantizes each bank's activations, waits for the chain on
+its own stream and turns the int16 result into the bf16 tensors the mixers
+read; it runs the rest of the layer meanwhile.
+
+**Bank loop (Flash-Next, `qwen4_exp_npu.py`).** A prefill step of N >=
+`STRIX_NPU_MIN_TOKENS` (4,096) tokens — one request or several — is split into
+two banks, the first ~N/2 tokens and the rest, each with its own attention /
+GDN / QSA metadata (the model state's `prepare_attn` on sliced input batches;
+the request slices come from the scheduler's own microbatch slicer, so a
+request straddling the boundary appears in both banks, its query truncated to
+the tokens each owns — bank B's suffix reads the GDN state bank A wrote — and
+whole requests inside a bank are independent; steps carrying draft rows or
+whose scheduled tokens do not line up with the token layout stay on the GPU).
+Each bank gets its own query bound (`max_query_len`), and the GDN state slots
+of the whole step: with prefix caching (and under ReplaySSM) vLLM picks a
+request's state block from its sequence length, which would give bank B the
+block of the step's last token while bank A wrote the block of its own, so
+both banks take the step's (`compute_aligned_state_indices` and
+`mamba_get_block_table_tensor` see the step's sequence lengths during the
+banks' metadata builds). Layers 0 and 1 (PLE, a convolution across tokens) run
+on all rows; from layer 2 on each layer runs bank A, then bank B, while the NPU
+computes the other bank's input projection, so the GPU runs none from layer 3
+on. `STRIX_NPU_INDEXER=1` also puts the QSA indexer's `index_qk_proj` on the
+QSA panels after `qkv_proj` (off by default). A bank's rows past the largest
+NPU program size (`STRIX_NPU_SIZES`, up to 8,192) are projected on the GPU
+into the same tensor. The step runs eagerly (outside torch.compile); other
+steps keep the compiled path.
+
+**Bank loop (Qwen3.8-27B, `qwen3_5_npu.py`).** The same split for a
+single-request step. The projections are K = 5,120 wide, so each runs as two
+chains over the K halves from two runtimes, each half with its own per-row
+activation scale: half 0's epilogue writes the bf16 projection, half 1's adds
+its fp32 values to it (one rounding). Only the GDN layers from layer 1 go to
+the NPU (47 of the 48; full-attention layers stay on the GPU). The bank loop's
+dense regions (each bank's input norm and post-mixer tail) are torch.compiled,
+the mixers and NPU calls stay eager (`STRIX_NPU_COMPILE=0` keeps the whole loop
+eager). The loop records the draft's hidden states the way the model does, so
+it also runs under DFlash 2. The hook patches the Qwen3.5 classes vLLM's
+registry loads (`vllm.models.qwen3_5`, per platform) and the older
+`vllm.model_executor.models.qwen3_5`. The step splits at the boundary that
+covers the most NPU rows (`STRIX_NPU_SIZES`, default 2,048 / 3,072 / 4,096 /
+6,144 / 7,168 / 8,192): the served engine chunks prefill at sizes that do not
+halve cleanly. Quantized checkpoints (FP8, INT8, AWQ) and any other projection
+shape keep the GPU path.
+
+**gemma-4-31B bf16** (`gemma4_npu.py`, the sliding layers' `qkv_proj`, K 5,120
+on the NPU and the last 256 on the GPU) is experimental and opt-in only
+(`STRIX_ENABLE=npu_gemma`): its bank loop does not match the compiled model,
+even with no NPU rows, and is slower than it, so it never turns on by itself. `STRIX_NPU_GPU_ONLY=1` (debug) runs the 27B and gemma
+bank loops with every projection on the GPU.
+
+**Numerics.** W8A8 with exact integer sums:
+
+| step | where | rule |
+| --- | --- | --- |
+| weights | `libstrix_npu.so`, once at open | int8 per output column, fp32 scale `b_scale = absmax / 127`, codes `clamp(rint(w / b_scale), -127, 127)` (`csrc/npu/pack.cpp`) |
+| activations | `npu_chain_pack_a` (HIP) | int8 per row, `a_scale = max|x| / 127`, codes `clamp(rint(x / a_scale), -127, 127)`, written straight into the NPU's A arena in its stream layout |
+| sums | NPU | exact int32 `S`, stored as int16 `C16 = sat((S + 2^(shift-1)) >> shift)` |
+| result | `npu_chain_epilogue` (HIP) | `bf16(((C16 * 2^shift) * a_scale) * b_scale)` in fp32, into the destination tensor at a row / column offset, or added to it in fp32 |
+
+The shift is one per shape. By default (`STRIX_NPU_SHIFT` unset or `auto`) it
+is the smallest at which no sum can saturate for any activation codes (127 x
+the largest weight column L1 norm over the shape's layers): 9 on both
+models. `STRIX_NPU_SHIFT=<n>`, `gdn_in=<n>,qsa_in=<m>` or `rms:<r>` (the smallest
+shift that cannot saturate for rows of code RMS <= r) override it, and
+`STRIX_NPU_DIAG=<chains>` logs the saturated C16 values and the largest row
+code RMS over that many chains. `csrc/npu/c_api.cpp` ("Chain programs") is the
+contract; `bench/kernels/npu_proj.py` (Flash-Next) and
+`bench/kernels/npu_proj_qwen35.py` (the 27B) check a real layer against an
+exact integer model of it.
+
+**The chain GEMM** (`csrc/npu/gemm`, core programs in `csrc/npu/kernels`). One
+command computes one panel of 1,200 output columns over all rows; a layer is a
+chain of commands that differ only in their B and C buffers (14 panels for
+GDN, 12 for QSA). 30 of the 32 AIE2P cores are workers, each 12 slots of 8 rows
+x 80 columns against one K chunk of 64 per step (one 8x8x8 int8 VMAC per
+cycle); the other two tiles hold a band's activations, which reach every worker
+of an array row through the 512-bit core-to-core cascade. Weights stay
+resident in the mem tiles for a command, and each worker's int16 rows leave
+through its mem tile straight into the row-major C arena. The core programs
+are hand-scheduled assembly generated by `gen_gemm_chain.py`, which also
+checks them against a timing model; `csrc/npu/gemm/model` simulates the whole
+array cycle by cycle. The image builds them with llvm-aie ("Peano", the
+Dockerfile's `aie` stage) and `libstrix_npu.so` embeds them.
+
+**The runtime** (`csrc/npu`, C ABI version 2 in `c_api.cpp`) talks to the
+`amdxdna` driver directly: it builds the array configuration and the command
+streams itself (`csrc/npu/aie`), packs every layer's weights once and pins
+them, keeps two banks of A and C arenas registered with the GPU (the hooks
+reserve the pinned size in vLLM's startup profile run, so the KV cache is
+sized with it counted), and orders the
+GPU and the NPU through a submit thread (`prepare / kick / wait / retire` on the
+GPU stream). A chain that does not finish within `STRIX_NPU_WATCHDOG_MS`
+(1,000) fails its request and turns the NPU off for later steps. Runtime
+switches, for diagnosis: `STRIX_NPU_POWER`, `STRIX_NPU_PRIORITY`,
+`STRIX_NPU_RELAY` (`poll` / `block`), `STRIX_NPU_QUEUE` (1-4 commands in
+flight), `STRIX_NPU_LIB`, `STRIX_NPU_CHAIN_ELF_DIR`, `STRIX_NPU_PCI`,
+`STRIX_NPU_PROGRAM_DIR` (programs saved by `npu-gemm --save` instead of the
+built-in ones).
+`STRIX_NPU_STATS=<file>` (Flash-Next) logs per-chain NPU time and the GPU
+window each chain had, for `bench/model/npu_stats.py`. The device tools
+(`npu-info`, `npu-loopback`, `npu-gemm`, `npu-dma-bw`) and the bring-up rules
+are in [tools/npu/README.md](../tools/npu/README.md).
 
 ## The kernel table
 

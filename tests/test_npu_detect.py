@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""When the NPU path turns on: detection, GPU_UTIL, STRIX_ENABLE / STRIX_DISABLE.
-No NPU needed: the device path and the vLLM config are faked."""
+"""When the NPU path turns on: detection, GPU_UTIL, STRIX_ENABLE / STRIX_DISABLE,
+and the host-side choices of strix_vllm.npu (shift, row counts, library ABI).
+No NPU needed: the device path, the library and the vLLM config are faked."""
 
 import os
 import resource
@@ -13,7 +14,7 @@ from strix_vllm import npu, qwen3_5_npu, qwen4_exp_npu
 
 @pytest.fixture
 def device(tmp_path, monkeypatch):
-    """A readable, writable stand-in for /dev/accel/accel0 and the shim."""
+    """A readable, writable stand-in for /dev/accel/accel0 and libstrix_npu.so."""
     dev = tmp_path / "accel0"
     dev.write_bytes(b"")
     lib = tmp_path / "libstrix_npu.so"
@@ -57,12 +58,22 @@ def test_disable_wins(device, monkeypatch, mod):
     assert not mod.enabled()
 
 
-def test_needs_the_shim(device, monkeypatch):
+def test_needs_the_library(device, monkeypatch):
     def missing():
-        raise FileNotFoundError("no shim")
+        raise FileNotFoundError("no library")
 
     monkeypatch.setattr(npu, "_lib_path", missing)
-    assert npu.unavailable() == "no shim"
+    assert npu.unavailable() == "no library"
+
+
+def test_open_refuses_a_library_without_abi_v2(device, monkeypatch):
+    """A library without the ABI version 2 functions fails at open with a
+    message, which the hooks log as `npu prefill off: ...`."""
+    monkeypatch.setenv("STRIX_NPU_LIB", "libc.so.6")
+    monkeypatch.setattr(npu, "_LIB", None)
+    with pytest.raises(RuntimeError, match="strix_npu_"):
+        npu.lib()
+    assert npu._LIB is None
 
 
 def test_needs_unlimited_memlock(device, monkeypatch):
@@ -131,9 +142,8 @@ def test_gemma4_hooks_the_classes_the_registry_loads(device, monkeypatch):
     """gemma-4's NPU forward wraps the class vLLM runs for Gemma4ForConditionalGeneration."""
     import importlib
 
-    from vllm.model_executor.models.registry import ModelRegistry
-
     from strix_vllm import gemma4_npu
+    from vllm.model_executor.models.registry import ModelRegistry
 
     monkeypatch.setenv("STRIX_ENABLE", "npu_gemma")
     gemma4_npu.register()
@@ -141,3 +151,53 @@ def test_gemma4_hooks_the_classes_the_registry_loads(device, monkeypatch):
     module = entry.module_name if "." in entry.module_name else f"vllm.model_executor.models.{entry.module_name}"
     cls = getattr(importlib.import_module(module), entry.class_name)
     assert getattr(cls, "_strix_npu", False), f"{module}.{entry.class_name} is not hooked"
+
+
+def test_shift_request():
+    assert npu.shift_request("") == {npu.GDN_IN: -1, npu.QSA_IN: -1}
+    assert npu.shift_request("auto") == {npu.GDN_IN: -1, npu.QSA_IN: -1}
+    assert npu.shift_request("6") == {npu.GDN_IN: 6, npu.QSA_IN: 6}
+    assert npu.shift_request("qsa_in=4") == {npu.GDN_IN: -1, npu.QSA_IN: 4}
+    assert npu.shift_request("rms:8") == {npu.GDN_IN: ("rms", 8.0), npu.QSA_IN: ("rms", 8.0)}
+    for bad in ("32", "-2", "gdn_x=1", "rms:0", "rms:200", "x"):
+        with pytest.raises(ValueError):
+            npu.shift_request(bad)
+
+
+def test_shift_for_is_the_saturation_bound():
+    """shift_for(m) is the smallest shift at which |S| <= m cannot saturate
+    int16: (m + 2^(s-1)) >> s <= 32767 (csrc/npu/runtime.cpp shift_for)."""
+    for m in (0, 1, 32767, 32768, 65534, 65535, 1 << 20, 127 * 127 * 2560):
+        s = npu.shift_for(m)
+        assert (m + ((1 << s) >> 1)) >> s <= 32767
+        if s:
+            assert (m + ((1 << (s - 1)) >> 1)) >> (s - 1) > 32767
+
+
+def test_code_norms_bound_the_library_codes():
+    """The weight-code norms bound the library's codes, which are those of
+    w / (absmax / 127) (csrc/npu/pack.h); a scale a little larger gives codes
+    no larger."""
+    import torch
+
+    torch.manual_seed(0)
+    w = (torch.randn(64, npu.K) * 0.02).to(torch.bfloat16)
+    w[3] = 0
+    l1, l2 = npu.code_norms(w)
+    f = w.float()
+    am = f.abs().amax(dim=1, keepdim=True)
+    up = am / 127 * (1 + 2.0**-14)  # a slightly larger scale: codes no larger
+    c = torch.where(am > 0, (f / torch.where(am > 0, up, 1.0)).round().clamp(-127, 127), 0.0)
+    assert l1 >= float(c.abs().sum(1).max()) and l2 ** 2 >= float(c.square().sum(1).max()) - 1e-3
+    assert npu.rms_shift(l1, l2, 127.0) == npu.shift_for(127 * l1)
+    assert npu.rms_shift(l1, l2, 4.0) <= npu.shift_for(127 * l1)
+
+
+def test_sizes(monkeypatch):
+    monkeypatch.delenv("STRIX_NPU_SIZES", raising=False)
+    assert npu.sizes("4096,2048,4096") == (2048, 4096)
+    monkeypatch.setenv("STRIX_NPU_SIZES", "1040,8192")
+    assert npu.sizes("2048") == (1040, 8192)
+    monkeypatch.setenv("STRIX_NPU_SIZES", "0")
+    with pytest.raises(ValueError):
+        npu.sizes("2048")

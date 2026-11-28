@@ -596,6 +596,89 @@ def gdn_post_conv(
     return q, k, v, g, beta
 
 
+@torch.library.register_fake("strix::npu_chain_pack_a")
+def _(x, arena, padded_rows, a_scale):
+    return None
+
+
+@torch.library.register_fake("strix::npu_chain_pack_a_ptr")
+def _(x, arena_ptr, arena_len, padded_rows, a_scale):
+    return None
+
+
+@torch.library.register_fake("strix::npu_chain_epilogue")
+def _(c16, pitch, shift, a_scale, b_scale, out, rows, n, c_col=0, row_off=0, col_off=0, accumulate=False):
+    return None
+
+
+@torch.library.register_fake("strix::npu_chain_epilogue_ptr")
+def _(c_ptr, c_len, pitch, shift, a_scale, b_scale, out, rows, n, c_col=0, row_off=0, col_off=0,
+      accumulate=False):
+    return None
+
+
+def npu_chain_a_bytes(padded_rows: int) -> int:
+    """Bytes of a chain program's A argument for `padded_rows` (a multiple of
+    16): steps * 12288 (csrc/npu/c_api.cpp)."""
+    last = padded_rows // 16 - 1
+    return (40 * (last // 12) + 2 * ((last % 12) * 40 // 24) + 40) * 12288
+
+
+def npu_chain_pack_a(
+    x: torch.Tensor,
+    arena: torch.Tensor | tuple[int, int],
+    padded_rows: int,
+    a_scale: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Quantizes x [rows, 2560] bf16 per row (a_scale = max|x| / 127) and packs
+    the int8 codes into a chain program's A layout for `padded_rows` rows
+    (rows past x's zero). `arena` is a CUDA uint8 tensor or the NPU A arena as
+    (device address, bytes). Returns a_scale (fp32 [rows], or the given
+    tensor), which the epilogue of the same chain needs."""
+    if a_scale is None:
+        a_scale = torch.empty(x.size(0), dtype=torch.float32, device=x.device)
+    if isinstance(arena, torch.Tensor):
+        torch.ops.strix.npu_chain_pack_a(x, arena, padded_rows, a_scale)
+    else:
+        torch.ops.strix.npu_chain_pack_a_ptr(x, int(arena[0]), int(arena[1]), padded_rows, a_scale)
+    return a_scale
+
+
+def npu_chain_epilogue(
+    c: torch.Tensor | tuple[int, int],
+    pitch: int,
+    shift: int,
+    a_scale: torch.Tensor,
+    b_scale: torch.Tensor,
+    rows: int,
+    n: int,
+    *,
+    c_col: int = 0,
+    out: torch.Tensor | None = None,
+    row_off: int = 0,
+    col_off: int = 0,
+    accumulate: bool = False,
+) -> torch.Tensor:
+    """bf16(((C16 * 2^shift) * a_scale[r]) * b_scale[c_col + j]) for C rows
+    [0, rows) and columns [c_col, c_col + n) of the int16 C arena (`c`: a CUDA
+    int16 tensor or (device address, bytes); row pitch `pitch` elements),
+    written to out[row_off + r, col_off + j] (a new [rows, n] tensor when `out`
+    is None), or added to it in fp32 with `accumulate`. Returns out."""
+    if out is None:
+        assert not accumulate, "accumulate needs an out tensor"
+        out = torch.empty((rows, n), dtype=torch.bfloat16, device=a_scale.device)
+    if isinstance(c, torch.Tensor):
+        torch.ops.strix.npu_chain_epilogue(
+            c, pitch, shift, a_scale, b_scale, out, rows, n, c_col, row_off, col_off, accumulate
+        )
+    else:
+        torch.ops.strix.npu_chain_epilogue_ptr(
+            int(c[0]), int(c[1]), pitch, shift, a_scale, b_scale, out, rows, n, c_col, row_off, col_off,
+            accumulate,
+        )
+    return out
+
+
 def is_supported_device() -> bool:
     if not torch.cuda.is_available() or torch.version.hip is None:
         return False
@@ -615,6 +698,9 @@ __all__ = [
     "geometries",
     "is_supported_device",
     "kernels",
+    "npu_chain_a_bytes",
+    "npu_chain_epilogue",
+    "npu_chain_pack_a",
     "ops",
     "select",
     "selections",

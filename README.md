@@ -47,10 +47,11 @@ Against stock upstream vLLM on one gfx1151 APU, single stream, int8 KV
   `inkling-2-mini` (image 0.1.0 or later). See
   [docs/performance.md](docs/performance.md#inkling-2-mini).
 - **NPU prefill** (Flash-Next and the 27B bf16, on by itself where the XDNA2
-  NPU is there, kernel 7.4+): TTFT 7-8 %
-  lower from 16k to 100k tokens served and prefill 9-11 % faster at 8k-32k
-  offline, decode and short prompts unchanged, GSM8K unchanged; the NPU also
-  covers multi-request steps. See
+  NPU is there, kernel 7.4+): libstrix's own NPU runtime and whole-array int8
+  GEMM take the layers' input projections; served TTFT 8.0-9.2 % lower on the
+  27B (8.9k-35k tokens) and 7.7-9.5 % on Flash-Next (8.9k-62k), single-request
+  decode and short prompts unchanged, KLD at 16k against the NPU off 0.0019
+  (27B) and 0.0145 (Flash-Next), GSM8K unchanged. See
   [docs/docker.md](docs/docker.md#npu-prefill).
 
 ## Docker
@@ -73,8 +74,8 @@ The image cannot set these; they belong to the host kernel.
   the GPU alone — every number in this README was measured with it — but it
   keeps the NPU off: the XDNA2 prefill path needs the IOMMU enabled, the GPU
   in a passthrough (identity) group, a kernel at 7.4 or newer, and the NPU's
-  memory pinnable (`ulimits: memlock: -1`, set by the `npu/` recipe
-  overrides). On Ubuntu, GPU-only:
+  memory pinnable (`ulimits: memlock: -1`, set in every recipe through
+  `common.yaml`). On Ubuntu, GPU-only:
 
   ```sh
   sudo sed -i 's/^GRUB_CMDLINE_LINUX_DEFAULT="/&amdgpu.gttsize=120000 ttm.pages_limit=30720000 amd_iommu=off /' /etc/default/grub
@@ -137,13 +138,18 @@ extension links against that torch, and a mismatch fails at import.
 ```sh
 export ROCM_PATH=/opt/rocm          # your ROCm install
 source /path/to/venv/bin/activate   # the python that runs vLLM
-./build.sh                          # -> python/strix/_C.so
+./build.sh                          # -> python/strix/_C.so, build/npu/libstrix_npu.so
 pip install --no-deps --no-build-isolation -e .
 ```
 
 `build.sh` compiles with `$ROCM_PATH/lib/llvm/bin/clang++`; `STRIX_GPU_ARCH`
 overrides the target architecture (default `gfx1151`) and `MAX_JOBS` the build
-parallelism (default 8).
+parallelism (default 8). The NPU runtime `libstrix_npu.so` is plain C++ (no
+torch or ROCm link). Its core programs are built with llvm-aie, AMD's compiler
+for the NPU's AIE2P cores (the version the Dockerfile's `aie` stage pins):
+`make -C csrc/npu/kernels PEANO=/path/to/llvm-aie OUT=<dir> chain`, then
+`STRIX_NPU_CHAIN_ELF_DIR=<dir> ./build.sh` embeds them; without them the
+library needs `STRIX_NPU_CHAIN_ELF_DIR` at run time.
 
 ## Using it with vLLM
 
@@ -179,11 +185,13 @@ needs a wikitext-2-raw directory via `--corpus` or `STRIX_WIKITEXT`.
 
 ```
 csrc/           HIP kernels (attn, gdn, gemm, moe, norm) + shared headers
+csrc/npu/       the XDNA2 NPU runtime, array configuration, chain GEMM and core programs
 python/strix/   torch.ops.strix bindings and the kernel/geometry table
 python/strix_vllm/  the vLLM plugin: one module per swapped subsystem
 bench/kernels/  per-kernel microbenchmarks against vLLM's own kernels
 bench/model/    model-level checks: phase profiling, KLD, e2e and GSM8K A/B
 tools/          trace analysis and kernel tuning helpers
+tools/npu/      NPU device tools and bring-up rules (tools/npu/README.md)
 tests/          per-kernel correctness against torch references
 ```
 
@@ -197,6 +205,7 @@ development going.
 
 ## License
 
-GPL-3.0-only (`LICENSE`). Three files derived from
-[vLLM](https://github.com/vllm-project/vllm) keep its Apache-2.0 license;
-`NOTICE` lists them.
+GPL-3.0-only (`LICENSE`). Files derived from
+[vLLM](https://github.com/vllm-project/vllm) and the Inkling 2 Mini CIRU
+runtime keep their Apache-2.0 license; `NOTICE` lists them and the register
+maps and formats the NPU runtime implements.
