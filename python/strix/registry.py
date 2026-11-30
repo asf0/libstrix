@@ -362,6 +362,139 @@ KERNELS: list[Kernel] = [
         {**_BF16, "out_dtype": "int8", "group_size": (0,)},
         {"threads": 256, "rows": "one wave per row"},
     ),
+    # moe_decode: FP8 experts at <= 16 tokens (mode fp8_raw), moe_w8a8_decode's
+    # routing and weight stream with fp32 dot2 sums. K is capped by the LDS
+    # that holds the activation rows (16-bit, at least one token: 60 KiB).
+    Kernel(
+        "moe_decode",
+        "moe_fp8_decode",
+        "decode-sized (<= 16 tokens) expert w13 GEMM over float8_e4m3fn "
+        "experts with fp32 128x128 block scales, in moe_gemm_fp8_raw's "
+        "arithmetic (fp16 activations, exact fp16 weights, the scale on fp32 "
+        "partial sums per 128-K block; v_dot2_f32_f16), the strix act(g) * up "
+        "epilogue. Routed from topk_ids directly (the first slot naming an "
+        "expert streams it once for all its tokens); a wave reads 512 "
+        "contiguous bytes of one weight row per load. N / 2 % 128 == 0, "
+        "K <= 8192",
+        {
+            "silu_mul": True,
+            **_BF16,
+            "weight_dtype": "fp8_e4m3",
+            "weight_bits": 8,
+            "quant": "fp8",
+            "group_size": (128,),
+            "activation": ("silu", "gelu_tanh"),
+            "tokens": Range(lo=1, hi=16),
+            "k": Range(lo=128, hi=8192, multiple=128),
+            "n": Range(lo=256, multiple=256),
+        },
+        {"threads": "64 (<= 4 tokens) / 128", "rows_per_wave": 32, "load": "512 B per wave"},
+    ),
+    Kernel(
+        "moe_decode",
+        "moe_fp8_decode",
+        "the same w13 GEMM with one scale per output channel (fp32, bf16 or "
+        "fp16), applied to the final fp32 sum. k % 16 == 0",
+        {
+            "silu_mul": True,
+            **_BF16,
+            "weight_dtype": "fp8_e4m3",
+            "weight_bits": 8,
+            "quant": "fp8",
+            "group_size": (0,),
+            "activation": ("silu", "gelu_tanh"),
+            "tokens": Range(lo=1, hi=16),
+            "k": Range(lo=16, hi=30720, multiple=16),
+            "n": Range(lo=128, multiple=128),
+        },
+        {"threads": "64 (<= 4 tokens) / 128", "rows_per_wave": 32, "load": "512 B per wave"},
+    ),
+    Kernel(
+        "moe_decode",
+        "moe_fp8_decode",
+        "decode-sized expert w2 GEMM over block-scaled FP8 experts, the topk "
+        "weights applied on the output. n % 128 == 0, K <= 8192",
+        {
+            "silu_mul": False,
+            **_BF16,
+            "weight_dtype": "fp8_e4m3",
+            "weight_bits": 8,
+            "quant": "fp8",
+            "group_size": (128,),
+            "activation": ("silu", "gelu_tanh"),
+            "tokens": Range(lo=1, hi=16),
+            "k": Range(lo=128, hi=8192, multiple=128),
+            "n": Range(lo=128, multiple=128),
+        },
+        {"threads": "64 (<= 4 tokens) / 128", "rows_per_wave": 32, "load": "512 B per wave"},
+    ),
+    Kernel(
+        "moe_decode",
+        "moe_fp8_decode",
+        "decode-sized expert w2 GEMM over per-channel FP8 experts. k % 16 == 0",
+        {
+            "silu_mul": False,
+            **_BF16,
+            "weight_dtype": "fp8_e4m3",
+            "weight_bits": 8,
+            "quant": "fp8",
+            "group_size": (0,),
+            "activation": ("silu", "gelu_tanh"),
+            "tokens": Range(lo=1, hi=16),
+            "k": Range(lo=16, hi=30720, multiple=16),
+            "n": Range(lo=128, multiple=128),
+        },
+        {"threads": "64 (<= 4 tokens) / 128", "rows_per_wave": 32, "load": "512 B per wave"},
+    ),
+    # moe_w4a16_decode: int4 WNA16 experts at <= 16 tokens on moe_decode
+    # (mode "w4"; the plugin's token cap defaults to 16, see strix_vllm/moe.py),
+    # the streaming kernel, built for the Qwen3.8-Flash-Next shapes.
+    Kernel(
+        "moe_decode",
+        "moe_w4a16_decode",
+        "decode-sized (<= 16 tokens) expert w13 GEMM over int4 experts in "
+        "vLLM's Triton WNA16 layout (uint8 [E, N, K/2], group 128 bf16 / fp16 "
+        "scales [E, N, K/128], contiguous rows): a lane's 16-byte load is a "
+        "32-k slice in one group, decoded to exact (q - 8) bf16 pairs, "
+        "v_dot2_f32_bf16 sums per slice scaled by the group scale into fp32; "
+        "the strix act(g) * up epilogue. K = 2560 with SiLU "
+        "(Qwen3.8-Flash-Next): 16 rows per wave read as one contiguous range, "
+        "512 contiguous bytes per load, 9-10 loads in flight per wave, token "
+        "width 1 / 2 / 4. n % 128 == 0",
+        {
+            "silu_mul": True,
+            **_BF16,
+            "weight_dtype": "uint8",
+            "weight_bits": 4,
+            "quant": "wna16",
+            "group_size": (128,),
+            "activation": ("silu",),
+            "tokens": Range(lo=1, hi=16),
+            "k": (2560,),
+            "n": Range(lo=128, multiple=128),
+        },
+        {"threads": 128, "rows_per_wave": 16, "load": "512 B per wave"},
+    ),
+    Kernel(
+        "moe_decode",
+        "moe_w4a16_decode",
+        "decode-sized expert w2 GEMM over the same int4 layout, the topk "
+        "weights applied on the output; K = 640 (Qwen3.8-Flash-Next). "
+        "n % 128 == 0",
+        {
+            "silu_mul": False,
+            **_BF16,
+            "weight_dtype": "uint8",
+            "weight_bits": 4,
+            "quant": "wna16",
+            "group_size": (128,),
+            "activation": ("silu",),
+            "tokens": Range(lo=1, hi=16),
+            "k": (640,),
+            "n": Range(lo=128, multiple=128),
+        },
+        {"threads": 128, "rows_per_wave": 16, "load": "512 B per wave"},
+    ),
     Kernel(
         "moe_gemm_w4a16",
         "moe_gemm_w4a16",

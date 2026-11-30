@@ -43,6 +43,10 @@ ARCH_GATED = {
     ),
     # int8 activations in the int4 MoE GEMM.
     "moe_w4a8": ("Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM"),
+    # int4 experts at <= STRIX_MOE_W4_DECODE_MAX_TOKENS (16) tokens on
+    # moe_decode (exact (q - 8) weights, fp32 dot2 sums): another summation
+    # order than moe_gemm_w4a16's, so measured models only (strix_vllm/moe.py).
+    "moe_w4a16_decode": ("Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM"),
 }
 
 

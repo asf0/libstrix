@@ -31,6 +31,17 @@ vLLM's per_token_quant_int8 rule (the experts class defers the prepare step's
 quantization), so stock's two quantize launches go. Larger batches stay on
 vLLM's Triton int8 path, prefill batches take moe_w8a8_prefill.
 
+moe_fp8_decode: the same routing for FP8 experts whose two GEMMs both run raw
+(torch.ops.strix.moe_decode mode "fp8_raw"), in moe_gemm_fp8_raw's arithmetic
+(exact fp16 weights, scale on fp32 partial sums), at 1-8 tokens
+(STRIX_MOE_FP8_DECODE_MAX_TOKENS). bf16 experts and bf16-staged FP8 GEMMs
+measured slower on it than on the GEMM paths and stay there.
+
+moe_w4a16_decode (architecture-gated): the same routing for int4 WNA16 experts
+at the Qwen3.8-Flash-Next shapes (moe_decode mode "w4"): exact (q - 8) bf16
+weights, fp32 dot2 sums per 32-k slice, the group scale on the slice sum, up to
+STRIX_MOE_W4_DECODE_MAX_TOKENS (16) tokens; larger batches keep
+moe_gemm_w4a16.
 
 moe_w4a8 (prefill, architecture-gated): int8 activations per (row, 128-group)
 on the iu8 WMMA (moe_gemm_w4a8).
@@ -411,6 +422,7 @@ def _make_wna16_experts_cls():
             super().__init__(*args, **kwargs)
             # Built while vLLM's config names the model; see ARCH_GATED.
             self._strix_w4a8 = model_gate("moe_w4a8")
+            self._strix_w4_decode = model_gate("moe_w4a16_decode")
 
         def _strix_ok(
             self, hidden_states, w1, w2, activation, expert_map, a1q_scale, a2_scale
@@ -526,6 +538,26 @@ def _make_wna16_experts_cls():
             num_experts = w1.size(0)
             n, k = w1.size(1), w2.size(1)
             group = int(self.block_shape[1])
+            if self._strix_w4_decode and _w4_decode_ok(
+                num_tokens, group, activation.value, hidden_states, w1, w2,
+                self.w1_scale, self.w2_scale,
+            ):
+                return _run_decode(
+                    self,
+                    output,
+                    hidden_states,
+                    w1,
+                    w2,
+                    self.w1_scale,
+                    self.w2_scale,
+                    topk_weights,
+                    topk_ids,
+                    activation,
+                    workspace13,
+                    workspace2,
+                    apply_router_weight_on_input,
+                    "w4",
+                )
             if self._strix_w4a8 and _w4a8_ok(num_tokens, group, n, k):
                 return self._apply_w4a8(
                     output,
@@ -693,6 +725,83 @@ def w4a8_blocks() -> tuple[int, int]:
     return 64, 256
 
 
+# moe_w4a16_decode (moe_decode mode "w4") takes batches of up to this many
+# tokens (kernel limit 16) at the Qwen3.8-Flash-Next shapes (w13 K = 2560,
+# w2 K = 640, group 128); larger ones keep moe_gemm_w4a16's 16x64 tile. The
+# route is architecture-gated (Flash-Next on, other models through
+# STRIX_ENABLE=moe_w4a16_decode). Its streaming kernel against moe_gemm_w4a16
+# on the Flash-Next expert block (bench/kernels/moe_decode.py --model
+# flash-next-w4, floor 104.3 us at 1 token): 131.5 vs 160.8 us at 1 token,
+# 256.4 vs 285.7 at 2, 462.1 vs 516.0 at 4, 865.7 vs 952.5 at 8, 1562.1 vs
+# 1688.8 at 16. STRIX_MOE_W4_DECODE_MAX_TOKENS=N sets the cap (0 = off, as
+# STRIX_DISABLE=moe_w4a16_decode). (Compose passes it empty when unset.)
+_W4_DECODE_MAX_TOKENS = min(
+    16, int(os.environ.get("STRIX_MOE_W4_DECODE_MAX_TOKENS") or 16)
+)
+
+
+@functools.cache
+def _w4_decode_geometry(
+    silu_mul: bool, group: int, activation: str, tokens: int, n: int, k: int
+) -> bool:
+    """Whether a moe_w4a16_decode row of the kernel table takes this GEMM."""
+    import strix
+
+    return (
+        strix.select(
+            "moe_w4a16_decode",
+            silu_mul=silu_mul,
+            dtype="bf16",
+            weight_dtype="uint8",
+            weight_bits=4,
+            quant="wna16",
+            group_size=group,
+            activation=activation,
+            tokens=tokens,
+            k=k,
+            n=n,
+        )
+        is not None
+    )
+
+
+def _w4_decode_ok(
+    tokens: int,
+    group: int,
+    activation: str,
+    x: torch.Tensor,
+    w1: torch.Tensor,
+    w2: torch.Tensor,
+    s1: torch.Tensor,
+    s2: torch.Tensor,
+) -> bool:
+    """moe_decode "w4" for both GEMMs: size cap, kernel table, layout (the
+    streaming kernel reads contiguous weight and 16-bit scale rows)."""
+    if disabled("moe_w4a16_decode") or not 0 < tokens <= _W4_DECODE_MAX_TOKENS:
+        return False
+    if not hasattr(torch.ops.strix, "moe_decode"):
+        return False
+    n1, k1 = w1.size(1), w1.size(2) * 2
+    n2, k2 = w2.size(1), w2.size(2) * 2
+    scales_ok = all(
+        s.dim() == 3
+        and s.dtype in (torch.bfloat16, torch.float16)
+        and s.stride(2) == 1
+        and s.stride(1) == s.size(2)
+        and s.stride(0) % 2 == 0
+        and s.data_ptr() % 4 == 0
+        for s in (s1, s2)
+    )
+    rows_ok = w1.stride(1) == w1.size(2) and w2.stride(1) == w2.size(2)
+    return (
+        scales_ok
+        and rows_ok
+        and _w4_decode_geometry(True, group, activation, tokens, n1, k1)
+        and _w4_decode_geometry(False, group, activation, tokens, n2, k2)
+        and _decode_aligned(x, w1, w2)
+    )
+
+
 def _act_quant_i8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     q = torch.empty(x.shape, dtype=torch.int8, device=x.device)
     sa = torch.empty(
@@ -753,6 +862,106 @@ def _w8a8_decode_geometry(
 
 def _aligned16(t: torch.Tensor) -> bool:
     return t.data_ptr() % 16 == 0
+
+
+# moe_fp8_decode (moe_decode mode "fp8_raw") takes batches of up to this many
+# tokens (the kernel's limit is 16) of FP8 experts whose two GEMMs both run
+# raw; 0 leaves every batch on the GEMM path. Whole expert block, cold
+# weights, us (bench/kernels/moe_decode.py, profiles/arch-runs/fixes7/b-moe.log),
+# decode / strix GEMM: Qwen3.6-35B FP8 1: 145.5 / 149.9, 8: 849.1 / 904.1,
+# 16: 1828 / 1574. The same kernel on bf16 experts and in bf16-staged FP8
+# arithmetic was slower than the GEMM paths at every size (gemma-4-26B bf16
+# 1 token 489.9 against Triton's 468.4; Flint FP8 123.6 vs 115.3; gemma-4-26B
+# FP8 440.1 vs 259.6), so those keep the GEMMs.
+_FP8_DECODE_MAX_TOKENS = min(
+    16, int(os.environ.get("STRIX_MOE_FP8_DECODE_MAX_TOKENS", "8"))
+)
+
+
+@functools.cache
+def _decode_geometry(
+    silu_mul: bool, group: int, activation: str, tokens: int, n: int, k: int
+) -> bool:
+    """Whether a moe_fp8_decode row of the kernel table takes this GEMM."""
+    import strix
+
+    return (
+        strix.select(
+            "moe_fp8_decode",
+            silu_mul=silu_mul,
+            dtype="bf16",
+            weight_dtype="fp8_e4m3",
+            weight_bits=8,
+            quant="fp8",
+            group_size=group,
+            activation=activation,
+            tokens=tokens,
+            k=k,
+            n=n,
+        )
+        is not None
+    )
+
+
+def _decode_aligned(x: torch.Tensor, w1: torch.Tensor, w2: torch.Tensor) -> bool:
+    """moe_decode's layout needs: unit K stride, 16-byte aligned weight rows
+    and activation rows."""
+    ok = x.dim() == 2 and x.stride(1) == 1 and x.stride(0) % 8 == 0 and _aligned16(x)
+    for w in (w1, w2):
+        size = w.element_size()
+        ok = ok and (
+            w.dim() == 3
+            and w.stride(2) == 1
+            and (w.stride(1) * size) % 16 == 0
+            and (w.stride(0) * size) % 16 == 0
+            and _aligned16(w)
+        )
+    return ok
+
+
+def _run_decode(
+    experts,
+    output,
+    x,
+    w1,
+    w2,
+    s1,
+    s2,
+    topk_weights,
+    topk_ids,
+    activation,
+    workspace13,
+    workspace2,
+    apply_router_weight_on_input,
+    mode: str,
+):
+    """Both expert GEMMs on moe_decode (<= 16 tokens, mode "fp8_raw" or
+    "w4"), routed from topk_ids (no moe_align_block_size), then vLLM's
+    moe_sum. Any routing is taken: ids outside [0, E) - vLLM's -1 for
+    CUDA-graph and DP padding tokens - get zero rows, as in Triton. fp8_raw
+    passes the fused activation to w2 as fp16, as moe_gemm_fp8_raw does."""
+    from vllm.model_executor.layers.fused_moe.utils import _resize_cache
+
+    tokens, top_k = topk_ids.shape
+    n, k = w1.size(1), w2.size(1)
+    slots = tokens * top_k
+    ids = topk_ids
+    if ids.dtype != torch.int32 or not ids.is_contiguous():
+        ids = ids.to(torch.int32).contiguous()
+    cache2 = _resize_cache(workspace13, (slots, n // 2))
+    if mode == "fp8_raw":
+        cache2 = cache2.view(torch.float16)
+    torch.ops.strix.moe_decode(
+        cache2, x, w1, s1, ids, None, top_k, mode, activation.value
+    )
+    cache3 = _resize_cache(workspace2, (slots, k))
+    weights = (
+        None
+        if apply_router_weight_on_input
+        else topk_weights.reshape(-1).to(torch.float32).contiguous()
+    )
+    torch.ops.strix.moe_decode(cache3, cache2, w2, s2, ids, weights, 1, mode, "none")
+    experts.moe_sum(cache3.view(tokens, top_k, k), output, topk_ids, None)
 
 
 def _make_int8_experts_cls(decode: bool = True, prefill: bool = False):
@@ -1180,7 +1389,7 @@ def _make_int8_experts_cls(decode: bool = True, prefill: bool = False):
     return StrixInt8Experts
 
 
-def _make_fp8_experts_cls(raw: bool = True):
+def _make_fp8_experts_cls(raw: bool = True, decode: bool = True):
     """The FP8 expert path: Qwen3.6-35B-A3B-FP8 and the other block-scaled or
     per-channel float8_e4m3fn MoE checkpoints.
 
@@ -1211,6 +1420,23 @@ def _make_fp8_experts_cls(raw: bool = True):
             # Raw w13 with a bf16 intermediate, bf16-activation w2 (see
             # FP16_INTER_UNSAFE).
             self._raw_w2 = self._raw and not fp16_intermediate_unsafe()
+            self._decode = decode and _FP8_DECODE_MAX_TOKENS > 0
+
+        def _decode_ok(self, hidden_states, w1, w2, topk_ids, activation) -> bool:
+            """moe_fp8_decode for this batch: a size gate (no warning), then
+            the kernel table's geometry and the layout (_strix_ok passed)."""
+            tokens = hidden_states.size(0)
+            if not 0 < tokens <= _FP8_DECODE_MAX_TOKENS or topk_ids.dim() != 2:
+                return False
+            if not (self._raw and self._raw_w2):
+                return False  # a staged GEMM: slower than moe_gemm_fp8 (see above)
+            group = 128 if self.block_shape is not None else 0
+            act = activation.value
+            return (
+                _decode_geometry(True, group, act, tokens, w1.size(1), w1.size(2))
+                and _decode_geometry(False, group, act, tokens, w2.size(1), w2.size(2))
+                and _decode_aligned(hidden_states, w1, w2)
+            )
 
         @property
         def expects_unquantized_inputs(self) -> bool:
@@ -1308,6 +1534,27 @@ def _make_fp8_experts_cls(raw: bool = True):
                 hidden_states, w1, w2, activation, expert_map, a1q_scale
             ):
                 return parent.apply(**fallback)
+            if self._decode and self._decode_ok(
+                hidden_states, w1, w2, topk_ids, activation
+            ):
+                # The raw GEMM path's arithmetic: fp16 activations, exact
+                # weights, an fp16 intermediate between the two GEMMs.
+                return _run_decode(
+                    self,
+                    output,
+                    hidden_states,
+                    w1,
+                    w2,
+                    self._scales(w1, self.w1_scale, "w1"),
+                    self._scales(w2, self.w2_scale, "w2"),
+                    topk_weights,
+                    topk_ids,
+                    activation,
+                    workspace13,
+                    workspace2,
+                    apply_router_weight_on_input,
+                    "fp8_raw",
+                )
             num_tokens = hidden_states.size(0)
             top_k = topk_ids.size(1)
             # No strix_moe_ok floor here: _MIN_ROWS compares the bf16 kernels,
@@ -1419,7 +1666,9 @@ def register() -> None:
     if not disabled("moe_fp8"):
         from vllm.model_executor.layers.fused_moe.oracle import fp8 as fp8_oracle
 
-        fp8_cls = _make_fp8_experts_cls(raw=not disabled("moe_fp8_raw"))
+        fp8_cls = _make_fp8_experts_cls(
+            raw=not disabled("moe_fp8_raw"), decode=not disabled("moe_fp8_decode")
+        )
         fp8_orig = fp8_oracle.backend_to_kernel_cls
 
         def _fp8_backend_to_kernel_cls(backend, _orig=fp8_orig, _cls=fp8_cls):
