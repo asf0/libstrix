@@ -68,8 +68,6 @@ _REPO = Path(__file__).resolve().parents[2]
 PREFILL_ROWS = tuple(r for r in Options().rows if r > 16) or (2048, 8192)
 # The KV cache the recipes run (docker/recipes/common.yaml).
 DEFAULT_KV = "int8"
-# Inkling 2 attention projections the port multiplies through inkling2_linear.
-INKLING_LINEAR_ROLES = ("wq_du", "wk_dv", "wv_dv", "wr_du", "wo_ud")
 
 
 # ------------------------------------------------------------ dependencies
@@ -237,8 +235,14 @@ def _bf16_decode(layer: Layer, env: _Env, n: int, k: int) -> Verdict:
     )
 
 
-def _bf16_prefill(layer: Layer, env: _Env, k: int) -> Verdict:
+def _bf16_prefill(layer: Layer, env: _Env, k: int, n: int | None = None) -> Verdict:
     gemm = env.mod("gemm")
+    converted = n is not None and env.gate("dense_w8") and _dense_w8_takes(n, k) is None
+    if converted and k >= gemm.MIN_K and not env.disabled("gemm_rows"):
+        # dense_w8.register replaces UnquantizedLinearMethod.apply; its _impl
+        # calls rocm_unquantized_gemm_impl, so gemm_rows never sees the layer.
+        return _v(layer, "prefill", None, None, HIPBLASLT,
+                  f"bf16 GEMM on hipBLASLt unsliced: dense_w8's apply bypasses gemm_rows (K >= {gemm.MIN_K})")
     if k >= gemm.MIN_K and not env.disabled("gemm_rows"):
         kern, why = env.explain("dense_gemm", dtype="bf16", k_min=k)
         return _v(layer, "prefill", "gemm_rows", kern, HIPBLASLT, f"hipBLASLt in {gemm.ROWS}-row slices (K >= {gemm.MIN_K})")
@@ -253,15 +257,19 @@ def _linear(layer: Layer, env: _Env) -> list[Verdict]:
     n, k, fmt = g.get("n"), g.get("k"), layer.fmt
     if not n or not k:
         return [_v(layer, "any", None, None, NONE, "logical (N, K) unknown")]
+    if g.get("merged_into"):
+        return [_v(layer, "any", None, None, NONE, f"not a GEMM of its own: timed in {g['merged_into']}")]
+    if g.get("plain_linear"):
+        return [_v(layer, "any", None, None, VLLM, "the model's F.linear on a bare parameter: no linear layer, dense_w8 does not reach it")]
     if fmt == BF16:
-        if layer.role in INKLING_LINEAR_ROLES and env.inv.by_family(INKLING):
+        if g.get("inkling_linear"):
             return _inkling_linear(layer, env, n, k)
-        out = [_bf16_decode(layer, env, n, k), _bf16_prefill(layer, env, k)]
+        out = [_bf16_decode(layer, env, n, k), _bf16_prefill(layer, env, k, n)]
         if layer.role.endswith("input_mix_weight_up") and "hyper_connection" in layer.key:
             out[1] = _hc_up(layer, env, k) or out[1]
         return out
     if fmt in (FP8_BLOCK, FP8_CHANNEL):
-        return _fp8_linear(layer, env, k, fmt == FP8_BLOCK)
+        return _fp8_linear(layer, env, n, k, fmt == FP8_BLOCK)
     if fmt == INT8:
         return _int8_linear(layer, env, k)
     if fmt == INT4:
@@ -273,7 +281,7 @@ def _linear(layer: Layer, env: _Env) -> list[Verdict]:
     return [_v(layer, "any", None, None, VLLM if fmt in (NVFP4, MXFP8) else NONE, f"no strix op for {fmt} linears")]
 
 
-def _fp8_linear(layer: Layer, env: _Env, k: int, block: bool) -> list[Verdict]:
+def _fp8_linear(layer: Layer, env: _Env, n: int, k: int, block: bool) -> list[Verdict]:
     fp8 = env.mod("fp8")
     stock = "vLLM's Triton block-scaled FP8 GEMM" if block else "vLLM's FP8 scaled_mm kernel list"
     if env.disabled("fp8") or (not block and env.disabled("fp8_channel")):
@@ -287,9 +295,13 @@ def _fp8_linear(layer: Layer, env: _Env, k: int, block: bool) -> list[Verdict]:
     kern, why = env.explain("fp8", weight_bits=8, weight_dtype="fp8_e4m3", group_size=group, rows=1, dtype="bf16")
     dec = _v(
         layer, "decode", "fp8", kern, HIP if kern else VLLM,
-        why or f"rows <= {fp8.MAX_SKINNY_ROWS}; 6-16 rows on {mid}"
+        why or (f"rows <= {fp8.skinny_max_rows(n, k, block, raw)} (fp8.py SKINNY_TABLE)"
+                + (f"; then {mid}" if fp8.skinny_max_rows(n, k, block, raw) < 16 else ""))
         + ("" if raw else f" ({'fp8_raw disabled' if env.disabled('fp8_raw') else 'activations exceed fp16 (FP16_ACT_UNSAFE)'})"),
     )
+    if kern and fp8.skinny_cfg(1, n, k, block, raw) is None:
+        dec = _v(layer, "decode", "fp8", mid, HIP,
+                 f"{n}x{k}: {mid} measured faster than fp8_skinny_gemm from 1 row (fp8.py SKINNY_TABLE)")
     kern, why = env.explain("fp8_dequant", weight_bits=8, weight_dtype="fp8_e4m3", group_size=group, dtype="bf16")
     sliced = f", in {fp8.SLICE_ROWS}-row slices" if k >= fp8.SLICE_MIN_K else ""
     pre = _v(
@@ -360,8 +372,13 @@ def _int4_linear(layer: Layer, env: _Env, k: int) -> list[Verdict]:
     if bad:
         return [_v(layer, "any", "w4a16", None, VLLM, f"{bad}: vLLM's W4A16 kernel")]
     lin, mx = env.mod("linear"), env.mod("mxfp4")
-    dec = _v(layer, "decode", "w4a16", None, VLLM,
-             f"rows <= {lin.MAX_SKINNY_BATCH_SIZE}: vLLM's wvSplitK_int4_g (the plugin keeps it, linear.py _w4_apply_impl)")
+    if g.get("scale_dtype") in (None, "bf16"):
+        kern, why = env.explain("w4a16", weight_bits=4, group_size=group, rows=1, dtype="bf16")
+        dec = _v(layer, "decode", "w4a16", kern, HIP if kern else VLLM,
+                 why or f"rows <= {lin.W4_SKINNY_MAX_ROWS} (speculative verify included); larger batches w4a8_wmma_gemm")
+    else:
+        dec = _v(layer, "decode", "w4a16", None, VLLM,
+                 f"rows <= {lin.MAX_SKINNY_BATCH_SIZE}: vLLM's wvSplitK_int4_g (linear.py _w4_apply_impl)")
     paths = []
     for m in PREFILL_ROWS:
         if group == 32 and m > lin.W4A16_MIN_M and g.get("scale_dtype") == "bf16":
@@ -418,17 +435,27 @@ def _hc_up(layer: Layer, env: _Env, k: int) -> Verdict | None:
 
 
 def _inkling_linear(layer: Layer, env: _Env, n: int, k: int) -> list[Verdict]:
-    ink = env.mod("inkling2")
+    """The port's attention projections through the plugin's inkling2_linear
+    (python/strix_vllm/inkling2.py _register_linear): int4-g32 copy for
+    <= _W4_MAX_ROWS rows, then dense_w8's int8 copy of the whole merged weight
+    while skinny_ok, then the port's bf16 GEMM."""
+    ink, dw = env.mod("inkling2"), env.mod("dense_w8")
     pre = _bf16_prefill(layer, env, k)
     if env.disabled("inkling2_linear") or not env.gate("dense_w8"):
         return [_v(layer, "decode", "inkling2_linear", None, VLLM, "inkling2_linear needs dense_w8 (off or disabled): the port's bf16 GEMM"), pre]
+    base = (layer.geometry.get("inkling_base_n") or n) * k
+    w8 = f"<= {dw.MAX_SKINNY_BATCH_SIZE}" if base >= dw._W8_LARGE_NUMEL else f"<= {dw._W8_ALWAYS_ROWS}"
+    kern, why = env.explain("w8a16", weight_bits=8, group_size=dw._GROUP if k % dw._GROUP == 0 else 0, rows=1, dtype="bf16")
     if ink._W4 and k % ink._W4_GROUP == 0:
-        dec = _v(layer, "decode", "inkling2_linear", None, VLLM,
-                 f"rows <= {ink._W4_MAX_ROWS}: int4-g{ink._W4_GROUP} copy on vLLM's wvSplitK_int4_g "
-                 "(STRIX_INKLING2_W4=0 keeps the int8 copy on w8a16_skinny_gemm)")
+        strix4 = not env.disabled("inkling2_w4_skinny")
+        dec = _v(layer, "decode", "inkling2_w4_skinny" if strix4 else "inkling2_linear",
+                 "w4a16_skinny_gemm" if strix4 else None, HIP if strix4 else VLLM,
+                 f"rows <= {ink._W4_MAX_ROWS}: int4-g{ink._W4_GROUP} copy on "
+                 + ("w4a16_skinny_gemm" if strix4 else "vLLM's wvSplitK_int4_g (STRIX_DISABLE=inkling2_w4_skinny)")
+                 + f"; then {kern or 'w8a16_skinny_gemm'} on the int8 copy for {w8} rows (STRIX_INKLING2_W4=0: int8 from 1 row)")
     else:
-        dec = _bf16_decode(layer, env, n, k)
-        dec.op = "inkling2_linear"
+        dec = _v(layer, "decode", "inkling2_linear", kern, HIP if kern else VLLM,
+                 why or f"int8 copy for {w8} rows; the port's bf16 GEMM above")
     return [dec, pre]
 
 
@@ -474,12 +501,21 @@ def _moe(layer: Layer, env: _Env) -> list[Verdict]:
         if g.get("zero_point"):
             return [_v(layer, "any", op, None, VLLM, f"zero points (moe.py moe_w4a16 _strix_ok): {stock}")]
     elif fmt == INT8:
-        op, rop = "moe_w8a16", "moe_gemm_w8a16"
-        if not os.environ.get("STRIX_MOE_W8A16") or env.disabled(op):
-            return [_v(layer, "any", op, None, VLLM, f"moe_w8a16 is opt-in (STRIX_MOE_W8A16=1): {stock} on int8")]
-        geo = dict(silu_mul=True, dtype="bf16", weight_dtype="int8", weight_bits=8, quant="int8",
-                   group_size=g.get("group_size") or 0, activation=act)
-        kmult = 64
+        # strix_vllm/moe.py StrixInt8Experts: moe_w8a8_decode (<= 16 tokens),
+        # moe_w8a8_prefill (from 1024), vLLM's Triton int8 path between.
+        moe = env.mod("moe")
+        geo = dict(dtype="bf16", weight_dtype="int8", weight_bits=8, quant="int8", group_size=0,
+                   activation=act)
+        kd, wd = env.explain("moe_w8a8_decode", silu_mul=True, activation_dtype="bf16", tokens=1,
+                             k=k13, n=n13, **geo)
+        kp, wp = env.explain("moe_w8a8_prefill", silu_mul=True, activation_dtype="int8", **geo)
+        dec = (_off(layer, "moe_w8a8_decode", VLLM, stock) if env.disabled("moe_w8a8_decode")
+               else _v(layer, "decode", "moe_w8a8_decode", kd, HIP if kd else VLLM,
+                       wd or f"<= {moe._W8A8_DECODE_MAX_TOKENS} tokens; {stock} above"))
+        pre = (_off(layer, "moe_w8a8_prefill", VLLM, stock) if env.disabled("moe_w8a8_prefill")
+               else _v(layer, "prefill", "moe_w8a8_prefill", kp, HIP if kp else VLLM,
+                       wp or f"from {moe._W8A8_PREFILL_MIN_TOKENS} tokens; {stock} below"))
+        return [dec, pre]
     elif fmt in (FP8_BLOCK, FP8_CHANNEL):
         op, rop = "moe_fp8", "moe_gemm_fp8"
         raw = not env.disabled("moe_fp8_raw") and env.fp16_ok()
@@ -507,6 +543,20 @@ def _moe(layer: Layer, env: _Env) -> list[Verdict]:
     dec_ok = first == 1
     dec = _v(layer, "decode", op, kern if dec_ok else None, HIP if dec_ok else VLLM,
              None if dec_ok else f"below the measured floor (moe.py _MIN_ROWS): {stock} up to {first - 1 if first else 'all'} tokens")
+    if fmt == INT4 and dec_ok and not env.disabled("moe_w4a16_decode"):
+        cap = getattr(moe, "_W4_DECODE_MAX_TOKENS", 0)
+        geo4 = {"dtype": "bf16", "weight_dtype": "uint8", "weight_bits": 4, "quant": "wna16",
+                "group_size": g.get("group_size"), "activation": act, "tokens": 1}
+        k4, _ = env.explain("moe_w4a16_decode", silu_mul=True, k=k13, n=n13, **geo4)
+        k4b, _ = env.explain("moe_w4a16_decode", silu_mul=False, k=k2, n=n2, **geo4)
+        if not env.gate("moe_w4a16_decode"):
+            dec = _v(layer, "decode", op, kern, HIP, f"moe_w4a16_decode off for {env.arch} (ARCH_GATED)")
+        elif cap > 0 and k4 and k4b:
+            dec = _v(layer, "decode", "moe_w4a16_decode", k4, HIP,
+                     f"up to {cap} tokens (moe_w4a16_decode on for {env.arch}); {kern} above")
+        elif cap == 0:
+            dec = _v(layer, "decode", op, kern, HIP,
+                     "moe_w4a16_decode token cap 0 (STRIX_MOE_W4_DECODE_MAX_TOKENS)")
     pre_kern, pre_why = kern, None
     if fmt == INT4 and env.gate("moe_w4a8") and moe._w4a8_ok(max(PREFILL_ROWS), g.get("group_size") or 0, n13, k13):
         k8, w8 = env.explain("moe_gemm_w4a8", silu_mul=True, dtype="bf16", activation_dtype="int8", weight_dtype="uint8",
