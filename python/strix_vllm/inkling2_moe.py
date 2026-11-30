@@ -11,8 +11,15 @@ experts run on:
 - larger batches: grouped GEMMs that decode the weights from their bits into
   bf16 WMMA tiles.
 
+Routing (router GEMV, top-k, the tile layout) is one launch for up to 16
+tokens (`route_bf16_fused`): split-K router programs, the last of which to
+finish selects every token's experts and places its rows, with the port's
+arithmetic, so the experts and weights match its unfused kernels bitwise
+(`STRIX_DISABLE=inkling2_route` keeps those). Larger batches take the port's
+three launches with a bf16 scatter.
+
 Installed over `vllm.models.inkling2.amd.moe.Inkling2MoE.forward`; the
-checkpoint layout and the routing / combine kernels are the port's.
+checkpoint layout, the routing math and the combine kernel are the port's.
 """
 
 from __future__ import annotations
@@ -27,13 +34,21 @@ from vllm.forward_context import get_forward_context, is_forward_context_availab
 from vllm.models.inkling2.amd.ops.activation import _row_inputs, _situ
 from vllm.models.inkling2.amd.ops.linear import k_group_partials
 from vllm.models.inkling2.amd.ops.moe import (
+    _key_values,
+    _load_bias,
+    _local_experts,
+    _log_sigmoid,
     _pick,
     _place_rows,
     _route_tokens_kernel,
+    _routing_weights,
+    _top_keys,
     combine,
 )
 from vllm.models.inkling2.amd.ops.mxfp8 import _scale_offsets
-from vllm.triton_utils import tl, triton
+from vllm.triton_utils import tl, tldevice, triton
+
+from strix_vllm import disabled
 
 # Batches up to this many tokens (8 experts each of 128: about a row per
 # expert tile) take the GEMVs.
@@ -44,6 +59,30 @@ HIP_GEMV = os.environ.get("STRIX_INKLING2_HIP_GEMV", "1") == "1"
 # 1 / 8 / 25 tokens: 0.14 / 0.64 / 1.32 ms against 0.17 / 0.80 / 1.39 for a
 # row per program; the grouped dot kernel takes over from about 96 tokens.
 NVFP4_TILE_GEMV_MAX_CTAS = 152
+
+# Batches up to this many tokens (one 16-row WMMA tile of the router, and at
+# most one layout tile per expert) route in one launch (`route_bf16_fused`).
+FUSED_ROUTE = not disabled("inkling2_route")
+FUSED_ROUTE_MAX_TOKENS = 16
+# `route_bf16` takes the fused route up to this many tokens when w13 gathers
+# token rows (NVFP4 blocks) / when the rows are copied (MXFP8 blocks):
+# bench/kernels/inkling2_route.py, us old / fused, gather 1 token 18.0 /
+# 11.1, 4: 19.3 / 12.8, 8: 20.0 / 16.8, 16: 20.3 / 28.3; copy 4: 20.5 /
+# 16.2, 8: 21.3 / 22.0. In the model (profile_model.py decode, ms/step off /
+# on) it won only at 1 sequence (20.69 / 20.53); 4 and 8 sequences were slower
+# (35.12 / 35.34, 55.53 / 56.25), so it stays on the port's kernels from 3
+# (served with DSpark, limits 2 / 4 / 8 were level: 56.9 / 56.7 / 56.7 tok/s
+# at one request).
+FUSED_ROUTE_TOKENS = 2
+# Router columns per program: 128 experts x 3 K groups (hidden 2304) are 24
+# programs at 16, 12 at 32 (the port's `k_group_partials` tile).
+FUSED_ROUTE_BN = 16
+# Tokens selected at a time in `_route_fused_kernel` (register pressure).
+FUSED_ROUTE_SEL = 8
+# `gate.counters` slot of `_route_fused_kernel`: the port's fused route
+# kernel, which also counts in slot 0, never runs on gfx1151; its unfused
+# route kernel counts in slot 32.
+_FUSED_ROUTE_DONE = tl.constexpr(0)
 
 
 @triton.jit
@@ -365,7 +404,372 @@ def _situ_bf16_kernel(
         row, gamma = _row_inputs(Rows, Gammas, r, num_rows)
 
 
+@triton.jit
+def _router_tile(X, W, T, E: tl.constexpr, H: tl.constexpr, cols, k):
+    """x rows [16, 128] and router columns [128, BN] of the K tile `k`."""
+    rows = tl.arange(0, 16)
+    x = tl.load(
+        X + rows[:, None] * H + k[None, :],
+        (rows[:, None] < T) & (k[None, :] < H),
+        other=0,
+    )
+    w = tl.load(
+        W + cols[None, :] * H + k[:, None],
+        (cols[None, :] < E) & (k[:, None] < H),
+        other=0,
+    )
+    return x, w
+
+
+@triton.jit
+def _router_partial(
+    X,
+    W,
+    Partials,
+    T,
+    TP: tl.constexpr,
+    E: tl.constexpr,
+    H: tl.constexpr,
+    BN: tl.constexpr,
+    pid_n,
+    pid_k,
+):
+    """The port's `_k_group_tile` (SPLIT, 16 rows): K group `pid_k`'s fp32
+    partial of `X @ W.T` for BN router columns, as the same chain of dots
+    over the group's eight 128-wide K tiles from zero, so each logit partial
+    is bitwise the same. All eight tiles are loaded before the first dot, so
+    their reads are in flight at once (the port's loop waits for each tile:
+    at 1-16 rows the GEMV is latency bound). Rows [T, TP) are stored as
+    zeros (x rows masked)."""
+    cols = pid_n * BN + tl.arange(0, BN)
+    k = pid_k * 1024 + tl.arange(0, 128)
+    x0, w0 = _router_tile(X, W, T, E, H, cols, k)
+    x1, w1 = _router_tile(X, W, T, E, H, cols, k + 128)
+    x2, w2 = _router_tile(X, W, T, E, H, cols, k + 256)
+    x3, w3 = _router_tile(X, W, T, E, H, cols, k + 384)
+    x4, w4 = _router_tile(X, W, T, E, H, cols, k + 512)
+    x5, w5 = _router_tile(X, W, T, E, H, cols, k + 640)
+    x6, w6 = _router_tile(X, W, T, E, H, cols, k + 768)
+    x7, w7 = _router_tile(X, W, T, E, H, cols, k + 896)
+    partial = tl.zeros((16, BN), tl.float32)
+    partial = tl.dot(x0, w0, partial)
+    partial = tl.dot(x1, w1, partial)
+    partial = tl.dot(x2, w2, partial)
+    partial = tl.dot(x3, w3, partial)
+    partial = tl.dot(x4, w4, partial)
+    partial = tl.dot(x5, w5, partial)
+    partial = tl.dot(x6, w6, partial)
+    partial = tl.dot(x7, w7, partial)
+    rows = tl.arange(0, 16)
+    tl.store(
+        Partials + (pid_k * TP + rows[:, None]) * E + cols[None, :],
+        partial,
+        (rows[:, None] < TP) & (cols[None, :] < E),
+    )
+
+
+@triton.jit
+def _route_fused_kernel(
+    X,
+    GateWeight,
+    Bias,
+    Partials,
+    ExpertBounds,
+    Padding,
+    Counters,
+    Masks,
+    Scratch,
+    ScratchWeights,
+    Src2Dst,
+    Gammas,
+    Rows,
+    Tiles,
+    RowToken,
+    T,
+    route_scale,
+    H: tl.constexpr,
+    E: tl.constexpr,
+    E_POW2: tl.constexpr,
+    GROUPS: tl.constexpr,
+    TOPK: tl.constexpr,
+    NUM_LOCAL: tl.constexpr,
+    LOCAL_POW2: tl.constexpr,
+    TILE: tl.constexpr,
+    MAX_CTAS: tl.constexpr,
+    TP: tl.constexpr,
+    SEL: tl.constexpr,
+    BN: tl.constexpr,
+    GATHER: tl.constexpr,
+):
+    # Each program computes one (K group, BN experts) router partial for all
+    # T <= 16 tokens. The last program to finish (a count, no waiting:
+    # spinning on other programs hangs on gfx1151) selects the experts of
+    # every token with the port's `_select_experts` math and lays out their
+    # rows as the port's `_place_token` does for batches of at most TILE
+    # tokens: experts in local order, one tile each, a tile's rows in token
+    # order. The port's unfused kernels rank a tile's rows in atomic order
+    # instead; every consumer finds a row through `src2dst` / `rows`, so only
+    # the order within a tile differs.
+    #
+    # Masks: a bit per token for each local expert (the experts' `counts`,
+    # zero between launches). Scratch: each expert's tile and first routed
+    # row ([2, LOCAL_POW2]), then each (token, slot)'s local expert and
+    # (ScratchWeights, the same bytes) weight ([TP * TOPK] each).
+    pid = tl.program_id(0)
+    N_TILES: tl.constexpr = (E + BN - 1) // BN
+    ROUTERS: tl.constexpr = N_TILES * GROUPS
+    TS: tl.constexpr = TP * TOPK
+    _router_partial(
+        X, GateWeight, Partials, T, TP, E, H, BN, pid % N_TILES, pid // N_TILES
+    )
+    # Every wave's partial is stored before the count (release); the last
+    # program's loads come after it (acquire).
+    tl.debug_barrier()
+    done = tl.atomic_add(Counters + _FUSED_ROUTE_DONE, 1, sem="acq_rel", scope="gpu")
+    if done == ROUTERS - 1:
+        tl.store(Counters + _FUSED_ROUTE_DONE, 0)
+        bias = _load_bias(Bias, E, E_POW2)
+        lo = tl.load(ExpertBounds)
+        hi = tl.load(ExpertBounds + 1)
+        picks = Scratch + 2 * LOCAL_POW2
+        pick_weights = ScratchWeights + 2 * LOCAL_POW2 + TS
+        # `_select_experts` (SORT), SEL tokens at a time (registers).
+        for c in tl.static_range(TP // SEL):
+            tokens = c * SEL + tl.arange(0, SEL)
+            logits, keys, top = _top_keys(
+                Partials, bias, tokens, TP, E, E_POW2, GROUPS, TOPK
+            )
+            ids = E - (top & 0xFFFF).to(tl.int32)
+            weights = _routing_weights(
+                _log_sigmoid(_key_values(logits, keys, top)), route_scale, TOPK
+            )
+            padding = tokens >= T
+            if Padding is not None:
+                padding = padding | (
+                    tl.load(Padding + tokens, tokens < T, other=0) != 0
+                )
+            local = _local_experts(ids, lo, hi, padding)
+            slots = tokens[:, None] * TOPK + tl.arange(0, TOPK)[None, :]
+            tl.atomic_or(Masks + local, 1 << tokens[:, None], local >= 0, sem="relaxed")
+            tl.store(picks + slots, local)
+            tl.store(pick_weights + slots, weights)
+        tl.debug_barrier()
+        # Experts in local order, one tile each (`_place_token`).
+        experts = tl.arange(0, LOCAL_POW2)
+        in_range = experts < NUM_LOCAL
+        masks = tl.load(Masks + experts, in_range, other=0, cache_modifier=".cg")
+        sizes = tldevice.popc(masks)
+        used = (masks != 0).to(tl.int32)
+        tl.store(Scratch + experts, tl.cumsum(used, 0) - used)
+        tl.store(Scratch + LOCAL_POW2 + experts, tl.cumsum(sizes, 0) - sizes)
+        num_tiles = tl.sum(used, 0)
+        tl.store(Tiles + 2 * MAX_CTAS, num_tiles)
+        tl.store(Tiles + 2 * MAX_CTAS + 1, num_tiles * TILE)
+        tl.store(Tiles + 2 * MAX_CTAS + 2, tl.sum(sizes, 0))
+        tl.debug_barrier()
+        slots = tl.arange(0, TS)
+        token = slots // TOPK
+        local = tl.load(picks + slots, cache_modifier=".cg")
+        weights = tl.load(pick_weights + slots, cache_modifier=".cg")
+        routed = local >= 0
+        mine = tl.load(Masks + local, routed, other=0, cache_modifier=".cg")
+        tile = tl.load(Scratch + local, routed, other=0, cache_modifier=".cg")
+        first_row = tl.load(
+            Scratch + LOCAL_POW2 + local, routed, other=0, cache_modifier=".cg"
+        )
+        rank = tldevice.popc(mine & ((1 << token) - 1))
+        dst = tl.where(routed, tile * TILE + rank, -1)
+        tl.store(Src2Dst + slots, dst, slots < T * TOPK)
+        tl.store(Gammas + dst, weights, routed)
+        tl.store(Rows + first_row + rank, dst, routed)
+        if GATHER:
+            tl.store(RowToken + dst, token, routed)
+        expert_first = routed & (rank == 0)
+        tl.store(Tiles + tile, local, expert_first)
+        tl.store(
+            Tiles + MAX_CTAS + tile, tile * TILE + tldevice.popc(mine), expert_first
+        )
+        # Every thread has read the masks: zero them for the next launch.
+        tl.debug_barrier()
+        tl.store(Masks + experts, 0, in_range)
+
+
+@triton.jit
+def _copy_rows_kernel(
+    X,
+    Src2Dst,
+    Values,
+    H: tl.constexpr,
+    TOPK: tl.constexpr,
+    HEAD: tl.constexpr,
+    TAIL: tl.constexpr,
+):
+    # Copies token t's bf16 row to its layout row of slot s (program (t, s)).
+    token = tl.program_id(0).to(tl.int64)
+    row = tl.load(Src2Dst + token * TOPK + tl.program_id(1)).to(tl.int64)
+    if row >= 0:
+        head = tl.load(X + token * H + tl.arange(0, HEAD))
+        tl.store(Values + row * H + tl.arange(0, HEAD), head)
+        if TAIL > 0:
+            tail = tl.load(X + token * H + HEAD + tl.arange(0, TAIL))
+            tl.store(Values + row * H + HEAD + tl.arange(0, TAIL), tail)
+
+
+def fused_route_ok(tokens, topk, num_local, plan) -> bool:
+    """Whether `route_bf16` takes `route_bf16_fused` for this batch."""
+    return (
+        FUSED_ROUTE
+        and 1 <= tokens <= FUSED_ROUTE_MAX_TOKENS
+        and plan.tile >= tokens
+        and topk & (topk - 1) == 0
+        and num_local <= 256
+    )
+
+
+def route_bf16_fused(
+    x,
+    gate_weight,
+    bias,
+    counters,
+    counts,
+    topk,
+    route_scale,
+    expert_bounds,
+    plan,
+    is_padding=None,
+    gather=False,
+    partials=None,
+):
+    """`route_bf16` for up to 16 tokens in one launch (`_route_fused_kernel`;
+    a second copies the bf16 rows unless `gather`). `counts` holds the
+    experts' token masks during the launch and is left zeroed, as the
+    unfused kernels leave it. `partials` (fp32 `[cdiv(hidden, 1024),
+    next_pow2(tokens), experts]`) receives the router's K-group partials
+    when given (tests)."""
+    tokens, hidden = x.shape
+    experts = gate_weight.shape[0]
+    num_local = counts.numel()
+    assert x.is_contiguous() and gate_weight.is_contiguous()
+    assert tokens <= FUSED_ROUTE_MAX_TOKENS and plan.tile >= tokens
+    device = x.device
+    tp = triton.next_power_of_2(tokens)
+    local_pow2 = triton.next_power_of_2(num_local)
+    scratch = torch.empty(
+        2 * local_pow2 + 2 * tp * topk, dtype=torch.int32, device=device
+    )
+    groups = triton.cdiv(hidden, 1024)
+    if partials is None:
+        partials = torch.empty(
+            (groups, tp, experts), dtype=torch.float32, device=device
+        )
+    assert partials.shape == (groups, tp, experts) and partials.is_contiguous()
+    n = tokens * topk
+    rows = plan.rows
+    src2dst = torch.empty(n, dtype=torch.int32, device=device)
+    gammas = torch.empty(rows, dtype=torch.float32, device=device)
+    routed = torch.empty(n, dtype=torch.int32, device=device)
+    tiles = torch.empty(2 * plan.max_ctas + 3, dtype=torch.int32, device=device)
+    if gather:
+        values = torch.empty(rows, dtype=torch.int32, device=device)
+    else:
+        values = torch.empty((rows, hidden), dtype=torch.bfloat16, device=device)
+    bn = FUSED_ROUTE_BN
+    _route_fused_kernel[(triton.cdiv(experts, bn) * groups,)](
+        x,
+        gate_weight,
+        bias,
+        partials,
+        expert_bounds,
+        is_padding,
+        counters,
+        counts,
+        scratch,
+        scratch.view(torch.float32),
+        src2dst,
+        gammas,
+        routed,
+        tiles,
+        values if gather else src2dst,
+        tokens,
+        route_scale,
+        H=hidden,
+        E=experts,
+        E_POW2=triton.next_power_of_2(experts),
+        GROUPS=groups,
+        TOPK=topk,
+        NUM_LOCAL=num_local,
+        LOCAL_POW2=local_pow2,
+        TILE=plan.tile,
+        MAX_CTAS=plan.max_ctas,
+        TP=tp,
+        SEL=min(tp, FUSED_ROUTE_SEL),
+        BN=bn,
+        GATHER=gather,
+        num_warps=4,
+        num_stages=2,
+    )
+    if not gather:
+        head = 1 << (hidden.bit_length() - 1)
+        _copy_rows_kernel[(tokens, topk)](
+            x,
+            src2dst,
+            values,
+            H=hidden,
+            TOPK=topk,
+            HEAD=head,
+            TAIL=hidden - head,
+            num_warps=2,
+        )
+    return (src2dst, gammas, routed, tiles), values
+
+
 def route_bf16(
+    x,
+    gate_weight,
+    bias,
+    counters,
+    counts,
+    topk,
+    route_scale,
+    expert_bounds,
+    plan,
+    is_padding=None,
+    gather=False,
+):
+    """Router, top-k and the tile layout with bf16 rows: `route_bf16_fused`
+    for batches of up to `FUSED_ROUTE_TOKENS`, else `route_bf16_unfused`."""
+    if x.shape[0] <= FUSED_ROUTE_TOKENS and fused_route_ok(
+        x.shape[0], topk, counts.numel(), plan
+    ):
+        return route_bf16_fused(
+            x,
+            gate_weight,
+            bias,
+            counters,
+            counts,
+            topk,
+            route_scale,
+            expert_bounds,
+            plan,
+            is_padding,
+            gather,
+        )
+    return route_bf16_unfused(
+        x,
+        gate_weight,
+        bias,
+        counters,
+        counts,
+        topk,
+        route_scale,
+        expert_bounds,
+        plan,
+        is_padding,
+        gather,
+    )
+
+
+def route_bf16_unfused(
     x,
     gate_weight,
     bias,
@@ -603,6 +1007,7 @@ def _mxfp8_scales_ok(weight_scale) -> bool:
 
 
 def gemm_mxfp8(act, weight, weight_scale, tiles, plan):
+    """Grouped MXFP8 GEMM."""
     _, n, k = weight.shape
     out = torch.empty((plan.rows, n), dtype=torch.bfloat16, device=act.device)
     tile = plan.tile

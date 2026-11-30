@@ -3,7 +3,7 @@
 128 experts x 512 routed rows, w13 2304x2304 and w2 2304x1152), under CUDA
 graphs, checked against a dequantized fp32 GEMM on two experts.
 
-    bench/container/run.sh python bench/kernels/nvfp4_moe_wmma.py [--save out.pt]
+    bench/container/run.sh python bench/kernels/nvfp4_moe_wmma.py [--rows R] [--tile T] [--save out.pt]
 """
 
 import argparse
@@ -64,12 +64,13 @@ def main():
 
         run()
         torch.cuda.synchronize()
-        # Reference on experts 0 and 77, their first rows.
+        # Reference on experts 0 and 77, all their rows (rows past a 128-row
+        # boundary run in the block before them).
         errs = []
         for e in (0, 77):
             r0 = e * per * a.tile
-            ref = act[r0 : r0 + 64].float() @ dequant(w[e], s[e], amax[e], den[0]).t()
-            got = out[r0 : r0 + 64].float()
+            ref = act[r0 : r0 + a.rows].float() @ dequant(w[e], s[e], amax[e], den[0]).t()
+            got = out[r0 : r0 + a.rows].float()
             errs.append(((got - ref).norm() / ref.norm()).item())
         gr = torch.cuda.CUDAGraph()
         with torch.cuda.graph(gr):

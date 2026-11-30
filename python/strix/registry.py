@@ -974,9 +974,11 @@ KERNELS: list[Kernel] = [
             "quant": "nvfp4",
             "group_size": (16,),
             "swiglu": (True, False),
-            "tile_rows": Range(lo=64),
+            "tile_rows": (64, Range(lo=128, multiple=128)),
         },
-        {"block_m": (64, 128), "block_n": 128, "block_k": 64},
+        # 192: an expert's last full 128-row block also runs a remainder of
+        # up to 64 rows on the weight tiles it decoded (tile_rows >= 128).
+        {"block_m": (64, 128, 192), "block_n": 128, "block_k": 64},
     ),
     Kernel(
         "nvfp4_moe_gemv",
@@ -1010,9 +1012,30 @@ KERNELS: list[Kernel] = [
             "quant": "mxfp8",
             "group_size": (32,),
             "swiglu": (True, False),
-            "tile_rows": Range(lo=64),
+            "tile_rows": (64, Range(lo=128, multiple=128)),
         },
-        {"block_m": (64, 128), "block_n": 128, "block_k": 64},
+        # 192: an expert's last full 128-row block also runs a remainder of
+        # up to 64 rows on the weight tiles it decoded (tile_rows >= 128).
+        {"block_m": (64, 128, 192), "block_n": 128, "block_k": 64},
+    ),
+    Kernel(
+        "inkling2_route_fused",
+        "inkling2_route",
+        "(Triton, python/strix_vllm/inkling2_moe.py) Inkling 2 MoE routing "
+        "for decode and verify batches in one launch: split-K router "
+        "programs (16 experts x one 1024-wide K group each, the port's "
+        "chain of 128-wide bf16 dots, so the logits are bitwise its "
+        "k_group_partials), the last to finish selects every token's top-k "
+        "and lays out its rows (the port's selection and weight math: same "
+        "experts, same weights). A second launch copies the bf16 rows when "
+        "w13 does not read token rows directly",
+        {
+            **_BF16,
+            "tokens": Range(lo=1, hi=16),
+            "top_k": (1, 2, 4, 8, 16),
+            "local_experts": Range(lo=1, hi=256),
+        },
+        {"block_m": 16, "block_n": 16, "block_k": 128, "threads": 128},
     ),
     # ----------------------------------------------------- quantized dense
     Kernel(
