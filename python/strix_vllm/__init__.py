@@ -229,6 +229,7 @@ def register() -> None:
         inkling2,
         int8,
         linear,
+        lm_head_w8,
         moe,
         mxfp4,
         norm,
@@ -248,6 +249,8 @@ def register() -> None:
     attn.register()
     qwen4_exp.register()
     dense_w8.register()
+    # After dense_w8: its hooks on the unquantized methods run inside these.
+    lm_head_w8.register()
     draft_head.register()
     inkling2.register()
     # On where the XDNA2 NPU is usable (npu.unavailable()); STRIX_DISABLE=npu turns it off.

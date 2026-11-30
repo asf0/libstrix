@@ -60,6 +60,7 @@ XDNA2 NPU; it is on by itself where the NPU is usable, see
 | `hc_combine_norm` | Triton, moved from the fork (`strix_vllm/qwen4_exp_triton.py`) | Qwen4Exp `hc_combine_norm` with one program per row (9.2 -> 5.2 ms at 16k rows) | batch >= 512 rows |
 | `dense_w8` | `w8a16_skinny_gemm` on int8 copies | **decode** copies of unquantized bf16 linears and the LM head: the bf16 weight stays for prefill, batches of <= 5 rows read an int8 copy, and 6-8 rows (a DFlash 2 verify step) on weights of 8M elements or more (Qwen3.8-Flash-Next decode 51 -> 37 ms/step; GSM8K 93 vs 92; LM head at 7 rows 3.3 ms against 5.5 ms bf16) | bf16 2-D weights, K % 16 == 0; each copy is checked against bf16 at load |
 | `draft_head` | strix FP8 linear on vLLM's `quantized_lm_head_copy` | a DFlash or DSpark draft that shares the target's LM head gets a private FP8 copy of it when its speculative config asks for an FP8 draft (`"quantization": "fp8_per_channel"`); the target keeps its bf16 head | bf16 LM head without bias |
+| `lm_head_w8` | `w8a16_skinny_gemm` (1-8 rows), `w8a8_wmma_gemm` (more rows) | **opt-in** (`STRIX_LM_HEAD_W8=replace128`, `replace64` or `rescore`): the target's LM head in int8, see [int8 LM head](#int8-lm-head); takes the head from `dense_w8` | bf16/fp16 `ParallelLMHead`, K % 128 == 0; checked against bf16 at load |
 | `inkling2_moe` | `nvfp4_moe_wmma`, `mxfp8_moe_wmma` (prefill, fp16 WMMA with the e2m1 / e4m3 decode at the LDS commit), `nvfp4_moe_gemv` (decode-sized tiles of <= 16 rows) | the ROCm Inkling2 port's MoE forward (`Inkling2MoE.forward`): bf16 rows instead of MXFP8 activations, the experts rewritten in place to a pre-tiled layout, the port's softcapped SwiGLU and the routing weights in the w13 epilogue (hardware exp2 / rcp), w13 reading token rows directly | NVFP4 experts with e4m3 block scales and MXFP8 experts (layers 20-23 of Inkling 2 Mini, scale bytes in the fp16 range), K % 64 == 0, N % 128 == 0 |
 | `inkling2_loop` | Triton (`python/strix_vllm/inkling2_loop.py`) | the loop message controllers (`Inkling2LoopDecoderLayer.blend`): split-K down / up kernels for <= 16 tokens, and for prefill the gain/forget made in place inside the blend and RMSNorm (never stored) | rank 16-128, hidden % 128 == 0 |
 | `inkling2_attention` | `inkling_rel_attn_prefill` (`attn_prefill_bf16` with Inkling's relative logits and gate/sink epilogue) | the port's `gated_rel_attention` (prefill and mixed batches) and its `rel_attention_prefill` hook: window layers compute their relative logits in the kernel from the clipped r (one WMMA per 16 distances, sheared through LDS), so the prologue skips the 315 MB sheared table of a 5k-token chunk; full layers read the table. The output gate and the per-token sink are applied in the epilogue (bf16 out) | head 128, GQA 3, bf16 or int8 KV (`int8_per_token_head`), page % 32 == 0; 4 query tiles per block on full layers, 2 on window layers |
@@ -74,6 +75,47 @@ caches on its own env vars and config only, so the plugin adds
 `STRIX_VLLM_CACHE_KEY` (a digest of `STRIX_DISABLE`, `STRIX_ENABLE` and the
 plugin source) to vLLM's cache key; without it, a graph traced with the plugin
 off could be replayed with it on.
+
+## int8 LM head
+
+`STRIX_LM_HEAD_W8=<mode>` (unset: bf16) turns the target model's LM head
+into symmetric int8 (`python/strix_vllm/lm_head_w8.py`), for A/B runs against
+the bf16 head. vLLM computes logits only for the sampled positions, so the head
+sees 1 row per sequence in prefill, 1 + drafts per sequence in a verify step
+and one per sequence in batched decode: 1-8 rows run `w8a16_skinny_gemm`, more
+rows `w8a8_wmma_gemm` (activations quantized per (row, 128-group) in the op).
+Scales are absmax per group along K, stored in bf16, and the weight is rounded
+against the stored scale.
+
+| mode | group | bf16 weight | Qwen3.8-27B head (248,320 x 5,120) against 2.37 GiB bf16 |
+| --- | --- | --- | --- |
+| `replace128` | 128 | freed | 1.27 GiB (int8 with 128 B row pad, bf16 + fp32 scales): -1.10 GiB |
+| `replace64` | 64 | freed | 1.32 GiB: -1.04 GiB |
+| `rescore` | 128 | kept | +1.27 GiB |
+
+- **Error.** On the Qwen3.8-27B head (every 4th 4,096-row chunk) the
+  dequantized weight is off by 0.688 % (relative Frobenius) at group 128,
+  0.620 % at 64 and 0.552 % at 32; rounding the scale to bf16 after
+  quantizing, as `dense_w8` does, gives 0.706 % at 128. Logits of random
+  rows follow the weight error (0.696 / 0.627 / 0.559 %).
+- **rescore.** Logits come from int8; per row the top
+  `STRIX_LM_HEAD_RESCORE_K` (default 64) are recomputed from the gathered bf16
+  rows (bf16 products summed in fp32, rounded once, as the bf16 GEMM) and
+  scattered back, and every other logit is capped at the smallest recomputed
+  one. Greedy argmax equals the bf16 head's whenever the bf16 argmax is in the
+  int8 top K. Fixed shapes, no host sync: it runs inside CUDA graphs.
+- **Drafts.** Only the target's head converts. A draft that shares it reads
+  the int8 head; with a replace mode `draft_head` makes no FP8 copy of it
+  (`"quantization": "fp8_per_channel"`), which saves that copy's byte per
+  weight as well.
+- **After the matmul.** Soft-capping, scaling and the vocabulary cut stay in
+  vLLM's `LogitsProcessor`; an fp32 head (`head_dtype`) gets fp32 logits. A
+  tied head shares the embeddings' weight, so a replace mode frees nothing
+  there.
+- **Load check.** The int8 product is compared with bf16 on random rows (1 row
+  on the skinny op, 16 on the WMMA op, and the rescored argmax); a head that
+  fails keeps bf16 and logs why. The load logs `libstrix: lm_head int8 <mode>
+  (<MB> int8 + scales, <MB> bf16 freed)`.
 
 ## NPU prefill
 

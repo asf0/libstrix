@@ -32,6 +32,12 @@ def _fp8_head_copy(model, target_model, vllm_config):
     head = get_target_lm_head(target_model, inner)
     if head is None or getattr(model, "lm_head", None) is not head:
         return model
+    from strix_vllm import lm_head_w8
+
+    if lm_head_w8.replaced(head):
+        # STRIX_LM_HEAD_W8=replace*: the shared head is int8 already and its
+        # bf16 weight is gone; the draft reads the int8 head.
+        return model
     from vllm.model_executor.layers.quantization.online.lm_head import (
         quantized_lm_head_copy,
     )
