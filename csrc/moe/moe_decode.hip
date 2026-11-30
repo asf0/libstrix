@@ -1,0 +1,1016 @@
+// SPDX-License-Identifier: MIT
+// Decode-sized expert GEMMs (<= 16 tokens: decode at 1-16 sequences, MTP /
+// DFlash verify steps) over float8_e4m3fn or int4 experts, routed from
+// topk_ids without moe_align_block_size. The same scheme as moe_w8a8_decode
+// (int8): every touched expert's weight rows are read once, for all of the
+// tokens routed to it, with fp32 sums (v_dot2_f32_f16 / v_dot2_f32_bf16 on
+// pairs of 16-bit values).
+//
+// Modes (each the arithmetic of the path it replaces at these sizes):
+//   fp8_raw  float8_e4m3fn experts [E, N, K], as moe_gemm_fp8_raw: e4m3 bytes
+//            widened to the fp16 holding value / 2^8 with integer ops
+//            (exact), fp16 activations (bf16 input is rounded to fp16 as it
+//            is staged, as torch's .to(float16)), fp32 products and sums, the
+//            scale (x 2^8) applied to fp32 partial sums: per 128-wide K block
+//            for 128x128 block scales, once at the end for per-channel
+//            scales. Fused activation out as fp16 (the next GEMM reads it
+//            raw) or bf16. K is any multiple of 16 bytes (a row's last
+//            512-byte load may be partial). moe_decode_kernel.
+//   w4       int4 experts in vLLM's Triton WNA16 layout (uint8 [E, N, K/2],
+//            byte j: k = 2j low nibble, 2j + 1 high, stored q + 8) with group
+//            128 scales [E, N, K/128] (bf16 / fp16), bf16 activations, at the
+//            Qwen3.8-Flash-Next shapes (w13 K = 2560 with silu, w2 K = 640).
+//            A lane's 16-byte load is one 32-k slice of a row, inside one
+//            group; it decodes to exact (q - 8) bf16 pairs (sign-extended
+//            nibble -> fp32 -> high half, as w4a16_skinny_gemm),
+//            v_dot2_f32_bf16 sums the slice per token from 0, and the slice
+//            sum is scaled by its group scale into the fp32 accumulator: the
+//            dequantized-weight GEMM with fp32 sums. It replaces
+//            moe_gemm_w4a16 at these sizes, whose group-128 path sums
+//            a * (128 + q) and a on the WMMA and folds s * (sum - 136 * rowsum)
+//            per group: the same products, in another order and with that
+//            cancellation, so the outputs agree to fp32 rounding, not bit for
+//            bit. moe_w4_stream_kernel.
+// The fused activation (silu / gelu_tanh) is the strix kernels' epilogue:
+// act(g) * u from the fp32 sums, rounded once.
+//
+// Routing. Block (x, y) belongs to routed slot y (of T * top_k); only a slot
+// whose rank among the slots naming its expert is a multiple of TB runs, for
+// itself and the next TB - 1 slots naming that expert (one block per touched
+// expert for real routings, which name an expert at most once per token). A
+// slot whose id is outside [0, E) - vLLM's -1 for CUDA-graph and DP padding
+// tokens - gets a zero row, as Triton's fused_moe writes. The grid is
+// (N / rows per block, T * top_k), from shapes only, so the launch can be
+// captured in a CUDA graph.
+//
+// fp8_raw: activations are staged in LDS as 16-bit rows (TB rows of K); the
+// host caps TB so they fit, so a batch of more tokens than TB runs an expert
+// once per TB of its slots. Lane l of a wave reads activation bytes 32 l.. of
+// each 512-byte weight chunk (32 lanes x 16 B): no bank conflicts. A wave
+// owns 32 weight rows (silu: 16 gate rows and their up rows) in TB batches of
+// R = 32 / TB rows. It walks (batch, chunk) steps of up to 16 row loads
+// (TB = 1: a batch's 32 rows are two steps), 16 loads per group, the next
+// group in flight across this group's math (double-buffered), and one
+// butterfly reduce-scatter leaves lane l with the full sum of
+// (row l / TB, token l % TB).
+#include <ATen/hip/HIPContext.h>
+#include <torch/all.h>
+
+#include <cstdint>
+#include <cstdlib>
+#include <utility>
+
+#include "../strix_common.h"
+
+namespace strix {
+namespace {
+
+constexpr int kDecMaxTokens = 16;
+constexpr int kChunkU4 = 32;     // uint4 per wave load (512 B)
+constexpr int kScaleBlock = 128;
+constexpr int kMaxKBlocks = 64;  // block scales: K <= 8192
+constexpr int kActLdsBudget = 60 * 1024;
+
+enum Act : int { kActNone = 0, kActSilu = 1, kActGeluTanh = 2 };
+enum ScaleType : int { kScaleF32 = 0, kScaleBf16 = 1, kScaleF16 = 2 };
+
+typedef __bf16 bf16x2_t __attribute__((ext_vector_type(2)));
+typedef _Float16 f16x2_t __attribute__((ext_vector_type(2)));
+
+__device__ __forceinline__ float dot2_bf16(uint32_t a, uint32_t b, float c) {
+  return __builtin_amdgcn_fdot2_f32_bf16(__builtin_bit_cast(bf16x2_t, a),
+                                         __builtin_bit_cast(bf16x2_t, b), c, false);
+}
+
+__device__ __forceinline__ float dot2_f16(uint32_t a, uint32_t b, float c) {
+  return __builtin_amdgcn_fdot2(__builtin_bit_cast(f16x2_t, a),
+                                __builtin_bit_cast(f16x2_t, b), c, false);
+}
+
+// w4: one 16-byte slice (32 k, plain nibble order: nibble j of word h is
+// k = 8h + j) -> 16 bf16 pairs of exact (q - 8): q ^ 8 is (q - 8) as a signed
+// nibble, |q - 8| <= 8 is exact in bf16, so a pair takes the high halves of
+// the two fp32 values (w4a16_skinny_gemm's bf16 decode).
+__device__ __forceinline__ void w4_pairs(const uint4& wv, uint32_t (&o)[16]) {
+  const uint32_t w[4] = {wv.x, wv.y, wv.z, wv.w};
+#pragma unroll
+  for (int h = 0; h < 4; ++h) {
+    const uint32_t x = w[h] ^ 0x88888888u;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const int lo = static_cast<int>(x << (28 - 8 * i)) >> 28;  // k = 8h + 2i
+      const int hi = static_cast<int>(x << (24 - 8 * i)) >> 28;  // k = 8h + 2i + 1
+      o[4 * h + i] = __builtin_amdgcn_perm(__float_as_uint(static_cast<float>(hi)),
+                                           __float_as_uint(static_cast<float>(lo)),
+                                           0x07060302u);
+    }
+  }
+}
+
+// Two e4m3 bytes (bits 0-7, 8-15) -> the fp16 pair holding value / 2^8, as
+// moe_gemm_fp8_raw decodes them.
+__device__ __forceinline__ uint32_t fp8x2_half_bits(uint32_t q) {
+  return ((q & 0x7Fu) << 7) | ((q & 0x80u) << 8) | ((q & 0x7F00u) << 15) |
+         ((q & 0x8000u) << 16);
+}
+
+// fp32 -> fp16 bits; the empty asm keeps the product before it from being
+// fused into the conversion (one rounding instead of two), as moe_gemm_fp8_raw.
+__device__ __forceinline__ uint16_t f16_out(float y) {
+  asm("" : "+v"(y));
+  return __builtin_bit_cast(uint16_t, static_cast<_Float16>(y));
+}
+
+// The strix FP8 kernels' fused activation (moe_gemm_w8a16.hip moe_gate).
+template <int ACT>
+__device__ __forceinline__ float strix_gate(float g) {
+  if constexpr (ACT == kActSilu) {
+    return g / (1.f + __expf(-g));
+  } else {
+    const float z = 0.7978845608028654f * (g + 0.044715f * g * g * g);
+    return 0.5f * g * (2.f - 2.f / (__expf(2.f * z) + 1.f));
+  }
+}
+
+template <int W>
+__device__ __forceinline__ void reduce_stage(float (&a)[32], int lane) {
+  const bool hi = lane & W;
+#pragma unroll
+  for (int i = 0; i < W; ++i) {
+    const float keep = hi ? a[i + W] : a[i];
+    const float send = hi ? a[i] : a[i + W];
+    a[i] = keep + __shfl_xor(send, W, kWave);
+  }
+}
+
+// 32 partial sums per lane -> lane l holds the wave's sum of value l.
+__device__ __forceinline__ float reduce_scatter32(float (&a)[32], int lane) {
+  reduce_stage<16>(a, lane);
+  reduce_stage<8>(a, lane);
+  reduce_stage<4>(a, lane);
+  reduce_stage<2>(a, lane);
+  reduce_stage<1>(a, lane);
+  return a[0];
+}
+
+template <int TB>
+constexpr int dec_waves() {
+  return TB >= 8 ? 4 : 2;
+}
+
+__device__ __forceinline__ float load_scale(const void* s, int type, int64_t i) {
+  if (type == kScaleF32) return static_cast<const float*>(s)[i];
+  const uint16_t raw = static_cast<const uint16_t*>(s)[i];
+  if (type == kScaleBf16) return __uint_as_float(uint32_t(raw) << 16);
+  return float(__builtin_bit_cast(_Float16, raw));
+}
+
+// mode fp8_raw.
+template <bool BLOCK, int TB, int ACT, bool OUT_F16>
+__global__ __launch_bounds__(dec_waves<TB>() * kWave) void moe_decode_kernel(
+    uint16_t* __restrict__ out, int64_t ldo,
+    const uint16_t* __restrict__ act, int64_t lda, int act_cvt,  // bf16 in, fp16 staged
+    const uint8_t* __restrict__ w, int64_t w_es, int64_t w_ld,   // bytes
+    const void* __restrict__ w_scale, int s_type, int64_t s_es, int64_t s_rs,
+    const int32_t* __restrict__ topk_ids, int slots, int a_top_k,
+    const float* __restrict__ topk_w, int n, int k, int num_experts) {
+  constexpr int kWaves = dec_waves<TB>();
+  constexpr int kThreads = kWaves * kWave;
+  constexpr int kBlockRows = kWaves * 32;
+  constexpr int kHalfRows = ACT != kActNone ? kBlockRows / 2 : kBlockRows;
+  constexpr int kEPC = 16;                // weights per lane per 16-byte load
+  constexpr int kD = kEPC / 2;            // dwords of 16-bit pairs per lane per chunk
+  constexpr int R = 32 / TB;              // rows per batch (R * TB = 32 sums)
+  constexpr int NB = TB;                  // batches per wave
+  // A step loads RL rows of one chunk of one batch (P steps cover a batch's
+  // R rows), and a group is U steps: kGL row loads, double-buffered.
+  constexpr int kGL = 16;
+  constexpr int RL = R > kGL ? kGL : R;
+  constexpr int P = R / RL;
+  constexpr int U = kGL / RL;
+  constexpr int H = ACT != kActNone ? R / 2 : R;  // rows per half of a batch
+  constexpr int kWaveRows = ACT != kActNone ? 16 : 32;
+  constexpr bool kActRegs = TB <= R;  // activation slices in registers, else weights
+
+  extern __shared__ __attribute__((aligned(16))) uint16_t s_act[];  // [TB][k]
+  __shared__ float s_tw[TB];
+  __shared__ int s_slot[TB];
+  __shared__ float s_ws[!BLOCK ? kBlockRows : 1];  // channel scale * 2^8
+  __shared__ float s_bs[BLOCK ? 2 : 1][BLOCK ? kMaxKBlocks : 1];  // block scale * 2^8
+  __shared__ int s_info[2];
+
+  const int tid = threadIdx.x, lane = tid % kWave;
+  const int wave = __builtin_amdgcn_readfirstlane(tid / kWave);
+  const int slot0 = blockIdx.y;
+  const int e = topk_ids[slot0];
+  const int half_n = n / 2;
+  const int r0 = blockIdx.x * kHalfRows;
+
+  if (e < 0 || e >= num_experts) {
+    for (int c = tid; c < kHalfRows; c += kThreads) out[(int64_t)slot0 * ldo + r0 + c] = 0;
+    return;
+  }
+  const uint8_t* we = w + (int64_t)e * w_es;
+
+  // Rank of slot0 among the slots naming e; the leaders gather TB slots.
+  if (wave == 0) {
+    int rank = 0;
+    for (int base = 0; base < slot0; base += kWave) {
+      const int j = base + lane;
+      rank += __builtin_popcount(__builtin_amdgcn_ballot_w32(j < slot0 && topk_ids[j] == e));
+    }
+    int cnt = 0;
+    for (int base = slot0; base < slots && cnt < TB; base += kWave) {
+      const int j = base + lane;
+      const bool m = j < slots && topk_ids[j] == e;
+      const uint32_t mask = __builtin_amdgcn_ballot_w32(m);
+      const int pos = cnt + (int)__builtin_amdgcn_mbcnt_lo(mask, 0u);
+      if (m && pos < TB) s_slot[pos] = j;
+      cnt += __builtin_popcount(mask);
+    }
+    if (lane == 0) {
+      s_info[0] = min(cnt, TB);
+      s_info[1] = rank % TB == 0;
+    }
+  }
+  __syncthreads();
+  if (!s_info[1]) return;
+  const int nrows = s_info[0];
+
+  const int ku = k / 16;  // uint4 per weight row
+  const int nch = (ku + kChunkU4 - 1) / kChunkU4;
+  const int steps = NB * nch * P;
+  const int groups = (steps + U - 1) / U;
+
+  const uint32_t rot = blockIdx.x * 5u + blockIdx.y * 7u + wave * 3u;
+  auto batch = [&](int bi) { return int((bi + rot) & (NB - 1)); };
+  auto half_idx = [&](int b, int rb) -> int {
+    const int idx = ACT != kActNone && rb >= H ? rb - H : rb;
+    return wave * kWaveRows + b * H + idx;
+  };
+  auto row_ptr = [&](int b, int rb) {
+    const int row =
+        r0 + half_idx(b, rb) + (ACT != kActNone && rb >= H ? half_n : 0);
+    return reinterpret_cast<const uint4*>(we + (int64_t)row * w_ld);
+  };
+
+  float acc[32];
+#pragma unroll
+  for (int i = 0; i < 32; ++i) acc[i] = 0.f;
+
+  // Step s -> (batch, chunk, part).
+  auto step_of = [&](int s, int& b, int& c, int& p) {
+    p = P == 1 ? 0 : s % P;
+    const int rest = P == 1 ? s : s / P;
+    c = rest % nch;
+    b = batch(rest / nch);
+  };
+  auto load = [&](uint4 (&dst)[U][RL], int g) {
+#pragma unroll
+    for (int u = 0; u < U; ++u) {
+      const int s = g * U + u;
+      if (s < steps) {  // uniform
+        int b, c, p;
+        step_of(s, b, c, p);
+        const int idx = c * kChunkU4 + lane;
+        const bool ok = idx < ku;
+#pragma unroll
+        for (int rl = 0; rl < RL; ++rl) {
+          dst[u][rl] = ok ? row_ptr(b, p * RL + rl)[idx] : make_uint4(0u, 0u, 0u, 0u);
+        }
+      }
+    }
+  };
+
+  uint4 wc[U][RL], wn[U][RL];
+
+  // Scales, routing weights and activation rows into LDS.
+  if constexpr (!BLOCK) {
+    for (int li = tid; li < kBlockRows; li += kThreads) {
+      const int row = li < kHalfRows ? r0 + li : half_n + r0 + li - kHalfRows;
+      s_ws[li] = load_scale(w_scale, s_type, (int64_t)e * s_es + row) * 256.0f;
+    }
+  }
+  if constexpr (BLOCK) {
+    // Gate rows (or all rows without an activation) lie in one 128-row scale
+    // block, and so do the up rows: N / 2 % 128 == 0, kHalfRows divides 128.
+    const int kbs = k / kScaleBlock;
+    constexpr int kHalves = ACT != kActNone ? 2 : 1;
+    for (int i = tid; i < kHalves * kbs; i += kThreads) {
+      const int h = i / kbs, kb = i % kbs;
+      const int row = h == 0 ? r0 : half_n + r0;
+      s_bs[h][kb] = static_cast<const float*>(w_scale)[(int64_t)e * s_es +
+                                                     (row / kScaleBlock) * s_rs + kb] *
+                    256.0f;
+    }
+  }
+  if (tid < nrows) s_tw[tid] = topk_w ? topk_w[s_slot[tid]] : 1.f;
+  const int ku8 = k / 8;  // uint4 of 16-bit activations per row
+  for (int i = tid; i < nrows * ku8; i += kThreads) {
+    const int r = i / ku8, v = i % ku8;
+    const int64_t arow = s_slot[r] / a_top_k;
+    uint4 x = reinterpret_cast<const uint4*>(act + arow * lda)[v];
+    if (act_cvt) {  // bf16 -> fp16, round to nearest even (torch's .to(float16))
+      uint32_t* p = reinterpret_cast<uint32_t*>(&x);
+#pragma unroll
+      for (int q = 0; q < 4; ++q) {
+        const _Float16 lo = static_cast<_Float16>(bf16_lo(p[q]));
+        const _Float16 hi = static_cast<_Float16>(bf16_hi(p[q]));
+        p[q] = uint32_t(__builtin_bit_cast(uint16_t, lo)) |
+               (uint32_t(__builtin_bit_cast(uint16_t, hi)) << 16);
+      }
+    }
+    reinterpret_cast<uint4*>(s_act + (int64_t)r * k)[v] = x;
+  }
+  __syncthreads();
+
+  auto epilogue = [&](int b) {
+    const float v0 = reduce_scatter32(acc, lane);
+    const int rb = lane / TB, t = lane % TB;
+    const bool up = ACT != kActNone && rb >= H;
+    const int hi = half_idx(b, rb);
+    float v = v0;
+    if constexpr (!BLOCK) v *= s_ws[hi + (up ? kHalfRows : 0)];
+    if constexpr (ACT != kActNone) {
+      const float u = __shfl_xor(v, 16, kWave);
+      if (lane < 16 && t < nrows) {
+        const float y = strix_gate<ACT>(v) * u;
+        out[(int64_t)s_slot[t] * ldo + r0 + hi] =
+            OUT_F16 ? f16_out(y) : (uint16_t)(pack_bf16x2(y, 0.f) & 0xFFFFu);
+      }
+    } else if (t < nrows) {
+      out[(int64_t)s_slot[t] * ldo + r0 + hi] =
+          (uint16_t)(pack_bf16x2(v * s_tw[t], 0.f) & 0xFFFFu);
+    }
+#pragma unroll
+    for (int i = 0; i < 32; ++i) acc[i] = 0.f;
+  };
+
+  // Lane weight chunk -> kD dwords of fp16 pairs.
+  auto prep = [&](const uint4& wv, uint32_t (&o)[kD]) {
+    const uint32_t q[4] = {wv.x, wv.y, wv.z, wv.w};
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      o[2 * i] = fp8x2_half_bits(q[i]);
+      o[2 * i + 1] = fp8x2_half_bits(q[i] >> 16);
+    }
+  };
+  auto dot = [&](const uint32_t (&wd)[kD], const uint32_t (&ad)[kD], float c) {
+#pragma unroll
+    for (int i = 0; i < kD; ++i) c = dot2_f16(wd[i], ad[i], c);
+    return c;
+  };
+  auto load_act = [&](int t, int aidx, uint32_t (&ad)[kD]) {
+    const uint4* p = reinterpret_cast<const uint4*>(s_act + (int64_t)t * k + aidx * kEPC);
+#pragma unroll
+    for (int i = 0; i < kD / 4; ++i) {
+      const uint4 x = p[i];
+      ad[4 * i] = x.x, ad[4 * i + 1] = x.y, ad[4 * i + 2] = x.z, ad[4 * i + 3] = x.w;
+    }
+  };
+  // Block scales multiply a chunk's partial sum; channel scales chain.
+  constexpr bool kPartial = BLOCK;
+
+  // One step: rows PART * RL .. + RL of batch b, chunk c (compile-time rows,
+  // so the accumulators stay in registers).
+  auto step = [&]<int PART>(const uint4 (&wv)[RL], int b, int c) {
+    const int idx = c * kChunkU4 + lane;
+    const int aidx = idx < ku ? idx : 0;  // its weights are zero
+    float sg = 1.f, su = 1.f;
+    if constexpr (BLOCK) {
+      const int kb = (aidx * kEPC) / kScaleBlock;
+      sg = s_bs[0][kb];
+      su = ACT != kActNone ? s_bs[1][kb] : sg;
+    }
+    if constexpr (kActRegs) {
+      uint32_t ad[TB][kD];
+#pragma unroll
+      for (int t = 0; t < TB; ++t) {
+        if (t < nrows) {
+          load_act(t, aidx, ad[t]);
+        } else {
+#pragma unroll
+          for (int i = 0; i < kD; ++i) ad[t][i] = 0u;
+        }
+      }
+#pragma unroll
+      for (int rl = 0; rl < RL; ++rl) {
+        constexpr int kBase = PART * RL;
+        const int rb = kBase + rl;
+        const float sb = ACT != kActNone && rb >= H ? su : sg;
+        uint32_t wd[kD];
+        prep(wv[rl], wd);
+#pragma unroll
+        for (int t = 0; t < TB; ++t) {
+          if constexpr (kPartial)
+            acc[rb * TB + t] = __builtin_fmaf(dot(wd, ad[t], 0.f), sb, acc[rb * TB + t]);
+          else
+            acc[rb * TB + t] = dot(wd, ad[t], acc[rb * TB + t]);
+        }
+      }
+    } else {
+      uint32_t wd[RL][kD];
+#pragma unroll
+      for (int rl = 0; rl < RL; ++rl) prep(wv[rl], wd[rl]);
+#pragma unroll
+      for (int t = 0; t < TB; ++t) {
+        if (t < nrows) {  // uniform
+          uint32_t ad[kD];
+          load_act(t, aidx, ad);
+#pragma unroll
+          for (int rl = 0; rl < RL; ++rl) {
+            const int rb = PART * RL + rl;
+            const float sb = ACT != kActNone && rb >= H ? su : sg;
+            if constexpr (kPartial)
+              acc[rb * TB + t] = __builtin_fmaf(dot(wd[rl], ad, 0.f), sb, acc[rb * TB + t]);
+            else
+              acc[rb * TB + t] = dot(wd[rl], ad, acc[rb * TB + t]);
+          }
+        }
+      }
+    }
+  };
+
+  auto compute = [&](const uint4 (&wc)[U][RL], int g) {
+#pragma unroll
+    for (int u = 0; u < U; ++u) {
+      const int s = g * U + u;
+      if (s >= steps) break;  // uniform
+      int b, c, p;
+      step_of(s, b, c, p);
+      if constexpr (P == 1) {
+        step.template operator()<0>(wc[u], b, c);
+      } else {
+        static_assert(P == 2);
+        if (p == 0)  // uniform
+          step.template operator()<0>(wc[u], b, c);
+        else
+          step.template operator()<1>(wc[u], b, c);
+      }
+      if (c == nch - 1 && p == P - 1) epilogue(b);  // uniform
+    }
+  };
+
+  load(wc, 0);
+  for (int g = 0; g < groups; ++g) {
+    if (g + 1 < groups) load(wn, g + 1);  // in flight across this group's math
+    compute(wc, g);
+#pragma unroll
+    for (int u = 0; u < U; ++u)
+#pragma unroll
+      for (int rl = 0; rl < RL; ++rl) wc[u][rl] = wn[u][rl];
+  }
+}
+
+// ------------------------------------------------------- w4 streaming kernel
+// mode "w4" for the Qwen3.8-Flash-Next shapes (group 128, 16-bit scales, w13
+// K = 2560 with silu, w2 K = 640): the arithmetic of the kernel above (exact
+// (q - 8) bf16 pairs, v_dot2_f32_bf16 per 32-k slice from 0, the group scale
+// fma'd into an fp32 accumulator, the strix epilogue), with another lane
+// mapping and memory schedule. What the kernel above spends at one token
+// (ISA of its TB = 1 silu instance, 225 VGPRs; w13 152 us against a 68 us
+// floor):
+//  - the next weight group is copied into the current one at the end of every
+//    group (64 v_mov), so each group ends in s_waitcnt vmcnt(0): a wave has
+//    one 16-load group in flight and drains it before issuing the next;
+//  - the "first group before the staging" overlap is undone by the scale
+//    staging loop, which starts with s_waitcnt vmcnt(0), and the block barrier
+//    is preceded by another, so the prologue is weights, then scales (two
+//    iterations, each waiting), then activations, each a full memory latency;
+//  - K = 2560 is 2.5 chunks of 512 B, so every third row load has 16 of its
+//    32 lanes off (w2's K = 640: 20 of 32 lanes on in every load).
+// Here a wave owns 16 rows of one expert (silu: 8 gate rows and their 8 up
+// rows) and reads them as one contiguous byte range: load j of a half is bytes
+// 512 j + 16 lane, so every load is 512 contiguous bytes and a lane's 16 bytes
+// are one 32-k slice (row (32 j + lane) / KU, slice (32 j + lane) % KU). The
+// pattern repeats every PJ loads (RPP whole rows), a "period"; the loop runs
+// two periods per iteration from two register buffers (A, B), and each load
+// is refilled with the same step of the period after next as soon as it is
+// consumed: every step waits on s_waitcnt vmcnt(9), so 9-10 loads (~5 KB)
+// stay in flight per wave until the last two periods, with no copies and no
+// drain (TB = 1 w13 instance: 105 VGPRs, no scratch; 10 KB of LDS per block,
+// 12 waves per SIMD). Activations ([t][16-byte piece][slice], conflict-free) and
+// fp32 group scales are staged in LDS by the block; their global loads are
+// issued before the first two periods' weight loads, so the one barrier waits
+// on them (s_waitcnt vmcnt(10)), not on the weights. Rows a load straddles take its products with
+// the scale zeroed on the other lanes' rows (fma(d, 0, acc) leaves acc).
+// The period's rows accumulate at the top of acc and the array shifts down
+// by RPP per period, so after the last one acc[r] is row r for any period
+// count. One butterfly over 16 rows per token (bits 3..0, then 16) leaves the
+// row sums; the order is fixed by the lane mapping alone, so a token's outputs
+// do not depend on the batch or on TB (1, 2, 4).
+constexpr int kW4sWaves = 4;  // waves per block
+constexpr int kW4sRows = 16;  // weight rows per wave
+
+constexpr int w4s_gcd(int a, int b) { return b == 0 ? a : w4s_gcd(b, a % b); }
+
+template <int W, int N>
+__device__ __forceinline__ void reduce_stage_n(float (&a)[N], int lane) {
+  const bool hi = lane & W;
+#pragma unroll
+  for (int i = 0; i < W; ++i) {
+    const float keep = hi ? a[i + W] : a[i];
+    const float send = hi ? a[i] : a[i + W];
+    a[i] = keep + xor_shuffle_f32(send, W);
+  }
+}
+
+// Waves per SIMD to compile for: Flash-Next's w13 at one token is 800 waves,
+// all resident at 10 per SIMD (its LDS allows 12); the TB = 1 instance took
+// 158 VGPRs (9 per SIMD) left to itself.
+template <int TB>
+constexpr int w4s_waves_per_eu() {
+  return TB == 1 ? 10 : TB == 2 ? 8 : 5;
+}
+
+template <int KU, int ACT, int TB>
+__global__ __launch_bounds__(kW4sWaves* kWave)
+__attribute__((amdgpu_waves_per_eu(w4s_waves_per_eu<TB>()))) void moe_w4_stream_kernel(
+    uint16_t* __restrict__ out, int64_t ldo, const uint16_t* act, int64_t lda,
+    const uint8_t* __restrict__ w, int64_t w_es, const uint16_t* __restrict__ w_scale,
+    int s_f16, int64_t s_es, const int32_t* __restrict__ topk_ids, int slots, int a_top_k,
+    const float* __restrict__ topk_w, int half_n, int num_experts) {
+  constexpr int G = KU / 4;  // group 128: four 32-k slices
+  constexpr int kG = w4s_gcd(KU, 32);
+  constexpr int PJ = KU / kG;   // loads per period
+  constexpr int RPP = 32 / kG;  // rows per period
+  constexpr bool SILU = ACT != kActNone;
+  constexpr int HR = SILU ? kW4sRows / 2 : kW4sRows;  // rows per half
+  constexpr int NPH = HR / RPP;                       // periods per half
+  constexpr int NP = SILU ? 2 * NPH : NPH;
+  static_assert(HR % RPP == 0 && NP % 2 == 0 && KU % 4 == 0);
+  constexpr int kHalves = SILU ? 2 : 1;
+  constexpr int kBlkRows = kW4sWaves * HR;  // rows per half per block (= output columns)
+  constexpr int kThreads = kW4sWaves * kWave;
+  constexpr int kPeriodBytes = RPP * KU * 16;
+  constexpr int kActU4 = TB * 4 * KU;                     // 16-byte activation pieces
+  constexpr int kAL = (kActU4 + kThreads - 1) / kThreads;  // per thread
+  constexpr int kScDw = kHalves * kBlkRows * G / 2;       // scale dwords (two 16-bit)
+  constexpr int kSL = (kScDw + kThreads - 1) / kThreads;
+  static_assert((kBlkRows * G) % 2 == 0);
+
+  __shared__ __attribute__((aligned(16))) uint4 s_act[kActU4];  // [t][piece i][slice]
+  __shared__ float s_sc[kHalves * kBlkRows * G];                // [half][row][group]
+
+  const int tid = threadIdx.x, lane = tid % kWave;
+  const int wave = __builtin_amdgcn_readfirstlane(tid / kWave);
+  const int slot0 = blockIdx.y;
+  const int e = topk_ids[slot0];
+  const int c0 = blockIdx.x * kBlkRows;  // the block's first output column
+
+  if (e < 0 || e >= num_experts) {
+    for (int c = tid; c < kBlkRows; c += kThreads) out[(int64_t)slot0 * ldo + c0 + c] = 0;
+    return;
+  }
+
+  // Routing (every wave the same, so no barrier): lane t < nrows holds the
+  // t-th slot naming e from slot0 on; a block whose slot0 is not at a rank
+  // that is a multiple of TB among e's slots leaves the work to its leader.
+  int my_slot = slot0, nrows = 1;
+  if constexpr (TB > 1) {
+    int rank = 0;
+    for (int base = 0; base < slot0; base += kWave) {
+      const int j = base + lane;
+      rank += __builtin_popcount(__builtin_amdgcn_ballot_w32(j < slot0 && topk_ids[j] == e));
+    }
+    if (rank % TB) return;
+    int cnt = 0;
+    for (int base = slot0; base < slots && cnt < TB; base += kWave) {
+      const int j = base + lane;
+      const uint32_t mask = __builtin_amdgcn_ballot_w32(j < slots && topk_ids[j] == e);
+      const int kk = lane - cnt;
+      if (kk >= 0 && kk < TB && kk < __builtin_popcount(mask)) {
+        uint32_t mm = mask;
+        for (int i = 0; i < kk; ++i) mm &= mm - 1u;
+        my_slot = base + __builtin_ctz(mm);
+      }
+      cnt += __builtin_popcount(mask);
+    }
+    nrows = __builtin_amdgcn_readfirstlane(cnt < TB ? cnt : TB);
+  }
+  int slot_t[TB], arow_t[TB];
+#pragma unroll
+  for (int t = 0; t < TB; ++t) {
+    slot_t[t] = __builtin_amdgcn_readlane(my_slot, t < nrows ? t : 0);
+    arow_t[t] = slot_t[t] / a_top_k;
+  }
+
+  // Global loads in the order they are needed: activations, scales, then the
+  // first two periods of weights (all in flight together).
+  // (A uint4 array went to scratch, as in the kernel above: one vector.)
+  typedef uint32_t astage_t __attribute__((ext_vector_type(4 * kAL)));
+  astage_t av;
+#pragma unroll
+  for (int u = 0; u < kAL; ++u) {
+    const int q = min(tid + u * kThreads, kActU4 - 1);
+    const int t = q / (4 * KU), g = q - t * (4 * KU);
+    int row = arow_t[0];
+#pragma unroll
+    for (int tt = 1; tt < TB; ++tt) row = t == tt ? arow_t[tt] : row;
+    const uint4 x = reinterpret_cast<const uint4*>(act + (int64_t)row * lda)[g];
+    av[4 * u] = x.x, av[4 * u + 1] = x.y, av[4 * u + 2] = x.z, av[4 * u + 3] = x.w;
+  }
+  const uint16_t* se = w_scale + (int64_t)e * s_es;
+  typedef uint32_t sstage_t __attribute__((ext_vector_type(kSL)));
+  sstage_t sv;
+#pragma unroll
+  for (int u = 0; u < kSL; ++u) {
+    const int d = min(tid + u * kThreads, kScDw - 1);
+    const int h = d / (kBlkRows * G / 2), r = d - h * (kBlkRows * G / 2);
+    const int row0 = (h ? half_n : 0) + c0;
+    sv[u] = reinterpret_cast<const uint32_t*>(se + (int64_t)row0 * G)[r];
+  }
+  const uint8_t* we = w + (int64_t)e * w_es;
+  auto wptr = [&](int p) {  // the wave's period p, as uint4 (uniform)
+    const int h = SILU && p >= NPH;
+    const int pp = h ? p - NPH : p;
+    const int row0 = (h ? half_n : 0) + c0 + wave * HR;
+    return reinterpret_cast<const uint4*>(we + (int64_t)row0 * (KU * 16) + pp * kPeriodBytes);
+  };
+  auto issue = [&](uint4 (&buf)[PJ], int p) {
+    const uint4* q = wptr(p) + lane;
+#pragma unroll
+    for (int j = 0; j < PJ; ++j) buf[j] = q[j * kWave];
+  };
+  // (The compiler moved the activation loads, through a __restrict__ pointer,
+  // behind the weight loads, so their LDS stores and the barrier waited on the
+  // weights.)
+  __builtin_amdgcn_sched_barrier(0);
+  uint4 A[PJ], B[PJ];
+  issue(A, 0);
+  issue(B, 1);
+
+  // Stage: activation piece g = 4 s + i of token t -> s_act[t][i][s].
+#pragma unroll
+  for (int u = 0; u < kAL; ++u) {
+    const int q = min(tid + u * kThreads, kActU4 - 1);
+    const int t = q / (4 * KU), g = q - t * (4 * KU);
+    s_act[t * 4 * KU + (g & 3) * KU + (g >> 2)] =
+        make_uint4(av[4 * u], av[4 * u + 1], av[4 * u + 2], av[4 * u + 3]);
+  }
+#pragma unroll
+  for (int u = 0; u < kSL; ++u) {
+    const int d = min(tid + u * kThreads, kScDw - 1);
+    const uint32_t raw = sv[u];
+    const float lo = s_f16 ? float(__builtin_bit_cast(_Float16, uint16_t(raw)))
+                           : __uint_as_float(raw << 16);
+    const float hi = s_f16 ? float(__builtin_bit_cast(_Float16, uint16_t(raw >> 16)))
+                           : __uint_as_float(raw & 0xFFFF0000u);
+    s_sc[2 * d] = lo;
+    s_sc[2 * d + 1] = hi;
+  }
+  float tw[TB];
+#pragma unroll
+  for (int t = 0; t < TB; ++t) tw[t] = !SILU && topk_w ? topk_w[slot_t[t]] : 1.f;
+  barrier();
+
+  // Per-lane slice offset of each step of a period (the same every period).
+  int aoff[PJ];
+#pragma unroll
+  for (int j = 0; j < PJ; ++j) {
+    const int q = 32 * j + lane;
+    aoff[j] = q - (q / KU) * KU;
+  }
+
+  float acc[kW4sRows][TB];
+#pragma unroll
+  for (int r = 0; r < kW4sRows; ++r)
+#pragma unroll
+    for (int t = 0; t < TB; ++t) acc[r][t] = 0.f;
+
+  auto shift = [&]() {
+#pragma unroll
+    for (int r = 0; r < kW4sRows; ++r)
+#pragma unroll
+      for (int t = 0; t < TB; ++t) acc[r][t] = r + RPP < kW4sRows ? acc[r + RPP][t] : 0.f;
+  };
+
+  // One load: step J of period p (its half h, period pp within the half).
+  auto step = [&]<int J>(const uint4& wv, const float* sc, const uint4* act_lds) {
+    uint32_t wd[16];
+    w4_pairs(wv, wd);
+    const float s = sc[J * 8 + (lane >> 2)];
+    constexpr int r_lo = (32 * J) / KU, r_hi = (32 * J + 31) / KU;
+    float sm[r_hi - r_lo + 1];
+#pragma unroll
+    for (int r = r_lo; r <= r_hi; ++r) {
+      const int b0 = r * KU - 32 * J, b1 = (r + 1) * KU - 32 * J;  // lanes [b0, b1)
+      sm[r - r_lo] = (b0 <= 0 && b1 >= 32) || (lane >= b0 && lane < b1) ? s : 0.f;
+    }
+    const uint4* ap = act_lds + aoff[J];
+#pragma unroll
+    for (int t = 0; t < TB; ++t) {
+      if (t < nrows) {  // uniform
+        uint32_t ad[16];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+          const uint4 x = ap[(t * 4 + i) * KU];
+          ad[4 * i] = x.x, ad[4 * i + 1] = x.y, ad[4 * i + 2] = x.z, ad[4 * i + 3] = x.w;
+        }
+        float d = 0.f;
+#pragma unroll
+        for (int i = 0; i < 16; ++i) d = dot2_bf16(wd[i], ad[i], d);
+#pragma unroll
+        for (int r = r_lo; r <= r_hi; ++r) {
+          float& a = acc[kW4sRows - RPP + r][t];
+          a = __builtin_fmaf(d, sm[r - r_lo], a);
+          asm volatile("" : "+v"(a));
+        }
+      }
+    }
+  };
+  // The wave's scales of period p: [half][wave's rows][G], 8 groups per load.
+  auto scales = [&](int p) {
+    const int h = SILU && p >= NPH;
+    const int pp = h ? p - NPH : p;
+    return s_sc + (h * kBlkRows + wave * HR) * G + pp * PJ * 8;
+  };
+  auto period = [&]<bool REFILL>(uint4 (&buf)[PJ], int p) {
+    shift();
+    const float* sc = scales(p);
+    // The activation reads are the same every period; an opaque offset keeps
+    // the compiler from hoisting them out of the loop (80 VGPRs at TB = 1,
+    // which spilled).
+    int z = 0;
+    asm volatile("" : "+s"(z));
+    const uint4* ap = s_act + z;
+    const uint4* nq = wptr(REFILL ? p + 2 : p) + lane;
+    [&]<int... J>(std::integer_sequence<int, J...>) {
+      // Steps in program order: left free, the scheduler hoisted the first
+      // decode op of every buffered load to the top of the loop, so each
+      // iteration began with s_waitcnt vmcnt(0) on both periods (the asm in
+      // step pins its arithmetic, the scheduling barrier its loads).
+      ((__builtin_amdgcn_sched_barrier(0), step.template operator()<J>(buf[J], sc, ap),
+        REFILL ? (void)(buf[J] = nq[J * kWave]) : (void)0),
+       ...);
+    }(std::make_integer_sequence<int, PJ>{});
+  };
+
+#pragma unroll 1
+  for (int p = 0; p < NP - 2; p += 2) {
+    period.template operator()<true>(A, p);
+    period.template operator()<true>(B, p + 1);
+  }
+  period.template operator()<false>(A, NP - 2);
+  period.template operator()<false>(B, NP - 1);
+
+  // acc[r][t]: lane partials of the wave's row r (silu: 0-7 gate, 8-15 up).
+#pragma unroll
+  for (int t = 0; t < TB; ++t) {
+    if (t < nrows) {  // uniform
+      float v[kW4sRows];
+#pragma unroll
+      for (int r = 0; r < kW4sRows; ++r) v[r] = acc[r][t];
+      reduce_stage_n<8>(v, lane);
+      reduce_stage_n<4>(v, lane);
+      reduce_stage_n<2>(v, lane);
+      reduce_stage_n<1>(v, lane);
+      const float sum = v[0] + xor_shuffle_f32(v[0], 16);  // row lane % 16
+      uint16_t* o = out + (int64_t)slot_t[t] * ldo + c0 + wave * HR;
+      if constexpr (SILU) {
+        const float u = xor_shuffle_f32(sum, 8);
+        if (lane < 8) o[lane] = (uint16_t)(pack_bf16x2(strix_gate<ACT>(sum) * u, 0.f) & 0xFFFFu);
+      } else {
+        if (lane < 16) o[lane] = (uint16_t)(pack_bf16x2(sum * tw[t], 0.f) & 0xFFFFu);
+      }
+    }
+  }
+}
+
+struct DecodeArgs {
+  uint16_t* out;
+  int64_t ldo;
+  const uint16_t* act;
+  int64_t lda;
+  int act_cvt;
+  const uint8_t* w;
+  int64_t w_es, w_ld;
+  const void* w_scale;
+  int s_type;
+  int64_t s_es, s_rs;
+  const int32_t* topk_ids;
+  int slots, a_top_k;
+  const float* topk_w;
+  int n, k, num_experts;
+};
+
+template <bool BLOCK, int TB, int ACT, bool OUT_F16>
+void launch_one(const DecodeArgs& a, hipStream_t stream) {
+  constexpr int kWaves = dec_waves<TB>();
+  constexpr int kHalfRows = ACT != kActNone ? kWaves * 16 : kWaves * 32;
+  const int cols = ACT != kActNone ? a.n / 2 : a.n;
+  const dim3 grid(cols / kHalfRows, a.slots);
+  const size_t lds = size_t(TB) * a.k * 2;
+  hipLaunchKernelGGL((moe_decode_kernel<BLOCK, TB, ACT, OUT_F16>), grid,
+                     dim3(kWaves * kWave), lds, stream, a.out, a.ldo, a.act, a.lda,
+                     a.act_cvt, a.w, a.w_es, a.w_ld, a.w_scale, a.s_type, a.s_es, a.s_rs,
+                     a.topk_ids, a.slots, a.a_top_k, a.topk_w, a.n, a.k, a.num_experts);
+}
+
+template <bool BLOCK, int TB>
+void launch_act(const DecodeArgs& a, int act, bool out_f16, hipStream_t stream) {
+  if (act == kActNone) return launch_one<BLOCK, TB, kActNone, false>(a, stream);
+  if (out_f16) {
+    if (act == kActSilu) return launch_one<BLOCK, TB, kActSilu, true>(a, stream);
+    return launch_one<BLOCK, TB, kActGeluTanh, true>(a, stream);
+  }
+  if (act == kActSilu) return launch_one<BLOCK, TB, kActSilu, false>(a, stream);
+  return launch_one<BLOCK, TB, kActGeluTanh, false>(a, stream);
+}
+
+template <bool BLOCK>
+void launch_tb(const DecodeArgs& a, int tb, int act, bool out_f16, hipStream_t stream) {
+  switch (tb) {
+    case 1: return launch_act<BLOCK, 1>(a, act, out_f16, stream);
+    case 2: return launch_act<BLOCK, 2>(a, act, out_f16, stream);
+    case 4: return launch_act<BLOCK, 4>(a, act, out_f16, stream);
+    case 8: return launch_act<BLOCK, 8>(a, act, out_f16, stream);
+    default: return launch_act<BLOCK, 16>(a, act, out_f16, stream);
+  }
+}
+
+bool aligned16(const torch::Tensor& t) {
+  return reinterpret_cast<uintptr_t>(t.data_ptr()) % 16 == 0;
+}
+
+template <int KU, int ACT, int TB>
+void launch_w4_stream(const DecodeArgs& a, hipStream_t stream) {
+  constexpr int kBlkRows = kW4sWaves * (ACT != kActNone ? kW4sRows / 2 : kW4sRows);
+  const int cols = ACT != kActNone ? a.n / 2 : a.n;
+  const dim3 grid(cols / kBlkRows, a.slots);
+  hipLaunchKernelGGL((moe_w4_stream_kernel<KU, ACT, TB>), grid, dim3(kW4sWaves * kWave), 0,
+                     stream, a.out, a.ldo, a.act, a.lda, a.w, a.w_es,
+                     static_cast<const uint16_t*>(a.w_scale), int(a.s_type == kScaleF16),
+                     a.s_es, a.topk_ids, a.slots, a.a_top_k, a.topk_w, a.n / 2,
+                     a.num_experts);
+}
+
+template <int KU, int ACT>
+void launch_w4_stream_tb(const DecodeArgs& a, int tb, hipStream_t stream) {
+  if (tb == 1) return launch_w4_stream<KU, ACT, 1>(a, stream);
+  if (tb == 2) return launch_w4_stream<KU, ACT, 2>(a, stream);
+  return launch_w4_stream<KU, ACT, 4>(a, stream);
+}
+
+}  // namespace
+
+// out[slot] = epilogue(act[slot / a_top_k] @ w[topk_ids[slot]]^T) for every
+// routed slot of <= 16 tokens. mode: "fp8_raw" or "w4" (see the top of the
+// file); activation: "silu" / "gelu_tanh" (w13: out is [slots, N/2]) or "none"
+// (w2: out is [slots, N], times topk_weights when given).
+void moe_decode(torch::Tensor& out, const torch::Tensor& act, const torch::Tensor& w,
+                const std::optional<torch::Tensor>& w_scale, const torch::Tensor& topk_ids,
+                const std::optional<torch::Tensor>& topk_weights, int64_t a_top_k,
+                c10::string_view mode, c10::string_view activation) {
+  TORCH_CHECK(topk_ids.scalar_type() == at::kInt && topk_ids.dim() == 2 &&
+                  topk_ids.is_contiguous(),
+              "topk_ids: contiguous int32 [T, top_k]");
+  const int64_t tokens = topk_ids.size(0), slots = tokens * topk_ids.size(1);
+  TORCH_CHECK(tokens <= kDecMaxTokens, "moe_decode takes at most 16 tokens");
+  if (slots == 0) return;
+  TORCH_CHECK(mode == "fp8_raw" || mode == "w4", "mode must be fp8_raw or w4, got ", mode);
+  const bool w4 = mode == "w4";
+  const int ac = activation == "none"        ? kActNone
+                 : activation == "silu"      ? kActSilu
+                 : activation == "gelu_tanh" ? kActGeluTanh
+                                             : -1;
+  TORCH_CHECK(ac >= 0, "activation must be none, silu or gelu_tanh, got ", activation);
+  TORCH_CHECK(w.scalar_type() == (w4 ? at::kByte : at::kFloat8_e4m3fn) && w.dim() == 3 &&
+                  w.stride(2) == 1 && w.stride(1) % 16 == 0 && w.stride(0) % 16 == 0 &&
+                  aligned16(w),
+              "w: ", w4 ? "uint8 [E, N, K/2]" : "float8_e4m3fn [E, N, K]",
+              ", unit last stride, 16-byte aligned rows");
+  const int64_t e = w.size(0), n = w.size(1), k = w4 ? 2 * w.size(2) : w.size(2);
+  TORCH_CHECK(k % 16 == 0, "K must be a multiple of 16");
+  TORCH_CHECK(n % 128 == 0, "N must be a multiple of 128");
+  TORCH_CHECK(out.dim() == 2 && out.stride(1) == 1 && out.size(0) >= slots &&
+                  out.size(1) == (ac != kActNone ? n / 2 : n),
+              "out: [>= T * top_k, activation ? N / 2 : N] with unit column stride");
+  const bool out_f16 = out.scalar_type() == at::kHalf;
+  TORCH_CHECK(out.scalar_type() == at::kBFloat16 || (out_f16 && !w4 && ac != kActNone),
+              "out: bf16 (fp16 only for an fp8_raw w13 GEMM)");
+  TORCH_CHECK(act.dim() == 2 && act.stride(1) == 1 && act.size(1) == k && aligned16(act) &&
+                  act.stride(0) % 8 == 0,
+              "act: [rows, K], unit column stride, 16-byte aligned rows");
+  const bool act_f16 = act.scalar_type() == at::kHalf;
+  TORCH_CHECK(act.scalar_type() == at::kBFloat16 || (act_f16 && !w4),
+              "act: bf16 (fp16 only in fp8_raw mode)");
+  TORCH_CHECK(a_top_k >= 1 && (slots - 1) / a_top_k < act.size(0),
+              "act has fewer rows than T * top_k / a_top_k");
+  TORCH_CHECK(w_scale.has_value(), "moe_decode needs w_scale");
+  const auto& s = *w_scale;
+  if (topk_weights) {
+    TORCH_CHECK(ac == kActNone, "topk_weights apply to the w2 GEMM (activation none)");
+    TORCH_CHECK(topk_weights->scalar_type() == at::kFloat && topk_weights->is_contiguous() &&
+                    topk_weights->numel() >= slots,
+                "topk_weights: contiguous fp32 [T * top_k]");
+  }
+  auto stream = at::hip::getCurrentHIPStream();
+
+  if (w4) {
+    // The streaming kernel's shapes: group 128, 16-bit scales, contiguous
+    // weight and scale rows, w13 K = 2560 with silu or w2 K = 640
+    // (Qwen3.8-Flash-Next).
+    const bool silu_shape = ac == kActSilu && k == 2560 && (n / 2) % (kW4sWaves * 8) == 0;
+    const bool none_shape = ac == kActNone && k == 640 && n % (kW4sWaves * 16) == 0;
+    TORCH_CHECK((silu_shape || none_shape) &&
+                    (s.scalar_type() == at::kBFloat16 || s.scalar_type() == at::kHalf) &&
+                    s.dim() == 3 && s.size(0) == e && s.size(1) == n && s.size(2) == k / 128 &&
+                    s.stride(2) == 1 && s.stride(1) == k / 128 && s.stride(0) % 2 == 0 &&
+                    reinterpret_cast<uintptr_t>(s.data_ptr()) % 4 == 0 &&
+                    w.stride(1) == k / 2,
+                "w4: w13 K = 2560 with silu or w2 K = 640, group 128, bf16 / fp16 scales "
+                "[E, N, K / 128] with contiguous rows, contiguous weight rows");
+    const DecodeArgs a{reinterpret_cast<uint16_t*>(out.data_ptr()),
+                       out.stride(0),
+                       reinterpret_cast<const uint16_t*>(act.data_ptr()),
+                       act.stride(0),
+                       0,
+                       reinterpret_cast<const uint8_t*>(w.data_ptr()),
+                       w.stride(0),
+                       w.stride(1),
+                       s.data_ptr(),
+                       s.scalar_type() == at::kHalf ? kScaleF16 : kScaleBf16,
+                       s.stride(0),
+                       s.stride(1),
+                       topk_ids.data_ptr<int32_t>(),
+                       int(slots),
+                       int(a_top_k),
+                       topk_weights ? topk_weights->data_ptr<float>() : nullptr,
+                       int(n),
+                       int(k),
+                       int(e)};
+    // Token width 1 at one token, else 2 (an expert named by more tokens than
+    // that streams once per two; rare at E = 512), or min(tokens rounded up,
+    // STRIX_MOE_W4_DECODE_TB, 4) when that cap is set (read per call; compose
+    // passes it empty when unset).
+    int tbs = tokens <= 1 ? 1 : 2;
+    const char* cap = std::getenv("STRIX_MOE_W4_DECODE_TB");
+    if (cap && *cap) {
+      const int c = std::atoi(cap);
+      tbs = tokens <= 1 ? 1 : tokens <= 2 ? 2 : 4;
+      while (tbs > 1 && c > 0 && tbs > c) tbs /= 2;
+    }
+    if (silu_shape)
+      launch_w4_stream_tb<80, kActSilu>(a, tbs, stream);
+    else
+      launch_w4_stream_tb<20, kActNone>(a, tbs, stream);
+    return;
+  }
+
+  int s_type = kScaleF32;
+  int64_t s_es = 0, s_rs = 0;
+  const bool block = s.dim() == 3 && s.size(1) != n;
+  if (block) {
+    TORCH_CHECK(s.scalar_type() == at::kFloat && s.is_contiguous() && s.size(0) == e &&
+                    s.size(1) == n / kScaleBlock && s.size(2) == k / kScaleBlock &&
+                    k % kScaleBlock == 0 && k / kScaleBlock <= kMaxKBlocks,
+                "block scales: contiguous fp32 [E, N/128, K/128], K % 128 == 0, K <= 8192");
+    TORCH_CHECK(ac == kActNone || (n / 2) % kScaleBlock == 0,
+                "block scales with a fused activation need N/2 % 128 == 0");
+    s_es = s.stride(0);
+    s_rs = s.stride(1);
+  } else {
+    TORCH_CHECK((s.scalar_type() == at::kFloat || s.scalar_type() == at::kBFloat16 ||
+                 s.scalar_type() == at::kHalf) &&
+                    s.is_contiguous() && s.numel() == e * n,
+                "channel scales: contiguous fp32 / bf16 / fp16, one per output channel");
+    s_type = s.scalar_type() == at::kFloat      ? kScaleF32
+             : s.scalar_type() == at::kBFloat16 ? kScaleBf16
+                                                : kScaleF16;
+    s_es = n;
+  }
+
+  // Token width of a block: the batch rounded up to a power of two, halved
+  // until its activation rows fit the LDS budget (an expert named by more
+  // tokens than the width streams once per width).
+  int tb = tokens <= 1 ? 1 : tokens <= 2 ? 2 : tokens <= 4 ? 4 : tokens <= 8 ? 8 : 16;
+  while (tb > 1 && int64_t(tb) * k * 2 > kActLdsBudget) tb /= 2;
+  TORCH_CHECK(k * 2 <= kActLdsBudget, "K too large for moe_decode");
+
+  const DecodeArgs a{reinterpret_cast<uint16_t*>(out.data_ptr()),
+                     out.stride(0),
+                     reinterpret_cast<const uint16_t*>(act.data_ptr()),
+                     act.stride(0),
+                     act_f16 ? 0 : 1,
+                     reinterpret_cast<const uint8_t*>(w.data_ptr()),
+                     w.stride(0),
+                     w.stride(1),
+                     s.data_ptr(),
+                     s_type,
+                     s_es,
+                     s_rs,
+                     topk_ids.data_ptr<int32_t>(),
+                     int(slots),
+                     int(a_top_k),
+                     topk_weights ? topk_weights->data_ptr<float>() : nullptr,
+                     int(n),
+                     int(k),
+                     int(e)};
+  if (block)
+    launch_tb<true>(a, tb, ac, out_f16, stream);
+  else
+    launch_tb<false>(a, tb, ac, out_f16, stream);
+}
+
+}  // namespace strix

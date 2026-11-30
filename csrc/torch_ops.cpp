@@ -106,6 +106,10 @@ void moe_w8a8_decode(torch::Tensor& out, const torch::Tensor& act,
                      const torch::Tensor& w_scale, const torch::Tensor& topk_ids,
                      const std::optional<torch::Tensor>& topk_weights, int64_t a_top_k,
                      bool silu_mul);
+void moe_decode(torch::Tensor& out, const torch::Tensor& act, const torch::Tensor& w,
+                const std::optional<torch::Tensor>& w_scale, const torch::Tensor& topk_ids,
+                const std::optional<torch::Tensor>& topk_weights, int64_t a_top_k,
+                c10::string_view mode, c10::string_view activation);
 void gdn_chunk_fwd_k128_v128_c64_bf16(
     torch::Tensor& o, torch::Tensor& final_state, torch::Tensor& a,
     torch::Tensor& p, torch::Tensor& gc, const torch::Tensor& q,
@@ -345,6 +349,12 @@ TORCH_LIBRARY(strix, m) {
       "moe_w8a8_decode(Tensor(a!) out, Tensor act, Tensor? act_scale, Tensor w, "
       "Tensor w_scale, Tensor topk_ids, Tensor? topk_weights, int a_top_k, "
       "bool silu_mul) -> ()");
+  // FP8 / int4 experts at decode sizes (<= 16 tokens), routed from topk_ids
+  // directly; mode fp8_raw or w4, activation silu / gelu_tanh / none.
+  m.def(
+      "moe_decode(Tensor(a!) out, Tensor act, Tensor w, Tensor? w_scale, "
+      "Tensor topk_ids, Tensor? topk_weights, int a_top_k, str mode, "
+      "str activation) -> ()");
   m.def(
       "gdn_chunk_fwd_k128_v128_c64_bf16(Tensor(a!) o, Tensor(b!) final_state, "
       "Tensor(c!) a, Tensor(d!) p, Tensor(e!) gc, "
@@ -484,6 +494,7 @@ TORCH_LIBRARY_IMPL(strix, CUDA, m) {
   m.impl("moe_act_quant_tok_i8", &strix::moe_act_quant_tok_i8);
   m.impl("moe_gemm_w8a8", &strix::moe_gemm_w8a8);
   m.impl("moe_w8a8_decode", &strix::moe_w8a8_decode);
+  m.impl("moe_decode", &strix::moe_decode);
   m.impl("gdn_chunk_fwd_k128_v128_c64_bf16",
          &strix::gdn_chunk_fwd_k128_v128_c64_bf16);
   m.impl("attn_prefill_bf16", &strix::attn_prefill_bf16);
