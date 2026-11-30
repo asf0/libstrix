@@ -501,6 +501,11 @@ def _(q, k, v, g, beta, conv, a, b, a_log, dt_bias, eps):
     return None
 
 
+@torch.library.register_fake("strix::short_conv_bf16")
+def _(y, bcx, weight, bias, conv_states, nd, idx_d, qsl_d, nacc, qsl_p, idx_p, init_p, tpb=0):
+    return None
+
+
 @torch.library.register_fake("strix::mxfp4_wmma_gemm")
 def _(w, x, scales, bias):
     return x.new_empty((x.size(0), w.size(0)))
@@ -581,6 +586,45 @@ def gdn_causal_conv1d(
         silu,
     )
     return out
+
+
+def short_conv(
+    bcx: torch.Tensor,
+    weight: torch.Tensor,
+    bias: torch.Tensor | None,
+    conv_states: torch.Tensor,
+    num_decode_tokens: int,
+    idx_d: torch.Tensor | None = None,
+    qsl_d: torch.Tensor | None = None,
+    num_accepted: torch.Tensor | None = None,
+    qsl_p: torch.Tensor | None = None,
+    idx_p: torch.Tensor | None = None,
+    has_init_p: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
+    tok_per_block: int = 0,
+) -> torch.Tensor:
+    """LFM2 ShortConv between in_proj and out_proj: bcx [T, 3 dim] (B | C | x)
+    -> y [T, dim] = C * conv(B * x), updating conv_states [lines, dim, S].
+    Rows [0, num_decode_tokens) are decode rows (idx_d, plus qsl_d and
+    num_accepted for speculative batches), the rest prefill rows (qsl_p
+    relative to the first prefill row, idx_p, has_init_p)."""
+    y = out if out is not None else bcx.new_empty((bcx.size(0), weight.size(0)))
+    torch.ops.strix.short_conv_bf16(
+        y,
+        bcx,
+        weight,
+        bias,
+        conv_states,
+        num_decode_tokens,
+        idx_d,
+        qsl_d,
+        num_accepted,
+        qsl_p,
+        idx_p,
+        has_init_p,
+        tok_per_block,
+    )
+    return y
 
 
 def gdn_post_conv(
@@ -714,4 +758,5 @@ __all__ = [
     "ops",
     "select",
     "selections",
+    "short_conv",
 ]

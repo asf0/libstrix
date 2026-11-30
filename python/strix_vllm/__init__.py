@@ -233,6 +233,7 @@ def register() -> None:
         mxfp4,
         norm,
         qwen4_exp,
+        short_conv,
     )
 
     int8.register()
@@ -243,6 +244,7 @@ def register() -> None:
     norm.register()
     moe.register()
     gdn.register()
+    short_conv.register()
     attn.register()
     qwen4_exp.register()
     dense_w8.register()
