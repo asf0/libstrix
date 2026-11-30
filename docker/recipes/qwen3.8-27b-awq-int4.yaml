@@ -14,6 +14,8 @@ services:
     environment:
       MTP: 0
       REPLAYSSM: ${REPLAYSSM:-1}
+      # int8 LM head, group 64 (off: STRIX_LM_HEAD_W8=off).
+      STRIX_LM_HEAD_W8: ${STRIX_LM_HEAD_W8:-replace64}
       HF_REPO: amd/Qwen3.8-27B-Quark-AWQ-INT4-W4A16
     command:
       - /models/Qwen3.8-27B-Quark-AWQ-INT4-W4A16

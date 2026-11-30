@@ -58,14 +58,17 @@ plain name for bf16.
 | meta-models/Muse-Glimmer-30B-assistant | Muse-Glimmer-30B DFlash draft | draft of `muse-glimmer-30b-fp8-dflash2` |
 | HawkBearPig/flint-FP8-BF16 | Flint FP8 | `flint-fp8` |
 | incoai/Flint-DFlash2 | Flint DFlash 2 draft | draft of `flint-fp8` |
-| thinkingmachines/Inkling-2-Mini | Inkling 2 Mini (DSpark draft in the checkpoint) | `inkling-2-mini`, `bench-inkling-2-mini` |
+| thinkingmachines/Inkling-2-Mini | Inkling 2 Mini | `inkling-2-mini-dflash2`, `bench-inkling-2-mini` |
+| incoai/Inkling-2-Mini-DFlash2 | Inkling 2 Mini DFlash 2 draft | draft of `inkling-2-mini-dflash2` |
 | google/gemma-4-26B-A4B-it | gemma-4-26B-A4B | `gemma-4-26b-a4b` |
 | cyankiwi/gemma-4-26B-A4B-it-AWQ-4bit | gemma-4-26B-A4B AWQ | `gemma-4-26b-a4b-awq-int4` |
 | RedHatAI/gemma-4-26B-A4B-it-FP8-dynamic | gemma-4-26B-A4B FP8 | `gemma-4-26b-a4b-fp8` |
 | z-lab/gemma-4-26B-A4B-it-DFlash | gemma-4-26B-A4B DFlash draft | draft of `gemma-4-26b-a4b` (all quants) |
+| google/gemma-4-31B-it | gemma-4-31B | `gemma-4-31b` |
+| RedHatAI/gemma-4-31B-it-FP8-dynamic | gemma-4-31B FP8 | `gemma-4-31b-fp8` |
 | amd/gemma-4-31B-it-MXFP4 | gemma-4-31B MXFP4 | `gemma-4-31b-mxfp4` |
 | google/gemma-4-31B-it-qat-w4a16-ct | gemma-4-31B QAT W4A16 | `gemma-4-31b-qat-int4` |
-| z-lab/gemma-4-31B-it-DFlash | gemma-4-31B DFlash draft | draft of `gemma-4-31b-mxfp4`, `-qat-int4` |
+| z-lab/gemma-4-31B-it-DFlash | gemma-4-31B DFlash draft | draft of `gemma-4-31b` (all quants) |
 
 Recipe files are `<model>-<size>[-<quant>][-dflash2|-dspark].yaml`, lowercase, with the
 compose service named like the file. Quant suffixes come from a fixed set:
@@ -85,7 +88,7 @@ first and then the quantized variants in the order above:
 3. LFM2.5-24B-A2B (bf16, FP8)
 4. Muse-Glimmer-30B FP8
 5. Flint FP8
-6. gemma-4-26B-A4B (bf16, AWQ, FP8), then gemma-4-31B (MXFP4, QAT W4A16)
+6. gemma-4-26B-A4B (bf16, AWQ, FP8), then gemma-4-31B (bf16, FP8, MXFP4, QAT W4A16)
 
 A `-dflash2` or `-dspark` recipe sits directly under its base recipe.
 
@@ -97,12 +100,9 @@ A `-dflash2` or `-dspark` recipe sits directly under its base recipe.
 - Speculation: every recipe except `lfm2.5-24b-a2b` sets `MTP: 0` and passes
   `--speculative-config` with an external draft `"model"` and
   `"num_speculative_tokens": ${SPEC_TOKENS:-N}`, N the measured best:
-  the incoai `*-DFlash2` drafts (Qwen3.6/3.8, Flint, Flash-Next), the
+  the incoai `*-DFlash2` drafts (Qwen3.6/3.8, Flint, Flash-Next, Inkling 2 Mini), the
   meta-models Muse-Glimmer assistant, the z-lab gemma-4 `*-DFlash` drafts, and
-  the DSpark drafts (LFM2.5 FP8, MiniCPM-V-4.7). Inkling 2 Mini's DSpark draft
-  ships in its checkpoint (`mtp.safetensors`): its recipes point `"model"` at
-  the target folder and set the drafts per batch size
-  (`num_speculative_tokens_per_batch_size`) instead. `MTP=<n>` still overrides
+  the DSpark drafts (LFM2.5 FP8, MiniCPM-V-4.7). `MTP=<n>` still overrides
   with the checkpoint's own MTP head where it has one (`MTP=0` = off).
   `REPLAYSSM: ${REPLAYSSM:-1}` on every Qwen GDN recipe that speculates (the
   entrypoint adds `--use-replayssm` for MTP and DFlash alike). Flash-Next does

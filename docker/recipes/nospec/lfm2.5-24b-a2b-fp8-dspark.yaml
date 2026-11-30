@@ -1,0 +1,21 @@
+# Draft-free overlay for lfm2.5-24b-a2b-fp8-dspark: drops the recipe's --speculative-config,
+# for the no-speculation baseline of spec_equiv.py. Compose replaces
+# `command` wholesale, so this repeats the recipe's flags minus that line.
+#
+#   docker compose -f lfm2.5-24b-a2b-fp8-dspark.yaml -f nospec/lfm2.5-24b-a2b-fp8-dspark.yaml up -d
+#
+# Test-only: not a recipe users run, so it is not in docs/docker.md's table.
+services:
+  lfm2.5-24b-a2b-fp8-dspark:
+    command:
+    - /models/LFM2.5-24B-A2B-FP8
+    - --attention-backend=TRITON_ATTN
+    - --kv-cache-dtype=int8_per_token_head
+    - --gpu-memory-utilization=${GPU_UTIL:-0.85}
+    - --max-model-len=${MAX_MODEL_LEN:-131072}
+    - --max-num-batched-tokens=${MAX_BATCHED_TOKENS:-8192}
+    - --max-num-seqs=${MAX_NUM_SEQS:-8}
+    - --enable-auto-tool-choice
+    - --tool-call-parser=lfm2
+    - --reasoning-parser=deepseek_r1
+    - '--override-generation-config={"temperature": 0.1, "top_k": 50, "repetition_penalty": 1.05}'

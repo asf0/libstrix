@@ -15,6 +15,8 @@ services:
     environment:
       MTP: 0
       REPLAYSSM: ${REPLAYSSM:-1}
+      # int8 LM head, group 64 (off: STRIX_LM_HEAD_W8=off).
+      STRIX_LM_HEAD_W8: ${STRIX_LM_HEAD_W8:-replace64}
       HF_REPO: lued/Qwen3.8-27B-INT8-W8A16-MTP
     command:
       - /models/Qwen3.8-27B-INT8-W8A16-MTP

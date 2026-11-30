@@ -1,0 +1,26 @@
+# Draft-free overlay for qwen3.8-flash-next-dflash2: drops the recipe's DFlash 2
+# --speculative-config, for the no-speculation baseline of spec_equiv.py.
+# Compose replaces `command` wholesale, so this repeats the recipe's flags
+# minus that one line; `MTP: 0` comes from the base.
+#
+#   docker compose -f qwen3.8-flash-next-dflash2.yaml -f nospec/qwen3.8-flash-next-dflash2.yaml up -d
+#
+# Test-only: not a recipe users run, so it is not in docs/docker.md's table.
+services:
+  qwen3.8-flash-next-dflash2:
+    command:
+      - /models/Qwen3.8-Flash-Next-AWQ-W4A16
+      - --mm-encoder-attn-backend=TRITON_ATTN
+      - '--engram-config={"disk_offload": true}'
+      - --kv-cache-dtype=fp8
+      - --gpu-memory-utilization=${GPU_UTIL:-0.85}
+      - --kv-cache-memory-bytes=${KV_CACHE_BYTES:-9234179686}
+      - --max-model-len=${MAX_MODEL_LEN:-262144}
+      - --max-num-batched-tokens=${MAX_BATCHED_TOKENS:-16384}
+      - --max-num-seqs=${MAX_NUM_SEQS:-4}
+      # Tool calls and reasoning come back parsed, as chat clients expect.
+      - --enable-auto-tool-choice
+      - --tool-call-parser=qwen3_coder
+      - --reasoning-parser=qwen3
+      # Sampling defaults (Qwen3.8 model card, thinking mode); a request's own values win.
+      - '--override-generation-config={"temperature": 1.0, "top_p": 0.95, "top_k": 20}'

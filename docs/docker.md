@@ -15,27 +15,29 @@ request in this configuration.
 
 | recipe | model | weights | KV cache | KV tokens | 131k requests | images |
 | --- | --- | ---: | ---: | ---: | ---: | :---: |
-| `qwen3.6-35b-a3b` | Qwen/Qwen3.6-35B-A3B + incoai/Qwen3.6-35B-A3B-DFlash2 (7 draft tokens) | 71.0 GiB | 27.3 GiB | 2,441,861 | 18.6 | ✓ |
-| `qwen3.6-35b-a3b-w8a8` | Avesed/Qwen3.6-35B-A3B-INT8-W8A8 + incoai/Qwen3.6-35B-A3B-DFlash2 (7 draft tokens) | 37.5 GiB | 60.7 GiB | 5,422,458 | 41.4 | ✓ |
-| `qwen3.6-35b-a3b-fp8-dflash2` | Qwen/Qwen3.6-35B-A3B-FP8 + incoai/Qwen3.6-35B-A3B-DFlash2 (7 draft tokens) | 35.9 GiB | 50.2 GiB | 3,923,703 | 29.9 | ✓ |
-| `sage-a1.5-fp8` | InternScience/Sage-A1.5-FP8 + incoai/Qwen3.6-35B-A3B-DFlash2 (7 draft tokens) | 37.5 GiB | 58.8 GiB | 4,994,430 | 38.1 | ✓ |
-| `minicpm-v-4.7-35b-a3b-fp8` | openbmb/MiniCPM-V-4.7-35B-A3B-FP8 + openbmb/MiniCPM-V-4.7-35B-A3B-DSpark (4 draft tokens) | 36.1 GiB | 61.9 GiB | 6,233,083 | 47.6 | ✓ |
-| `qwen3.8-27b` | Qwen/Qwen3.8-27B + incoai/Qwen3.8-27B-DFlash2 (7 draft tokens) | 53.3 GiB | 49.2 GiB | 1,435,398 | 11.0 | ✓ |
-| `qwen3.8-27b-int8` | lued/Qwen3.8-27B-INT8-W8A16-MTP + incoai/Qwen3.8-27B-DFlash2 (7 draft tokens, 40 sequences) | 30.6 GiB | 71.5 GiB | 2,085,962 | 15.9 | ✓ |
-| `qwen3.8-27b-awq-int4` | amd/Qwen3.8-27B-Quark-AWQ-INT4-W4A16 + incoai/Qwen3.8-27B-DFlash2 (7 draft tokens) | 17.7 GiB | 85.0 GiB | 2,641,486 | 20.2 | ✓ |
-| `qwen3.8-27b-awq-mxfp4` | amd/Qwen3.8-27B-Quark-AWQ-MXFP4 + incoai/Qwen3.8-27B-DFlash2 (7 draft tokens, not benchmarked) | 17.9 GiB | 85.2 GiB | 2,647,654 | 20.2 | ✓ |
-| `qwen3.8-27b-fp8-dflash2` | Qwen/Qwen3.8-27B-FP8 + incoai/Qwen3.8-27B-DFlash2 (7 draft tokens) | 33.6 GiB | 61.6 GiB | 1,737,503 | 13.3 | ✓ |
-| `qwen3.8-flash-next-dflash2` | wtdcode/Qwen3.8-Flash-Next-AWQ-W4A16 (n-gram table streamed from disk) + incoai/Qwen3.8-Flash-Next-DFlash2 (4 draft tokens) | 77.0 GiB | 14.1 GiB | 627,020 | 4.8 | ✓ |
-| `lfm2.5-24b-a2b` | LiquidAI/LFM2.5-24B-A2B | 46.2 GiB | 58.1 GiB | 5,719,435 | 43.6 | text model |
-| `lfm2.5-24b-a2b-fp8-dspark` | LiquidAI/LFM2.5-24B-A2B-FP8 + LiquidAI/LFM2.5-24B-A2B-DSpark (4 draft tokens) | 24.1 GiB | 73.8 GiB | 4,837,780 | 36.9 | text model |
-| `muse-glimmer-30b-fp8-dflash2` | RedHatAI/Muse-Glimmer-30B-FP8-block + meta-models/Muse-Glimmer-30B-assistant (15 draft tokens) | 38.5 GiB | 56.4 GiB | 5,380,274 | 41.0 | ✓ |
-| `flint-fp8` | HawkBearPig/flint-FP8-BF16 + incoai/Flint-DFlash2 (3 draft tokens) | 42.9 GiB | 54.6 GiB | 2,667,556 | 20.4 | text model |
-| `inkling-2-mini` | thinkingmachines/Inkling-2-Mini + its DSpark draft (2 drafts for one request; `GPU_UTIL` 0.80; `MAX_BATCHED_TOKENS` 2048; `bench-inkling-2-mini` is the 32k benchmark variant) | 20.4 GiB | 76.9 GiB | 1,130,774 | 8.6 | ✓ |
-| `gemma-4-26b-a4b` | google/gemma-4-26B-A4B-it + z-lab/gemma-4-26B-A4B-it-DFlash (15 draft tokens) | 50.5 GiB | 52.7 GiB | 2,041,996 | 15.6 | ✓ |
-| `gemma-4-26b-a4b-awq-int4` | cyankiwi/gemma-4-26B-A4B-it-AWQ-4bit + z-lab/gemma-4-26B-A4B-it-DFlash (15 draft tokens) | 16.6 GiB | 86.3 GiB | 3,340,475 | 25.5 | ✓ |
-| `gemma-4-26b-a4b-fp8` | RedHatAI/gemma-4-26B-A4B-it-FP8-dynamic + z-lab/gemma-4-26B-A4B-it-DFlash (15 draft tokens) | 25.8 GiB | 77.2 GiB | 2,990,822 | 22.8 | ✓ |
-| `gemma-4-31b-mxfp4` | amd/gemma-4-31B-it-MXFP4 + z-lab/gemma-4-31B-it-DFlash (15 draft tokens) | 17.8 GiB | 84.3 GiB | 652,978 | 5.0 | text only |
-| `gemma-4-31b-qat-int4` | google/gemma-4-31B-it-qat-w4a16-ct + z-lab/gemma-4-31B-it-DFlash (15 draft tokens) | 19.9 GiB | 79.3 GiB | 614,229 | 4.7 | ✓ |
+| `qwen3.6-35b-a3b` | Qwen/Qwen3.6-35B-A3B + incoai/Qwen3.6-35B-A3B-DFlash2 (7 draft tokens) | 70.5 GiB | 26.0 GiB | 2,318,802 | 17.7 | ✓ |
+| `qwen3.6-35b-a3b-w8a8` | Avesed/Qwen3.6-35B-A3B-INT8-W8A8 + incoai/Qwen3.6-35B-A3B-DFlash2 (7 draft tokens) | 37.4 GiB | 58.9 GiB | 5,247,142 | 40.0 | ✓ |
+| `qwen3.6-35b-a3b-fp8-dflash2` | Qwen/Qwen3.6-35B-A3B-FP8 + incoai/Qwen3.6-35B-A3B-DFlash2 (7 draft tokens) | 36.0 GiB | 60.6 GiB | 5,400,592 | 41.2 | ✓ |
+| `sage-a1.5-fp8` | InternScience/Sage-A1.5-FP8 + incoai/Qwen3.6-35B-A3B-DFlash2 (7 draft tokens) | 36.9 GiB | 54.4 GiB | 4,315,878 | 32.9 | ✓ |
+| `minicpm-v-4.7-35b-a3b-fp8` | openbmb/MiniCPM-V-4.7-35B-A3B-FP8 + openbmb/MiniCPM-V-4.7-35B-A3B-DSpark (4 draft tokens) | 37.0 GiB | 54.7 GiB | 3,570,619 | 27.2 | ✓ |
+| `qwen3.8-27b` | Qwen/Qwen3.8-27B + incoai/Qwen3.8-27B-DFlash2 (7 draft tokens) | 55.2 GiB | 47.1 GiB | 1,359,381 | 10.4 | ✓ |
+| `qwen3.8-27b-int8` | lued/Qwen3.8-27B-INT8-W8A16-MTP + incoai/Qwen3.8-27B-DFlash2 (7 draft tokens, 40 sequences) | 32.5 GiB | 69.0 GiB | 1,988,841 | 15.2 | ✓ |
+| `qwen3.8-27b-awq-int4` | amd/Qwen3.8-27B-Quark-AWQ-INT4-W4A16 + incoai/Qwen3.8-27B-DFlash2 (7 draft tokens) | 20.5 GiB | 81.1 GiB | 2,338,889 | 17.8 | ✓ |
+| `qwen3.8-27b-awq-mxfp4` | amd/Qwen3.8-27B-Quark-AWQ-MXFP4 + incoai/Qwen3.8-27B-DFlash2 (7 draft tokens, not benchmarked) | 20.8 GiB | 81.7 GiB | 2,356,156 | 18.0 | ✓ |
+| `qwen3.8-27b-fp8-dflash2` | Qwen/Qwen3.8-27B-FP8 + incoai/Qwen3.8-27B-DFlash2 (7 draft tokens) | 30.0 GiB | 72.1 GiB | 2,081,454 | 15.9 | ✓ |
+| `qwen3.8-flash-next-dflash2` | wtdcode/Qwen3.8-Flash-Next-AWQ-W4A16 (n-gram table streamed from disk) + incoai/Qwen3.8-Flash-Next-DFlash2 (4 draft tokens) | 75.5 GiB | 8.6 GiB | 530,529 | 4.0 | ✓ |
+| `lfm2.5-24b-a2b` | LiquidAI/LFM2.5-24B-A2B | 46.2 GiB | 58.1 GiB | 5,709,883 | 43.6 | text model |
+| `lfm2.5-24b-a2b-fp8-dspark` | LiquidAI/LFM2.5-24B-A2B-FP8 + LiquidAI/LFM2.5-24B-A2B-DSpark (4 draft tokens) | 24.1 GiB | 79.5 GiB | 5,198,129 | 39.7 | text model |
+| `muse-glimmer-30b-fp8-dflash2` | RedHatAI/Muse-Glimmer-30B-FP8-block + meta-models/Muse-Glimmer-30B-assistant (15 draft tokens) | 36.2 GiB | 64.8 GiB | 6,231,033 | 47.5 | ✓ |
+| `flint-fp8` | HawkBearPig/flint-FP8-BF16 + incoai/Flint-DFlash2 (3 draft tokens) | 42.9 GiB | 60.1 GiB | 3,509,994 | 26.8 | text model |
+| `inkling-2-mini-dflash2` | thinkingmachines/Inkling-2-Mini + incoai/Inkling-2-Mini-DFlash2 (7 draft tokens; `GPU_UTIL` 0.75; `MAX_BATCHED_TOKENS` 8192; `bench-inkling-2-mini` is the 32k benchmark variant without a draft) | 21.4 GiB | 68.5 GiB | 2,472,806 | 18.9 | ✓ |
+| `gemma-4-26b-a4b` | google/gemma-4-26B-A4B-it + z-lab/gemma-4-26B-A4B-it-DFlash (15 draft tokens) | 52.8 GiB | 49.0 GiB | 2,400,460 | 18.3 | ✓ |
+| `gemma-4-26b-a4b-awq-int4` | cyankiwi/gemma-4-26B-A4B-it-AWQ-4bit + z-lab/gemma-4-26B-A4B-it-DFlash (15 draft tokens) | 17.6 GiB | 83.8 GiB | 4,107,951 | 31.3 | ✓ |
+| `gemma-4-26b-a4b-fp8` | RedHatAI/gemma-4-26B-A4B-it-FP8-dynamic + z-lab/gemma-4-26B-A4B-it-DFlash (15 draft tokens) | 27.1 GiB | 74.6 GiB | 3,656,525 | 27.9 | ✓ |
+| `gemma-4-31b` | google/gemma-4-31B-it + z-lab/gemma-4-31B-it-DFlash (7 draft tokens) | 62.0 GiB | 39.0 GiB | 416,920 | 3.2 | ✓ |
+| `gemma-4-31b-fp8` | RedHatAI/gemma-4-31B-it-FP8-dynamic + z-lab/gemma-4-31B-it-DFlash (7 draft tokens) | 34.8 GiB | 66.3 GiB | 709,391 | 5.4 | ✓ |
+| `gemma-4-31b-mxfp4` | amd/gemma-4-31B-it-MXFP4 + z-lab/gemma-4-31B-it-DFlash (15 draft tokens) | 20.7 GiB | 80.2 GiB | 857,952 | 6.5 | text only |
+| `gemma-4-31b-qat-int4` | google/gemma-4-31B-it-qat-w4a16-ct + z-lab/gemma-4-31B-it-DFlash (15 draft tokens) | 23.0 GiB | 73.8 GiB | 789,465 | 6.0 | ✓ |
 
 Rows for recipes that gained a draft after their last smoke run still show the
 no-draft weights/KV numbers; they are re-measured at the next smoke.
@@ -44,8 +46,10 @@ Overrides go in `.env` or the shell: `GPU_UTIL` (default 0.85), `MAX_MODEL_LEN`,
 `MAX_NUM_SEQS`, `MAX_BATCHED_TOKENS`, `MTP` (draft tokens, `0` = off),
 `SPEC_TOKENS` (DFlash and DSpark draft tokens), `REPLAYSSM` (`1` = one GDN state per
 request when speculating; on in the Qwen recipes), `SERVED_MODEL_NAME`, `STRIX_DISABLE`,
-`STRIX_ENABLE` (see [kernels.md](kernels.md)), `HF_TOKEN`,
-`PORT`, and `EXTRA_ARGS` (appended to `vllm serve`). `CACHE` keeps the compile
+`STRIX_ENABLE` (see [kernels.md](kernels.md)), `STRIX_LM_HEAD_W8`
+(`replace128`, `replace64` or `rescore`: an int8 LM head, see
+[kernels.md](kernels.md#int8-lm-head)) with `STRIX_LM_HEAD_RESCORE_K`
+(default 64), `HF_TOKEN`, `PORT`, and `EXTRA_ARGS` (appended to `vllm serve`). `CACHE` keeps the compile
 caches, so later starts skip recompiling; the container runs as root, so
 removing it needs `sudo`. For local test runs that should not write compile
 artifacts to the SSD, point `CACHE` at a tmpfs directory such as
@@ -159,8 +163,8 @@ fails that request and turns the NPU off for later steps.
 
 Overrides that `common.yaml` passes through: `STRIX_NPU_SHIFT` (the int16
 shift: empty for the automatic one, `<n>`, `gdn_in=<n>,qsa_in=<m>` or
-`rms:<r>`) and `STRIX_NPU_DIAG=<chains>` (logs the saturated int16 values over
-that many chains). The other `STRIX_NPU_*` switches in
+`rms:<r>`) and `STRIX_NPU_DIAG=<chains>` (logs the saturated int16 values
+over that many chains). The other `STRIX_NPU_*` switches in
 [kernels.md](kernels.md#npu-prefill) need an `environment:` entry in an
 override file.
 

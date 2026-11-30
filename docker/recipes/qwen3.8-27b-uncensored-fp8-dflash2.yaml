@@ -14,6 +14,8 @@ services:
     environment:
       MTP: 0
       REPLAYSSM: ${REPLAYSSM:-1}
+      # int8 LM head, group 64 (off: STRIX_LM_HEAD_W8=off).
+      STRIX_LM_HEAD_W8: ${STRIX_LM_HEAD_W8:-replace64}
       HF_REPO: orcarouter/Qwen3.8-27B-Uncensored-FP8
     command:
       - /models/Qwen3.8-27B-Uncensored-FP8
