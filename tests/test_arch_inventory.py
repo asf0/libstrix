@@ -159,6 +159,78 @@ def test_sliding_and_full_layers_get_their_own_rows(tmp_path):
     assert row(inv, "model.layers.N.self_attn.q_proj@full_attention").shape == (1024, 512)
 
 
+# ------------------------------------------------------------------ Inkling 2
+
+
+def inkling_ckpt(tmp_path):
+    """Two Inkling 2 layers (sliding, full) with the attention projections,
+    an NVFP4 MoE with its router and the dynamic K/V conv taps."""
+    hidden, hq, hkv, hd, e, inter = 512, 6, 2, 64, 8, 128
+    cfg = {
+        "architectures": ["Inkling2LoopForConditionalGeneration"],
+        "model_type": "inkling2",
+        "text_config": {
+            "hidden_size": hidden, "num_hidden_layers": 2, "num_attention_heads": hq,
+            "num_key_value_heads": hkv, "head_dim": hd, "vocab_size": 1000,
+            "layer_types": ["sliding_attention", "full_attention"], "sliding_window_size": 1024,
+            "rel_extent": 1024, "d_rel": 16, "n_routed_experts": e, "num_experts_per_tok": 2,
+            "mlp_gate_softcap": 4.0, "mlp_up_softcap": 25.0, "route_scale": 8.0,
+            "sconv_kernel_size": 4, "torch_dtype": "bfloat16",
+        },
+    }
+    t = {"model.llm.embed.weight": ("BF16", (1000, hidden)), "model.llm.unembed.weight": ("BF16", (1000, hidden))}
+    for i in range(2):
+        p = f"model.llm.layers.{i}"
+        t.update({
+            f"{p}.attn.wq_du.weight": ("BF16", (hq * hd, hidden)),
+            f"{p}.attn.wr_du.weight": ("BF16", (hq * 16, hidden)),
+            f"{p}.attn.gate_attn.weight": ("BF16", (hq * hd, hidden)),
+            f"{p}.attn.attn_sink_proj.weight": ("BF16", (hq, hidden)),
+            f"{p}.attn.wk_dv.weight": ("BF16", (hkv * hd, hidden)),
+            f"{p}.attn.wv_dv.weight": ("BF16", (hkv * hd, hidden)),
+            f"{p}.attn.wo_ud.weight": ("BF16", (hidden, hq * hd)),
+            f"{p}.attn.q_l2_clip.scale": ("F32", (hd,)),
+            f"{p}.attn.rel_l2_clip.scale": ("F32", (16,)),
+            f"{p}.mlp.gate.weight": ("BF16", (e, hidden)),
+            f"{p}.mlp.experts.w13_weight": ("U8", (e, 2 * inter, hidden // 2)),
+            f"{p}.mlp.experts.w13_weight_scale": ("F8_E4M3", (e, 2 * inter, hidden // 16)),
+            f"{p}.mlp.experts.w2_weight": ("U8", (e, hidden, inter // 2)),
+            f"{p}.mlp.experts.w2_weight_scale": ("F8_E4M3", (e, hidden, inter // 16)),
+            f"{p}.attn_sconv.weight": ("BF16", (hidden, 1, 4)),
+        })
+    t["model.llm.layers.1.attn.k_sconv.weight_proj"] = ("BF16", (hkv * 4, hidden))
+    return inventory.load(write_ckpt(tmp_path / "ink", cfg, t))
+
+
+def test_inkling_merged_qkvr(tmp_path):
+    inv = inkling_ckpt(tmp_path)
+    n = 6 * 64 + 6 * 16 + 6 * 64 + 6 + 2 * 64 + 2 * 64  # q r gate sink k v
+    merged = n + (-n % 8)
+    local = row(inv, "model.llm.layers.N.attn.qkvr")
+    assert local.shape == (merged, 512) and local.count == 1 and local.in_budget
+    assert local.geometry["inkling_base_n"] == merged
+    q_side = 6 * 64 + 6 * 16 + 6 * 64 + 6
+    assert row(inv, "model.llm.layers.N.attn.qkvr_q").shape == (q_side + (-q_side % 8), 512)
+    kv = row(inv, "model.llm.layers.N.attn.qkvr_kv")
+    assert kv.shape == (128, 512) and kv.count == 2
+    for part in ("wq_du", "wr_du", "gate_attn", "attn_sink_proj", "wk_dv", "wv_dv"):
+        r = row(inv, f"model.llm.layers.N.attn.{part}")
+        assert not r.in_budget and r.geometry["merged_into"].endswith(".attn.qkvr")
+    assert row(inv, "model.llm.layers.N.attn.wo_ud").geometry["inkling_linear"]
+    assert inv.total_bytes == sum(t["nbytes"] for t in inventory.read_headers(tmp_path / "ink").values())
+
+
+def test_inkling_router_and_conv_taps(tmp_path):
+    inv = inkling_ckpt(tmp_path)
+    router = row(inv, "model.llm.layers.N.mlp.gate")
+    assert not router.in_budget and "experts" in router.geometry["merged_into"]
+    assert row(inv, "model.llm.layers.N.attn.k_sconv.weight_proj").geometry["plain_linear"]
+    moe = row(inv, "model.llm.layers.N.mlp.experts")
+    assert moe.fmt == schema.NVFP4 and moe.geometry["gate_cap"] == 4.0 and moe.geometry["route_scale"] == 8.0
+    conv = row(inv, "model.llm.layers.N.attn_sconv")
+    assert conv.geometry["inkling_sconv"] and not conv.geometry["addend"]
+
+
 # ---------------------------------------------------------------------- FP8
 
 
@@ -387,3 +459,13 @@ def test_coverage_unclassified_and_norm(tmp_path, coverage):
 def test_arch_notes(tmp_path, coverage):
     notes = coverage.arch_notes(qwen27b_attn(tmp_path))
     assert any(n.startswith("dense_w8 off for LlamaForCausalLM") for n in notes)
+
+
+def test_coverage_inkling_linears(tmp_path, coverage):
+    vs = coverage.verdicts(inkling_ckpt(tmp_path))
+    dec = by(vs, "model.llm.layers.N.attn.qkvr", "decode")
+    assert dec.op == "inkling2_w4_skinny" and "int4" in dec.reason
+    assert "timed in" in by(vs, "model.llm.layers.N.attn.gate_attn", "any").reason
+    head = by(vs, "model.llm.unembed", "decode")
+    assert head.op == "dense_w8" and head.backend == schema.HIP
+    assert "bare parameter" in by(vs, "model.llm.layers.N.attn.k_sconv.weight_proj", "any").reason

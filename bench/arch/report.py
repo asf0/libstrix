@@ -72,8 +72,6 @@ COMPONENT_ORDER = (TEXT, DRAFT, "vision", "audio")
 # Where the families the bench does not parameterize are measured.
 POINTERS = {
     QSA: "QSA: bench/kernels/qsa_union.py, qsa_indexer.py, qsa_sparse.py",
-    INKLING: "Inkling 2: bench/kernels/inkling_rel_decode.py, bench_inkling_rel_attn.py, "
-    "nvfp4_moe_wmma.py, nvfp4_gemv_experts.py",
 }
 
 
@@ -464,14 +462,21 @@ class _Index:
             self.keys[t.layer_key].append(t)
 
     def units(self, layer: Layer, rows: int, depth: int | None, kv: str | None) -> list[Timing]:
+        """A layer's Timings at one step: attention-like timings (Inkling 2
+        attention and KV conv included) at the step's depth and KV dtype
+        where they carry one."""
         ts = self.by.get((layer.key, effective_rows(layer, rows)), [])
         if layer.family == ATTN:
             return [t for t in ts if t.depth == depth and t.kv_dtype == kv]
+        if layer.family == INKLING:
+            return [t for t in ts if (t.depth is None or t.depth == depth)
+                    and (t.kv_dtype is None or kv is None or t.kv_dtype == kv)]
         return ts
 
 
 def _combos(inv: Inventory, timings: list[Timing], rows: int) -> list[tuple[int | None, str | None]]:
-    attn_keys = {x.key for x in budget_layers(inv) if x.family == ATTN}
+    deep = {t.layer_key for t in timings if t.depth}
+    attn_keys = {x.key for x in budget_layers(inv) if x.family == ATTN or (x.family == INKLING and x.key in deep)}
     if not attn_keys:
         return [(None, None)]
     here = {(t.depth, t.kv_dtype) for t in timings if t.layer_key in attn_keys and t.rows == rows and t.depth}

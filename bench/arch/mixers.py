@@ -28,9 +28,35 @@ Infinity Cache.
 conv (LFM2.5 ShortConv): no strix path; vLLM's causal_conv1d_fn (prefill) and
 causal_conv1d_update (decode) as ShortConv.forward_cuda calls them, stock only.
 
-QSA (Qwen3.8-Flash-Next) and Inkling 2 are not parameterized here (QSA cost
-depends on the real token selections): one Timing per layer, rows 0, no
-times, the note and `extra["commands"]` naming the scripts that measure them.
+QSA (Qwen3.8-Flash-Next) is not parameterized here (its cost depends on the
+real token selections): one Timing per layer, rows 0, no times, the note and
+`extra["commands"]` naming the scripts that measure it.
+
+Inkling 2 (the ROCm port with the plugin, python/strix_vllm/inkling2*.py), on
+synthetic tensors in the served layouts:
+
+    rel attention  per KV dtype and depth like attn.py: decode / verify on
+                   strix::inkling_rel_attn_decode with the plugin's
+                   _verify_plan (the port's Triton kernel where the plugin
+                   hands the batch back), prefill on the plugin's
+                   _rel_attention (window layers compute their logits from
+                   the clipped r, full layers read the sheared table); stock
+                   the port's Triton kernels, bf16 KV only (they have no int8
+                   path). Floor: the visible K / V bytes plus the queries'
+                   rows of the relative table, decode and verify only.
+    kv_conv        strix::inkling2_kv_conv per KV dtype: every batch of an
+                   int8 cache, prefill (>= 2048 rows) of a bf16 one; bf16
+                   decode runs inside the port's fused Triton prologue (not
+                   separable, not timed).
+    controllers    one layer visit of a loop pass after the first: the
+                   plugin's blend for the attention streams (3) and the MLP
+                   stream (1); stock the port's unfused blend (two bmm).
+    short convs    attn_sconv / mlp_sconv (conv family): the port's Triton
+                   short_conv on its stream of the shared conv state; no
+                   strix path, stock only.
+
+The attention-residual and cross-pass query vectors are out of the budget
+(block mixing weights, no GEMM) and not timed.
 """
 
 from __future__ import annotations
@@ -70,29 +96,6 @@ QSA_NOTE = (
     "QSA cost depends on the real token selections, not timed here; qsa_decode_fp8 "
     "has no op-level script (served numbers in docs/kernels.md). Measure with: "
 )
-INKLING_COMMANDS = (
-    "MODELS=<models dir> bench/container/run.sh python bench/kernels/inkling_rel_decode.py"
-    "  (relative attention, decode and verify, bf16 and int8 KV)",
-    "MODELS=<models dir> bench/container/run.sh python bench/kernels/bench_inkling_rel_attn.py"
-    "  (prefill relative attention, the port's Triton kernel launch sweep)",
-    "MODELS=<models dir> bench/container/run.sh python bench/kernels/nvfp4_moe_wmma.py"
-    "  (NVFP4 experts, prefill)",
-    "MODELS=<models dir> bench/container/run.sh python bench/kernels/nvfp4_gemv_experts.py"
-    "  (NVFP4 experts, decode)",
-    "MODELS=<models dir> bench/container/run.sh python bench/kernels/bench_inkling_prefill_gemm.py"
-    "  (NVFP4 grouped GEMM, prefill)",
-    "MODELS=<models dir> bench/container/run.sh python -m pytest -q "
-    "bench/container/test_inkling2_conv.py  (KV conv, correctness only: no timing script)",
-)
-INKLING_SCRIPTS = (
-    "bench/kernels/inkling_rel_decode.py",
-    "bench/kernels/bench_inkling_rel_attn.py",
-    "bench/kernels/nvfp4_moe_wmma.py",
-    "bench/kernels/nvfp4_gemv_experts.py",
-    "bench/kernels/bench_inkling_prefill_gemm.py",
-    "bench/container/test_inkling2_conv.py",
-)
-INKLING_NOTE = "Inkling 2 layers are not parameterized here. Measure with: "
 
 
 def cases(layers: list[Layer], opts: Options) -> Iterator[Timing]:
@@ -101,15 +104,14 @@ def cases(layers: list[Layer], opts: Options) -> Iterator[Timing]:
         if layer.family in by_family:
             by_family[layer.family].append(layer)
     yield from _gdn_cases(by_family[GDN], opts)
-    for family, note, commands, scripts in (
-        (QSA, QSA_NOTE, QSA_COMMANDS, QSA_SCRIPTS),
-        (INKLING, INKLING_NOTE, INKLING_COMMANDS, INKLING_SCRIPTS),
-    ):
-        for layer in by_family[family]:
-            yield Timing(
-                layer.key, family, 0, note=note + " | ".join(commands),
-                extra={"scripts": list(scripts), "commands": list(commands)},
-            )  # fmt: skip
+    for layer in by_family[QSA]:
+        yield Timing(
+            layer.key, QSA, 0, note=QSA_NOTE + " | ".join(QSA_COMMANDS),
+            extra={"scripts": list(QSA_SCRIPTS), "commands": list(QSA_COMMANDS)},
+        )  # fmt: skip
+    from . import inkling
+
+    yield from inkling.cases(by_family[INKLING], opts)
     yield from _conv_cases(by_family[CONV], opts)
 
 
@@ -710,19 +712,27 @@ CONV_NOTE = (
 
 
 def _conv_cases(layers: list[Layer], opts: Options) -> Iterator[Timing]:
-    groups: dict[tuple[int, int], list[Layer]] = {}
+    groups: dict[tuple, list[Layer]] = {}
     for layer in layers:
         g = layer.geometry
         try:
             key = (int(g["channels"]), int(g["width"]))
+            if g.get("inkling_sconv"):
+                key = (*key, layer.role)
         except (KeyError, TypeError, ValueError):
             yield Timing(layer.key, CONV, 0, note="geometry lacks channels / width")
             continue
         groups.setdefault(key, []).append(layer)
-    for (channels, width), members in groups.items():
+    for (channels, width, *_), members in groups.items():
+        g = members[0].geometry
         for rows in opts.rows:
             try:
-                t = _short_conv(channels, width, rows, opts)
+                if g.get("inkling_sconv"):
+                    from . import inkling
+
+                    t = inkling.short_conv(members[0], rows, opts)
+                else:
+                    t = _short_conv(channels, width, rows, opts)
             except Exception as e:  # noqa: BLE001 - a case never stops the run
                 t = Timing("", CONV, rows, note=f"case failed: {_err(e)}")
             free()

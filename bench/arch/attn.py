@@ -341,8 +341,9 @@ def _triton_run(env, fn, b, threshold: int):
     return run
 
 
-def _strix_run(env, kernel: str, splits: int, b):
-    """The op call of StrixTritonAttentionImpl.forward (attn.py:353-383)."""
+def _strix_run(env, kernel: str, splits: int, b, extra: dict):
+    """The op call of StrixTritonAttentionImpl.forward (strix_vllm/attn.py),
+    with the verify_args it adds."""
     strix = env.strix
     out = torch.empty_like(b.q)
     wl = b.geo.window_left
@@ -363,7 +364,7 @@ def _strix_run(env, kernel: str, splits: int, b):
             for table in b.tables:
                 strix.attn_prefill(
                     out, b.q, b.k, b.v, b.cu, b.lens, table, b.scale, splits, wl, b.ks,
-                    b.vs, b.sinks,
+                    b.vs, b.sinks, **extra,
                 )  # fmt: skip
 
     return run
@@ -393,6 +394,12 @@ def _case(env: _Env, geo: _Geo, kv_name: str, depth: int, kind: str, seqs: int, 
 
     kernel, splits, kernels, max_seq_len = _route(env, geo, kv, seqs, qps, seq_len, kind)
     t.extra.update(route=kernel, splits=splits, route_max_seq_len=max_seq_len)
+    verify_extra = {}
+    if kernel == "verify" and hasattr(env.plug, "verify_args"):
+        verify_extra = env.plug.verify_args(
+            kernels, kernel, kv, qps, seqs, geo.hkv, geo.window_left, geo.causal
+        )
+        t.extra.update(verify_extra)
     notes = []
     if kernel == "triton":
         t.backend = TRITON
@@ -443,7 +450,7 @@ def _case(env: _Env, geo: _Geo, kv_name: str, depth: int, kind: str, seqs: int, 
         t.extra["seq_threshold_3D_strix"] = thr
         strix_run = _triton_run(env, fn, b, thr)
     else:
-        strix_run = _strix_run(env, kernel, splits, b)
+        strix_run = _strix_run(env, kernel, splits, b, verify_extra)
     try:
         t.strix_us, t.extra["timer_strix"] = time_us(strix_run, rows, opts.reps, per=copies)
     except Exception as e:  # noqa: BLE001 - keep the stock number

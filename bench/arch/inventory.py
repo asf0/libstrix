@@ -701,6 +701,8 @@ class _Builder:
         self.inst_rows: dict[tuple, dict[str, Layer]] = defaultdict(dict)
         self.labels: dict[tuple, str | None] = {}
         self.passes: dict[tuple, int] = {}
+        # checkpoint linear key -> the merged GEMM row that times it (Inkling qkvr)
+        self.merged_parts: dict[str, str] = {}
         self._layer_meta()
 
     # ---- layer types and loop passes per (component, stack, idx)
@@ -1074,6 +1076,11 @@ class _Builder:
             geo["zero_point"] = self.zero_point(has_zp)
         if fmt == INT8:
             geo["scheme"] = _int8_scheme(self.qc)
+        if fmt in (NVFP4, MXFP8):
+            # Inkling 2: the softcapped SwiGLU's caps and the router scale
+            geo["gate_cap"] = src.get("mlp_gate_softcap")
+            geo["up_cap"] = src.get("mlp_up_softcap")
+            geo["route_scale"] = src.get("route_scale")
         return {
             "fmt": fmt,
             "shape": (e, inter, hidden) if e is not None else tuple(),
@@ -1161,7 +1168,91 @@ class _Builder:
                 insts,
                 label,
             )
+            if fam == INKLING:
+                self._inkling_qkvr(collapsed, comp, label, members, insts)
         return left
+
+    def _inkling_qkvr(self, collapsed: str, comp: str, label: str | None, members, insts) -> None:
+        """The GEMMs the Inkling 2 port runs for the attention projections
+        (vllm/models/inkling2/amd/attention.py `_project`): q, r, gate, sink,
+        k and v are one MergedColumnParallelLinear `qkvr` (N padded to 8).
+        Local layers read all of it from one input in one GEMM; full layers
+        take separate q / k / v inputs and run the q side (q, r, gate, sink,
+        N padded to 8), k and v as three row slices of it. The checkpoint's
+        per-tensor rows stay listed, out of the budget, pointing here."""
+        lin = members[0][1]["lin"]
+        parts = ("wq_du", "wr_du", "gate_attn", "attn_sink_proj", "wk_dv", "wv_dv")
+        if any(p not in lin or not lin[p].extra.get("n") for p in parts):
+            return
+        fmts = {lin[p].extra["fmt"] for p in parts}
+        k = lin["wq_du"].extra["k"]
+        if fmts != {BF16} or any(lin[p].extra["k"] != k for p in parts):
+            return
+        sizes = [lin[p].extra["n"] for p in parts]
+        merged = sum(sizes) + (-sum(sizes) % 8)
+        q_side = sum(sizes[:4])
+        local = self.window(members[0][1]["inst"], label) is not None
+        geo = {"n": None, "k": k, "bias": False, "group_size": None, "scale_dtype": None,
+               "architectures": list(self.archs), "inkling_linear": True, "inkling_base_n": merged}
+        note = f"the port's merged qkvr ({'+'.join(map(str, sizes))}, N {merged}): "
+        if local:
+            gemms = [("qkvr", merged, 1, note + "local layers project q / r / gate / sink / k / v in one GEMM")]
+        else:
+            gemms = [
+                ("qkvr_q", q_side + (-q_side % 8), 1, note + "full layers: the q side (q / r / gate / sink) alone"),
+                ("qkvr_kv", sizes[4], 2, note + "full layers: k and v, each its own row slice"),
+            ]
+        for role, n, per_layer, why in gemms:
+            self.add(
+                Layer(
+                    key=f"{collapsed}.{role}",
+                    family=LINEAR,
+                    role=role,
+                    count=len(members) * per_layer,
+                    calls_per_step=self.calls(insts) * per_layer,
+                    shape=(n, k),
+                    fmt=BF16,
+                    geometry={**geo, "n": n},
+                    component=comp,
+                    nbytes=0,  # the tensors are counted on their checkpoint rows
+                    in_budget=self.budget(comp),
+                    tensors=[lin[p].full for p in parts[:3]],
+                    note=why,
+                ),
+                [],
+                label,
+            )
+        self.merged_parts.update({lin[p].collapsed: f"{collapsed}.qkvr" for p in parts})
+
+    def _inkling_linears(self) -> None:
+        """Checkpoint rows of the merged qkvr parts leave the budget (their
+        GEMM is the qkvr row); wo_ud runs through the same inkling2_linear."""
+        if not self.merged_parts:
+            return
+        attn_mods = {key.rsplit(".", 1)[0] for key in self.merged_parts}
+        moe_keys = [r.key for r in self.rows if r.family == MOE and r.fmt in (NVFP4, MXFP8)]
+        for r in self.rows:
+            if r.family != LINEAR:
+                continue
+            if r.key in self.merged_parts:
+                target = self.merged_parts[r.key]
+                r.in_budget = False
+                r.geometry["merged_into"] = target
+                r.note = _join(r.note, f"timed in the merged GEMM ({target}, {target}_q / _kv on full layers)")
+            elif r.role == "wo_ud" and r.key.rsplit(".", 1)[0] in attn_mods and r.fmt == BF16:
+                r.geometry["inkling_linear"] = True
+                r.geometry["inkling_base_n"] = r.geometry.get("n")
+            elif r.role == "router" and moe_keys:
+                # Inkling2Gate.weight: a bare parameter the routing kernel
+                # (k_group_partials in route_bf16) reads inside moe_forward
+                target = next((k for k in moe_keys if k.startswith(r.key.rsplit(".", 1)[0])), moe_keys[0])
+                r.in_budget = False
+                r.geometry["merged_into"] = target
+                r.note = _join(r.note, f"the router's weight, read by the routing kernel: timed in {target}")
+            elif r.role.endswith("sconv.weight_proj"):
+                # dynamic_taps: F.linear on a bare parameter, no linear layer
+                r.geometry["plain_linear"] = True
+                r.note = _join(r.note, "the port's F.linear on a bare parameter (dynamic K/V conv taps): dense_w8 does not convert it")
 
     def _heads(self, inst, lin, prt, notes: list[str]) -> dict[str, Any]:
         """head_dim, heads, KV heads and GQA of a softmax attention layer."""
@@ -1390,7 +1481,11 @@ class _Builder:
                     family=INKLING,
                     role="loop_controllers",
                     count=len(members),
-                    calls_per_step=self.calls(insts),
+                    # blend runs on the passes after the first (loop.py
+                    # Inkling2LoopModel: messages exist from pass 1 on); one
+                    # call is a layer visit's two blends (attention 3
+                    # streams, MLP 1)
+                    calls_per_step=self.calls(insts) - len(insts),
                     shape=(g["rank"], g["in_features"]),
                     fmt=BF16,
                     geometry={**g, "layers": len(members)},
@@ -1493,6 +1588,7 @@ class _Builder:
         self.moe_rows(kinds.get("moe", []))
         parts = kinds.get("attn_part", []) + kinds.get("gdn_part", []) + kinds.get("qsa_part", []) + kinds.get("inkling_part", [])
         left = self.mixer_rows(lin, parts)
+        self._inkling_linears()
         if any(r.family == GDN for r in self.rows):
             # the KV cache page is enlarged to the GDN state page on hybrids
             for r in self.rows:
@@ -1501,6 +1597,14 @@ class _Builder:
         self.inkling_kvconv_rows(kinds.get("inkling_kvconv", []))
         self.inkling_ctrl_rows(kinds.get("inkling_ctrl", []))
         self.conv_rows(kinds.get("conv", []))
+        if self.merged_parts:
+            # Inkling2ShortConv: the port's Triton short_conv on one stream of
+            # the layer's shared conv state (K, V, attn-out, mlp-out per head)
+            for r in self.rows:
+                if r.family == CONV and r.role in ("attn_sconv", "mlp_sconv"):
+                    r.geometry.update(inkling_sconv=True, addend=r.role == "mlp_sconv",
+                                      num_kv_heads=self.tc.get("num_key_value_heads"),
+                                      head_dim=self.tc.get("head_dim"))
         left += self.attach(kinds.get("moe_part", []), MOE)
         self.simple_rows(kinds.get("embed", []), EMBED)
         self.simple_rows(kinds.get("norm", []), NORM)
