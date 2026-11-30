@@ -22,10 +22,21 @@ WNA16 oracle resolves (`int_wna16.TritonWNA16Experts`); only the TRITON
 backend (symmetric uint4, group 32/64/128, bf16 scales, no zero point) is
 hooked.
 
+moe_w8a8_decode: compressed-tensors int8 W8A8 experts (Qwen3.6-35B-A3B-INT8-W8A8)
+at decode sizes, <= 16 tokens: torch.ops.strix.moe_w8a8_decode streams each
+touched expert once for all of its tokens with the checkpoint's own arithmetic
+(int8 activations per token, exact int32 sums, per-channel scales), the
+silu-and-mul fused into w13. Each kernel quantizes its input rows itself with
+vLLM's per_token_quant_int8 rule (the experts class defers the prepare step's
+quantization), so stock's two quantize launches go. Larger batches stay on
+vLLM's Triton int8 path, prefill batches take moe_w8a8_prefill.
+
+
 moe_w4a8 (prefill, architecture-gated): int8 activations per (row, 128-group)
 on the iu8 WMMA (moe_gemm_w4a8).
 """
 
+import functools
 import os
 
 import torch
@@ -137,6 +148,20 @@ def _pad_fp8_rows(w: torch.Tensor) -> torch.Tensor:
         or w.size(2) % 512
         or w.stride(1) != w.size(2)
     ):
+        return w
+    e, n, k = w.shape
+    buf = torch.empty((e, n, k + FP8_ROW_PAD), dtype=w.dtype, device=w.device)
+    out = buf[:, :, :k]
+    out.copy_(w)
+    return out
+
+
+def _pad_int8_rows(w: torch.Tensor) -> torch.Tensor:
+    """[E, N, K] int8 experts -> the same values as a view of [E, N, K + 16]
+    when K % 512 == 0 (FP8_ROW_PAD's reason: every row of a GEMM tile is read
+    at the same k, and 512 B-multiple pitches put them on the same DRAM
+    channels). moe_gemm_w8a8, moe_w8a8_decode and Triton all take the pitch."""
+    if w.dim() != 3 or w.dtype != torch.int8 or w.size(2) % 512 or w.stride(1) != w.size(2):
         return w
     e, n, k = w.shape
     buf = torch.empty((e, n, k + FP8_ROW_PAD), dtype=w.dtype, device=w.device)
@@ -677,15 +702,70 @@ def _act_quant_i8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return q, sa
 
 
-def _make_int8_experts_cls():
+# moe_w8a8_decode takes batches of up to this many tokens (the kernel's limit
+# is 16). STRIX_MOE_W8A8_DECODE_MAX_TOKENS lowers it to find the crossover with
+# Triton; 0 leaves every batch on Triton.
+_W8A8_DECODE_MAX_TOKENS = min(
+    16, int(os.environ.get("STRIX_MOE_W8A8_DECODE_MAX_TOKENS", "16"))
+)
+
+
+# W8A8 prefill: batches of at least this many tokens leave vLLM's Triton W8A8
+# fused_moe (8.8 ms per layer at a 2k chunk on Qwen3.6-35B-A3B-INT8-W8A8
+# against a 5.7 ms hipBLASLt floor, ~20 % of prefill) for
+# moe_act_quant_tok_i8 + moe_gemm_w8a8: the checkpoint's own arithmetic
+# (per-token int8 activations, vLLM's quantization rule bit for bit, exact
+# int32 sums on the iu8 WMMA, Triton's roundings around silu_and_mul), no
+# per-weight ALU in the K loop. 2k / 8k prefill 0.487 / 2.16 s against 0.521
+# / 2.16 s for a W8A16 GEMM (bf16 activations, bf16(q * s) weights) and
+# 0.630 / 2.41 s on Triton. 0 turns the route off
+# (as STRIX_DISABLE=moe_w8a8_prefill does).
+_W8A8_PREFILL_MIN_TOKENS = int(os.environ.get("STRIX_MOE_W8A8_PREFILL_MIN_TOKENS", "1024"))
+# moe_gemm_w8a8's tiles.
+_W8A8_TILES = ((64, 64), (64, 128), (128, 128))
+
+
+@functools.cache
+def _w8a8_decode_geometry(
+    silu_mul: bool, act_dtype: str, tokens: int, n: int, k: int
+) -> bool:
+    """Whether a moe_w8a8_decode row of the kernel table takes this GEMM."""
+    import strix
+
+    return (
+        strix.select(
+            "moe_w8a8_decode",
+            silu_mul=silu_mul,
+            dtype="bf16",
+            activation_dtype=act_dtype,
+            weight_dtype="int8",
+            weight_bits=8,
+            quant="int8",
+            group_size=0,
+            activation="silu",
+            tokens=tokens,
+            k=k,
+            n=n,
+        )
+        is not None
+    )
+
+
+def _aligned16(t: torch.Tensor) -> bool:
+    return t.data_ptr() % 16 == 0
+
+
+def _make_int8_experts_cls(decode: bool = True, prefill: bool = False):
     """The int8 expert path, for Qwen3.6-35B-A3B-INT8-W8A8.
 
     compressed-tensors int8 MoE keeps signed int8 [E, N, K] weights and one
     scale per output channel; activations are quantized per token by the
-    reference. Strix dequantizes the weights into LDS and runs bf16 WMMA with
-    bf16 activations (W8A16), which is more accurate and streams half the
-    bytes. `oracle/int8.py` imports TritonExperts *inside* its selector, so
-    register() rebinds `backend_to_kernel_cls` rather than a class global.
+    reference. `decode`: batches of <= 16 tokens run moe_w8a8_decode, the same
+    W8A8 arithmetic as the reference. `prefill`: batches of at least
+    _W8A8_PREFILL_MIN_TOKENS run moe_gemm_w8a8 (W8A8 as the reference, iu8
+    WMMA). Batches neither takes stay on vLLM's TritonExperts. `oracle/int8.py`
+    imports TritonExperts *inside* its selector, so register() rebinds
+    `backend_to_kernel_cls` rather than a class global.
     """
     from vllm.model_executor.layers.fused_moe.activation import MoEActivation
     from vllm.model_executor.layers.fused_moe.experts.triton_moe import (
@@ -696,60 +776,317 @@ def _make_int8_experts_cls():
     )
     from vllm.model_executor.layers.fused_moe.utils import _resize_cache
 
-    _FUSED = (MoEActivation.SILU, MoEActivation.GELU_TANH)
-
     class StrixInt8Experts(TritonExperts):
-        def _strix_ok(
-            self, hidden_states, w1, w2, activation, expert_map, a1q_scale, a2_scale
-        ):
+        _decode = decode
+        _prefill = prefill
+
+        @property
+        def expects_unquantized_inputs(self) -> bool:
+            # With the decode or prefill path, the prepare step leaves the
+            # input bf16: moe_w8a8_decode quantizes it per token as it stages
+            # the rows (vLLM's per_token_quant_int8 rule, one launch fewer per
+            # layer), the prefill route keeps it bf16, and the TritonExperts
+            # fallback quantizes it itself in apply().
+            return self._decode or self._prefill or super().expects_unquantized_inputs
+
+        def _decode_ok(
+            self,
+            hidden_states,
+            w1,
+            w2,
+            topk_ids,
+            activation,
+            expert_map,
+            a1q_scale,
+            a2_scale,
+        ) -> bool:
+            tokens = hidden_states.size(0)
+            if not 0 < tokens <= _W8A8_DECODE_MAX_TOKENS or hidden_states.dim() != 2:
+                return False  # a size gate, not a capability one: no warning
             s1, s2 = self.w1_scale, self.w2_scale
-            # vLLM's prepare step quantizes activations for this path, so they
-            # arrive int8 with a per-token scale; a bf16 input is also accepted
-            # (unquantized-inputs mode). apply() dequantizes in the int8 case.
-            act_ok = (
-                hidden_states.dtype == torch.int8
-                and a1q_scale is not None
-                and a2_scale is None
-            ) or (
-                hidden_states.dtype == torch.bfloat16
-                and a1q_scale is None
-                and a2_scale is None
+            i8 = hidden_states.dtype == torch.int8
+            act_dtype = "int8" if i8 else "bf16"
+            geometry = (
+                w1.dim() == 3
+                and w2.dim() == 3
+                and w1.size(1) % 128 == 0
+                and w2.size(1) % 128 == 0
+                and _w8a8_decode_geometry(
+                    True, act_dtype, tokens, w1.size(1), w1.size(2)
+                )
+                and _w8a8_decode_geometry(
+                    False, "bf16", tokens, w2.size(1), w2.size(2)
+                )
             )
             checks = {
-                "2d": hidden_states.dim() == 2,
-                "act": act_ok,
-                "w1_int8": w1.dtype == torch.int8,
-                "w2_int8": w2.dtype == torch.int8,
+                # vLLM's prepare step quantizes the input per token (int8 rows
+                # + [T, 1] fp32 scales); a bf16 input is quantized the same way
+                # inside the kernel.
+                "act": (
+                    i8
+                    and a1q_scale is not None
+                    and a1q_scale.dtype == torch.float32
+                    and a1q_scale.numel() == tokens
+                    and a2_scale is None
+                )
+                or (
+                    hidden_states.dtype == torch.bfloat16
+                    and a1q_scale is None
+                    and a2_scale is None
+                ),
                 "int8_w8a8": self.quant_config.use_int8_w8a8,
+                # The kernel quantizes the w2 input per row; a per-tensor
+                # activation scheme would need the reference's tensor scale.
+                "per_token": self.per_act_token_quant and self.block_shape is None,
+                "w_int8": w1.dtype == torch.int8 and w2.dtype == torch.int8,
                 "scales": (
                     s1 is not None
                     and s2 is not None
-                    and s1.dtype in (torch.bfloat16, torch.float16, torch.float32)
-                    and s2.dtype in (torch.bfloat16, torch.float16, torch.float32)
+                    and s1.dtype == torch.float32
+                    and s2.dtype == torch.float32
+                    and s1.is_contiguous()
+                    and s2.is_contiguous()
                     and s1.numel() == w1.size(0) * w1.size(1)
                     and s2.numel() == w2.size(0) * w2.size(1)
                 ),
                 "bias": self.w1_bias is None and self.w2_bias is None,
                 "lora": self._lora_context is None,
                 "expert_map": expert_map is None,
-                "activation": activation in _FUSED,
-                "w13_row": w1.size(2) % 64 == 0,
-                "w2_row": w2.size(2) % 64 == 0,
-                "n128": w1.size(1) % 128 == 0 and w2.size(1) % 128 == 0,
+                "activation": activation == MoEActivation.SILU
+                and self.activation_config.clamp_limit is None,
+                "geometry": geometry,
+                "aligned": (
+                    w1.stride(2) == 1
+                    and w2.stride(2) == 1
+                    and w1.stride(1) % 16 == 0
+                    and w2.stride(1) % 16 == 0
+                    and w1.stride(0) % 16 == 0
+                    and w2.stride(0) % 16 == 0
+                    and _aligned16(w1)
+                    and _aligned16(w2)
+                    and hidden_states.stride(1) == 1
+                    and hidden_states.stride(0) % 16 == 0
+                    and _aligned16(hidden_states)
+                ),
+                "topk_ids": topk_ids.dim() == 2,
             }
             bad = [name for name, ok in checks.items() if not ok]
             if bad:
                 from vllm.logger import init_logger
 
                 init_logger("vllm.strix").warning_once(
-                    "moe_w8a16 falls back to Triton: "
+                    "moe_w8a8_decode falls back to Triton: "
                     + ", ".join(bad)
-                    + f" | act {hidden_states.dtype} a1q {None if a1q_scale is None else tuple(a1q_scale.shape)}"
-                    + f" w1 {tuple(w1.shape)} w2 {tuple(w2.shape)}"
-                    + f" s1 {None if s1 is None else tuple(s1.shape)} {None if s1 is None else s1.dtype}"
-                    + f" s2 {None if s2 is None else tuple(s2.shape)}"
+                    + f" | act {hidden_states.dtype} w1 {tuple(w1.shape)} "
+                    + f"w2 {tuple(w2.shape)} block {self.block_shape}"
                 )
             return not bad
+
+        def _apply_decode(
+            self,
+            output,
+            hidden_states,
+            w1,
+            w2,
+            topk_weights,
+            topk_ids,
+            a1q_scale,
+            workspace13,
+            workspace2,
+            apply_router_weight_on_input,
+        ):
+            """<= 16 tokens: both expert GEMMs on moe_w8a8_decode, routed from
+            topk_ids (no moe_align_block_size), then vLLM's moe_sum. Any routing
+            is taken: ids outside [0, E) - vLLM gives CUDA-graph and DP padding
+            tokens -1 (VLLM_MOE_SKIP_PADDING) - get zero rows, as in Triton."""
+            tokens, top_k = topk_ids.shape
+            e, n, k = w1.size(0), w1.size(1), w2.size(1)
+            slots = tokens * top_k
+            ids = topk_ids
+            if ids.dtype != torch.int32 or not ids.is_contiguous():
+                ids = ids.to(torch.int32).contiguous()
+            x_scale = None
+            if hidden_states.dtype == torch.int8:
+                x_scale = a1q_scale.reshape(-1).contiguous()
+            cache2 = _resize_cache(workspace13, (slots, n // 2))
+            torch.ops.strix.moe_w8a8_decode(
+                cache2,
+                hidden_states,
+                x_scale,
+                w1,
+                self.w1_scale.reshape(e, n),
+                ids,
+                None,
+                top_k,
+                True,
+            )
+            cache3 = _resize_cache(workspace2, (slots, k))
+            weights = (
+                None
+                if apply_router_weight_on_input
+                else topk_weights.reshape(-1).to(torch.float32).contiguous()
+            )
+            torch.ops.strix.moe_w8a8_decode(
+                cache3,
+                cache2,
+                None,
+                w2,
+                self.w2_scale.reshape(e, k),
+                ids,
+                weights,
+                1,
+                False,
+            )
+            self.moe_sum(cache3.view(tokens, top_k, k), output, topk_ids, None)
+
+        def _w8a8_prefill_ok(
+            self, hidden_states, w1, w2, topk_ids, activation, expert_map, a1q_scale, a2_scale
+        ) -> bool:
+            """moe_gemm_w8a8 for this prefill batch (the size gate passed)."""
+            tokens = hidden_states.size(0)
+            s1, s2 = self.w1_scale, self.w2_scale
+            bm, bn = rows_blocks(tokens, topk_ids.size(1), w1.size(0))
+            if (bm, bn) not in _W8A8_TILES:
+                bm, bn = 64, 128
+            checks = {
+                "act": (
+                    hidden_states.dtype == torch.int8
+                    and a1q_scale is not None
+                    and a1q_scale.dtype == torch.float32
+                    and a1q_scale.numel() == tokens
+                    and a2_scale is None
+                    and hidden_states.stride(0) % 16 == 0
+                )
+                or (
+                    hidden_states.dtype == torch.bfloat16
+                    and a1q_scale is None
+                    and a2_scale is None
+                    and hidden_states.stride(0) % 8 == 0
+                ),
+                "2d": hidden_states.dim() == 2 and hidden_states.stride(1) == 1,
+                "int8_w8a8": self.quant_config.use_int8_w8a8,
+                "per_token": self.per_act_token_quant and self.block_shape is None,
+                "w_int8": w1.dtype == torch.int8 and w2.dtype == torch.int8,
+                "scales": (
+                    s1 is not None
+                    and s2 is not None
+                    and s1.dtype == torch.float32
+                    and s2.dtype == torch.float32
+                    and s1.is_contiguous()
+                    and s2.is_contiguous()
+                    and s1.numel() == w1.size(0) * w1.size(1)
+                    and s2.numel() == w2.size(0) * w2.size(1)
+                ),
+                "bias": self.w1_bias is None and self.w2_bias is None,
+                "lora": self._lora_context is None,
+                "expert_map": expert_map is None,
+                "activation": activation == MoEActivation.SILU
+                and self.activation_config.clamp_limit is None,
+                "geometry": (
+                    w1.dim() == 3
+                    and w2.dim() == 3
+                    and w1.size(2) % 64 == 0
+                    and w2.size(2) % 64 == 0
+                    and w1.size(1) % bn == 0
+                    and w2.size(1) % bn == 0
+                ),
+                "aligned": (
+                    w1.stride(2) == 1
+                    and w2.stride(2) == 1
+                    and w1.stride(1) % 16 == 0
+                    and w2.stride(1) % 16 == 0
+                    and w1.stride(0) % 16 == 0
+                    and w2.stride(0) % 16 == 0
+                    and _aligned16(w1)
+                    and _aligned16(w2)
+                    and _aligned16(hidden_states)
+                ),
+                "topk_ids": topk_ids.dim() == 2,
+            }
+            bad = [name for name, ok in checks.items() if not ok]
+            if bad:
+                from vllm.logger import init_logger
+
+                init_logger("vllm.strix").warning_once(
+                    "moe_gemm_w8a8 falls back: "
+                    + ", ".join(bad)
+                    + f" | act {hidden_states.dtype} w1 {tuple(w1.shape)} "
+                    + f"w2 {tuple(w2.shape)} block {self.block_shape}"
+                )
+            return not bad
+
+        def _apply_w8a8_prefill(
+            self,
+            output,
+            hidden_states,
+            w1,
+            w2,
+            topk_weights,
+            topk_ids,
+            a1q_scale,
+            workspace13,
+            workspace2,
+            apply_router_weight_on_input,
+        ):
+            """Prefill: per-token int8 activations (vLLM's rule), both expert
+            GEMMs on moe_gemm_w8a8 over moe_align_block_size, then moe_sum."""
+            tokens, top_k = topk_ids.shape
+            e, n, k = w1.size(0), w1.size(1), w2.size(1)
+            bm, bn = rows_blocks(tokens, top_k, e)
+            if (bm, bn) not in _W8A8_TILES:
+                bm, bn = 64, 128
+            sorted_ids, expert_ids, num_post = moe_align_block_size(topk_ids, bm, e)
+            dev = hidden_states.device
+            if hidden_states.dtype == torch.int8:
+                qa, sa = hidden_states, a1q_scale.reshape(-1).contiguous()
+            else:
+                qa = torch.empty(hidden_states.shape, dtype=torch.int8, device=dev)
+                sa = torch.empty(tokens, dtype=torch.float32, device=dev)
+                torch.ops.strix.moe_act_quant_tok_i8(hidden_states, qa, sa)
+            slots = tokens * top_k
+            cache2 = _resize_cache(workspace13, (slots, n // 2))
+            torch.ops.strix.moe_gemm_w8a8(
+                cache2,
+                qa,
+                sa,
+                w1,
+                self.w1_scale.reshape(e, n),
+                sorted_ids,
+                expert_ids,
+                num_post,
+                None,
+                top_k,
+                bm,
+                bn,
+                True,
+            )
+            # The w2 input, quantized per row as vLLM quantizes its
+            # silu_and_mul output for the second Triton GEMM.
+            q2 = torch.empty((slots, n // 2), dtype=torch.int8, device=dev)
+            s2 = torch.empty(slots, dtype=torch.float32, device=dev)
+            torch.ops.strix.moe_act_quant_tok_i8(cache2, q2, s2)
+            cache3 = _resize_cache(workspace2, (slots, k))
+            weights = (
+                None
+                if apply_router_weight_on_input
+                else topk_weights.reshape(-1).to(torch.float32).contiguous()
+            )
+            torch.ops.strix.moe_gemm_w8a8(
+                cache3,
+                q2,
+                s2,
+                w2,
+                self.w2_scale.reshape(e, k),
+                sorted_ids,
+                expert_ids,
+                num_post,
+                weights,
+                1,
+                bm,
+                bn,
+                False,
+            )
+            self.moe_sum(cache3.view(tokens, top_k, k), output, topk_ids, None)
 
         def apply(
             self,
@@ -787,73 +1124,58 @@ def _make_int8_experts_cls():
                 "expert_tokens_meta": expert_tokens_meta,
                 "apply_router_weight_on_input": apply_router_weight_on_input,
             }
-            if not self._strix_ok(
-                hidden_states, w1, w2, activation, expert_map, a1q_scale, a2_scale
-            ):
-                return parent.apply(**fallback)
-            num_tokens = hidden_states.size(0)
-            top_k = topk_ids.size(1)
-            if not (
-                strix_moe_ok(num_tokens, w1.size(1), w1.size(2))
-                and strix_moe_ok(num_tokens * top_k, w2.size(1), w2.size(2))
-            ):
-                return parent.apply(**fallback)
-            num_experts = w1.size(0)
-            n, k = w1.size(1), w2.size(1)
-            # int8 activations from the prepare step, with their own per-token
-            # scale: dequantize exactly (fp32 product, then bf16) so the
-            # activations match the reference's and only the weight accumu-
-            # lation differs.
-            x = hidden_states
-            if x.dtype == torch.int8:
-                x = (x * a1q_scale.reshape(-1, 1)).to(torch.bfloat16)
-            s1 = self.w1_scale.reshape(num_experts, n).contiguous()
-            s2 = self.w2_scale.reshape(num_experts, k).contiguous()
-            bm, bn = strix_blocks(num_tokens)
-            sorted_ids, expert_ids, num_post = moe_align_block_size(
-                topk_ids, bm, num_experts
-            )
-            slots = num_tokens * top_k
-            cache2 = _resize_cache(workspace13, (slots, n // 2))
-            torch.ops.strix.moe_gemm_w8a16(
-                cache2,
-                x,
+            if self._decode and self._decode_ok(
+                hidden_states,
                 w1,
-                s1,
-                sorted_ids,
-                expert_ids,
-                num_post,
-                None,
-                top_k,
-                bm,
-                bn,
-                True,
-                activation.value,
-            )
-            cache3 = _resize_cache(workspace2, (slots, k))
-            weights = (
-                None
-                if apply_router_weight_on_input
-                else topk_weights.reshape(-1).to(torch.float32)
-            )
-            torch.ops.strix.moe_gemm_w8a16(
-                cache3,
-                cache2,
                 w2,
-                s2,
-                sorted_ids,
-                expert_ids,
-                num_post,
-                weights,
-                1,
-                bm,
-                bn,
-                False,
-                "silu",
-            )
-            self.moe_sum(
-                cache3.view(num_tokens, top_k, k), output, topk_ids, expert_map
-            )
+                topk_ids,
+                activation,
+                expert_map,
+                a1q_scale,
+                a2_scale,
+            ):
+                return self._apply_decode(
+                    output,
+                    hidden_states,
+                    w1,
+                    w2,
+                    topk_weights,
+                    topk_ids,
+                    a1q_scale,
+                    workspace13,
+                    workspace2,
+                    apply_router_weight_on_input,
+                )
+            num_tokens = hidden_states.size(0)
+            # The prefill route: a size gate, checked before the capability
+            # checks so that mid-size batches fall back without a warning.
+            if (
+                self._prefill
+                and num_tokens >= _W8A8_PREFILL_MIN_TOKENS
+                and self._w8a8_prefill_ok(
+                    hidden_states,
+                    w1,
+                    w2,
+                    topk_ids,
+                    activation,
+                    expert_map,
+                    a1q_scale,
+                    a2_scale,
+                )
+            ):
+                return self._apply_w8a8_prefill(
+                    output,
+                    hidden_states,
+                    w1,
+                    w2,
+                    topk_weights,
+                    topk_ids,
+                    a1q_scale,
+                    workspace13,
+                    workspace2,
+                    apply_router_weight_on_input,
+                )
+            return parent.apply(**fallback)
 
     return StrixInt8Experts
 
@@ -1131,13 +1453,15 @@ def register() -> None:
             if namespace.get("convert_to_fp8_moe_kernel_format") is convert_orig:
                 mod.convert_to_fp8_moe_kernel_format = _convert
 
-    # Opt-in: a bf16-WMMA W8A16 expert GEMM loses to Triton's int8 WMMA on
-    # this checkpoint (prefill -3.7 %, decode x1 -32 %), so it is off unless
-    # STRIX_MOE_W8A16 is set.
-    if os.environ.get("STRIX_MOE_W8A16") and not disabled("moe_w8a16"):
+    # Decode-sized W8A8 experts (moe_w8a8_decode, <= 16 tokens) and prefill
+    # batches (moe_gemm_w8a8 from _W8A8_PREFILL_MIN_TOKENS), on unless
+    # disabled; other batches stay on Triton's int8 path.
+    int8_decode = not disabled("moe_w8a8_decode") and _W8A8_DECODE_MAX_TOKENS > 0
+    int8_prefill = not disabled("moe_w8a8_prefill") and _W8A8_PREFILL_MIN_TOKENS > 0
+    if int8_decode or int8_prefill:
         from vllm.model_executor.layers.fused_moe.oracle import int8 as int8_oracle
 
-        cls = _make_int8_experts_cls()
+        cls = _make_int8_experts_cls(decode=int8_decode, prefill=int8_prefill)
         orig = int8_oracle.backend_to_kernel_cls
 
         def _backend_to_kernel_cls(backend, _orig=orig, _cls=cls):
@@ -1153,3 +1477,32 @@ def register() -> None:
         # selector, so the global to rebind is the selector itself.
         int8_oracle.backend_to_kernel_cls = _backend_to_kernel_cls
         assert int8_oracle.backend_to_kernel_cls is _backend_to_kernel_cls
+
+        # Pad the int8 expert rows once, as the weights are converted to the
+        # backend's format (as for FP8 above; STRIX_DISABLE=moe_pad keeps the
+        # packed rows). The compressed-tensors method imports the function by
+        # name, so it is imported first and every module holding it rebound.
+        if not disabled("moe_pad"):
+            import importlib
+            import sys
+
+            try:
+                importlib.import_module(
+                    "vllm.model_executor.layers.quantization.compressed_tensors."
+                    "compressed_tensors_moe.compressed_tensors_moe_w8a8_int8"
+                )
+            except ImportError:
+                pass
+            int8_convert_orig = int8_oracle.convert_to_int8_moe_kernel_format
+
+            def _int8_convert(*args, _orig=int8_convert_orig, **kwargs):
+                w13, w2 = _orig(*args, **kwargs)
+                backend = kwargs.get("int8_backend", args[0] if args else None)
+                if backend == int8_oracle.Int8MoeBackend.TRITON:
+                    w13, w2 = _pad_int8_rows(w13), _pad_int8_rows(w2)
+                return w13, w2
+
+            for mod in list(sys.modules.values()):
+                namespace = getattr(mod, "__dict__", None) or {}
+                if namespace.get("convert_to_int8_moe_kernel_format") is int8_convert_orig:
+                    mod.convert_to_int8_moe_kernel_format = _int8_convert

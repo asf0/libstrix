@@ -162,6 +162,35 @@ def _(
     return None
 
 
+@torch.library.register_fake("strix::moe_act_quant_tok_i8")
+def _(x, q, s):
+    return None
+
+
+@torch.library.register_fake("strix::moe_gemm_w8a8")
+def _(
+    c,
+    qa,
+    sa,
+    b,
+    w_scale,
+    sorted_ids,
+    expert_ids,
+    num_post_padded,
+    topk_weights,
+    top_k,
+    block_m,
+    block_n,
+    silu_mul=False,
+):
+    return None
+
+
+@torch.library.register_fake("strix::moe_w8a8_decode")
+def _(out, act, act_scale, w, w_scale, topk_ids, topk_weights, a_top_k, silu_mul):
+    return None
+
+
 @torch.library.register_fake("strix::gdn_chunk_fwd_k128_v128_c64_bf16")
 def _(
     o,
