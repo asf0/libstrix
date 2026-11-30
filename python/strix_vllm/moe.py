@@ -21,6 +21,9 @@ class are not CustomOps, so register() rebinds the module global that vLLM's
 WNA16 oracle resolves (`int_wna16.TritonWNA16Experts`); only the TRITON
 backend (symmetric uint4, group 32/64/128, bf16 scales, no zero point) is
 hooked.
+
+moe_w4a8 (prefill, architecture-gated): int8 activations per (row, 128-group)
+on the iu8 WMMA (moe_gemm_w4a8).
 """
 
 import os
@@ -45,6 +48,33 @@ def strix_blocks(num_tokens: int) -> tuple[int, int]:
     if num_tokens <= 1024:
         return 64, 128
     return 128, 128
+
+
+# Prefill batches whose mean rows per expert (tokens * top_k / E) is at most
+# this take 64-row blocks (rows_blocks): moe_align pads every expert to a
+# multiple of block_m, so 128-row blocks at 64 rows per expert (Qwen3.6-35B-A3B
+# at a 2k chunk) are half padding. 0 keeps strix_blocks' tile.
+_BM64_ROWS = int(os.environ.get("STRIX_MOE_BM64_ROWS", "64"))
+
+
+def rows_blocks(num_tokens: int, top_k: int, num_experts: int) -> tuple[int, int]:
+    """strix_blocks, but above 1024 tokens the 64x128 tile while the mean rows
+    per expert stay at or below _BM64_ROWS. Only E / top_k = 32 reaches it
+    past 1024 tokens (Qwen3.6-35B-A3B: E 256, top-8, up to 2048 tokens);
+    gemma-4-26B-A4B and LFM2.5-24B-A2B (E / top_k = 16) cross 64 rows at 1024
+    tokens, where strix_blocks already switches."""
+    bm, bn = strix_blocks(num_tokens)
+    if bm == 128 and num_experts > 0 and num_tokens * top_k <= _BM64_ROWS * num_experts:
+        return 64, 128
+    return bm, bn
+
+
+def bf16_blocks(num_tokens: int, top_k: int, num_experts: int) -> tuple[int, int]:
+    """(block_m, block_n) for moe_gemm_bf16: strix_blocks.
+    rows_blocks' 64x128 tile loses for bf16: Qwen3.6-35B-A3B at 2048 tokens,
+    bench 8.73 ms (64x128) vs 8.45 ms (128x128), in the model 2k prefill
+    0.60-0.61 s vs 0.57-0.58 s."""
+    return strix_blocks(num_tokens)
 
 
 # Raw FP8 expert tiles per model, keyed by the w13 (n, k):
@@ -282,7 +312,7 @@ def _make_experts_cls():
             num_experts, num_tokens, n, k, top_k = self.moe_problem_size(
                 hidden_states, w1, w2, topk_ids
             )
-            bm, bn = strix_blocks(num_tokens)
+            bm, bn = bf16_blocks(num_tokens, top_k, num_experts)
             sorted_ids, expert_ids, num_post = moe_align_block_size(
                 topk_ids, bm, num_experts
             )
@@ -551,7 +581,7 @@ def _make_wna16_experts_cls():
             iu8 WMMA, see csrc/moe/moe_gemm_w4a8.hip."""
             num_tokens, top_k = hidden_states.size(0), topk_ids.size(1)
             n, k = w1.size(1), w2.size(1)
-            bm, bn = 64, 256
+            bm, bn = w4a8_blocks()
             sorted_ids, expert_ids, num_post = moe_align_block_size(
                 topk_ids, bm, w1.size(0)
             )
@@ -622,6 +652,20 @@ def _w4a8_ok(num_tokens: int, group: int, n: int, k: int) -> bool:
         and n % 128 == 0
         and k % 128 == 0
     )
+
+
+# moe_gemm_w4a8's tile. 64x256 (see moe_gemm_w4a8.hip);
+# STRIX_MOE_W4A8_BLOCK=64x128 or 128x128 for tile sweeps, read per call.
+_W4A8_TILES = ((64, 256), (64, 128), (128, 128))
+
+
+def w4a8_blocks() -> tuple[int, int]:
+    spec = os.environ.get("STRIX_MOE_W4A8_BLOCK", "")
+    if spec:
+        bm, bn = (int(v) for v in spec.lower().split("x"))
+        if (bm, bn) in _W4A8_TILES:
+            return bm, bn
+    return 64, 256
 
 
 def _act_quant_i8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:

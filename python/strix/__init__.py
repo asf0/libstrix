@@ -124,25 +124,6 @@ def _(
     return None
 
 
-@torch.library.register_fake("strix::moe_gemm_w8a16")
-def _(
-    c,
-    a,
-    b,
-    scales,
-    sorted_ids,
-    expert_ids,
-    num_post_padded,
-    topk_weights,
-    top_k,
-    block_m,
-    block_n,
-    silu_mul=False,
-    activation="silu",
-):
-    return None
-
-
 @torch.library.register_fake("strix::moe_gemm_fp8")
 def _(
     c,

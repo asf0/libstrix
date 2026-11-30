@@ -183,48 +183,13 @@ KERNELS: list[Kernel] = [
         {"block_m": (16, 32, 64, 128), "block_n": (64, 128, 256)},
     ),
     Kernel(
-        "moe_gemm_w8a16",
-        "moe_gemm_w8a16",
-        "expert w13 GEMM over compressed-tensors int8 experts: int8 "
-        "[E, N, K], one scale per output channel ([E, N] or [E, N, 1]), "
-        "weights dequantized (int8 * scale) into LDS and bf16 activations "
-        "(W8A16). Same fused gate-and-mul epilogue as moe_gemm_bf16. "
-        "n % 128 == 0, k % 64 == 0",
-        {
-            "silu_mul": True,
-            **_BF16,
-            "weight_dtype": "int8",
-            "weight_bits": 8,
-            "quant": "int8",
-            "group_size": (0,),
-            "activation": ("silu", "gelu_tanh"),
-        },
-        {"block_m": (16, 32, 64, 128), "block_n": (64, 128, 256)},
-    ),
-    Kernel(
-        "moe_gemm_w8a16",
-        "moe_gemm_w8a16",
-        "expert w2 GEMM over the same int8 expert layout, unweighted or with "
-        "the topk weights applied on the output. n % 128 == 0, k % 64 == 0",
-        {
-            "silu_mul": False,
-            **_BF16,
-            "weight_dtype": "int8",
-            "weight_bits": 8,
-            "quant": "int8",
-            "group_size": (0,),
-            "activation": ("silu", "gelu_tanh"),
-        },
-        {"block_m": (16, 32, 64, 128), "block_n": (64, 128, 256)},
-    ),
-    Kernel(
         "moe_gemm_fp8",
         "moe_gemm_fp8",
         "expert w13 GEMM over float8_e4m3fn experts [E, N, K]: fp32 128x128 "
         "block scales [E, N/128, K/128] or one scale per output channel "
         "([E, N] / [E, N, 1]). e4m3 bytes are decoded to bf16 as they are "
         "staged into LDS, bf16 activations (W8A16), same fused gate-and-mul "
-        "epilogue as moe_gemm_w8a16. n % 128 == 0, k % 128 == 0",
+        "epilogue as moe_gemm_bf16. n % 128 == 0, k % 128 == 0",
         {
             "silu_mul": True,
             **_BF16,

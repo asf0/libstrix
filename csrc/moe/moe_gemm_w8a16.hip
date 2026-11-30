@@ -1,21 +1,18 @@
 // SPDX-License-Identifier: MIT
-// Grouped int8 (W8A16) expert GEMM over vLLM's moe_align_block_size layout:
+// Grouped FP8-weight (W8A16) expert GEMM over vLLM's moe_align_block_size
+// layout (moe_gemm_fp8, moe_gemm_fp8_raw):
 //   C[sid, n] = sum_k A[sid / top_k, k] * W[expert(sid), n, k]  (* w[sid])
 // for every valid sorted id `sid`. Same block ownership as moe_gemm_bf16: one
 // block owns BM sorted ids (one expert) and BN output columns.
 //
-// W is the compressed-tensors int8 layout that vLLM's Triton int8 MoE keeps
-// as-is (convert_to_int8_moe_kernel_format is a no-op for the TRITON backend):
-// signed int8 [E, N, K], one scale per output channel ([E, N] or [E, N, 1]).
-// Weights are dequantized (int8 * scale) as they are staged into LDS, so the
-// main loop is the same bf16 WMMA loop as moe_gemm_bf16/moe_gemm_w4a16 and the
-// activation stays bf16 (W8A16: more accurate than the reference's per-token
-// int8 activations, and half the weight bytes of the bf16 kernel).
+// W is float8_e4m3fn [E, N, K]. Weights are dequantized as they are staged
+// into LDS, so the main loop is the same bf16 WMMA loop as
+// moe_gemm_bf16/moe_gemm_w4a16 and the activation stays bf16 (W8A16).
 //
-// WFMT selects the weight format: 0 int8 above, 1 float8_e4m3fn with the same
-// per-output-channel scale, 2 float8_e4m3fn with 128x128 block scales (fp32
-// [E, N/128, K/128], the layout block-quantized FP8 checkpoints store). An e4m3
-// byte is decoded as the fp16 whose bit pattern is the byte shifted into the
+// WFMT selects the weight format: 1 float8_e4m3fn with one scale per output
+// channel ([E, N] or [E, N, 1]), 2 float8_e4m3fn with 128x128 block scales
+// (fp32 [E, N/128, K/128], the layout block-quantized FP8 checkpoints store).
+// An e4m3 byte is decoded as the fp16 whose bit pattern is the byte shifted into the
 // fp16 fields (that fp16 holds value / 2^8), widened and scaled by scale * 256.
 //
 // Formats 3 and 4 (kWFp8ChannelRaw, kWFp8BlockRaw) are the same weights run
@@ -34,11 +31,40 @@
 // ACT fuses vLLM's {silu,gelu_tanh}_and_mul into the w13 GEMM exactly as the
 // other two kernels do: W rows are [gate (N/2); up (N/2)], a block's BN rows
 // are BN/2 gate rows and the matching BN/2 up rows, and c is [slots, N/2].
+//
+// V2 (STRIX_MOE_STAGE_V2, moe_v2.h; moe_gemm_w8a16_v2_kernel, the V1
+// kernel above it unchanged) is the same arithmetic with less work around the
+// WMMAs. ISA of the V1 128x128 fp8 instance per K step and wave: 32
+// WMMAs, ~65 VALU in the load phase and ~242 in the staging phase (~7.5 per
+// weight), against ~40 VALU in total for moe_gemm_bf16's; and the per-channel
+// scale, reloaded every K step and converted where it was loaded, put an
+// `s_waitcnt vmcnt(0)` in the load phase that also waited for the next tile's
+// A and W loads before the WMMAs could start. V2:
+//  - per-channel scales are loaded once before the K loop; block scales are
+//    loaded with the tile and only converted in the staging phase (after the
+//    WMMAs), so nothing waits on the prefetch until the K step's end;
+//  - e4m3 -> fp16 bits with one v_perm and two ALU ops per pair of bytes
+//    instead of ~5 (the same bits);
+//  - the rows of each wave's 16-row fragments are interleaved over the wave
+//    rows and fragments past a wave's last valid row are not run (moe_v2.h):
+//    a block holding r rows runs ceil(r / 16) row tiles, not BM / 16;
+//  - asks the compiler for the occupancy the LDS allows (w8_v2_waves).
+// Each output still comes from the same WMMAs in the same K order on the same
+// operands, so V2 is bitwise V1 for every format. V2 covers the tiles the
+// plugin's tables use (dispatch_w8).
+//
+// V2 also computes each thread's A and W row offsets once before the K loop,
+// as 32-bit byte offsets from a uniform base (the host checks they fit),
+// instead of re-reading s_arow from LDS and recomputing 64-bit addresses every
+// K step; A rows that are padding load token 0's row instead of zeros. A WMMA
+// output row depends only on its own A row, so those rows' results are
+// garbage that is never written, and every valid row is unchanged.
 #include <ATen/hip/HIPContext.h>
 #include <hip/hip_fp16.h>
 #include <torch/all.h>
 
 #include "../strix_common.h"
+#include "moe_v2.h"
 
 namespace strix {
 namespace {
@@ -49,7 +75,6 @@ constexpr int kPitch = kBK + kPad;
 
 enum Act : int { kActNone = 0, kActSilu = 1, kActGeluTanh = 2 };
 enum Wfmt : int {
-  kWInt8 = 0,
   kWFp8Channel = 1,
   kWFp8Block = 2,
   kWFp8ChannelRaw = 3,
@@ -63,6 +88,41 @@ __device__ __forceinline__ uint32_t fp8x2_half_bits(uint32_t q) {
          ((q & 0x8000u) << 16);
 }
 
+// Four e4m3 bytes (k order 0..3) -> the fp16 pairs (k0, k1) and (k2, k3)
+// holding value / 2^8, the same bits as fp8x2_half_bits: each byte b goes to
+// its own 16-bit lane with one v_perm, then (b + (b & 0x80)) << 7 moves the
+// sign from bit 7 to bit 15 and the exponent / mantissa to bits 7-14.
+__device__ __forceinline__ void fp8x4_half_bits(uint32_t q, uint32_t& lo,
+                                                uint32_t& hi) {
+  const uint32_t x0 = __builtin_amdgcn_perm(0u, q, 0x0c010c00u);  // b0, b1
+  const uint32_t x1 = __builtin_amdgcn_perm(0u, q, 0x0c030c02u);  // b2, b3
+  lo = (x0 + (x0 & 0x00800080u)) << 7;
+  hi = (x1 + (x1 & 0x00800080u)) << 7;
+}
+
+// load_frag_bf16 as one bit cast of the two 16-byte LDS loads. The V1 raw
+// instances build the fragment element by element and the compiler re-packed
+// it before every fp16 WMMA (64-128 v_lshrrev + v_mov_b16 per K step on
+// 64x128 / 128x128); the V2 kernel loads its fragments with this instead.
+__device__ __forceinline__ bf16x16 load_frag_v2(const uint16_t* base, int64_t ld,
+                                                int lane) {
+  typedef uint32_t u32x8 __attribute__((ext_vector_type(8)));
+  const uint4* p = reinterpret_cast<const uint4*>(base + (lane % 16) * ld);
+  const uint4 lo = p[0], hi = p[1];
+  const u32x8 v = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+  return __builtin_bit_cast(bf16x16, v);
+}
+
+// The fused activation as fp16 bits (raw w13 output): the product is rounded
+// to fp32, then to fp16. The empty asm keeps the compiler from fusing the
+// multiply and the conversion into one v_fma_mix (a single rounding), which it
+// did in some instances and not in others.
+__device__ __forceinline__ uint16_t f16_bits(float y) {
+  asm("" : "+v"(y));
+  const __half h = __float2half(y);
+  return *reinterpret_cast<const uint16_t*>(&h);
+}
+
 template <int ACT>
 __device__ __forceinline__ float moe_gate(float g) {
   if constexpr (ACT == kActSilu) {
@@ -71,6 +131,13 @@ __device__ __forceinline__ float moe_gate(float g) {
     const float z = 0.7978845608028654f * (g + 0.044715f * g * g * g);
     return 0.5f * g * (2.f - 2.f / (__expf(2.f * z) + 1.f));
   }
+}
+
+// Waves per SIMD the V2 kernel asks for: what its LDS allows, at most 6.
+template <int BM, int BN, int WM, int WN>
+constexpr int w8_v2_waves() {
+  return moe_v2_waves<WM * WN * kWave>((BM + BN) * kPitch * 2 + BM * 12 +
+                                       4 * ((BM + 31) / 32) + 16);
 }
 
 template <int BM, int BN, int WAVES_M, int WAVES_N, int ACT, int WFMT>
@@ -88,8 +155,8 @@ __global__ __launch_bounds__(WAVES_M* WAVES_N* kWave) void moe_gemm_w8a16_kernel
   constexpr int kThreads = WAVES_M * WAVES_N * kWave;
   constexpr int TM = BM / WAVES_M, TN = BN / WAVES_N;
   constexpr int FM = TM / 16, FN = TN / 16;
-  constexpr int kChunksA = BM * kBK / 8;   // 16-byte bf16 chunks of A
-  constexpr int kChunksB = BN * kBK / 16;  // 16-byte int8 chunks (16 k) of W
+  constexpr int kChunksA = BM * kBK / 8;  // 16-byte bf16 chunks of A
+  constexpr int kChunksB = BN * kBK / 16;  // 16-byte e4m3 chunks (16 k) of W
   constexpr int kLoadsA = (kChunksA + kThreads - 1) / kThreads;
   constexpr int kLoadsB = (kChunksB + kThreads - 1) / kThreads;
   static_assert(FM >= 1 && FN >= 1 && TM % 16 == 0 && TN % 16 == 0);
@@ -99,6 +166,7 @@ __global__ __launch_bounds__(WAVES_M* WAVES_N* kWave) void moe_gemm_w8a16_kernel
                      BM * (BN / 2) * 4 <= (BM + BN) * kPitch * 2),
                 "the fused and-mul epilogue needs an even wave split and LDS "
                 "for the up half");
+  static_assert(ACT == kActNone || WAVES_N % 2 == 0);
   // One buffer: s_a and s_b are carved from the front, and the fused epilogue
   // reuses the whole thing for the up half once the main loop is done.
   __shared__ __attribute__((aligned(16))) uint16_t s_buf[(BM + BN) * kPitch];
@@ -181,7 +249,7 @@ __global__ __launch_bounds__(WAVES_M* WAVES_N* kWave) void moe_gemm_w8a16_kernel
       }
       rb[4 * i] = v.x, rb[4 * i + 1] = v.y, rb[4 * i + 2] = v.z,
       rb[4 * i + 3] = v.w;
-      rs[i] = WFMT == kWInt8 ? s : s * 256.0f;
+      rs[i] = s * 256.0f;
     }
   };
   auto store = [&]() {
@@ -220,11 +288,7 @@ __global__ __launch_bounds__(WAVES_M* WAVES_N* kWave) void moe_gemm_w8a16_kernel
         for (int q = 0; q < 4; ++q) {
           // Little-endian bytes: byte t of word q is logical k = 4q + t.
           const uint32_t wd = rb[4 * i + q];
-          if constexpr (WFMT == kWInt8) {
-#pragma unroll
-            for (int t = 0; t < 4; ++t)
-              f[4 * q + t] = float(int8_t((wd >> (8 * t)) & 0xFFu)) * rs[i];
-          } else {
+          {
             const uint32_t lo = fp8x2_half_bits(wd), hi = fp8x2_half_bits(wd >> 16);
             const half2 a = *reinterpret_cast<const half2*>(&lo);
             const half2 b = *reinterpret_cast<const half2*>(&hi);
@@ -322,8 +386,7 @@ __global__ __launch_bounds__(WAVES_M* WAVES_N* kWave) void moe_gemm_w8a16_kernel
 
   if constexpr (RAW && !BLOCK_RAW) {
     // Per-output-channel scale: column j*16 + col of this wave's rows.
-#pragma unroll
-    for (int j = 0; j < FN; ++j) {
+    auto channel_scale = [&](int j) {
       const int64_t s_off = s_base + wave_row0 + j * 16 + acc_col(lane);
       float sv;
       if (s_f32) {
@@ -333,7 +396,11 @@ __global__ __launch_bounds__(WAVES_M* WAVES_N* kWave) void moe_gemm_w8a16_kernel
         sv = s_f16 ? __half2float(*reinterpret_cast<const __half*>(&sraw))
                    : __uint_as_float(uint32_t(sraw) << 16);
       }
-      sv *= 256.0f;
+      return sv * 256.0f;
+    };
+#pragma unroll
+    for (int j = 0; j < FN; ++j) {
+      const float sv = channel_scale(j);
 #pragma unroll
       for (int i = 0; i < FM; ++i)
 #pragma unroll
@@ -374,8 +441,7 @@ __global__ __launch_bounds__(WAVES_M* WAVES_N* kWave) void moe_gemm_w8a16_kernel
             const float u = s_up[r * kHalf + col0 + j * 16 + acc_col(lane)];
             if (RAW && !c_bf16) {
               // The next GEMM reads this as fp16.
-              const __half h = __float2half(moe_gate<ACT>(g) * u);
-              crow[j * 16] = *reinterpret_cast<const uint16_t*>(&h);
+              crow[j * 16] = f16_bits(moe_gate<ACT>(g) * u);
             } else {
               const uint32_t packed = pack_bf16x2(moe_gate<ACT>(g) * u, 0.f);
               crow[j * 16] = static_cast<uint16_t>(packed & 0xffffu);
@@ -403,6 +469,339 @@ __global__ __launch_bounds__(WAVES_M* WAVES_N* kWave) void moe_gemm_w8a16_kernel
   }
 }
 
+// V2 of moe_gemm_w8a16_kernel (see the header): every format staged through
+// fp8x4_half_bits,
+// per-channel staging scales hoisted, fragments past a wave row's last valid
+// row skipped. It asks for the waves per SIMD its LDS allows, at most 6
+// (w8_v2_waves): without that the scheduler took 254-256 VGPRs on the 128x128
+// instances whose K loop has no global scale load (5 waves, 2 workgroups per
+// WGP instead of 3); with it ~150 and no spills.
+template <int BM, int BN, int WAVES_M, int WAVES_N, int ACT, int WFMT>
+__global__ __launch_bounds__(WAVES_M* WAVES_N* kWave)
+__attribute__((amdgpu_waves_per_eu(w8_v2_waves<BM, BN, WAVES_M, WAVES_N>())))
+void moe_gemm_w8a16_v2_kernel(
+    uint16_t* __restrict__ c, const uint16_t* __restrict__ a,
+    const int8_t* __restrict__ w, const uint16_t* __restrict__ scales,
+    const int32_t* __restrict__ sorted_ids,
+    const int32_t* __restrict__ expert_ids,
+    const int32_t* __restrict__ num_post_padded, const float* __restrict__ topk_w,
+    int64_t num_valid, int top_k, int k_dim, int s_f16, int s_f32, int64_t lda,
+    int64_t ldw, int64_t w_expert_stride, int64_t s_expert_stride,
+    int64_t s_row_stride, int64_t ldc, int n_half, int c_bf16) {
+  constexpr bool RAW = WFMT == kWFp8ChannelRaw || WFMT == kWFp8BlockRaw;
+  constexpr bool BLOCK_RAW = WFMT == kWFp8BlockRaw;
+  // The per-channel scale goes on the accumulator after the K loop (times
+  // 2^8, the staged fp16 holding value / 2^8).
+  constexpr bool EPI_SCALE = WFMT == kWFp8ChannelRaw;
+  // The per-channel staging scale, loaded once before the K loop.
+  constexpr bool HOIST_SCALE = WFMT == kWFp8Channel;
+  constexpr int kThreads = WAVES_M * WAVES_N * kWave;
+  constexpr int TM = BM / WAVES_M, TN = BN / WAVES_N;
+  constexpr int FM = TM / 16, FN = TN / 16;
+  constexpr int kChunksA = BM * kBK / 8;   // 16-byte bf16 chunks of A
+  constexpr int kChunksB = BN * kBK / 16;  // 16-byte 8-bit chunks (16 k) of W
+  constexpr int kLoadsA = (kChunksA + kThreads - 1) / kThreads;
+  constexpr int kLoadsB = (kChunksB + kThreads - 1) / kThreads;
+  static_assert(FM >= 1 && FN >= 1 && TM % 16 == 0 && TN % 16 == 0);
+  static_assert(kThreads >= BM, "liveness: one thread per row");
+  static_assert(ACT == kActNone ||
+                    (WAVES_N % 2 == 0 &&
+                     BM * (BN / 2) * 4 <= (BM + BN) * kPitch * 2),
+                "the fused and-mul epilogue needs an even wave split and LDS "
+                "for the up half");
+  // One buffer: s_a and s_b are carved from the front, and the fused epilogue
+  // reuses it for the up half once the main loop is done.
+  __shared__ __attribute__((aligned(16))) uint16_t s_buf[(BM + BN) * kPitch];
+  uint16_t* s_a = s_buf;
+  uint16_t* s_b = s_buf + BM * kPitch;
+  __shared__ int32_t s_sid[BM];
+  __shared__ uint32_t s_live[(BM + 31) / 32];
+
+  const int mb = blockIdx.y;
+  if (mb * BM >= *num_post_padded) return;
+  const int expert = expert_ids[mb];
+  if (expert < 0) return;
+  const int n0 = blockIdx.x * BN;
+  const int tid = threadIdx.x, lane = tid % kWave, wave = tid / kWave;
+  const int wm = wave % WAVES_M, wn = wave / WAVES_M;
+  const int32_t* blk = sorted_ids + int64_t(mb) * BM;
+  // Whether chunk tid + i * kThreads exists (the compiler does not know that
+  // tid < kThreads, so a check that always holds still masked exec).
+  auto has_a = [&](int i) { return kChunksA % kThreads == 0 || tid + i * kThreads < kChunksA; };
+  auto has_b = [&](int i) { return kChunksB % kThreads == 0 || tid + i * kThreads < kChunksB; };
+
+  for (int i = tid; i < BM; i += kThreads) {
+    const int32_t sid = blk[i];
+    s_sid[i] = sid < num_valid ? sid : -1;
+  }
+  moe_live_ballot<BM>(s_live, tid < BM && blk[tid] < num_valid, tid);
+  // Byte offsets of this thread's A chunks from a + k0, fixed for the K loop;
+  // a padding row reads token 0's row (see the header).
+  uint32_t aoff[kLoadsA];
+#pragma unroll
+  for (int i = 0; i < kLoadsA; ++i) {
+    const int ch = tid + i * kThreads;
+    aoff[i] = 0;
+    if (has_a(i)) {
+      const int32_t sid = blk[ch / (kBK / 8)];
+      const int64_t row = sid < num_valid ? sid / top_k : 0;
+      aoff[i] = uint32_t((row * lda + (ch % (kBK / 8)) * 8) * 2);
+    }
+  }
+  __syncthreads();
+  // This wave row runs its fragments i < nl; fragment i is block rows
+  // frow(i) ..+16, interleaved over the wave rows (moe_v2.h).
+  const int nl = moe_live_frags_read<BM, WAVES_M, FM>(s_live, wm);
+  auto frow = [&](int i) { return (i * WAVES_M + wm) * 16; };
+
+  const int64_t w_base = int64_t(expert) * w_expert_stride;
+  const int64_t s_base = int64_t(expert) * s_expert_stride;
+  // Tile row brow -> W row. Fused and-mul: tile rows [0, BN/2) are gate rows
+  // n0/2.., the rest up rows N/2 + n0/2.. (n_half = N/2); otherwise BN
+  // consecutive rows.
+  auto w_row = [&](int brow) -> int64_t {
+    const int64_t base = ACT != kActNone ? n0 / 2 : n0;
+    const bool up = ACT != kActNone && brow >= BN / 2;
+    return base + (up ? int64_t(n_half - BN / 2) : 0) + brow;
+  };
+  // Byte offsets of this thread's W chunks from the expert's weights + k0, and
+  // (block scales) the scale row of each chunk.
+  uint32_t woff[kLoadsB];
+  int64_t srow[kLoadsB];
+#pragma unroll
+  for (int i = 0; i < kLoadsB; ++i) {
+    const int ch = tid + i * kThreads;
+    const int64_t row = w_row(ch / (kBK / 16));
+    woff[i] = uint32_t(row * ldw + (ch % (kBK / 16)) * 16);
+    srow[i] = s_base + (row / kScaleBlock) * s_row_stride;
+  }
+  // One per-output-channel scale (fp32, fp16 or bf16) as a float.
+  auto channel_scale_raw = [&](int64_t s_off) -> float {
+    if (s_f32) return reinterpret_cast<const float*>(scales)[s_off];
+    const uint16_t sraw = scales[s_off];
+    return s_f16 ? __half2float(*reinterpret_cast<const __half*>(&sraw))
+                 : __uint_as_float(uint32_t(sraw) << 16);
+  };
+
+  typedef uint32_t stage_a_t __attribute__((ext_vector_type(4 * kLoadsA)));
+  typedef uint32_t stage_b_t __attribute__((ext_vector_type(4 * kLoadsB)));
+  stage_a_t ra = {};
+  stage_b_t rb = {};
+  // Staging scale per B chunk: hoisted per-channel scale * 2^8,
+  // or the K block's fp32 scale (block-scaled), loaded with the tile and
+  // multiplied by 2^8 only in store().
+  float rs[kLoadsB];
+  if constexpr (HOIST_SCALE) {
+#pragma unroll
+    for (int i = 0; i < kLoadsB; ++i) {
+      const int ch = tid + i * kThreads;
+      const float s = has_b(i) ? channel_scale_raw(s_base + w_row(ch / (kBK / 16))) : 0.f;
+      rs[i] = s * 256.0f;
+    }
+  }
+
+  auto load = [&](int k0) {
+    const char* ak = reinterpret_cast<const char*>(a + k0);
+    const char* wk = reinterpret_cast<const char*>(w + w_base + k0);
+#pragma unroll
+    for (int i = 0; i < kLoadsA; ++i) {
+      if (has_a(i)) {
+        const uint4 v = *reinterpret_cast<const uint4*>(ak + aoff[i]);
+        ra[4 * i] = v.x, ra[4 * i + 1] = v.y, ra[4 * i + 2] = v.z, ra[4 * i + 3] = v.w;
+      }
+    }
+#pragma unroll
+    for (int i = 0; i < kLoadsB; ++i) {
+      if (has_b(i)) {
+        const uint4 v = *reinterpret_cast<const uint4*>(wk + woff[i]);
+        if constexpr (WFMT == kWFp8Block) {
+          const int k16 = ((tid + i * kThreads) % (kBK / 16)) * 16;
+          rs[i] = reinterpret_cast<const float*>(scales)[srow[i] + (k0 + k16) / kScaleBlock];
+        }
+        rb[4 * i] = v.x, rb[4 * i + 1] = v.y, rb[4 * i + 2] = v.z, rb[4 * i + 3] = v.w;
+      }
+    }
+  };
+  auto store = [&]() {
+#pragma unroll
+    for (int i = 0; i < kLoadsA; ++i) {
+      const int ch = tid + i * kThreads;
+      if (has_a(i))
+        *reinterpret_cast<uint4*>(s_a + (ch / (kBK / 8)) * kPitch + (ch % (kBK / 8)) * 8) =
+            make_uint4(ra[4 * i], ra[4 * i + 1], ra[4 * i + 2], ra[4 * i + 3]);
+    }
+#pragma unroll
+    for (int i = 0; i < kLoadsB; ++i) {
+      const int ch = tid + i * kThreads;
+      if (!has_b(i)) continue;
+      uint16_t* dst = s_b + (ch / (kBK / 16)) * kPitch + (ch % (kBK / 16)) * 16;
+      uint32_t o[8];
+      {
+        // 16 e4m3 bytes -> 8 fp16 pairs (value / 2^8), then as the format
+        // stages them: raw as-is, else bf16(w * s) rounded exactly as V1
+        // does.
+        uint32_t h[8];
+#pragma unroll
+        for (int q = 0; q < 4; ++q) fp8x4_half_bits(rb[4 * i + q], h[2 * q], h[2 * q + 1]);
+        const float sc = WFMT == kWFp8Block ? rs[i] * 256.0f : HOIST_SCALE ? rs[i] : 0.f;
+#pragma unroll
+        for (int p = 0; p < 8; ++p) {
+          if constexpr (RAW) {
+            o[p] = h[p];
+          } else {
+            const half2 hv = *reinterpret_cast<const half2*>(&h[p]);
+            o[p] = pack_bf16x2(__half2float(hv.x) * sc, __half2float(hv.y) * sc);
+          }
+        }
+      }
+      *reinterpret_cast<uint4*>(dst) = make_uint4(o[0], o[1], o[2], o[3]);
+      *reinterpret_cast<uint4*>(dst + 8) = make_uint4(o[4], o[5], o[6], o[7]);
+    }
+  };
+
+  f32x8 acc[FM][FN];
+#pragma unroll
+  for (int i = 0; i < FM; ++i)
+#pragma unroll
+    for (int j = 0; j < FN; ++j) acc[i][j] = f32x8{};
+  // Block-scaled raw: each 128-wide K block accumulates in `part`, then is
+  // folded into `acc` with its scale.
+  f32x8 part[BLOCK_RAW ? FM : 1][BLOCK_RAW ? FN : 1];
+  if constexpr (BLOCK_RAW) {
+#pragma unroll
+    for (int i = 0; i < FM; ++i)
+#pragma unroll
+      for (int j = 0; j < FN; ++j) part[i][j] = f32x8{};
+  }
+  // This wave's rows of the weight tile, as global weight rows: its TN rows lie
+  // in one 128-row scale block (the fused gate/up halves are 64-aligned).
+  const int64_t wave_row0 = w_row(wn * TN);
+  const float* sblk =
+      BLOCK_RAW ? reinterpret_cast<const float*>(scales) + s_base +
+                      (wave_row0 / kScaleBlock) * s_row_stride
+                : nullptr;
+
+  load(0);
+  store();
+  __syncthreads();
+  // The K loop over this wave row's first NL fragments, one copy per NL
+  // (moe_with_nl): a branch per fragment inside the K step made the
+  // block-scaled instances spill.
+  auto kloop = [&]<int NL>() {
+    for (int k0 = 0; k0 < k_dim; k0 += kBK) {
+      const bool more = k0 + kBK < k_dim;
+      if (more) load(k0 + kBK);
+#pragma unroll
+      for (int kk = 0; kk < kBK; kk += 16) {
+        bf16x16 fb[FN];
+#pragma unroll
+        for (int j = 0; j < FN; ++j)
+          fb[j] = load_frag_v2(s_b + (wn * TN + j * 16) * kPitch + kk, kPitch, lane);
+#pragma unroll
+        for (int i = 0; i < NL; ++i) {
+          const bf16x16 fa = load_frag_v2(s_a + frow(i) * kPitch + kk, kPitch, lane);
+#pragma unroll
+          for (int j = 0; j < FN; ++j) {
+            if constexpr (BLOCK_RAW)
+              part[i][j] = wmma_f16(fa, fb[j], part[i][j]);
+            else if constexpr (RAW)
+              acc[i][j] = wmma_f16(fa, fb[j], acc[i][j]);
+            else
+              acc[i][j] = wmma_bf16(fa, fb[j], acc[i][j]);
+          }
+        }
+      }
+      if constexpr (BLOCK_RAW) {
+        if ((k0 + kBK) % kScaleBlock == 0) {
+          const float sc = sblk[k0 / kScaleBlock] * 256.0f;
+#pragma unroll
+          for (int i = 0; i < NL; ++i)
+#pragma unroll
+            for (int j = 0; j < FN; ++j) {
+#pragma unroll
+              for (int e = 0; e < 8; ++e) acc[i][j][e] += part[i][j][e] * sc;
+              part[i][j] = f32x8{};
+            }
+        }
+      }
+      __syncthreads();
+      if (more) store();
+      __syncthreads();
+    }
+  };
+  moe_with_nl<FM>(nl, kloop);
+
+  if constexpr (EPI_SCALE) {
+    // Per-output-channel scale: column j*16 + col of this wave's rows.
+#pragma unroll
+    for (int j = 0; j < FN; ++j) {
+      const float sv = channel_scale_raw(s_base + wave_row0 + j * 16 + acc_col(lane)) * 256.0f;
+#pragma unroll
+      for (int i = 0; i < FM; ++i)
+#pragma unroll
+        for (int e = 0; e < 8; ++e) acc[i][j][e] *= sv;
+    }
+  }
+
+  // acc[i][j][e] = C[token row frow(i) + acc_row(e)][n wn*TN + j*16 + col]
+  if constexpr (ACT != kActNone) {
+    constexpr int kHalf = BN / 2;
+    float* s_up = reinterpret_cast<float*>(s_buf);  // [BM][BN/2]
+    const bool up = wn >= WAVES_N / 2;
+    const int col0 = (up ? wn - WAVES_N / 2 : wn) * TN;
+    if (up) {
+#pragma unroll
+      for (int i = 0; i < FM; ++i)
+#pragma unroll
+        for (int e = 0; e < 8; ++e)
+#pragma unroll
+          for (int j = 0; j < FN; ++j)
+            s_up[(frow(i) + acc_row(e, lane)) * kHalf + col0 + j * 16 + acc_col(lane)] =
+                acc[i][j][e];
+    }
+    __syncthreads();
+    if (!up) {
+#pragma unroll
+      for (int i = 0; i < FM; ++i) {
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+          const int r = frow(i) + acc_row(e, lane);
+          const int32_t sid = s_sid[r];
+          if (sid < 0) continue;
+          uint16_t* crow = c + int64_t(sid) * ldc + n0 / 2 + col0 + acc_col(lane);
+#pragma unroll
+          for (int j = 0; j < FN; ++j) {
+            const float g = acc[i][j][e];
+            const float u = s_up[r * kHalf + col0 + j * 16 + acc_col(lane)];
+            if (RAW && !c_bf16) {
+              // The next GEMM reads this as fp16.
+              crow[j * 16] = f16_bits(moe_gate<ACT>(g) * u);
+            } else {
+              const uint32_t packed = pack_bf16x2(moe_gate<ACT>(g) * u, 0.f);
+              crow[j * 16] = static_cast<uint16_t>(packed & 0xffffu);
+            }
+          }
+        }
+      }
+    }
+  } else {
+#pragma unroll
+    for (int i = 0; i < FM; ++i) {
+#pragma unroll
+      for (int e = 0; e < 8; ++e) {
+        const int32_t sid = s_sid[frow(i) + acc_row(e, lane)];
+        if (sid < 0) continue;
+        const float scale = topk_w ? topk_w[sid] : 1.f;
+        uint16_t* crow = c + int64_t(sid) * ldc + n0 + wn * TN + acc_col(lane);
+#pragma unroll
+        for (int j = 0; j < FN; ++j) {
+          const uint32_t packed = pack_bf16x2(acc[i][j][e] * scale, 0.f);
+          crow[j * 16] = static_cast<uint16_t>(packed & 0xffffu);
+        }
+      }
+    }
+  }
+}
 }  // namespace
 
 namespace {
@@ -425,20 +824,77 @@ struct MoeW8Launch {
   hipStream_t stream;
 };
 
-template <int BM, int BN, int WM, int WN, int ACT, int WFMT>
+template <int BM, int BN, int WM, int WN, int ACT, int WFMT, bool V2>
 inline void launch_moe_w8(const MoeW8Launch& m) {
-  moe_gemm_w8a16_kernel<BM, BN, WM, WN, ACT, WFMT>
-      <<<m.grid, WM * WN * kWave, 0, m.stream>>>(
-          m.c, m.a, m.w, m.scales, m.sorted_ids, m.expert_ids,
-          m.num_post_padded, m.topk_w, m.num_valid, m.top_k, m.k_dim, m.s_f16,
-          m.s_f32, m.lda, m.ldw, m.w_expert_stride, m.s_expert_stride,
-          m.s_row_stride, m.ldc, m.n_half, m.c_bf16);
+  if constexpr (V2) {
+    moe_gemm_w8a16_v2_kernel<BM, BN, WM, WN, ACT, WFMT>
+        <<<m.grid, WM * WN * kWave, 0, m.stream>>>(
+            m.c, m.a, m.w, m.scales, m.sorted_ids, m.expert_ids,
+            m.num_post_padded, m.topk_w, m.num_valid, m.top_k, m.k_dim, m.s_f16,
+            m.s_f32, m.lda, m.ldw, m.w_expert_stride, m.s_expert_stride,
+            m.s_row_stride, m.ldc, m.n_half, m.c_bf16);
+  } else {
+    moe_gemm_w8a16_kernel<BM, BN, WM, WN, ACT, WFMT>
+        <<<m.grid, WM * WN * kWave, 0, m.stream>>>(
+            m.c, m.a, m.w, m.scales, m.sorted_ids, m.expert_ids,
+            m.num_post_padded, m.topk_w, m.num_valid, m.top_k, m.k_dim, m.s_f16,
+            m.s_f32, m.lda, m.ldw, m.w_expert_stride, m.s_expert_stride,
+            m.s_row_stride, m.ldc, m.n_half, m.c_bf16);
+  }
+}
+
+struct W8Fmt {
+  int act;
+  bool raw, block, v2;
+};
+
+template <int BM, int BN, int WM, int WN, int WF, bool V2>
+inline void launch_w8_act(const MoeW8Launch& m, int act) {
+  if (act == kActNone)
+    launch_moe_w8<BM, BN, WM, WN, kActNone, WF, V2>(m);
+  else if (act == kActSilu)
+    launch_moe_w8<BM, BN, WM, WN, kActSilu, WF, V2>(m);
+  else
+    launch_moe_w8<BM, BN, WM, WN, kActGeluTanh, WF, V2>(m);
+}
+
+template <int BM, int BN, int WM, int WN, bool V2>
+inline void dispatch_w8_fmt(const MoeW8Launch& m, const W8Fmt& f) {
+  if (f.raw && f.block)
+    launch_w8_act<BM, BN, WM, WN, kWFp8BlockRaw, V2>(m, f.act);
+  else if (f.raw)
+    launch_w8_act<BM, BN, WM, WN, kWFp8ChannelRaw, V2>(m, f.act);
+  else if (f.block)
+    launch_w8_act<BM, BN, WM, WN, kWFp8Block, V2>(m, f.act);
+  else
+    launch_w8_act<BM, BN, WM, WN, kWFp8Channel, V2>(m, f.act);
+}
+
+// V2 covers the tiles the plugin's tables use (16x64, 32x64, 64x64, 64x128,
+// 128x128); 128x64 and 64x256 keep V1 (their V2 instances spilled: block-
+// scaled raw 128x64, per-channel / block-scaled bf16-staging 64x256).
+template <int BM, int BN>
+constexpr bool w8_v2_tile() {
+  return !(BM == 128 && BN == 64) && !(BM == 64 && BN == 256);
+}
+
+template <int BM, int BN, int WM, int WN>
+inline void dispatch_w8(const MoeW8Launch& m, const W8Fmt& f) {
+  if constexpr (w8_v2_tile<BM, BN>()) {
+    if (f.v2) {
+      dispatch_w8_fmt<BM, BN, WM, WN, true>(m, f);
+      return;
+    }
+  }
+  dispatch_w8_fmt<BM, BN, WM, WN, false>(m, f);
 }
 
 }  // namespace
 
-// a: [rows, K] bf16 (row = sid / top_k); w: int8 [E, N, K] (row pitch in
-// bytes); scales: bf16 or fp16 [E, N] / [E, N, 1]; c: [num_valid, N] view
+// a: [rows, K] bf16 (fp16 raw; row = sid / top_k); w: float8_e4m3fn
+// [E, N, K] (row pitch in bytes); scales: fp32 block scales
+// [E, N/128, K/128], or per output channel (fp32, bf16 or fp16, [E, N] /
+// [E, N, 1]); c: [num_valid, N] view
 // (row = sid) or [num_valid, N/2] with silu_mul. Same epilogue contract as
 // moe_gemm_bf16: `activation` is "silu" or "gelu_tanh".
 static void moe_gemm_impl(torch::Tensor& c, const torch::Tensor& a,
@@ -449,7 +905,7 @@ static void moe_gemm_impl(torch::Tensor& c, const torch::Tensor& a,
                           const std::optional<torch::Tensor>& topk_weights,
                           int64_t top_k, int64_t block_m, int64_t block_n,
                           bool silu_mul, c10::string_view activation,
-                          bool fp8, bool raw = false) {
+                          bool raw) {
   const bool s_f16 = scales.scalar_type() == at::kHalf;
   const bool s_f32 = scales.scalar_type() == at::kFloat;
   // Raw: fp16 activations in, fp16 out when the activation is fused (the next
@@ -460,21 +916,20 @@ static void moe_gemm_impl(torch::Tensor& c, const torch::Tensor& a,
   const at::ScalarType c_type =
       raw && silu_mul && !c_bf16 ? at::kHalf : at::kBFloat16;
   TORCH_CHECK(a.scalar_type() == a_type &&
-                  w.scalar_type() == (fp8 ? at::kFloat8_e4m3fn : at::kChar) &&
+                  w.scalar_type() == at::kFloat8_e4m3fn &&
                   (scales.scalar_type() == at::kBFloat16 || s_f16 || s_f32) &&
                   c.scalar_type() == c_type,
-              "moe_gemm_w8a16/fp8: a ", a_type, ", c ", c_type,
-              "; scales bf16, fp16 or fp32; w ", fp8 ? "float8_e4m3fn" : "int8");
+              "moe_gemm_fp8: a ", a_type, ", c ", c_type,
+              "; scales bf16, fp16 or fp32; w float8_e4m3fn");
 
   TORCH_CHECK(a.dim() == 2 && w.dim() == 3 && c.dim() == 2, "bad ranks");
   TORCH_CHECK(scales.dim() == 2 || scales.dim() == 3, "scales must be [E, N]");
   const int64_t n = w.size(1), k = w.size(2);
-  TORCH_CHECK(!raw || fp8, "moe_gemm_fp8_raw needs FP8 weights");
   TORCH_CHECK(a.size(1) == k && c.size(1) == (silu_mul ? n / 2 : n),
               "shape mismatch");
-  // Block scales: fp32 [E, ceil(N/128), K/128] (fp8 only); else per channel.
-  // Per-channel raw applies the scale at the end, so K % 64 (kBK) suffices.
-  const bool block = fp8 && scales.dim() == 3 && scales.size(1) != n;
+  // Block scales: fp32 [E, ceil(N/128), K/128]; else per channel. Per-channel
+  // raw applies the scale at the end, so K % 64 (kBK) suffices.
+  const bool block = scales.dim() == 3 && scales.size(1) != n;
   if (block) {
     TORCH_CHECK(s_f32 && n % kScaleBlock == 0 && k % kScaleBlock == 0 &&
                     scales.size(0) == w.size(0) &&
@@ -542,57 +997,24 @@ static void moe_gemm_impl(torch::Tensor& c, const torch::Tensor& a,
       int(c_bf16),
       grid,
       stream};
-#define STRIX_MOE_W8_ACT(BM, BN, WM, WN, WF)                                  \
-  do {                                                                        \
-    if (act == kActNone) {                                                    \
-      launch_moe_w8<BM, BN, WM, WN, kActNone, WF>(m);                         \
-    } else if (act == kActSilu) {                                             \
-      launch_moe_w8<BM, BN, WM, WN, kActSilu, WF>(m);                         \
-    } else {                                                                  \
-      launch_moe_w8<BM, BN, WM, WN, kActGeluTanh, WF>(m);                     \
-    }                                                                         \
-  } while (0)
-#define STRIX_MOE_W8(BM, BN, WM, WN)                                          \
-  do {                                                                        \
-    if (!fp8) {                                                               \
-      STRIX_MOE_W8_ACT(BM, BN, WM, WN, kWInt8);                               \
-    } else if (raw && block) {                                                \
-      STRIX_MOE_W8_ACT(BM, BN, WM, WN, kWFp8BlockRaw);                        \
-    } else if (raw) {                                                         \
-      STRIX_MOE_W8_ACT(BM, BN, WM, WN, kWFp8ChannelRaw);                      \
-    } else if (block) {                                                       \
-      STRIX_MOE_W8_ACT(BM, BN, WM, WN, kWFp8Block);                           \
-    } else {                                                                  \
-      STRIX_MOE_W8_ACT(BM, BN, WM, WN, kWFp8Channel);                         \
-    }                                                                         \
-  } while (0)
-  if (block_m == 16 && block_n == 64) STRIX_MOE_W8(16, 64, 1, 4);
-  else if (block_m == 32 && block_n == 64) STRIX_MOE_W8(32, 64, 2, 2);
-  else if (block_m == 64 && block_n == 64) STRIX_MOE_W8(64, 64, 2, 2);
-  else if (block_m == 64 && block_n == 128) STRIX_MOE_W8(64, 128, 2, 4);
-  else if (block_m == 128 && block_n == 64) STRIX_MOE_W8(128, 64, 2, 2);
-  else if (block_m == 128 && block_n == 128) STRIX_MOE_W8(128, 128, 4, 2);
-  else if (block_m == 64 && block_n == 256) STRIX_MOE_W8(64, 256, 2, 4);
+  // The V2 kernels (bitwise V1) unless STRIX_MOE_STAGE_V2=0 (read per call,
+  // for A/B). V2 addresses A and W with 32-bit byte offsets (rows * pitch +
+  // one K step); larger operands, never seen in practice, take V1.
+  const bool v2 = moe_stage_v2_enabled() &&
+                  (a.size(0) * a.stride(0) + 64) * 2 < (int64_t(1) << 32) &&
+                  n * w.stride(1) + 64 < (int64_t(1) << 32);
+  const W8Fmt f{act, raw, block, v2};
+  if (block_m == 16 && block_n == 64) dispatch_w8<16, 64, 1, 4>(m, f);
+  else if (block_m == 32 && block_n == 64) dispatch_w8<32, 64, 2, 2>(m, f);
+  else if (block_m == 64 && block_n == 64) dispatch_w8<64, 64, 2, 2>(m, f);
+  else if (block_m == 64 && block_n == 128) dispatch_w8<64, 128, 2, 4>(m, f);
+  else if (block_m == 128 && block_n == 64) dispatch_w8<128, 64, 2, 2>(m, f);
+  else if (block_m == 128 && block_n == 128) dispatch_w8<128, 128, 4, 2>(m, f);
+  else if (block_m == 64 && block_n == 256) dispatch_w8<64, 256, 2, 4>(m, f);
   else TORCH_CHECK(false, "unsupported block_m/block_n ", block_m, "/", block_n);
-#undef STRIX_MOE_W8
-#undef STRIX_MOE_W8_ACT
 }
 
-void moe_gemm_w8a16(torch::Tensor& c, const torch::Tensor& a,
-                    const torch::Tensor& w, const torch::Tensor& scales,
-                    const torch::Tensor& sorted_ids,
-                    const torch::Tensor& expert_ids,
-                    const torch::Tensor& num_post_padded,
-                    const std::optional<torch::Tensor>& topk_weights,
-                    int64_t top_k, int64_t block_m, int64_t block_n,
-                    bool silu_mul, c10::string_view activation) {
-  moe_gemm_impl(c, a, w, scales, sorted_ids, expert_ids, num_post_padded,
-                topk_weights, top_k, block_m, block_n, silu_mul, activation,
-                false);
-}
-
-// Same contract with float8_e4m3fn weights [E, N, K]: scales are fp32 block
-// scales [E, N/128, K/128], or per output channel ([E, N] / [E, N, 1]).
+// bf16 activations, every weight staged as bf16(w * s).
 void moe_gemm_fp8(torch::Tensor& c, const torch::Tensor& a,
                   const torch::Tensor& w, const torch::Tensor& scales,
                   const torch::Tensor& sorted_ids,
@@ -603,7 +1025,7 @@ void moe_gemm_fp8(torch::Tensor& c, const torch::Tensor& a,
                   bool silu_mul, c10::string_view activation) {
   moe_gemm_impl(c, a, w, scales, sorted_ids, expert_ids, num_post_padded,
                 topk_weights, top_k, block_m, block_n, silu_mul, activation,
-                true);
+                false);
 }
 
 
@@ -619,7 +1041,7 @@ void moe_gemm_fp8_raw(torch::Tensor& c, const torch::Tensor& a,
                       bool silu_mul, c10::string_view activation) {
   moe_gemm_impl(c, a, w, scales, sorted_ids, expert_ids, num_post_padded,
                 topk_weights, top_k, block_m, block_n, silu_mul, activation,
-                true, true);
+                true);
 }
 
 }  // namespace strix

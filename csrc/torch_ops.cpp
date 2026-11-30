@@ -78,14 +78,6 @@ void moe_gemm_w4a8(torch::Tensor& c, const torch::Tensor& qa,
                    const std::optional<torch::Tensor>& topk_weights,
                    int64_t top_k, int64_t block_m, int64_t block_n,
                    bool silu_mul, c10::string_view activation);
-void moe_gemm_w8a16(torch::Tensor& c, const torch::Tensor& a,
-                    const torch::Tensor& b, const torch::Tensor& scales,
-                    const torch::Tensor& sorted_ids,
-                    const torch::Tensor& expert_ids,
-                    const torch::Tensor& num_post_padded,
-                    const std::optional<torch::Tensor>& topk_weights,
-                    int64_t top_k, int64_t block_m, int64_t block_n,
-                    bool silu_mul, c10::string_view activation);
 void moe_gemm_fp8(torch::Tensor& c, const torch::Tensor& a,
                     const torch::Tensor& b, const torch::Tensor& scales,
                     const torch::Tensor& sorted_ids,
@@ -318,11 +310,6 @@ TORCH_LIBRARY(strix, m) {
       "Tensor? topk_weights, int top_k, int block_m, int block_n, "
       "bool silu_mul=False, str activation='silu') -> ()");
   m.def(
-      "moe_gemm_w8a16(Tensor(a!) c, Tensor a, Tensor b, Tensor scales, "
-      "Tensor sorted_ids, Tensor expert_ids, Tensor num_post_padded, "
-      "Tensor? topk_weights, int top_k, int block_m, int block_n, "
-      "bool silu_mul=False, str activation='silu') -> ()");
-  m.def(
       "moe_gemm_fp8(Tensor(a!) c, Tensor a, Tensor b, Tensor scales, "
       "Tensor sorted_ids, Tensor expert_ids, Tensor num_post_padded, "
       "Tensor? topk_weights, int top_k, int block_m, int block_n, "
@@ -466,7 +453,6 @@ TORCH_LIBRARY_IMPL(strix, CUDA, m) {
   m.impl("qsa_indexer_bf16", &strix::qsa_indexer_bf16);
   m.impl("hc_up_gate_mix_bf16", &strix::hc_up_gate_mix_bf16);
   m.impl("moe_gemm_w4a8", &strix::moe_gemm_w4a8);
-  m.impl("moe_gemm_w8a16", &strix::moe_gemm_w8a16);
   m.impl("moe_gemm_fp8", &strix::moe_gemm_fp8);
   m.impl("moe_gemm_fp8_raw", &strix::moe_gemm_fp8_raw);
   m.impl("gdn_chunk_fwd_k128_v128_c64_bf16",

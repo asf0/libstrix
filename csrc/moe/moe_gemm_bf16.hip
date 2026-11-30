@@ -7,10 +7,29 @@
 // B rows should not sit a large power of two apart (pad the expert weights'
 // row pitch): every row of a tile is read at the same k, and 4 KiB-strided
 // rows camp on the same DRAM channels on gfx1151 (4x slower, measured).
+//
+// Around the WMMAs:
+//  - the rows of each wave's 16-row fragments are interleaved over the wave
+//    rows and fragments past a wave row's last valid row are not run
+//    (moe_v2.h, moe_live_*): a block holding r rows runs ceil(r / 16) row
+//    tiles instead of BM / 16. moe_align pads every expert to a multiple of
+//    BM, so this is most of the padding cost (Qwen3.6-35B-A3B at a 2k chunk:
+//    64 rows per expert in 128-row blocks); LFM2.5-24B-A2B 2k / 8k prefill
+//    0.408 -> 0.384 s / 1.35 -> 1.25 s against a kernel that ran every
+//    fragment;
+//  - each thread's A and B row offsets are computed once before the K loop,
+//    as 32-bit byte offsets from a uniform base (global_load saddr form;
+//    the host checks they fit). A rows that are padding load token 0's row
+//    instead of zeros (no exec masking): a WMMA output row depends only on
+//    its own A row, so those rows' results are garbage that is never
+//    written, and every valid row is unchanged;
+//  - fragments are loaded with one bit cast (load_frag_v2);
+//  - it asks the compiler for the occupancy the LDS allows (moe_v2_waves).
 #include <ATen/hip/HIPContext.h>
 #include <torch/all.h>
 
 #include "../strix_common.h"
+#include "moe_v2.h"
 
 namespace strix {
 namespace {
@@ -49,9 +68,33 @@ __device__ __forceinline__ float moe_gate(float g) {
   }
 }
 
-template <int BM, int BN, int WAVES_M, int WAVES_N, int kBK, int STAGES,
-          int ACT>
-__global__ __launch_bounds__(WAVES_M* WAVES_N* kWave) void moe_gemm_bf16_kernel(
+// load_frag_bf16 as one bit cast of the two 16-byte LDS loads (the same
+// register contents; moe_gemm_w8a16.hip load_frag_v2).
+__device__ __forceinline__ bf16x16 load_frag_v2(const uint16_t* base, int64_t ld,
+                                                int lane) {
+  typedef uint32_t u32x8 __attribute__((ext_vector_type(8)));
+  const uint4* p = reinterpret_cast<const uint4*>(base + (lane % 16) * ld);
+  const uint4 lo = p[0], hi = p[1];
+  const u32x8 v = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+  return __builtin_bit_cast(bf16x16, v);
+}
+
+// LDS bytes of an instance (tile buffers or the fused epilogue's up half,
+// s_sid, s_live) and the waves per SIMD that allows.
+template <int BM, int BN, int kBK, int STAGES, int ACT>
+constexpr int bf16_lds() {
+  constexpr int ab = STAGES * (BM + BN) * (kBK + kPad) * 2;
+  constexpr int up = ACT != kActNone ? BM * (BN / 2) * 4 : 0;
+  return (ab > up ? ab : up) + BM * 4 + 4 * ((BM + 31) / 32) + 16;
+}
+
+// The expert GEMM (see the header). aoff / boff are byte offsets from a + k0 / the expert's weight tile + k0; the
+// host checks they fit 32 bits.
+template <int BM, int BN, int WAVES_M, int WAVES_N, int kBK, int STAGES, int ACT>
+__global__ __launch_bounds__(WAVES_M* WAVES_N* kWave)
+__attribute__((amdgpu_waves_per_eu(
+    moe_v2_waves<WAVES_M * WAVES_N * kWave>(bf16_lds<BM, BN, kBK, STAGES, ACT>()))))
+void moe_gemm_bf16_kernel(
     uint16_t* __restrict__ c, const uint16_t* __restrict__ a,
     const uint16_t* __restrict__ b, const int32_t* __restrict__ sorted_ids,
     const int32_t* __restrict__ expert_ids,
@@ -67,7 +110,7 @@ __global__ __launch_bounds__(WAVES_M* WAVES_N* kWave) void moe_gemm_bf16_kernel(
   constexpr int kLoadsA = (kChunksA + kThreads - 1) / kThreads;
   constexpr int kLoadsB = (kChunksB + kThreads - 1) / kThreads;
   static_assert(FM >= 1 && FN >= 1 && TM % 16 == 0 && TN % 16 == 0);
-
+  static_assert(kThreads >= BM, "liveness: one thread per row");
   static_assert(ACT == kActNone ||
                     (WAVES_N % 2 == 0 &&
                      BM * (BN / 2) * 4 <= STAGES * (BM + BN) * kPitch * 2),
@@ -78,7 +121,7 @@ __global__ __launch_bounds__(WAVES_M* WAVES_N* kWave) void moe_gemm_bf16_kernel(
   uint16_t(*s_b)[BN * kPitch] =
       reinterpret_cast<uint16_t(*)[BN * kPitch]>(s_buf + STAGES * BM * kPitch);
   __shared__ int32_t s_sid[BM];
-  __shared__ int64_t s_arow[BM];
+  __shared__ uint32_t s_live[(BM + 31) / 32];
 
   const int mb = blockIdx.y;
   if (mb * BM >= *num_post_padded) return;
@@ -87,66 +130,88 @@ __global__ __launch_bounds__(WAVES_M* WAVES_N* kWave) void moe_gemm_bf16_kernel(
   const int n0 = blockIdx.x * BN;
   const int tid = threadIdx.x, lane = tid % kWave, wave = tid / kWave;
   const int wm = wave % WAVES_M, wn = wave / WAVES_M;
+  const int32_t* blk = sorted_ids + int64_t(mb) * BM;
+  // Whether chunk tid + i * kThreads exists (the compiler does not know that
+  // tid < kThreads, so a check that always holds still masked exec).
+  auto has_a = [&](int i) { return kChunksA % kThreads == 0 || tid + i * kThreads < kChunksA; };
+  auto has_b = [&](int i) { return kChunksB % kThreads == 0 || tid + i * kThreads < kChunksB; };
 
   for (int i = tid; i < BM; i += kThreads) {
-    const int32_t sid = sorted_ids[mb * BM + i];
-    const bool ok = sid < num_valid;
-    s_sid[i] = ok ? sid : -1;
-    s_arow[i] = ok ? int64_t(sid / top_k) * lda : -1;
+    const int32_t sid = blk[i];
+    s_sid[i] = sid < num_valid ? sid : -1;
+  }
+  moe_live_ballot<BM>(s_live, tid < BM && blk[tid] < num_valid, tid);
+
+  // Per-thread byte offsets, fixed for the whole K loop. A padding row reads
+  // token 0's row (see the header).
+  uint32_t aoff[kLoadsA], boff[kLoadsB];
+#pragma unroll
+  for (int i = 0; i < kLoadsA; ++i) {
+    const int ch = tid + i * kThreads;
+    aoff[i] = 0;
+    if (has_a(i)) {
+      const int32_t sid = blk[ch / (kBK / 8)];
+      const int64_t row = sid < num_valid ? sid / top_k : 0;
+      aoff[i] = uint32_t((row * lda + (ch % (kBK / 8)) * 8) * 2);
+    }
+  }
+#pragma unroll
+  for (int i = 0; i < kLoadsB; ++i) {
+    const int ch = tid + i * kThreads;
+    const int brow = ch / (kBK / 8);
+    const bool bup = ACT != kActNone && brow >= BN / 2;
+    const int64_t r = bup ? int64_t(n_half - BN / 2 + brow) : int64_t(brow);
+    boff[i] = uint32_t((r * ldb + (ch % (kBK / 8)) * 8) * 2);
   }
   __syncthreads();
+  // This wave row runs its fragments i < nl; fragment i is block rows
+  // frow(i) ..+16, interleaved over the wave rows (moe_v2.h).
+  const int nl = moe_live_frags_read<BM, WAVES_M, FM>(s_live, wm);
+  auto frow = [&](int i) { return (i * WAVES_M + wm) * 16; };
 
   // Fused and-mul: tile rows [0, BN/2) are gate rows n0/2.., the rest up rows
   // N/2 + n0/2.. (n_half = N/2); otherwise BN consecutive rows from n0.
   const uint16_t* bexp = b + expert * b_expert_stride +
                          int64_t(ACT != kActNone ? n0 / 2 : n0) * ldb;
-  // Staging registers as flat vectors: uint4 arrays were kept in scratch.
   typedef uint32_t stage_a_t __attribute__((ext_vector_type(4 * kLoadsA)));
   typedef uint32_t stage_b_t __attribute__((ext_vector_type(4 * kLoadsB)));
   stage_a_t ra = {};
   stage_b_t rb = {};
 
-#define STRIX_LOAD_TILES(K0)                                                 \
-  _Pragma("unroll") for (int i = 0; i < kLoadsA; ++i) {                      \
-    const int ch = tid + i * kThreads;                                       \
-    uint4 v = make_uint4(0, 0, 0, 0);                                        \
-    if (ch < kChunksA) {                                                     \
-      const int64_t row = s_arow[ch / (kBK / 8)];                            \
-      if (row >= 0)                                                          \
-        v = *reinterpret_cast<const uint4*>(a + row + (K0) +                 \
-                                            (ch % (kBK / 8)) * 8);           \
-    }                                                                        \
-    ra[4 * i] = v.x, ra[4 * i + 1] = v.y, ra[4 * i + 2] = v.z,               \
-    ra[4 * i + 3] = v.w;                                                     \
-  }                                                                          \
-  _Pragma("unroll") for (int i = 0; i < kLoadsB; ++i) {                      \
-    const int ch = tid + i * kThreads;                                       \
-    if (ch < kChunksB) {                                                     \
-      const int brow = ch / (kBK / 8);                                       \
-      const bool bup = ACT != kActNone && brow >= BN / 2;                    \
-      const int64_t boff = bup ? int64_t(n_half - BN / 2 + brow) * ldb       \
-                               : int64_t(brow) * ldb;                        \
-      const uint4 v = *reinterpret_cast<const uint4*>(                       \
-          bexp + boff + (K0) + (ch % (kBK / 8)) * 8);                        \
-      rb[4 * i] = v.x, rb[4 * i + 1] = v.y, rb[4 * i + 2] = v.z,             \
-      rb[4 * i + 3] = v.w;                                                   \
-    }                                                                        \
-  }
-#define STRIX_STORE_TILES(STAGE)                                             \
-  _Pragma("unroll") for (int i = 0; i < kLoadsA; ++i) {                      \
-    const int ch = tid + i * kThreads;                                       \
-    if (ch < kChunksA)                                                       \
-      *reinterpret_cast<uint4*>(s_a[STAGE] + (ch / (kBK / 8)) * kPitch +     \
-                                (ch % (kBK / 8)) * 8) =                      \
-          make_uint4(ra[4 * i], ra[4 * i + 1], ra[4 * i + 2], ra[4 * i + 3]);  \
-  }                                                                          \
-  _Pragma("unroll") for (int i = 0; i < kLoadsB; ++i) {                      \
-    const int ch = tid + i * kThreads;                                       \
-    if (ch < kChunksB)                                                       \
-      *reinterpret_cast<uint4*>(s_b[STAGE] + (ch / (kBK / 8)) * kPitch +     \
-                                (ch % (kBK / 8)) * 8) =                      \
-          make_uint4(rb[4 * i], rb[4 * i + 1], rb[4 * i + 2], rb[4 * i + 3]);  \
-  }
+  auto load = [&](int k0) {
+    const char* ak = reinterpret_cast<const char*>(a + k0);
+    const char* bk = reinterpret_cast<const char*>(bexp + k0);
+#pragma unroll
+    for (int i = 0; i < kLoadsA; ++i) {
+      if (has_a(i)) {
+        const uint4 v = *reinterpret_cast<const uint4*>(ak + aoff[i]);
+        ra[4 * i] = v.x, ra[4 * i + 1] = v.y, ra[4 * i + 2] = v.z, ra[4 * i + 3] = v.w;
+      }
+    }
+#pragma unroll
+    for (int i = 0; i < kLoadsB; ++i) {
+      if (has_b(i)) {
+        const uint4 v = *reinterpret_cast<const uint4*>(bk + boff[i]);
+        rb[4 * i] = v.x, rb[4 * i + 1] = v.y, rb[4 * i + 2] = v.z, rb[4 * i + 3] = v.w;
+      }
+    }
+  };
+  auto store = [&](int st) {
+#pragma unroll
+    for (int i = 0; i < kLoadsA; ++i) {
+      const int ch = tid + i * kThreads;
+      if (has_a(i))
+        *reinterpret_cast<uint4*>(s_a[st] + (ch / (kBK / 8)) * kPitch + (ch % (kBK / 8)) * 8) =
+            make_uint4(ra[4 * i], ra[4 * i + 1], ra[4 * i + 2], ra[4 * i + 3]);
+    }
+#pragma unroll
+    for (int i = 0; i < kLoadsB; ++i) {
+      const int ch = tid + i * kThreads;
+      if (has_b(i))
+        *reinterpret_cast<uint4*>(s_b[st] + (ch / (kBK / 8)) * kPitch + (ch % (kBK / 8)) * 8) =
+            make_uint4(rb[4 * i], rb[4 * i + 1], rb[4 * i + 2], rb[4 * i + 3]);
+    }
+  };
 
   f32x8 acc[FM][FN];
 #pragma unroll
@@ -154,52 +219,47 @@ __global__ __launch_bounds__(WAVES_M* WAVES_N* kWave) void moe_gemm_bf16_kernel(
 #pragma unroll
     for (int j = 0; j < FN; ++j) acc[i][j] = f32x8{};
 
-  STRIX_LOAD_TILES(0)
-  STRIX_STORE_TILES(0)
+  load(0);
+  store(0);
   __syncthreads();
-  int stage = 0;
-  for (int k0 = 0; k0 < k_dim; k0 += kBK) {
-    const bool more = k0 + kBK < k_dim;
-    if (more) {
-      STRIX_LOAD_TILES(k0 + kBK)
-    }
-    const uint16_t* sa = s_a[stage];
-    const uint16_t* sb = s_b[stage];
+  // The K loop over this wave row's first NL fragments, one copy per NL
+  // (moe_with_nl), so the fragment loads still interleave with the WMMAs.
+  auto kloop = [&]<int NL>() {
+    int stage = 0;
+    for (int k0 = 0; k0 < k_dim; k0 += kBK) {
+      const bool more = k0 + kBK < k_dim;
+      if (more) load(k0 + kBK);
+      if constexpr (NL > 0) {
+        const uint16_t* sa = s_a[stage];
+        const uint16_t* sb = s_b[stage];
 #pragma unroll
-    for (int kk = 0; kk < kBK; kk += 16) {
-      // B fragments stay resident; A fragments stream one at a time.
-      bf16x16 fb[FN];
+        for (int kk = 0; kk < kBK; kk += 16) {
+          bf16x16 fb[FN];
 #pragma unroll
-      for (int j = 0; j < FN; ++j)
-        fb[j] = load_frag_bf16(sb + (wn * TN + j * 16) * kPitch + kk, kPitch,
-                               lane);
+          for (int j = 0; j < FN; ++j)
+            fb[j] = load_frag_v2(sb + (wn * TN + j * 16) * kPitch + kk, kPitch, lane);
 #pragma unroll
-      for (int i = 0; i < FM; ++i) {
-        const bf16x16 fa =
-            load_frag_bf16(sa + (wm * TM + i * 16) * kPitch + kk, kPitch, lane);
+          for (int i = 0; i < NL; ++i) {
+            const bf16x16 fa = load_frag_v2(sa + frow(i) * kPitch + kk, kPitch, lane);
 #pragma unroll
-        for (int j = 0; j < FN; ++j) acc[i][j] = wmma_bf16(fa, fb[j], acc[i][j]);
+            for (int j = 0; j < FN; ++j) acc[i][j] = wmma_bf16(fa, fb[j], acc[i][j]);
+          }
+        }
+      }
+      if constexpr (STAGES == 2) {
+        if (more) store(stage ^ 1);
+        __syncthreads();
+        stage ^= 1;
+      } else {
+        __syncthreads();
+        if (more) store(0);
+        __syncthreads();
       }
     }
-    if constexpr (STAGES == 2) {
-      if (more) {
-        STRIX_STORE_TILES(stage ^ 1)
-      }
-      __syncthreads();
-      stage ^= 1;
-    } else {
-      __syncthreads();
-      if (more) {
-        STRIX_STORE_TILES(0)
-      }
-      __syncthreads();
-    }
-  }
+  };
+  moe_with_nl<FM>(nl, kloop);
 
-#undef STRIX_LOAD_TILES
-#undef STRIX_STORE_TILES
-
-  // acc[i][j][e] = C[token row wm*TM + i*16 + acc_row(e)][n wn*TN + j*16 + col]
+  // acc[i][j][e] = C[block row frow(i) + acc_row(e)][n wn*TN + j*16 + col]
   if constexpr (ACT != kActNone) {
     // The loop's last barrier left the tile LDS idle.
     constexpr int kHalf = BN / 2;
@@ -213,8 +273,8 @@ __global__ __launch_bounds__(WAVES_M* WAVES_N* kWave) void moe_gemm_bf16_kernel(
         for (int e = 0; e < 8; ++e)
 #pragma unroll
           for (int j = 0; j < FN; ++j)
-            s_up[(wm * TM + i * 16 + acc_row(e, lane)) * kHalf + col0 + j * 16 +
-                 acc_col(lane)] = acc[i][j][e];
+            s_up[(frow(i) + acc_row(e, lane)) * kHalf + col0 + j * 16 + acc_col(lane)] =
+                acc[i][j][e];
     }
     __syncthreads();
     if (!up) {
@@ -222,7 +282,7 @@ __global__ __launch_bounds__(WAVES_M* WAVES_N* kWave) void moe_gemm_bf16_kernel(
       for (int i = 0; i < FM; ++i) {
 #pragma unroll
         for (int e = 0; e < 8; ++e) {
-          const int r = wm * TM + i * 16 + acc_row(e, lane);
+          const int r = frow(i) + acc_row(e, lane);
           const int32_t sid = s_sid[r];
           if (sid < 0) continue;
           uint16_t* crow = c + int64_t(sid) * ldc + n0 / 2 + col0 + acc_col(lane);
@@ -241,7 +301,7 @@ __global__ __launch_bounds__(WAVES_M* WAVES_N* kWave) void moe_gemm_bf16_kernel(
     for (int i = 0; i < FM; ++i) {
 #pragma unroll
       for (int e = 0; e < 8; ++e) {
-        const int32_t sid = s_sid[wm * TM + i * 16 + acc_row(e, lane)];
+        const int32_t sid = s_sid[frow(i) + acc_row(e, lane)];
         if (sid < 0) continue;
         const float scale = topk_w ? topk_w[sid] : 1.f;
         uint16_t* crow = c + int64_t(sid) * ldc + n0 + wn * TN + acc_col(lane);
@@ -282,8 +342,8 @@ inline void launch_moe(const MoeLaunch& m) {
   moe_gemm_bf16_kernel<BM, BN, WM, WN, BK, ST, ACT>
       <<<m.grid, WM * WN * kWave, 0, m.stream>>>(
           m.c, m.a, m.b, m.sorted_ids, m.expert_ids, m.num_post_padded, m.topk_w,
-          m.num_valid, m.top_k, m.k_dim, m.lda, m.ldb, m.b_expert_stride,
-          m.ldc, m.n_half);
+          m.num_valid, m.top_k, m.k_dim, m.lda, m.ldb, m.b_expert_stride, m.ldc,
+          m.n_half);
 }
 
 }  // namespace
@@ -338,6 +398,11 @@ void moe_gemm_bf16(torch::Tensor& c, const torch::Tensor& a,
 
   const dim3 grid(n / block_n, expert_ids.numel());
   auto stream = at::hip::getCurrentHIPStream();
+  // A and B are addressed with 32-bit byte offsets (rows * pitch + one K
+  // step).
+  TORCH_CHECK((a.size(0) * a.stride(0) + 64) * 2 < (int64_t(1) << 32) &&
+                  (n * b.stride(1) + 64) * 2 < (int64_t(1) << 32),
+              "moe_gemm_bf16: a and one expert's weights must stay below 4 GiB");
   const int act = !silu_mul ? kActNone
                   : activation == "gelu_tanh" ? kActGeluTanh
                                               : kActSilu;

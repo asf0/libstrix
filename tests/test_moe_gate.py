@@ -49,8 +49,8 @@ def test_fp8_raw_blocks_are_instantiated_and_divide_n():
     source = (
         Path(__file__).parents[1] / "csrc" / "moe" / "moe_gemm_w8a16.hip"
     ).read_text()
-    instantiated = set(re.findall(r"STRIX_MOE_W8\((\d+), (\d+),", source))
-    assert instantiated, "no STRIX_MOE_W8 instantiations found"
+    instantiated = set(re.findall(r"dispatch_w8<(\d+), (\d+),", source))
+    assert instantiated, "no dispatch_w8 instantiations found"
     # (w13 n, w13 k, w2 n) per keyed model, plus an unlisted shape (the default).
     shapes = [(1408, 2816, 2816), (3072, 2048, 2048), (1024, 2048, 2048)]
     for n, k, n2 in shapes:
