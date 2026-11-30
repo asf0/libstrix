@@ -10,8 +10,10 @@ than repeating the list (and drifting from it).
 Per entry:
 
   constraints  what a caller must pass to match. A scalar is one required
-               value, a tuple is the set of allowed values, `Range` is a
-               bound. Order matters: the first matching row of an op wins.
+               value, a tuple is the set of allowed values (a `Range` in it
+               allows all of its values), `Range` is a bound, optionally to
+               multiples of `multiple`. Order matters: the first matching row
+               of an op wins.
   spec         informational only (tile shape, staging, why it is what it is);
                never matched against.
 
@@ -50,7 +52,7 @@ def _ok(want: Any, got: Any) -> bool:
     if isinstance(want, Range):
         return want.covers(got)
     if isinstance(want, tuple):
-        return got in want
+        return any(_ok(w, got) for w in want)
     return got == want
 
 
@@ -58,30 +60,40 @@ def _need(want: Any) -> str:
     if isinstance(want, Range):
         return str(want)
     if isinstance(want, tuple):
+        if any(isinstance(w, Range) for w in want):
+            return " or ".join(str(w) if isinstance(w, Range) else f"== {w}" for w in want)
         return f"in {want}"
     return f"== {want}"
 
 
 @dataclass(frozen=True)
 class Range:
-    """Numeric bound on a geometry value: `Range(lo=6)` means 6 or more."""
+    """Numeric bound on a geometry value: `Range(lo=6)` means 6 or more;
+    `Range(lo=128, multiple=128)` means 128, 256, 384, ..."""
 
     lo: int | None = None
     hi: int | None = None
+    multiple: int | None = None
 
     def covers(self, got: Any) -> bool:
         if not isinstance(got, int) or isinstance(got, bool):
             return False
         if self.lo is not None and got < self.lo:
             return False
+        if self.multiple is not None and got % self.multiple != 0:
+            return False
         return self.hi is None or got <= self.hi
 
     def __str__(self) -> str:
         if self.lo is not None and self.hi is not None:
-            return f"in {self.lo}..{self.hi}"
-        if self.lo is not None:
-            return f">= {self.lo}"
-        return f"<= {self.hi}"
+            bound = f"in {self.lo}..{self.hi}"
+        elif self.lo is not None:
+            bound = f">= {self.lo}"
+        elif self.hi is not None:
+            bound = f"<= {self.hi}"
+        else:
+            bound = "any"
+        return bound if self.multiple is None else f"{bound}, multiple of {self.multiple}"
 
 
 @dataclass(frozen=True)
@@ -252,6 +264,103 @@ KERNELS: list[Kernel] = [
             "activation": ("silu", "gelu_tanh"),
         },
         {"block_m": (16, 32, 64, 128), "block_n": (64, 128, 256)},
+    ),
+    Kernel(
+        "moe_w8a8_decode",
+        "moe_w8a8_decode",
+        "decode-sized (<= 16 tokens) expert w13 GEMM over compressed-tensors "
+        "int8 experts [E, N, K] with per-channel fp32 scales, in W8A8: int8 "
+        "activations (vLLM's per-token rows, or bf16 rows quantized per token "
+        "in the kernel), exact int32 sums on v_dot4_i32_iu8, * sa * sw, and "
+        "vLLM's silu_and_mul on the bf16-rounded gate / up. Routed from "
+        "topk_ids directly (the first slot naming an expert streams it once "
+        "for all its tokens); a wave reads 512 contiguous bytes of one weight "
+        "row per load, no layout change. n % 128 == 0",
+        {
+            "silu_mul": True,
+            **_BF16,
+            "activation_dtype": ("int8", "bf16"),
+            "weight_dtype": "int8",
+            "weight_bits": 8,
+            "quant": "int8",
+            "group_size": (0,),
+            "activation": ("silu",),
+            "tokens": Range(lo=1, hi=16),
+            "k": (512, 1024, 2048),
+            "n": Range(lo=128, multiple=128),
+        },
+        {"threads": "64 (<= 4 tokens) / 128", "rows_per_wave": 32, "load": "512 B per wave"},
+    ),
+    Kernel(
+        "moe_w8a8_decode",
+        "moe_w8a8_decode",
+        "decode-sized expert w2 GEMM over the same layout: the bf16 fused "
+        "activation rows are quantized per row as they are staged (vLLM's "
+        "per_token_quant_int8 rule), the topk weights applied on the output. "
+        "n % 128 == 0",
+        {
+            "silu_mul": False,
+            **_BF16,
+            "activation_dtype": ("int8", "bf16"),
+            "weight_dtype": "int8",
+            "weight_bits": 8,
+            "quant": "int8",
+            "group_size": (0,),
+            "activation": ("silu",),
+            "tokens": Range(lo=1, hi=16),
+            "k": (512, 1024, 2048),
+            "n": Range(lo=128, multiple=128),
+        },
+        {"threads": "64 (<= 4 tokens) / 128", "rows_per_wave": 32, "load": "512 B per wave"},
+    ),
+    Kernel(
+        "moe_gemm_w8a8",
+        "moe_w8a8_prefill",
+        "prefill-sized expert w13 GEMM over compressed-tensors int8 experts "
+        "[E, N, K] with per-channel fp32 scales and per-token int8 "
+        "activations (moe_act_quant_tok_i8), over moe_align_block_size: the "
+        "iu8 WMMA on int8 weights as stored (no per-weight ALU in the K loop), "
+        "exact int32 sums, * sa * sw, and vLLM's silu_and_mul on the "
+        "bf16-rounded gate / up (moe_w8a8_decode's epilogue). 16-row "
+        "fragments holding only padding skipped. k % 64 == 0, n % block_n == 0",
+        {
+            "silu_mul": True,
+            **_BF16,
+            "activation_dtype": "int8",
+            "weight_dtype": "int8",
+            "weight_bits": 8,
+            "quant": "int8",
+            "group_size": (0,),
+            "activation": ("silu",),
+        },
+        {"block_m": (64, 128), "block_n": (64, 128), "k_step": 64},
+    ),
+    Kernel(
+        "moe_gemm_w8a8",
+        "moe_w8a8_prefill",
+        "prefill-sized expert w2 GEMM over the same layout, the topk weights "
+        "applied on the output. k % 64 == 0, n % block_n == 0",
+        {
+            "silu_mul": False,
+            **_BF16,
+            "activation_dtype": "int8",
+            "weight_dtype": "int8",
+            "weight_bits": 8,
+            "quant": "int8",
+            "group_size": (0,),
+            "activation": ("silu",),
+        },
+        {"block_m": (64, 128), "block_n": (64, 128), "k_step": 64},
+    ),
+    Kernel(
+        "moe_act_quant_tok_i8",
+        "moe_w8a8_prefill",
+        "per-token int8 quantization for moe_gemm_w8a8, vLLM's "
+        "per_token_quant_int8 bit for bit: s = max(max|x|, 1e-10) / 127, "
+        "q = round(x * (127 / amax)) half away from zero (moe_w8a8_decode's "
+        "q8). bf16 in, int8 + one fp32 scale per row out",
+        {**_BF16, "out_dtype": "int8", "group_size": (0,)},
+        {"threads": 256, "rows": "one wave per row"},
     ),
     Kernel(
         "moe_gemm_w4a16",
