@@ -1,0 +1,26 @@
+# Draft-free overlay for gemma-4-26b-a4b: drops the recipe's DFlash
+# --speculative-config so a served step decodes one token per sequence and
+# reaches attn_decode, which is the only route the head-512 tile takes
+# (docs/kernel-audit.md step 1). Compose replaces `command` wholesale, so this
+# repeats the recipe's flags minus that one line; `MTP: 0` comes from the base.
+#
+#   docker compose -f gemma-4-26b-a4b.yaml -f nospec/gemma-4-26b-a4b.yaml up -d
+#
+# Test-only: not a recipe users run, so it is not in docs/docker.md's table.
+services:
+  gemma-4-26b-a4b:
+    command:
+      - /models/gemma-4-26B-A4B-it
+      - --mm-encoder-attn-backend=TRITON_ATTN
+      - --attention-backend=TRITON_ATTN
+      - --kv-cache-dtype=int8_per_token_head
+      - --gpu-memory-utilization=${GPU_UTIL:-0.85}
+      - --max-model-len=${MAX_MODEL_LEN:-262144}
+      - --max-num-batched-tokens=${MAX_BATCHED_TOKENS:-8192}
+      - --max-num-seqs=${MAX_NUM_SEQS:-8}
+      # Tool calls and reasoning come back parsed, as chat clients expect.
+      - --enable-auto-tool-choice
+      - --tool-call-parser=gemma4
+      - --reasoning-parser=gemma4
+      # Sampling defaults (gemma-4 generation_config.json); a request's own values win.
+      - '--override-generation-config={"temperature": 1.0, "top_p": 0.95, "top_k": 64}'

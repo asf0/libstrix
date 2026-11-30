@@ -43,8 +43,9 @@ Against stock upstream vLLM on one gfx1151 APU, single stream, int8 KV
   LFM2.5's DSpark draft takes it from 51.7 to 66.7 tok/s.
 - **Inkling 2 Mini** (NVFP4/MXFP8 experts, which gfx1151 has no FP4/FP8 hardware
   for): prefill 2.6-2.7k tok/s from 2.7k to 21.5k tokens, decode 47 tok/s for
-  one request (56 with DSpark) and 155 tok/s total for 16; recipe
-  `inkling-2-mini` (image 0.1.0 or later). See
+  one request (62 with its DFlash 2 draft, 163 total for four) and 155 tok/s
+  total for 16 without a draft; recipe `inkling-2-mini-dflash2` (image 0.1.0
+  or later). See
   [docs/performance.md](docs/performance.md#inkling-2-mini).
 - **NPU prefill** (Flash-Next and the 27B bf16, on by itself where the XDNA2
   NPU is there, kernel 7.4+): libstrix's own NPU runtime and whole-array int8

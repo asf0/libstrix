@@ -35,6 +35,20 @@ services:
       # automatic one) and the saturation counter over that many chains.
       STRIX_NPU_SHIFT: ${STRIX_NPU_SHIFT:-}
       STRIX_NPU_DIAG: ${STRIX_NPU_DIAG:-}
+      # A/B switch: 0 runs the first version of the MoE weight-staging
+      # kernels (csrc/moe/moe_v2.h).
+      STRIX_MOE_STAGE_V2: ${STRIX_MOE_STAGE_V2:-}
+      # Qwen3.8-Flash-Next int4 experts (empty: the defaults): the
+      # moe_gemm_w4a8 tile (64x256, 64x128, 128x128), and the
+      # moe_w4a16_decode token cap (default 16; 0 = off) and token width
+      # (1, 2, 4).
+      STRIX_MOE_W4A8_BLOCK: ${STRIX_MOE_W4A8_BLOCK:-}
+      STRIX_MOE_W4_DECODE_MAX_TOKENS: ${STRIX_MOE_W4_DECODE_MAX_TOKENS:-}
+      STRIX_MOE_W4_DECODE_TB: ${STRIX_MOE_W4_DECODE_TB:-}
+      # int8 LM head (python/strix_vllm/lm_head_w8.py; empty: bf16): replace128,
+      # replace64 or rescore, and the logits rescore recomputes from bf16.
+      STRIX_LM_HEAD_W8: ${STRIX_LM_HEAD_W8:-}
+      STRIX_LM_HEAD_RESCORE_K: ${STRIX_LM_HEAD_RESCORE_K:-}
       # Defaults add per-request data to responses so llama-swap's Activity
       # view can show prefill/decode speeds (per-request metrics) and the
       # Cached column (prompt tokens details). Override by setting EXTRA_ARGS
