@@ -87,8 +87,8 @@ using v4i32 = int __attribute__((ext_vector_type(4)));
 using v8i32 = int __attribute__((ext_vector_type(8)));
 using v8f32 = float __attribute__((ext_vector_type(8)));
 
-// K elements per weight-scale group; the fold below is hard-wired to one group
-// per 128-byte LDS chunk, so grouped scales must be g=128.
+// K elements per LDS chunk and per activation-scale group. Weight-scale groups
+// are this size (one fold per chunk) or 64 / 32 (folds inside a chunk, WG).
 constexpr int kGroupK = 128;
 
 template <typename scalar_t>
@@ -131,8 +131,10 @@ w8a8_from_float<__hip_bfloat16>(float v) {
 // at the LDS commit to the uint8b128 bytes the W8 path uses (nibble + 120),
 // so everything after the commit is shared.
 // WG is the weight-scale group: 128 (one per LDS chunk, folded at the chunk
-// end) or 32 (scales [K/32][N]; four folds per chunk, every two k-tiles, each
-// with its own weight scale and the chunk's activation scale).
+// end), 64 (scales [K/64][N]; two folds per chunk, every four k-tiles: the
+// int8 LM head of STRIX_LM_HEAD_W8=replace64) or 32 (scales [K/32][N]; four
+// folds per chunk, every two k-tiles), each sub-chunk fold with its own
+// weight scale and the chunk's activation scale.
 // SWZ > 0 rasterizes blocks in groups of SWZ m-blocks (all n-blocks in a
 // group, m fastest, Triton's grouped ordering): one wave of CTAs then covers a
 // small rectangle of the output, so the A panel and the weight tile it reads
@@ -312,7 +314,8 @@ __global__ void __launch_bounds__(WAVES * 32, 1) w8a8_gemm_group_kernel(
                        : 0.0f;
     }
   };
-  static_assert(WG == kGroupK || WG == 32, "weight group must be 128 or 32");
+  static_assert(WG == kGroupK || WG == 64 || WG == 32,
+                "weight group must be 128, 64 or 32");
   constexpr int WSUB = kGroupK / WG;  // weight groups per chunk
   constexpr int TPG = NT / WSUB;      // k-tiles per weight group
   if constexpr (WG == kGroupK) {
@@ -594,7 +597,8 @@ void launch_gemm(const signed char* A, const unsigned char* B,
 // a second m-block re-reads the whole weight matrix (bench/kernels/w8a16_decode.py:
 // batch 40 streams 68 GB/s at BM 32 against 172 GB/s at BM 64). Tiles stay
 // within 16 * BMF fragment rows and BM + BN <= 256 for the 64 KB staging, and
-// the 32-element-group path is capped at BM 64 (BMF 8 spills its four folds).
+// the 32- and 64-element-group paths are capped at BM 64 (BMF 8 spills the
+// extra folds).
 constexpr int kBM16Boundary = 16;
 constexpr int kBM32Boundary = 32;
 constexpr int kBM64Boundary = 64;
@@ -714,22 +718,22 @@ void launch_reduce(const float* partials, scalar_t* Cout, const int M,
 }
 
 // CTA tile of the config that launch_gemm_sized picks for this M.
-inline void w8a8_cfg_tile(const int M, int& bm, int& bn, const bool g32 = false) {
+inline void w8a8_cfg_tile(const int M, int& bm, int& bn, const bool gsub = false) {
   if (M <= kBM16Boundary)
     bm = 16;
   else if (M <= kBM32Boundary)
     bm = 32;
   else
-    bm = (g32 || M <= kBM64Boundary) ? 64 : 128;
+    bm = (gsub || M <= kBM64Boundary) ? 64 : 128;
   bn = 128;
 }
 
 // 16-row tiles the GEMM of this M reads (grid m-blocks x BMF): the per-group
 // scale buffer's tile stride. Rows and tiles past M are pad slots and must
 // stay zero.
-inline int w8a8_t16_tiles(const int M, const bool g32 = false) {
+inline int w8a8_t16_tiles(const int M, const bool gsub = false) {
   int bm = 0, bn = 0;
-  w8a8_cfg_tile(M, bm, bn, g32);
+  w8a8_cfg_tile(M, bm, bn, gsub);
   return ((M + bm - 1) / bm) * (bm / 16);
 }
 
@@ -739,9 +743,9 @@ inline int w8a8_t16_tiles(const int M, const bool g32 = false) {
 // land on 16 or 32 for K=5120 (40 groups), which leaves a partial group per
 // slice and drops K elements.
 inline int w8a8_pick_ksplit(const int M, const int N, const int K,
-                            const int target_ctas, const bool g32 = false) {
+                            const int target_ctas, const bool gsub = false) {
   int bm = 0, bn = 0;
-  w8a8_cfg_tile(M, bm, bn, g32);
+  w8a8_cfg_tile(M, bm, bn, gsub);
   const long long nctas = (long long)((N + bn - 1) / bn) * ((M + bm - 1) / bm);
   const int groups = K / kGroupK;
   int ks = 1;
@@ -793,8 +797,8 @@ static void w8a8_launch_all(const at::Tensor& in_act, const at::Tensor& out,
 // in_w8:    [N, K] uint8; rows may be padded past K (row stride >= K).
 // in_act:   [M, K] fp16/bf16, contiguous.
 // in_scale: fp32 group scales as [G, N] (G = K/128, group-major, the fast
-//           layout: one coalesced load per group) or [N, G], or [N]
-//           per-channel scales.
+//           layout: one coalesced load per group) or [N, G], [K/64, N]
+//           (64-element groups), or [N] per-channel scales.
 // returns:  [M, N] in the activation dtype.
 static torch::Tensor wmma_gemm_impl(const at::Tensor& in_w8,
                                     const at::Tensor& in_act,
@@ -831,9 +835,15 @@ static torch::Tensor wmma_gemm_impl(const at::Tensor& in_w8,
   TORCH_CHECK(B_row_stride >= (w4 ? K / 2 : K), "Weight row stride (",
               B_row_stride, " bytes) is shorter than a row");
   const int64_t num_groups = K / w8a8::kGroupK;
-  // [K/32, N] scales select the 32-element weight groups (int4 only).
+  // [K/32, N] scales select the 32-element weight groups (int4 only), [K/64, N]
+  // the 64-element ones (int8 only: the replace64 LM head). Neither shape can
+  // be read as [N, K/128].
   const bool g32 = w4 && in_scale.dim() == 2 && in_scale.size(0) == K / 32 &&
                    in_scale.size(1) == N && K / 32 != num_groups;
+  const bool g64 = !w4 && in_scale.dim() == 2 && in_scale.size(0) == K / 64 &&
+                   in_scale.size(1) == N && K / 64 != num_groups;
+  // Sub-128 weight groups take the BM 64 tile cap (w8a8_cfg_tile).
+  const bool gsub = g32 || g64;
 
   // Grouped scales: [G, N] (group-major, coalesced loads) or [N, G] (checkpoint
   // layout); per-channel scales ([N]) are the degenerate single group with a
@@ -846,7 +856,7 @@ static torch::Tensor wmma_gemm_impl(const at::Tensor& in_w8,
   } else {
     TORCH_CHECK(in_scale.dim() == 2, "Scale must be [G, N], [N, G] or [N]");
     TORCH_CHECK(in_scale.stride(1) == 1, "Scale must be contiguous in dim 1");
-    if (g32) {
+    if (gsub) {
       sw_nstride = 1;
       sw_gstride = in_scale.stride(0);
     } else if (in_scale.size(0) == num_groups && in_scale.size(1) == N) {
@@ -877,9 +887,9 @@ static torch::Tensor wmma_gemm_impl(const at::Tensor& in_w8,
   const int target_ctas =
       2 * at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
   const int k_split =
-      w8a8::w8a8_pick_ksplit((int)M, (int)N, (int)K, target_ctas, g32);
+      w8a8::w8a8_pick_ksplit((int)M, (int)N, (int)K, target_ctas, gsub);
 
-  const int t16 = w8a8::w8a8_t16_tiles((int)M, g32);
+  const int t16 = w8a8::w8a8_t16_tiles((int)M, gsub);
   auto q = torch::empty({M, K}, in_act.options().dtype(at::kChar));
   // Zero-filled so the rows past M (and the tiles past t16) hold a zero scale;
   // a pad row's A operand is zero, so 0 * 0 keeps the fold at zero.
@@ -907,10 +917,12 @@ static torch::Tensor wmma_gemm_impl(const at::Tensor& in_w8,
   if (act_dtype == at::kHalf) {
     if (g32) STRIX_W8A8_LAUNCH(half, true, 32);
     else if (w4) STRIX_W8A8_LAUNCH(half, true, 128);
+    else if (g64) STRIX_W8A8_LAUNCH(half, false, 64);
     else STRIX_W8A8_LAUNCH(half, false, 128);
   } else {
     if (g32) STRIX_W8A8_LAUNCH(__hip_bfloat16, true, 32);
     else if (w4) STRIX_W8A8_LAUNCH(__hip_bfloat16, true, 128);
+    else if (g64) STRIX_W8A8_LAUNCH(__hip_bfloat16, false, 64);
     else STRIX_W8A8_LAUNCH(__hip_bfloat16, false, 128);
   }
 #undef STRIX_W8A8_LAUNCH

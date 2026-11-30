@@ -1010,16 +1010,26 @@ KERNELS: list[Kernel] = [
     Kernel(
         "fp8_skinny_gemm",
         "fp8",
-        "decode GEMM (M <= 5) on float8_e4m3fn weights with 128x128 block "
-        "scales expanded to fp32 [N, K/128], or per-channel fp32 [N] scales; e4m3 "
-        "bytes decode to fp16 lanes with shifts and masks (no convert), ~223 GB/s "
-        "like the int8 kernel. K % 128 == 0 (block), K % 16 (per channel)",
+        "decode and verify GEMM (1-16 rows) on float8_e4m3fn weights with the "
+        "checkpoint's fp32 128x128 block scales [ceil(N/128), K/128] (or "
+        "row-expanded [N, K/128]), or per-channel fp32 [N] scales; e4m3 bytes "
+        "decode to fp16 lanes with shifts and masks, activations staged as fp16. "
+        "One workgroup per 8 x YT rows; the plugin picks the tile and whether to "
+        "run it at all per shape and row count from a measured table "
+        "(strix_vllm/fp8.py SKINNY_TABLE), cfg -1 by rows. The original "
+        "persistent kernel is cfg 0 (1-8 rows, row-expanded scales), and every "
+        "tile is bitwise equal to it. "
+        "K % 128 == 0 (block), K % 16 (per channel)",
         {
             "weight_bits": 8,
             "weight_dtype": "fp8_e4m3",
             "group_size": (0, 128),
-            "rows": Range(hi=5),
+            "rows": Range(hi=16),
             "dtype": ("bf16", "fp16"),
+        },
+        {
+            "cfgs": "-1 auto | 0 original | 1..12 (YT 1/2/4, UNRL 1/2, LDS cap "
+            "32/64 KiB), YT fastest; YT 4 runs as 2 from 13 rows (12 at UNRL 2)",
         },
     ),
     Kernel(
@@ -1119,6 +1129,59 @@ KERNELS: list[Kernel] = [
         },
     ),
     Kernel(
+        "w4a16_skinny_gemm",
+        "w4a16",
+        "decode and speculative-verify GEMM (1-16 rows) on vLLM's skinny int4 "
+        "layout, fp16/bf16 activations (no int8 quantize): lanes run along K "
+        "with 16-byte weight loads, so every weight byte is read once for all "
+        "rows; activation rows staged in LDS per K chunk. Exact (q - 8) decode, "
+        "fp32 accumulation. K % 32 == 0",
+        {
+            "weight_bits": 4,
+            "group_size": (0, 32, 64, 128),
+            "rows": Range(lo=1, hi=16),
+            "dtype": ("bf16", "fp16"),
+        },
+        {
+            "tile": "8 waves x 4 rows per wave (1 row when N gives fewer than "
+            "two workgroups per WGP), 1024 k per wave pass, next pass "
+            "prefetched into a second register buffer",
+            "lds_kb": "M x K chunk x 2 B, at most 32 (cfg bit 1: 64)",
+            "cfgs": "-1 auto | bit 0: one row per wave | bit 1: 64 KiB chunks",
+        },
+    ),
+    Kernel(
+        "w4a16_skinny_gemm",
+        "inkling2_w4_skinny",
+        "Inkling 2 attention projections' int4-g32 decode and verify copies "
+        "(STRIX_INKLING2_W4) on this kernel instead of vLLM's "
+        "wvSplitK_int4_g: same weights, another fp32 summation order, a "
+        "row's output the same bits at every row count",
+        {
+            "weight_bits": 4,
+            "group_size": (32,),
+            "rows": Range(lo=1, hi=16),
+            "dtype": "bf16",
+        },
+        {"cfgs": "linear._w4_skinny_cfg"},
+    ),
+    Kernel(
+        "w4a16_skinny_gemm",
+        "inkling2_w4_qkv",
+        "Inkling 2 q / k / v projections from three inputs (full layers, "
+        "loop passes after the first) as one call: the inputs' 3T rows "
+        "against the whole qkvr copy, keeping q-side columns of rows "
+        "[0, T), k of [T, 2T) and v of [2T, 3T). An output's sum does not "
+        "depend on the row count: bitwise three calls of the kernel",
+        {
+            "weight_bits": 4,
+            "group_size": (32,),
+            "rows": Range(lo=3, hi=15),
+            "dtype": "bf16",
+        },
+        {"rows": "3 x tokens (<= 5 tokens)"},
+    ),
+    Kernel(
         "w4a8_wmma_gemm",
         "w4a16",
         "prefill GEMM: int4 weights unpacked into LDS (nibble + 120), int8 "
@@ -1127,7 +1190,7 @@ KERNELS: list[Kernel] = [
         {
             "weight_bits": 4,
             "group_size": (0, 32, 128),
-            "rows": Range(lo=6),
+            "rows": Range(lo=17),
             "dtype": ("bf16", "fp16"),
         },
     ),

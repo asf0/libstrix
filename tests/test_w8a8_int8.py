@@ -109,3 +109,53 @@ def test_bias_is_added():
     with_bias = kernel.apply_weights(layer, x, bias)
     without = kernel.apply_weights(layer, x, None)
     torch.testing.assert_close(with_bias, without + bias)
+
+
+def reference_per_token(x: torch.Tensor, w_i8: torch.Tensor, s: torch.Tensor):
+    """Per-channel int8 weights, per-token symmetric int8 activations (vLLM's
+    Triton int8 kernel)."""
+    w = w_i8.float() * s.reshape(-1, 1)
+    sc = x.float().abs().amax(-1, keepdim=True).clamp_min(1e-8) / 127
+    xq = (x.float() / sc).round().clamp(-127, 127) * sc
+    return xq @ w.t()
+
+
+# w8a8_wmma_gemm needs K % 128 == 0 and the int8 config carries no weight
+# shape, so such a layer is caught at load: it keeps its signed int8 weights
+# and runs on vLLM's Triton int8 kernel (the parent class).
+@pytest.mark.parametrize("n,k", [(512, 2112), (256, 960)])
+@pytest.mark.parametrize("m", [1, 6, 300])
+def test_k_not_multiple_of_128_falls_back(n, k, m):
+    kernel = build_kernel()
+    layer = mock_layer(n, k)
+    layer.logical_widths = [n]
+    x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+    w_i8 = layer.weight.data.clone()
+    s = layer.weight_scale.data.clone()
+
+    kernel.process_weights_after_loading(layer)
+    assert not kernel._strix
+    # No excess-128 flip: the Triton kernel reads signed int8 ([K, N] view).
+    assert layer.weight.dtype == torch.int8
+    assert torch.equal(layer.weight.t(), w_i8)
+
+    out = kernel.apply_weights(layer, x)
+    assert out.shape == (m, n)
+    ref = reference_per_token(x, w_i8, s)
+    torch.testing.assert_close(
+        out.float() / ref.abs().amax(), ref / ref.abs().amax(), rtol=0, atol=6e-2
+    )
+    bias = torch.randn(n, device="cuda", dtype=torch.bfloat16)
+    torch.testing.assert_close(
+        kernel.apply_weights(layer, x, bias).float(),
+        out.float() + bias.float(),
+        rtol=1e-2,
+        atol=1e-2,
+    )
+
+
+def test_k_multiple_of_128_stays_on_strix():
+    kernel = build_kernel()
+    layer = mock_layer(256, 2048)
+    kernel.process_weights_after_loading(layer)
+    assert kernel._strix and layer.weight.dtype == torch.uint8

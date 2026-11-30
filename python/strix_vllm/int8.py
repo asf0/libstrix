@@ -17,6 +17,8 @@ import torch
 from strix_vllm import disabled
 
 _registered = False
+# w8a8_wmma_gemm quantizes activations per 128-element group: K % 128 == 0.
+_GROUP_K = 128
 
 
 def _apply_impl(
@@ -41,6 +43,8 @@ def _kernel_class():
     class StrixW8A8LinearKernel(TritonInt8ScaledMMLinearKernel):
         """vLLM's int8 scaled-MM contract, with the GEMM on iu8 WMMA."""
 
+        _strix = True  # False: the layer runs on the Triton parent
+
         @classmethod
         def can_implement(cls, c) -> tuple[bool, str | None]:
             if c.is_static_input_scheme:
@@ -49,10 +53,18 @@ def _kernel_class():
                 return False, "strix W8A8 takes per-channel weight scales"
             if not c.input_symmetric:
                 return False, "strix W8A8 takes symmetric activations"
+            # The config carries no weight shape, so K % 128 is checked when
+            # the weights arrive (process_weights_after_loading).
             return True, None
 
         def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
             w = layer.weight
+            # w8a8_wmma_gemm needs K % 128 == 0; other layers stay on vLLM's
+            # Triton int8 kernel (the parent), weights untouched.
+            self._strix = w.size(1) % _GROUP_K == 0
+            if not self._strix:
+                super().process_weights_after_loading(layer)
+                return
             if w.dtype != torch.uint8:
                 # Signed int8 -> excess-128 bytes, in place (shared storage).
                 layer.weight = torch.nn.Parameter(
@@ -72,6 +84,8 @@ def _kernel_class():
             x: torch.Tensor,
             bias: torch.Tensor | None = None,
         ) -> torch.Tensor:
+            if not self._strix:
+                return super().apply_weights(layer, x, bias)
             w_q, w_s = layer.weight, layer.weight_scale
             x_2d = x.reshape(-1, x.shape[-1])
             out = torch.ops.vllm.strix_w8a8_apply(

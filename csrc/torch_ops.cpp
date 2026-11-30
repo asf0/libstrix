@@ -205,7 +205,7 @@ torch::Tensor w8a16_skinny_gemm(const at::Tensor& in_a, const at::Tensor& in_b,
 torch::Tensor fp8_skinny_gemm(const at::Tensor& in_a, const at::Tensor& in_b,
                               const at::Tensor& in_scale,
                               const std::optional<at::Tensor>& in_bias,
-                              const int64_t CuCount);
+                              const int64_t CuCount, const int64_t cfg);
 torch::Tensor fp8_dequant(const torch::Tensor& w, const torch::Tensor& scales);
 torch::Tensor fp8_wmma_gemm(const torch::Tensor& w, const torch::Tensor& x,
                             const torch::Tensor& scales);
@@ -235,6 +235,10 @@ torch::Tensor w8a8_wmma_gemm_cfg(const at::Tensor& in_w8,
                                  const at::Tensor& in_scale, int64_t cfg);
 torch::Tensor w4a8_wmma_gemm(const at::Tensor& in_w4, const at::Tensor& in_act,
                              const at::Tensor& in_scale);
+torch::Tensor w4a16_skinny_gemm(const torch::Tensor& x, const torch::Tensor& w,
+                                const torch::Tensor& scales,
+                                const std::optional<torch::Tensor>& bias,
+                                int64_t group_size, int64_t cfg);
 torch::Tensor mxfp4_wmma_gemm(const torch::Tensor& w, const torch::Tensor& x,
                               const torch::Tensor& scales,
                               const std::optional<torch::Tensor>& bias);
@@ -394,9 +398,12 @@ TORCH_LIBRARY(strix, m) {
   m.def(
       "w8a16_skinny_gemm(Tensor in_a, Tensor in_b, Tensor in_scale, "
       "Tensor? in_bias, int CuCount, int group_size) -> Tensor");
+  // 1-16 rows; cfg -1 picks the tile by rows, 1..12 pin one
+  // (bench/kernels/fp8_skinny.py). Block scales [ceil(N/128), K/128] or
+  // row-expanded [N, K/128], or per-channel [N].
   m.def(
       "fp8_skinny_gemm(Tensor in_a, Tensor in_b, Tensor in_scale, "
-      "Tensor? in_bias, int CuCount) -> Tensor");
+      "Tensor? in_bias, int CuCount, int cfg=-1) -> Tensor");
   m.def("fp8_dequant(Tensor w, Tensor scales) -> Tensor");
   m.def("fp8_wmma_gemm(Tensor w, Tensor x, Tensor scales) -> Tensor");
   m.def("fp8_wmma_gemm_cfg(Tensor w, Tensor x, Tensor scales, int cfg) -> Tensor");
@@ -433,6 +440,11 @@ TORCH_LIBRARY(strix, m) {
       "w8a8_wmma_gemm_cfg(Tensor in_w8, Tensor in_act, Tensor in_scale, "
       "int cfg) -> Tensor");
   m.def("w4a8_wmma_gemm(Tensor in_w4, Tensor in_act, Tensor in_scale) -> Tensor");
+  // W4A16 for 1-16 activation rows on vLLM's skinny int4 layout; cfg -1 picks
+  // the tile, bench sweeps pass bit 0 (one row per wave) / bit 1 (64 KiB chunks).
+  m.def(
+      "w4a16_skinny_gemm(Tensor x, Tensor w, Tensor scales, Tensor? bias, "
+      "int group_size, int cfg=-1) -> Tensor");
   // Native MXFP4 W4A16: packed e2m1 weights read in place, bf16 activations.
   m.def(
       "mxfp4_wmma_gemm(Tensor w, Tensor x, Tensor scales, Tensor? bias) "
@@ -516,6 +528,7 @@ TORCH_LIBRARY_IMPL(strix, CUDA, m) {
   m.impl("w4a16_wmma_gemm", &strix::w4a16_wmma_gemm);
   m.impl("attn_decode_bf16", &strix::attn_decode_bf16);
   m.impl("w4a8_wmma_gemm", &strix::w4a8_wmma_gemm);
+  m.impl("w4a16_skinny_gemm", &strix::w4a16_skinny_gemm);
   m.impl("mxfp4_wmma_gemm", &strix::mxfp4_wmma_gemm);
   m.impl("mxfp4_wmma_gemm_cfg", &strix::mxfp4_wmma_gemm_cfg);
   m.impl("mxfp4_gemv", &strix::mxfp4_gemv);
