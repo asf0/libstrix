@@ -8,10 +8,13 @@ decode on the 27B. gfx1151 has no fp8 WMMA, so the fp8 weights are decoded
 either way; this kernel keeps them as loaded (1 byte per weight) and
 leaves the activations in bf16.
 
-- M <= 5: strix::fp8_skinny_gemm. The weight is streamed once (~220 GB/s), the
-  e4m3 bytes decoded in registers. The 128x128 block scales are expanded to one
-  fp32 row per output channel at load ([N, K/128], 3 % of the weight) so the
-  kernel indexes them like a per-row group scale.
+- Small M, per shape (skinny_cfg): strix::fp8_skinny_gemm. The weight is
+  streamed once, the e4m3 bytes decoded in registers, the 128x128 block
+  scales read from the checkpoint's [ceil(N/128), K/128] table. SKINNY_TABLE
+  holds, per measured shape, the fastest tile at each row count for as long
+  as it beats the WMMA tile; other shapes take it up to 5 rows with the op's
+  own tile rule. On fp16-unsafe models the skinny kernel (fp16-staged
+  activations) stops at 5.
 - M < DEQUANT_MIN_M: strix::fp8_wmma_gemm_raw up to RAW_MAX_M rows (fp16
   activations, integer-only FP8 decode, the block scale folded into the fp32
   accumulator), strix::fp8_wmma_gemm above (decodes to bf16 as it stages). One
@@ -32,7 +35,80 @@ import torch
 
 from strix_vllm import disabled, fp16_activations_ok
 
+# Rows the skinny kernel takes on a shape the table below does not list (the
+# op's own tile rule, cfg -1), and its cap on fp16-unsafe models (it stages
+# activations as fp16, like fp8_wmma_gemm_raw).
 MAX_SKINNY_ROWS = 5
+# The op's row limit on fp16-safe models.
+MAX_SKINNY_ROWS_RAW = 16
+# Measured per shape (bench/kernels/fp8_skinny.py: CUDA graphs, cold
+# weights, one run on gfx1151): (N, K, block scales) -> the
+# fastest fp8_skinny_gemm cfg at 1, 2, ... rows, for as many rows as it beats
+# the WMMA tile (fp8_wmma_gemm_raw; fp8_wmma_gemm on the fp16-unsafe gemma-4
+# shapes) by more than 1 %. Past the tuple's length the WMMA tile runs; an
+# empty tuple sends even one row there. Where the skinny kernel stops:
+# Muse-Glimmer down_proj after 12 rows (673 vs 686 us at 12, 943 vs 686 at
+# 16), gate_up after 8, qkv after 6; the 27B linears after 5-9 (best tile
+# 1-8 % under WMMA up to there); N = 2048 / 2816 outputs never (one row:
+# level with WMMA). Served Muse-Glimmer with DFlash 2 (16-row verify, one
+# request): 25.2 tok/s with WMMA from 6 rows, 24.3 with the skinny kernel up
+# to 8 rows on every shape, 16.9 up to 16.
+SKINNY_TABLE: dict[tuple[int, int, bool], tuple[int, ...]] = {
+    # Muse-Glimmer-30B FP8 (block): qkv, o_proj, gate_up, down_proj.
+    (4608, 6656, True): (1, 2, 4, 4, 1, 8),
+    (6656, 4096, True): (7, 7, 1, 7, 1, 3, 3, 3, 3),
+    (39936, 6656, True): (1, 10, 10, 4, 1, 8, 12, 12),
+    (6656, 19968, True): (10, 4, 4, 4, 4, 4, 2, 5, 3, 3, 6, 3),
+    # Qwen3.8-27B FP8 (block): qkvz, out_proj / o_proj, gated qkv, gate_up,
+    # down_proj, and the checkpoint's unmerged up / gate.
+    (16384, 5120, True): (7, 7, 4, 10, 11, 1, 8),
+    (5120, 6144, True): (7, 4, 10, 4, 4, 2),
+    (14336, 5120, True): (7, 7, 10, 10, 4, 1, 8),
+    (34816, 5120, True): (7, 7, 1, 10, 11, 12, 8, 12, 6),
+    (5120, 17408, True): (7, 1, 1, 9, 1),
+    (17408, 5120, True): (1, 7, 4, 10, 4, 2, 8, 9),
+    # Qwen3.6-35B-A3B FP8 (block) dense linears: qkvz, out_proj / o_proj, qkv.
+    (12288, 2048, True): (7, 7, 7, 1, 10, 2, 2, 2),
+    (2048, 4096, True): (),
+    (9216, 2048, True): (7, 7, 4, 1, 10, 2),
+    # Sage-A1.5 / MiniCPM-V-4.7 FP8 (per channel), the same shapes.
+    (12288, 2048, False): (7, 1, 7, 7, 10, 2, 2, 2, 9),
+    (2048, 4096, False): (),
+    (9216, 2048, False): (7, 7, 7, 4, 4, 2),
+    # gemma-4-31B / 26B-A4B FP8-dynamic (per channel; fp16-unsafe, so at most
+    # MAX_SKINNY_ROWS rows run skinny).
+    (16384, 5376, False): (2, 2, 8, 11, 4, 8, 2),
+    (5376, 8192, False): (),
+    (18432, 5376, False): (8, 2, 8, 11, 2, 8, 2, 9, 3),
+    (5376, 16384, False): (7,),
+    (43008, 5376, False): (8, 2, 8, 11, 4, 8, 2, 9, 3),
+    (5376, 21504, False): (9, 10, 1, 10, 4, 1),
+    (8192, 2816, False): (10, 2, 2, 4, 10, 2),
+    (2816, 4096, False): (),
+    (4224, 2816, False): (8, 2, 2, 8, 10),
+    (2816, 2112, False): (),
+}
+
+
+def skinny_cfg(m: int, n: int, k: int, block: bool, raw: bool) -> int | None:
+    """The fp8_skinny_gemm cfg for an [m, k] x [n, k] call (-1: the op's own
+    tile rule), or None when the WMMA tile is the faster path."""
+    cap = MAX_SKINNY_ROWS_RAW if raw else MAX_SKINNY_ROWS
+    table = SKINNY_TABLE.get((n, k, block))
+    if table is None:
+        return -1 if m <= MAX_SKINNY_ROWS else None
+    if m > min(cap, len(table)):
+        return None
+    return table[m - 1]
+
+
+def skinny_max_rows(n: int, k: int, block: bool, raw: bool) -> int:
+    """Rows up to which skinny_cfg picks the skinny kernel (profiler labels)."""
+    r = 0
+    while r < 16 and skinny_cfg(r + 1, n, k, block, raw) is not None:
+        r += 1
+    return r
+
 DEQUANT_MIN_M = 768
 # hipBLASLt drops from ~41 to ~29 TFLOPS on the 27B MLP down (K = 17408) past
 # ~1K rows; 1K-row slices keep it up (python/strix_vllm/gemm.py, same rule).
@@ -51,7 +127,6 @@ _BLOCK = 128
 # (see linear.py): such rows get one extra cache line.
 _WEIGHT_CLIFF_BYTES = 1024
 _STRIDE_PAD_BYTES = 128
-_ROW_SCALE_ATTR = "strix_fp8_row_scale"
 # K granularity of the per-channel path (BK = 64 tiles; the scale is not
 # blocked along K).
 _CH_K = 64
@@ -61,15 +136,15 @@ def _apply_impl(
     x_2d: torch.Tensor,
     w: torch.Tensor,
     block_scale: torch.Tensor,
-    row_scale: torch.Tensor,
     bias: torch.Tensor | None,
     cu_count: int,
     raw: bool,
 ) -> torch.Tensor:
     m = x_2d.size(0)
-    if m <= MAX_SKINNY_ROWS:
+    cfg = skinny_cfg(m, w.size(0), w.size(1), block_scale.dim() == 2, raw)
+    if cfg is not None:
         return torch.ops.strix.fp8_skinny_gemm(
-            w, x_2d.contiguous(), row_scale, bias, cu_count
+            w, x_2d.contiguous(), block_scale, bias, cu_count, cfg
         )
     if m < DEQUANT_MIN_M:
         if raw and m <= RAW_MAX_M:
@@ -91,7 +166,7 @@ def _apply_impl(
     return out if bias is None else out + bias
 
 
-def _apply_fake(x_2d, w, block_scale, row_scale, bias, cu_count, raw):
+def _apply_fake(x_2d, w, block_scale, bias, cu_count, raw):
     return x_2d.new_empty((x_2d.size(0), w.size(0)))
 
 
@@ -100,7 +175,6 @@ def register() -> None:
         return
     _RAW[0] = not disabled("fp8_raw")
     import vllm.model_executor.kernels.linear as linear_kernels
-    from torch.nn.parameter import Parameter
     from vllm.model_executor.kernels.linear.scaled_mm.BlockScaledMMLinearKernel import (
         Fp8BlockScaledMMLinearKernel,
     )
@@ -161,8 +235,6 @@ def register() -> None:
             replace_parameter(layer, params.WEIGHT, w)
             bs = bs.float().contiguous()
             replace_parameter(layer, params.block_scale_attr, bs)
-            rows = bs.repeat_interleave(_BLOCK, dim=0)[:n].contiguous()
-            setattr(layer, _ROW_SCALE_ATTR, Parameter(rows, requires_grad=False))
             from vllm.utils.platform_utils import num_compute_units
 
             # Read once here: apply_weights is traced by torch.compile.
@@ -177,7 +249,6 @@ def register() -> None:
                 x_2d,
                 w,
                 params.block_scale,
-                getattr(layer, _ROW_SCALE_ATTR),
                 bias,
                 self._cu_count,
                 self._raw,
@@ -253,7 +324,7 @@ def register() -> None:
             w, s = getattr(layer, w_name), getattr(layer, s_name)
             x_2d = x.reshape(-1, x.shape[-1])
             out = torch.ops.vllm.strix_fp8_apply(
-                x_2d, w, s, s, bias, self._cu_count, self._raw
+                x_2d, w, s, bias, self._cu_count, self._raw
             )
             return out.reshape(*x.shape[:-1], w.size(0))
 

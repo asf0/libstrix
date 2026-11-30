@@ -71,6 +71,110 @@ def test_w8_skinny_rejects_more_than_8_rows():
         torch.ops.strix.w8a16_skinny_gemm(w_u8, x, s, None, 40, 0)
 
 
+# The plugin's dispatcher (strix_vllm.linear._apply_impl) on the weight
+# layout process_weights_after_loading builds (rows padded when K % 1024 == 0):
+# skinny op up to 5 rows, then W8A8 WMMA for per-channel / 128-element groups
+# and a bf16 decode + hipBLASLt for 32-element groups (no W8 WMMA kernel takes
+# them).
+@pytest.mark.parametrize("n,k", [(256, 1024), (5120, 2048), (640, 1152)])
+@pytest.mark.parametrize("m", [1, 5, 6, 8, 16, 2048])
+@pytest.mark.parametrize("group_size", [0, 32, 128])
+def test_w8a16_apply_dispatch(n, k, m, group_size):
+    from strix_vllm.linear import MAX_SKINNY_BATCH_SIZE, _apply_impl, _pack_w8_rows
+
+    torch.manual_seed(0)
+    x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+    w_i32 = torch.randint(0, 256, (n, k), device="cuda", dtype=torch.int32)
+    w_q = _pack_w8_rows(w_i32)
+    g = k // group_size if group_size else 1
+    s = (torch.rand(n, g, device="cuda") * 0.01 + 1e-4).to(torch.bfloat16)
+    if group_size == 0:
+        s = s.reshape(n)
+    bias = torch.randn(n, device="cuda", dtype=torch.bfloat16)
+    out = _apply_impl(x, w_q, s, bias, 40, group_size)
+    assert out.shape == (m, n) and out.dtype == x.dtype
+    ref = reference(x, w_q, s, group_size) + bias.float()
+    # Only the W8A8 rows quantize activations (per 128-group).
+    w8a8 = m > MAX_SKINNY_BATCH_SIZE and group_size != 32
+    tol = 6e-2 if w8a8 else 3e-2
+    torch.testing.assert_close(
+        out.float() / ref.abs().amax(), ref / ref.abs().amax(), rtol=0, atol=tol
+    )
+
+
+def _w8a16_kernel_class():
+    """strix_vllm's StrixW8A16LinearKernel, registered once."""
+    pytest.importorskip("vllm")
+    import vllm.model_executor.kernels.linear as linear_kernels
+    from vllm.platforms import PlatformEnum
+
+    from strix_vllm import linear as strix_linear
+
+    kernels = linear_kernels._POSSIBLE_KERNELS[PlatformEnum.ROCM]
+    found = [c for c in kernels if c.__name__ == "StrixW8A16LinearKernel"]
+    if not found:
+        strix_linear.register()
+        found = [c for c in kernels if c.__name__ == "StrixW8A16LinearKernel"]
+    return found[0]
+
+
+# The whole layer as compressed-tensors hands it over (weight_packed int32
+# [N, K/4] packed along K, scales [N, K/group] or channelwise [N, 1]):
+# process_weights_after_loading, then apply_weights at decode, DFlash-verify
+# and prefill row counts.
+@pytest.mark.parametrize("n,k", [(512, 2048), (640, 1152)])
+@pytest.mark.parametrize("m", [1, 5, 6, 8, 16, 2048])
+@pytest.mark.parametrize("group_size", [-1, 32, 128])
+def test_w8a16_layer_matches_reference(n, k, m, group_size):
+    from vllm.model_executor.kernels.linear.mixed_precision.MPLinearKernel import (
+        MPLinearLayerConfig,
+    )
+    from vllm.model_executor.layers.quantization.utils.quant_utils import (
+        pack_quantized_values_into_int32,
+    )
+    from vllm.scalar_type import scalar_types
+
+    from strix_vllm.linear import MAX_SKINNY_BATCH_SIZE
+
+    cls = _w8a16_kernel_class()
+    c = MPLinearLayerConfig(
+        full_weight_shape=(k, n),
+        partition_weight_shape=(k, n),
+        weight_type=scalar_types.uint8b128,
+        act_type=torch.bfloat16,
+        group_size=group_size,
+        zero_points=False,
+    )
+    assert cls.can_implement(c)[0]
+    kernel = cls(c, "weight_packed", "weight_scale")
+
+    torch.manual_seed(0)
+    w_i32 = torch.randint(0, 256, (n, k), device="cuda", dtype=torch.int32)
+    g = 1 if group_size == -1 else k // group_size
+    s = (torch.rand(n, g, device="cuda") * 0.01 + 1e-4).to(torch.bfloat16)
+    layer = torch.nn.Module()
+    layer.weight_packed = torch.nn.Parameter(
+        pack_quantized_values_into_int32(w_i32, scalar_types.uint8b128, packed_dim=1),
+        requires_grad=False,
+    )
+    layer.weight_packed.input_dim, layer.weight_packed.output_dim = 1, 0
+    layer.weight_packed.packed_dim = 1
+    layer.weight_scale = torch.nn.Parameter(s.clone(), requires_grad=False)
+    layer.weight_scale.input_dim, layer.weight_scale.output_dim = 1, 0
+    kernel.process_weights_after_loading(layer)
+
+    x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+    out = kernel.apply_weights(layer, x)
+    assert out.shape == (m, n)
+    gs = 0 if group_size == -1 else group_size
+    ref = reference(x, w_i32.to(torch.uint8), s.reshape(n) if gs == 0 else s, gs)
+    w8a8 = m > MAX_SKINNY_BATCH_SIZE and group_size != 32
+    tol = 6e-2 if w8a8 else 3e-2
+    torch.testing.assert_close(
+        out.float() / ref.abs().amax(), ref / ref.abs().amax(), rtol=0, atol=tol
+    )
+
+
 # W4A8 WMMA op on vLLM's skinny int4 layout (RDNAHybridW4A16: ExLlama-shuffled
 # int32 words viewed as int8 [N, K/2], rows padded on gfx1151), uint4b8 g128.
 @pytest.mark.parametrize("n,k", [(16384, 5120), (5120, 17408), (256, 1024)])

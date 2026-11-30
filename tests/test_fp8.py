@@ -234,3 +234,149 @@ def test_channel_layer_square_and_not(n, k, m):
     out = kernel.apply_weights(layer, x)
     ref = x.float() @ ref_w.t()
     torch.testing.assert_close(out.float(), ref, atol=0.05 * ref.abs().max().item(), rtol=0.02)
+
+
+# ---- fp8_skinny_gemm tiles (cfg -1 auto, 1..12 fixed) against each other and
+# the dequantized reference. Every tile runs the same arithmetic (lane -> k
+# mapping, dot2 order, scale fold, DPP reduction), so they must give the same
+# bits, on the block table and on row-expanded scales alike.
+# Shapes: Muse-Glimmer-30B down_proj (6656x19968: K not a multiple of the
+# 512-k pass, two LDS chunks at 1 row), the 27B up_proj, an odd N with a
+# partial last scale block and padded rows, and a tiny one.
+SKINNY_CFGS = [-1] + list(range(1, 13))
+SKINNY_SHAPES = [(6656, 19968), (17408, 5120), (300, 2048), (40, 1152)]
+
+
+def _padded(w_q):
+    n, k = w_q.shape
+    pad = 128 if k % 1024 == 0 else 0
+    buf = torch.empty(n, k + pad, dtype=torch.float8_e4m3fn, device="cuda")
+    buf[:, :k] = w_q
+    return buf[:, :k]
+
+
+@pytest.mark.parametrize("n,k", SKINNY_SHAPES)
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_skinny_tiles_bitwise(n, k, dtype):
+    w_q, bs = make(n, k)
+    w_q = _padded(w_q)
+    rs = bs.repeat_interleave(128, 0)[:n].contiguous()
+    bias = torch.randn(n, device="cuda", dtype=dtype)
+    for m in range(1, 17):
+        x = torch.randn(m, k, device="cuda", dtype=dtype)
+        ref = torch.ops.strix.fp8_skinny_gemm(w_q, x, bs, bias, 40, -1)
+        for cfg in SKINNY_CFGS:
+            for scales in (bs, rs):  # block table and row-expanded
+                out = torch.ops.strix.fp8_skinny_gemm(w_q, x, scales, bias, 40, cfg)
+                assert torch.equal(out, ref), (m, cfg, scales.shape)
+
+
+@pytest.mark.parametrize("n,k", SKINNY_SHAPES)
+@pytest.mark.parametrize("m", range(1, 17))
+def test_skinny_tiles_match_reference(n, k, m):
+    w_q, bs = make(n, k)
+    w_q = _padded(w_q)
+    x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+    bias = torch.randn(n, device="cuda", dtype=torch.bfloat16)
+    ref = x.float() @ ref_weight(w_q, bs).t() + bias.float()
+    scale = ref.abs().amax()
+    outs = {cfg: torch.ops.strix.fp8_skinny_gemm(w_q, x, bs, bias, 40, cfg) for cfg in SKINNY_CFGS}
+    for cfg, out in outs.items():
+        torch.testing.assert_close(out.float() / scale, ref / scale, rtol=0, atol=8e-3)
+        # Same arithmetic in every tile: identical bits at every row count.
+        assert torch.equal(out, outs[-1]), cfg
+
+
+@pytest.mark.parametrize("n,k", CH_SHAPES)
+@pytest.mark.parametrize("m", [1, 3, 8, 9, 16])
+def test_skinny_tiles_channel(n, k, m):
+    w_q, s = make_ch(n, k)
+    w_q = _padded(w_q)
+    x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+    ref = x.float() @ (w_q.float() * s[:, None]).t()
+    scale = ref.abs().amax()
+    auto = torch.ops.strix.fp8_skinny_gemm(w_q, x, s, None, 40, -1)
+    for cfg in SKINNY_CFGS:
+        out = torch.ops.strix.fp8_skinny_gemm(w_q, x, s, None, 40, cfg)
+        torch.testing.assert_close(out.float() / scale, ref / scale, rtol=0, atol=8e-3)
+        assert torch.equal(out, auto), cfg
+
+
+def test_skinny_rejects_more_than_16_rows():
+    w_q, bs = make(256, 1024)
+    x = torch.randn(17, 1024, device="cuda", dtype=torch.bfloat16)
+    with pytest.raises(RuntimeError, match="1..16 rows"):
+        torch.ops.strix.fp8_skinny_gemm(w_q, x, bs, None, 40, -1)
+
+
+# Served decode runs under CUDA graphs: the auto tile is chosen at capture
+# (a host-side occupancy query) and replays on new inputs.
+@pytest.mark.parametrize("n,k", [(6656, 19968), (17408, 5120)])
+@pytest.mark.parametrize("m", [1, 8, 16])
+def test_skinny_cuda_graph(n, k, m):
+    w_q, bs = make(n, k)
+    w_q = _padded(w_q)
+    x = torch.zeros(m, k, device="cuda", dtype=torch.bfloat16)
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        torch.ops.strix.fp8_skinny_gemm(w_q, x, bs, None, 40, -1)
+    torch.cuda.current_stream().wait_stream(stream)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = torch.ops.strix.fp8_skinny_gemm(w_q, x, bs, None, 40, -1)
+    for seed in range(3):
+        torch.manual_seed(20 + seed)
+        x.copy_(torch.randn(m, k, device="cuda", dtype=torch.bfloat16))
+        graph.replay()
+        torch.cuda.synchronize()
+        assert torch.equal(out, torch.ops.strix.fp8_skinny_gemm(w_q, x, bs, None, 40, -1))
+
+
+# The plugin's dispatcher across the skinny row limit: up to
+# skinny_max_rows(raw) the skinny op on the block table, then the WMMA tiles.
+@pytest.mark.parametrize("raw", [False, True])
+@pytest.mark.parametrize("m", [1, 5, 6, 8, 9, 16, 17])
+def test_fp8_apply_dispatch(m, raw):
+    from strix_vllm import fp8 as strix_fp8
+
+    n, k = 640, 2048
+    w_q, bs = make(n, k)
+    w_q = _padded(w_q)
+    x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+    bias = torch.randn(n, device="cuda", dtype=torch.bfloat16)
+    out = strix_fp8._apply_impl(x, w_q, bs, bias, 40, raw)
+    assert out.shape == (m, n) and out.dtype == torch.bfloat16
+    ref = x.float() @ ref_weight(w_q, bs).t() + bias.float()
+    scale = ref.abs().amax()
+    torch.testing.assert_close(out.float() / scale, ref / scale, rtol=0, atol=8e-3)
+
+
+# The measured per-shape table: skinny with the table's tile while it beats
+# WMMA, then the WMMA tile; empty entries go to WMMA from one row; unknown
+# shapes keep the skinny kernel to 5 rows; fp16-unsafe models stop at 5.
+def test_skinny_table_rule():
+    from strix_vllm import fp8 as strix_fp8
+
+    t = strix_fp8.SKINNY_TABLE[(6656, 19968, True)]
+    for m in range(1, 17):
+        want = t[m - 1] if m <= len(t) else None
+        assert strix_fp8.skinny_cfg(m, 6656, 19968, True, True) == want
+    assert strix_fp8.skinny_cfg(6, 6656, 19968, True, False) is None  # fp16-unsafe
+    assert strix_fp8.skinny_cfg(1, 2048, 4096, True, True) is None
+    assert strix_fp8.skinny_cfg(5, 640, 2048, True, True) == -1
+    assert strix_fp8.skinny_cfg(6, 640, 2048, True, True) is None
+
+
+@pytest.mark.parametrize("m", range(1, 17))
+def test_fp8_apply_table_shape(m):
+    from strix_vllm import fp8 as strix_fp8
+
+    n, k = 5120, 6144  # Qwen3.8-27B out_proj: skinny to 6 rows, then WMMA
+    w_q, bs = make(n, k)
+    w_q = _padded(w_q)
+    x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+    out = strix_fp8._apply_impl(x, w_q, bs, None, 40, True)
+    ref = x.float() @ ref_weight(w_q, bs).t()
+    scale = ref.abs().amax()
+    torch.testing.assert_close(out.float() / scale, ref / scale, rtol=0, atol=8e-3)

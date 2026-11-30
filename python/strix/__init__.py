@@ -522,7 +522,7 @@ def _(w, scales):
 
 
 @torch.library.register_fake("strix::fp8_skinny_gemm")
-def _(in_a, in_b, in_scale, in_bias, cu_count):
+def _(in_a, in_b, in_scale, in_bias, cu_count, cfg=-1):
     return in_b.new_empty((in_b.size(0), in_a.size(0)))
 
 
