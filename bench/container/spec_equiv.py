@@ -17,6 +17,9 @@ state corruption).
         --baseline qwen3.8-27b.yaml:MTP=0 \
         qwen3.8-27b.yaml:MTP=2 qwen3.8-27b-fp8-dflash2.yaml
 
+`--prompts-file` swaps the built-in prompts for a JSON list (e.g. code plus
+"write pytest unit tests for the code above").
+
 `--concurrency 2,8` adds a 2-request pass: a verify step of 2 requests is
 2 x (K+1) rows, which can cross a kernel's row limit that neither 1 nor 8
 requests shows.
@@ -52,7 +55,7 @@ PROMPTS = [
 ]
 
 
-def run(target: str, max_tokens: int, levels: list[int]) -> dict:
+def run(target: str, max_tokens: int, levels: list[int], PROMPTS: list[str] = PROMPTS) -> dict:
     """Prompts one at a time (compared for equivalence, timed), then each
     level's requests all at once (timed); KV capacity from the startup log."""
     recipe, env = parse_target(target)
@@ -98,15 +101,18 @@ def main() -> None:
     ap.add_argument("--max-margin", type=float, default=1.0,
                     help="largest baseline top-1/top-2 logprob gap a divergence may sit at")
     ap.add_argument("--out", help="write the full result as JSON")
+    ap.add_argument("--prompts-file",
+                    help="JSON list of chat prompts to use instead of the built-in eight")
     args = ap.parse_args()
+    prompts = json.load(open(args.prompts_file)) if args.prompts_file else PROMPTS
 
     levels = [int(x) for x in args.concurrency.split(",")]
-    base = run(args.baseline, args.max_tokens, levels)
+    base = run(args.baseline, args.max_tokens, levels, prompts)
     keys = ("tok_s", *(f"tok_s_x{n}" for n in levels), "kv_tokens", "kv_gib")
     print(json.dumps({"baseline": args.baseline, **{k: base[k] for k in keys}}), flush=True)
     results, ok = [], True
     for cand in args.candidates:
-        c = run(cand, args.max_tokens, levels)
+        c = run(cand, args.max_tokens, levels, prompts)
         rows = []
         for i, ((bt, bm), (ct, _)) in enumerate(zip(base["outs"], c["outs"])):
             d = first_divergence(bt, ct)

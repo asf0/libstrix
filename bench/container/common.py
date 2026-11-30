@@ -89,6 +89,26 @@ def gpu_busy() -> list[str]:
     return busy
 
 
+def release_gpu_memory(timeout: int = 120) -> None:
+    """Wait for the previous server's GPU memory to come back to the host.
+
+    A test that starts a second server right after the first (spec_equiv's
+    baseline then candidate) otherwise starts while amdgpu still holds the
+    first one's pages (GTT, and its page pool, which MemAvailable does not
+    count), and the container's memory guard stops it. Best effort: dropping
+    caches needs passwordless sudo and is skipped without it.
+    """
+    gtt = [p for p in Path("/sys/class/drm").glob("card*/device/mem_info_gtt_used")]
+    t0 = time.time()
+    while gtt and time.time() - t0 < timeout:
+        if all(int(p.read_text()) < 2 << 30 for p in gtt):
+            break
+        time.sleep(2)
+    subprocess.run(["sync"], check=False)
+    subprocess.run(["sudo", "-n", "sh", "-c", "echo 3 > /proc/sys/vm/drop_caches"],
+                   capture_output=True, check=False)
+
+
 class Server:
     """`with Server("recipe.yaml", {"MTP": "0"}) as s:` starts it, waits for
     /health and stops it on exit. Raises RuntimeError with the log tail if the
@@ -122,6 +142,7 @@ class Server:
         if busy and not os.environ.get("STRIX_TEST_FORCE"):
             sys.exit(f"GPU in use by {', '.join(busy)}; stop it or set STRIX_TEST_FORCE=1")
         self._compose("down", "--remove-orphans", check=False)
+        release_gpu_memory()
         self._compose("up", "-d")
         t0 = time.time()
         while time.time() - t0 < self.timeout:
@@ -146,6 +167,13 @@ class Server:
         return self
 
     def __exit__(self, *exc) -> None:
+        if exc and exc[0] is not None:
+            # A request failed (the server may have died mid-run): show why
+            # before the container and its log go away.
+            lines = self.logs().splitlines()
+            errors = [ln for ln in lines if re.search(r"\b\w*(Error|Exception)\b:", ln)][:6]
+            print("\n".join(["--- server log at failure ---", *errors, "...", *lines[-40:]]),
+                  file=sys.stderr, flush=True)
         self._compose("down", "-t", "60", check=False)
 
     def logs(self) -> str:
