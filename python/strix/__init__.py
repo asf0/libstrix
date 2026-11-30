@@ -307,6 +307,8 @@ def _(
     num_splits,
     window_left=-1,
     sinks=None,
+    split_keys=0,
+    pack_tiles=0,
 ):
     return None
 
@@ -325,6 +327,8 @@ def attn_prefill(
     k_scale: torch.Tensor | None = None,
     v_scale: torch.Tensor | None = None,
     sinks: torch.Tensor | None = None,
+    split_keys: int = 0,
+    pack_tiles: int = 0,
 ) -> torch.Tensor:
     """Causal paged attention for prefill (no host sync).
 
@@ -334,7 +338,13 @@ def attn_prefill(
     no window, -3 - w a window of w keys before the query.
 
     num_splits > 1 splits each 16-query tile's keys (split-KV), for short
-    queries (decode, speculative verify) over long contexts.
+    queries (decode, speculative verify) over long contexts. split_keys > 0
+    lets a tile use only as many of the num_splits segments as give each
+    split_keys of its keys (the rest stay empty), so one grid serves every
+    context depth. pack_tiles picks the row tiles per block of a launch that
+    packs (head, query) rows (num_splits > 1, at most 12 queries per sequence);
+    0 is the geometry's default, other values must be built (see
+    strix_vllm.attn.VERIFY_TABLE).
 
     sinks: optional fp32 [Hq] attention-sink logits (one extra, unscaled
     logit per query head in every softmax, as in vLLM).
@@ -363,6 +373,8 @@ def attn_prefill(
         num_splits,
         window_left,
         sinks,
+        split_keys,
+        pack_tiles,
     )
     return out
 

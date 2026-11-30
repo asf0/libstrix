@@ -82,7 +82,15 @@ __device__ __forceinline__ void read_scales(const float* p, float (&o)[8]) {
 // the (query head, query) pairs of one KV head, packed 16 to a wave, and HPB
 // is the row tiles per block. q queries cost ceil(G * q / 16) row tiles
 // instead of G; blocks past the last row tile exit, and waves past the last
-// row only stage.
+// row only stage. A launch picks HPB from the queries per sequence (see the
+// dispatch), so that one block holds them all with few staging-only waves.
+//
+// Split-KV (nseg > 1): segment blockIdx.z of a tile reads keys
+// [k_begin, k_end) of the keys it needs. With split_keys > 0 a tile uses only
+// as many of the nseg segments as leave each at least split_keys keys: CUDA
+// graphs fix nseg (the grid) at capture, so the grid is sized for the deepest
+// context and a shallow sequence leaves the blocks past its segments empty
+// (they write a -inf max, which the reduce skips without reading the partial).
 //
 // REL (Inkling 2): relative attention. A sheared bf16 logit table
 // rel[T + 128][Hq][e_pad] holds, for the queries of each 128-query tile of a
@@ -116,7 +124,7 @@ attn_prefill_kernel(
     int block_size, int64_t sq_t, int64_t sq_h, int64_t so_t, int64_t so_h,
     int64_t sk_b, int64_t sk_s, int64_t sk_h, int64_t sv_b, int64_t sv_s,
     int64_t sv_h, int64_t sc_b, int64_t sc_s, int64_t sc_h, float scale_log2,
-    int win_left, int nseg, float* __restrict__ o_part,
+    int win_left, int nseg, int split_keys, float* __restrict__ o_part,
     float* __restrict__ ml_part, const float* __restrict__ sinks,
     const uint16_t* __restrict__ rel, int64_t sr_t, int64_t sr_h, int e_pad,
     const uint16_t* __restrict__ gate, int64_t sg_t,
@@ -197,6 +205,28 @@ attn_prefill_kernel(
   const int hi_first = non_causal ? kv_len - 1 : first_pos;
   const int key_end = non_causal ? kv_len : last_pos + 1;
   const int32_t* bt = block_table + int64_t(n) * bt_stride;
+  // Sliding window (vLLM's (window - 1, 0)): a query at p sees keys
+  // p - win_left .. p, so the block starts at its first row's window.
+  // REL aligns it down to a step, so a step lies on one side of key0 and
+  // its logits are 16-byte aligned (the extra keys are masked).
+  int k_lo = win >= 0 ? max(0, first_pos - win) : 0;
+  if constexpr (REL == 1) k_lo = k_lo / BN * BN;
+  // Aligned pages: a step that starts on a step boundary stays in one page (the
+  // keys before the window are masked, and lie in a page that is still live).
+  if (block_size % BN == 0) k_lo = k_lo / BN * BN;
+  // Split-KV: the segments this tile uses (all nseg without split_keys).
+  const int seg = blockIdx.z, keys_needed = key_end;
+  const int nseg_used =
+      split_keys > 0 ? max(1, min(nseg, (keys_needed - k_lo) / split_keys)) : nseg;
+  if (seg >= nseg_used) {
+    // An unused segment: an empty partial (max -inf) for every row.
+    if (valid && half == 0 && hi == 0) {
+      const int64_t r = (int64_t(q0 + my_q) * (gridDim.x * HPB) + h) * nseg + seg;
+      ml_part[2 * r] = -INFINITY;
+      ml_part[2 * r + 1] = 0.f;
+    }
+    return;
+  }
   // REL: the block's queries share key0 (one 128-query tile); rel_row[j]
   // is key j's logit for this lane's query.
   int key0 = 0;
@@ -337,19 +367,10 @@ attn_prefill_kernel(
     }                                                                        \
   }
 
-  // Split-KV: segment blockIdx.z covers keys [k_begin, k_end) of the keys
-  // this tile needs; with nseg == 1 it is all of them.
-  // Sliding window (vLLM's (window - 1, 0)): a query at p sees keys
-  // p - win_left .. p, so the block starts at its first row's window.
-  // REL aligns it down to a step, so a step lies on one side of key0 and
-  // its logits are 16-byte aligned (the extra keys are masked).
-  int k_lo = win >= 0 ? max(0, first_pos - win) : 0;
-  if constexpr (REL == 1) k_lo = k_lo / BN * BN;
-  // Aligned pages: a step that starts on a step boundary stays in one page (the
-  // keys before the window are masked, and lie in a page that is still live).
-  if (block_size % BN == 0) k_lo = k_lo / BN * BN;
-  const int seg = blockIdx.z, keys_needed = key_end;
-  const int seg_len = ((keys_needed - k_lo + nseg - 1) / nseg + BN - 1) / BN * BN;
+  // Segment seg covers keys [k_begin, k_end) of the keys this tile needs; with
+  // one segment it is all of them.
+  const int seg_len =
+      ((keys_needed - k_lo + nseg_used - 1) / nseg_used + BN - 1) / BN * BN;
   const int k_begin = k_lo + seg * seg_len;
   const int k_end = min(keys_needed, k_begin + seg_len);
   const int n_steps = k_end > k_begin ? (k_end - k_begin + BN - 1) / BN : 0;
@@ -652,7 +673,11 @@ attn_prefill_kernel(
 // splits each tile's keys into segments (split-KV for short queries over long
 // contexts) and combines them with attn_split_reduce_kernel. window_left >= 0
 // restricts each query at p to keys p - window_left .. p. sinks: optional [Hq]
-// fp32.
+// fp32. split_keys > 0 (split launches): a tile uses at most as many of the
+// num_splits segments as give each split_keys keys. pack_tiles (split
+// launches): the row tiles per block of a packed launch, 0 for the geometry's
+// default; any other value must be one of the packed tiles built below, and
+// packs a launch of more than 12 queries per sequence too.
 void attn_prefill_bf16(torch::Tensor& out, const torch::Tensor& q,
                        const torch::Tensor& key_cache,
                        const torch::Tensor& value_cache,
@@ -663,7 +688,8 @@ void attn_prefill_bf16(torch::Tensor& out, const torch::Tensor& q,
                        const torch::Tensor& block_table,
                        const torch::Tensor& tile_offsets, int64_t max_tiles,
                        double scale, int64_t num_splits, int64_t window_left,
-                       const std::optional<torch::Tensor>& sinks) {
+                       const std::optional<torch::Tensor>& sinks, int64_t split_keys,
+                       int64_t pack_tiles) {
   const int64_t d = q.size(-1);
   TORCH_CHECK(d == 64 || d == 128 || d == 256 || d == 512,
               "head_dim must be 64, 128, 256 or 512");
@@ -724,6 +750,7 @@ void attn_prefill_bf16(torch::Tensor& out, const torch::Tensor& q,
     TORCH_CHECK(t->scalar_type() == at::kInt, "int32 metadata");
   TORCH_CHECK(block_table.stride(1) == 1, "block_table rows contiguous");
   TORCH_CHECK(num_splits >= 1 && num_splits <= 64, "num_splits in [1, 64]");
+  TORCH_CHECK(split_keys >= 0 && split_keys < (int64_t(1) << 30), "split_keys >= 0");
   if (max_tiles == 0) return;
   torch::Tensor o_part, ml_part;
   if (num_splits > 1) {
@@ -745,8 +772,9 @@ void attn_prefill_bf16(torch::Tensor& out, const torch::Tensor& q,
   const float scale_log2 = static_cast<float>(scale) * 1.4426950408889634f;
   const bool split = num_splits > 1;
   // Split launches serve speculative verify, up to 16 queries per sequence;
-  // with fewer, (head, query) rows share row tiles.
-  const bool packed = split && q.size(0) <= 12 * nseq;
+  // with fewer (or when pack_tiles asks for it), (head, query) rows share row
+  // tiles.
+  const bool packed = split && (q.size(0) <= 12 * nseq || pack_tiles > 0);
   auto launch = [&](auto kernel, int hpb, int qt) {
     const dim3 grid(hkv * (g / hpb), qt > 1 ? max_tiles / qt + nseq : max_tiles, num_splits);
     kernel<<<grid, static_cast<uint32_t>(hpb * qt * (d / dims_per_wave(d)) * kWave), 0, stream>>>(
@@ -761,8 +789,9 @@ void attn_prefill_bf16(torch::Tensor& out, const torch::Tensor& q,
         block_table.stride(0), key_cache.size(1), q.stride(0), q.stride(1), out.stride(0),
         out.stride(1), key_cache.stride(0), key_cache.stride(1), key_cache.stride(2),
         value_cache.stride(0), value_cache.stride(1), value_cache.stride(2), sc_b, sc_s, sc_h,
-        scale_log2, static_cast<int>(window_left), static_cast<int>(num_splits), op, mp,
-        sink_ptr, nullptr, 0, 0, 0, nullptr, 0, nullptr, 0, nullptr);
+        scale_log2, static_cast<int>(window_left), static_cast<int>(num_splits),
+        static_cast<int>(split_keys), op, mp, sink_ptr, nullptr, 0, 0, 0, nullptr, 0,
+        nullptr, 0, nullptr);
   };
 #define STRIX_K(D, G, HPB, BN, XT, Q8, QT, PACK) \
   attn_prefill_kernel<D, G, HPB, BN, XT, false, Q8, QT, 0, PACK>
@@ -771,13 +800,34 @@ void attn_prefill_bf16(torch::Tensor& out, const torch::Tensor& q,
 // costs ~5e-4 relative on a partial, the order of P's own bf16 rounding, and
 // frees LDS and VGPRs.
 #define STRIX_TILE(D, G, XT, HPB, BN, QT, SBN, PHPB, PBN, Q8)                        \
-  (d == D && g == G) launch(!split   ? STRIX_K(D, G, HPB, BN, XT, Q8, QT, false)     \
-                            : packed ? STRIX_K(D, G, PHPB, PBN, XT, Q8, 1, true)     \
-                                     : STRIX_K(D, G, HPB, SBN, XT, Q8, 1, false),    \
-                            packed ? PHPB : HPB, split ? 1 : QT);
+  (d == D && g == G) {                                                              \
+    TORCH_CHECK(!packed || pack_tiles == 0 || pack_tiles == PHPB,                   \
+                "attn_prefill_bf16: no packed tile of ", pack_tiles,                \
+                " row tiles for head_dim ", d, " GQA ", g);                         \
+    launch(!split   ? STRIX_K(D, G, HPB, BN, XT, Q8, QT, false)                     \
+           : packed ? STRIX_K(D, G, PHPB, PBN, XT, Q8, 1, true)                     \
+                    : STRIX_K(D, G, HPB, SBN, XT, Q8, 1, false),                    \
+           packed ? PHPB : HPB, split ? 1 : QT);                                    \
+  }
+// Packed tiles a launch may ask for by pack_tiles besides the default PHPB of
+// its geometry: PHPB row tiles of PBN-key steps. Fewer row tiles per block
+// than the default leave no staging-only waves at 2-8 queries and let more
+// blocks share a WGP (see strix_vllm/attn.py VERIFY_TABLE). Head 512 at two
+// tiles: 8 waves, 244 VGPRs and 45 KB of LDS, two blocks per WGP where the
+// default 32-wave block fits one; four tiles (16 waves) would spill at the
+// 192 VGPRs that block size allows, so 5-8 queries take two of these blocks
+// per KV head, which read the same keys at the same time.
+#define STRIX_PACKED(D, G, XT, PHPB, PBN, Q8)                                       \
+  (packed && d == D && g == G && pack_tiles == PHPB)                                \
+      launch(STRIX_K(D, G, PHPB, PBN, XT, Q8, 1, true), PHPB, 1);
 #define STRIX_TILES(Q8)                                                             \
+  if STRIX_PACKED(256, 6, _Float16, 2, 16, Q8)                                      \
+  else if STRIX_PACKED(256, 8, _Float16, 2, 16, Q8)                                 \
+  else if STRIX_PACKED(512, 8, _Float16, 2, 16, Q8)                                 \
+  else if STRIX_PACKED(128, 16, float, 4, 16, Q8)                                   \
+  else if STRIX_PACKED(128, 16, float, 8, 16, Q8)                                   \
   /* 27B */                                                                         \
-  if STRIX_TILE(256, 6, _Float16, 6, 32, 1, 32, 3, 16, Q8)                           \
+  else if STRIX_TILE(256, 6, _Float16, 6, 32, 1, 32, 3, 16, Q8)                     \
   /* 35B: 512 threads at BN 32 need more than 192 VGPRs. */                         \
   else if STRIX_TILE(256, 8, _Float16, 8, 16, 1, 16, 4, 32, Q8)                     \
   /* Gemma-4 full layers: four waves per head, all eight heads of a KV head per */  \
@@ -803,6 +853,7 @@ void attn_prefill_bf16(torch::Tensor& out, const torch::Tensor& q,
     STRIX_TILES(false);
   }
 #undef STRIX_TILES
+#undef STRIX_PACKED
 #undef STRIX_TILE
 #undef STRIX_K
   if (num_splits > 1)
@@ -894,7 +945,7 @@ void inkling_rel_attn_prefill(torch::Tensor& out, const torch::Tensor& q,
           key_cache.stride(0), key_cache.stride(1), key_cache.stride(2),           \
           value_cache.stride(0), value_cache.stride(1), value_cache.stride(2),     \
           kv.sc_b, kv.sc_s, kv.sc_h, scale_log2, static_cast<int>(window_left), 1, \
-          nullptr, nullptr, nullptr,                                               \
+          0, nullptr, nullptr, nullptr,                                            \
           reinterpret_cast<const uint16_t*>(rel_logits.data_ptr()),                \
           rel_logits.stride(0), rel_logits.stride(1), static_cast<int>(rel_w),     \
           reinterpret_cast<const uint16_t*>(gate.data_ptr()), gate.stride(0),      \

@@ -10,9 +10,11 @@ namespace {
 
 // Combines split-KV partials: one block per (token, head), one thread per dim.
 // o_part [T][Hq][nseg][D] holds each segment's unnormalized output, ml_part
-// [T][Hq][nseg][2] its (max, sum) in log2 units. sinks (optional, [Hq]): one
-// more unscaled natural-log logit per head, folded in once, here, after the
-// segments are combined.
+// [T][Hq][nseg][2] its (max, sum) in log2 units. A segment whose max is -inf
+// saw no key: it adds nothing and its o_part row is not read (attn_prefill
+// leaves it unwritten for the segments a short sequence does not use).
+// sinks (optional, [Hq]): one more unscaled natural-log logit per head, folded
+// in once, here, after the segments are combined.
 template <int D>
 __global__ __launch_bounds__(D) void attn_split_reduce_kernel(
     uint16_t* __restrict__ out, const float* __restrict__ o_part,
@@ -39,12 +41,17 @@ __global__ __launch_bounds__(D) void attn_split_reduce_kernel(
       const int s = min(s0 + j, nseg - 1);
       mx[j] = ml[2 * s];
       sum[j] = ml[2 * s + 1];
-      o[j] = o_part[(row * nseg + s) * D + threadIdx.x];
     }
+    // The same segments for every thread of the block (one row).
+#pragma unroll
+    for (int j = 0; j < kBatch; ++j)
+      o[j] = s0 + j < nseg && mx[j] != -INFINITY
+                 ? o_part[(row * nseg + s0 + j) * D + threadIdx.x]
+                 : 0.f;
 #pragma unroll
     for (int j = 0; j < kBatch; ++j) {
-      if (s0 + j < nseg) {
-        const float w = mx[j] == -INFINITY ? 0.f : exp2f(mx[j] - m);
+      if (s0 + j < nseg && mx[j] != -INFINITY) {
+        const float w = exp2f(mx[j] - m);
         l += w * sum[j];
         acc += w * o[j];
       }

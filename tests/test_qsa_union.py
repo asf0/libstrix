@@ -2,8 +2,6 @@
 """qsa_union_attn_bf16: QSA sparse GQA (head_dim 256, GQA 12) over per-row
 token selections, against a dense torch reference of the same softmax."""
 
-import os
-
 import pytest
 import strix
 import torch
@@ -32,12 +30,8 @@ def reference(q, k_cache, v_cache, indices, block_table):
     return out
 
 
-@pytest.mark.parametrize("union_rows", ["4", "8", "16"])
 @pytest.mark.parametrize("rows,ctx", [(37, 300), (100, 2048)])
-def test_matches_reference(rows, ctx, union_rows):
-    # The row count is read once per process; run each in a fresh one.
-    if os.environ.get("STRIX_QSA_UNION_ROWS", "16") != union_rows:
-        pytest.skip("set STRIX_QSA_UNION_ROWS to run this group size")
+def test_matches_reference(rows, ctx):
     torch.manual_seed(0)
     block = 64
     pages = (ctx + block - 1) // block
@@ -95,11 +89,9 @@ def packed_cache(blocks, block, int8):
 
 @pytest.mark.parametrize("int8", [False, True], ids=["bf16-compact", "int8"])
 def test_compact_path_on_packed_cache(int8):
-    """The compact fp16 path (STRIX_QSA_UNION_F16 for bf16; always for int8)
+    """The compact fp16 path (compact_tokens > 0; the plugin passes it for int8)
     on vLLM's packed layout, where a head's K sits 2 * 256 (+ scales) after
     the previous head's: against the reference on the same (dequantized) K/V."""
-    if os.environ.get("STRIX_QSA_UNION_ROWS", "16") != "16":
-        pytest.skip("the compact path runs 16-row groups")
     rows, ctx, block = 100, 2048, 64
     pages = ctx // block
     kc, vc, ks, vs, kd, vd = packed_cache(pages + 3, block, int8)

@@ -17,13 +17,28 @@ On int8 KV (vLLM's int8_per_token_head) both ops read the byte cache: the
 parent's `_pth_key_value_caches`/`_k_scale_cache` views are handed straight to
 the op, which folds the per-key scales into the scores (K) and the softmax
 weights (V).
+
+Verify batches on full-attention layers (causal, no window) of one sequence
+take the launch measured fastest for their geometry, KV dtype and query count
+(VERIFY_TABLE: more splits, smaller packed tiles) where it beat the
+VERIFY_SPLITS route at every depth. CUDA graphs fix the grid at capture (for
+max_seq_len = max_model_len), so on the device each tile uses only the
+segments its own keys fill (`split_keys`). STRIX_DISABLE=attn_verify_fill keeps
+the VERIFY_SPLITS route for every batch.
 """
 
+import os
 from typing import NamedTuple
 
 import torch
 
 from strix_vllm import disabled
+
+
+def _env_int(name: str, default: int) -> int:
+    value = os.environ.get(name, "").strip()
+    return int(value) if value else default
+
 
 # Batches with max_query_len >= PREFILL_MIN_QUERY run the prefill kernel,
 # batches with 2..VERIFY_MAX_QUERY queries (speculative verify: one 16-query
@@ -65,6 +80,46 @@ VERIFY_SPLITS = {
 }
 VERIFY_SPLIT_KEYS = 64  # keys per split at least
 
+# Verify on full-attention layers (`verify_launch`): the launch measured
+# fastest per (head_dim, GQA, KV dtype, KV heads) and queries per sequence, one
+# sequence, at 8k, 32k and 128k of context (profiles/arch-runs/fixes5:
+# verify-fill.json and the rounds / tiles / splits sweeps of
+# bench/kernels/attn_verify_fill.py). An entry is (fewest queries, most
+# queries, splits, packed row tiles or 0 for the default), each a query count
+# that was measured; it was no slower than the VERIFY_SPLITS route at any of
+# the three depths and faster by more than 1 % on average. Every other case (a
+# geometry, KV dtype or query count not listed, more than one sequence) keeps
+# that route. The splits are the grid at capture; on the GPU a tile uses at
+# most one segment per VERIFY_FILL_SPLIT_KEYS (256) of its own keys, so a
+# shallow context runs fewer segments in the same graph.
+VERIFY_TABLE = {
+    # Qwen3.8-27B (24 q / 4 KV heads).
+    (256, 6, "bf16", 4): ((3, 4, 50, 2), (8, 8, 30, 0), (16, 16, 20, 0)),
+    (256, 6, "int8", 4): ((3, 4, 50, 2), (8, 8, 40, 0), (16, 16, 20, 0)),
+    # Flint (32 / 4).
+    (128, 8, "bf16", 4): ((3, 4, 50, 0), (8, 8, 50, 0), (16, 16, 30, 0)),
+    (128, 8, "int8", 4): ((3, 4, 60, 0), (8, 8, 60, 0), (16, 16, 30, 0)),
+    # gemma-4-26B full layers (16 / 2): int8 only.
+    (512, 8, "int8", 2): ((3, 3, 40, 2), (4, 4, 60, 2), (8, 8, 30, 2)),
+    # gemma-4-31B full layers (32 / 4).
+    (512, 8, "bf16", 4): ((3, 4, 20, 2),),
+    (512, 8, "int8", 4): ((3, 3, 20, 2), (4, 4, 30, 2), (8, 8, 10, 2)),
+    # Muse-Glimmer (32 / 2): int8 only.
+    (128, 16, "int8", 2): ((3, 4, 60, 4), (8, 8, 60, 8)),
+    # Qwen3.6-35B-A3B and LFM2.5: the VERIFY_SPLITS route measured faster.
+}
+VERIFY_FILL_SPLIT_KEYS = _env_int("STRIX_VERIFY_SPLIT_KEYS", 256)
+# Sweeps: fix the splits and / or the tiles of every fill-eligible verify
+# launch, listed in VERIFY_TABLE or not (bench/kernels/attn_verify_fill.py).
+VERIFY_FIXED_SPLITS = _env_int("STRIX_VERIFY_SPLITS", 0)
+VERIFY_FIXED_TILES = _env_int("STRIX_VERIFY_TILES", -1)
+# Row tiles per block of each geometry's default packed launch
+# (attn_prefill_bf16.hip packs a split launch of at most 12 queries per
+# sequence, or any with pack_tiles); VERIFY_TABLE's other tile counts are the
+# smaller packed tiles built there.
+PACKED_TILES = {(256, 6): 3, (256, 8): 4, (512, 8): 8, (128, 16): 16, (128, 8): 4, (64, 4): 2}
+MAX_SPLITS = 64  # attn_prefill_bf16 takes 1..64
+
 
 class Kernels(NamedTuple):
     """The strix kernels one attention layer may run."""
@@ -75,6 +130,8 @@ class Kernels(NamedTuple):
     prefill: bool
     verify: frozenset[str]  # KV dtypes ("bf16", "int8")
     decode: frozenset[str]
+    # Verify batches size their grid to the GPU (`verify_fill`).
+    fill: bool = False
 
 
 def layer_kernels(head_dim: int, gqa: int, sinks: bool, window: bool) -> Kernels:
@@ -99,6 +156,9 @@ def layer_kernels(head_dim: int, gqa: int, sinks: bool, window: bool) -> Kernels
             kv for kv in kvs if built("attn_prefill", split_kv=True, kv_dtype=kv)
         ),
         decode=frozenset(kv for kv in decode if built("attn_decode", kv_dtype=kv)),
+        fill=not window
+        and (head_dim, gqa) in PACKED_TILES
+        and not disabled("attn_verify_fill"),
     )
 
 
@@ -129,7 +189,11 @@ def route(
     if max_query_len >= PREFILL_MIN_QUERY and kernels.prefill:
         return "prefill", 1
     if 2 <= max_query_len <= VERIFY_MAX_QUERY and kv_dtype in kernels.verify:
-        return "verify", verify_splits(kernels, keys, blocks, max_seq_len)
+        splits = verify_splits(kernels, keys, blocks, max_seq_len)
+        launch = verify_launch(kernels, kv_dtype, max_query_len, num_seqs, num_kv_heads)
+        if launch is not None:
+            return "verify", verify_fill(launch, keys, splits)
+        return "verify", splits
     return "triton", 0
 
 
@@ -175,6 +239,62 @@ def verify_splits(kernels: Kernels, keys: int, blocks: int, max_seq_len: int) ->
         return num_splits(max_seq_len)
     splits = next(n for most, n in steps if most is None or blocks <= most)
     return max(1, min(splits, -(-keys // VERIFY_SPLIT_KEYS)))
+
+
+def verify_launch(
+    kernels: Kernels, kv_dtype: str, queries: int, num_seqs: int, num_kv_heads: int
+) -> tuple[int, int] | None:
+    """(splits, packed tiles) of a verify batch on a full-attention layer from
+    VERIFY_TABLE (or the sweep overrides), or None for the VERIFY_SPLITS
+    route."""
+    if not kernels.fill:
+        return None
+    entry = None
+    if num_seqs == 1:
+        rows = VERIFY_TABLE.get((kernels.head_dim, kernels.gqa, kv_dtype, num_kv_heads), ())
+        entry = next(((n, t) for lo, hi, n, t in rows if lo <= queries <= hi), None)
+    if VERIFY_FIXED_SPLITS <= 0 and VERIFY_FIXED_TILES < 0:
+        return entry
+    splits, tiles = entry or (0, 0)
+    if VERIFY_FIXED_SPLITS > 0:
+        splits = VERIFY_FIXED_SPLITS
+    if VERIFY_FIXED_TILES >= 0:
+        tiles = VERIFY_FIXED_TILES
+    return splits, tiles
+
+
+def verify_fill(launch: tuple[int, int], keys: int, fallback: int) -> int:
+    """Split count of a `verify_launch` launch: its splits (`fallback`, the
+    VERIFY_SPLITS count, when a sweep fixes only the tiles), at most one
+    segment per VERIFY_FILL_SPLIT_KEYS keys of `keys` (the capture length)."""
+    splits = launch[0] or fallback
+    if VERIFY_FILL_SPLIT_KEYS > 0:
+        splits = min(splits, max(1, keys // VERIFY_FILL_SPLIT_KEYS))
+    return max(1, min(MAX_SPLITS, splits))
+
+
+def verify_args(
+    kernels: Kernels,
+    kernel: str,
+    kv_dtype: str,
+    queries: int,
+    num_seqs: int,
+    num_kv_heads: int,
+    window_left: int,
+    causal: bool = True,
+) -> dict[str, int]:
+    """The extra strix.attn_prefill arguments of a verify launch that
+    `verify_launch` picked: each tile's segments by its own keys (split_keys)
+    and the packed tiles; none for any other launch."""
+    if kernel != "verify" or not causal or window_left >= 0:
+        return {}
+    launch = verify_launch(kernels, kv_dtype, queries, num_seqs, num_kv_heads)
+    if launch is None:
+        return {}
+    args = {"split_keys": max(0, VERIFY_FILL_SPLIT_KEYS)}
+    if launch[1]:
+        args["pack_tiles"] = launch[1]
+    return args
 
 
 def _extensible_kv_cache_off() -> None:
@@ -380,6 +500,16 @@ def _classes():
                     k_scale,
                     v_scale,
                     self.sinks,
+                    **verify_args(
+                        self._kernels,
+                        kernel,
+                        "bf16" if kv_cache.dtype == torch.bfloat16 else "int8",
+                        attn_metadata.max_query_len,
+                        attn_metadata.query_start_loc.shape[0] - 1,
+                        self.num_kv_heads,
+                        window_left,
+                        attn_metadata.causal,
+                    ),
                 )
             return output
 

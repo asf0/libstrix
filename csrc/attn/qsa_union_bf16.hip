@@ -2,7 +2,7 @@
 // Qwen3.8-Flash-Next QSA sparse attention for a single-request prefill, over
 // row unions: every query row attends to its own TOPK selected tokens (the
 // indexer's choice, request-relative positions, -1 padded), and consecutive
-// rows select mostly the same tokens. A block owns ROWS rows (16 by default):
+// rows select mostly the same tokens. A block owns ROWS = 16 rows:
 // it gathers the union of their selections once (3.38x one row's size for 16
 // rows of a real 26k-token prompt, so 4.7x fewer K/V bytes than 16 separate
 // rows) and masks each score by whether that row selected the key. The math
@@ -35,7 +35,7 @@ namespace {
 
 constexpr int kMaxWords = 4096;   // bitmap words: positions < 131072
 
-// ROWS query rows per group (4, 8 or 16; one membership bit each, uint16).
+// ROWS query rows per group (16; one membership bit each, uint16).
 template <int T, int ROWS>
 __global__ __launch_bounds__(T) void qsa_union_build_kernel(
     const int32_t* __restrict__ idx, int64_t ld_idx, int rows, int width,
@@ -358,15 +358,8 @@ void qsa_union_attn_bf16(torch::Tensor& out, const torch::Tensor& q,
   // (one row's selection x1.75 for 4 rows, x2.34 for 8, x3.38 for 16), and
   // more waves share each staged K/V tile.
   // 16-row groups: 1.51x the Triton per-row kernel on real 26k-token
-  // selections (fp32 partials: 1.39x, 8 rows 1.34x, 4 rows 1.22x); STRIX_QSA_UNION_ROWS
-  // picks another for A/B runs.
-  static const int rows_per = [] {
-    const char* e = std::getenv("STRIX_QSA_UNION_ROWS");
-    const int v = e ? std::atoi(e) : 16;
-    return v == 4 || v == 8 ? v : 16;
-  }();
-  TORCH_CHECK(!int8 || rows_per == 16,
-              "an int8 cache needs 16-row groups (the compact fp16 kernel)");
+  // selections (fp32 partials: 1.39x, 8 rows 1.34x, 4 rows 1.22x).
+  constexpr int rows_per = 16;
   const int groups = int((rows + rows_per - 1) / rows_per);
   const int64_t u_cap = (int64_t(rows_per) * width + 3) / 4 * 4;
   auto opts = q.options();
@@ -375,10 +368,7 @@ void qsa_union_attn_bf16(torch::Tensor& out, const torch::Tensor& q,
   auto ulen = at::empty({groups}, opts.dtype(at::kInt));
   auto stream = at::hip::getCurrentHIPStream();
   constexpr int TB = 256;
-  auto build = rows_per == 4   ? qsa_union_build_kernel<TB, 4>
-               : rows_per == 8 ? qsa_union_build_kernel<TB, 8>
-                               : qsa_union_build_kernel<TB, 16>;
-  build<<<groups, TB, 0, stream>>>(
+  qsa_union_build_kernel<TB, rows_per><<<groups, TB, 0, stream>>>(
       indices.data_ptr<int32_t>(), indices.stride(0), int(rows), width,
       uni.data_ptr<int32_t>(), reinterpret_cast<uint32_t*>(mem.data_ptr()),
       ulen.data_ptr<int32_t>(), u_cap, words);
@@ -392,7 +382,7 @@ void qsa_union_attn_bf16(torch::Tensor& out, const torch::Tensor& q,
   at::Tensor k16, v16;
   const void* ksrc = key_cache.data_ptr();
   const void* vsrc = value_cache.data_ptr();
-  if (compact_tokens > 0 && rows_per == 16) {
+  if (compact_tokens > 0) {
     auto half_opts = q.options().dtype(at::kHalf);
     k16 = at::empty({compact_tokens * kv_width}, half_opts);
     v16 = at::empty({compact_tokens * kv_width}, half_opts);
@@ -401,11 +391,8 @@ void qsa_union_attn_bf16(torch::Tensor& out, const torch::Tensor& q,
     ksrc = k16.data_ptr();
     vsrc = v16.data_ptr();
   }
-  const bool f16 = compact_tokens > 0 && rows_per == 16;
-  auto kernel = f16             ? qsa_union_attn_kernel<D, G, 16, 16, _Float16, true>
-                : rows_per == 4 ? qsa_union_attn_kernel<D, G, 16, 4, _Float16>
-                : rows_per == 8 ? qsa_union_attn_kernel<D, G, 16, 8, _Float16>
-                                : qsa_union_attn_kernel<D, G, 16, 16, _Float16>;
+  auto kernel = compact_tokens > 0 ? qsa_union_attn_kernel<D, G, 16, rows_per, _Float16, true>
+                                   : qsa_union_attn_kernel<D, G, 16, rows_per, _Float16>;
   kernel<<<dim3(hkv, groups), (G / 4) * (rows_per / 4) * (D / 128) * kWave, 0, stream>>>(
           reinterpret_cast<uint16_t*>(out.data_ptr()),
           reinterpret_cast<const uint16_t*>(q.data_ptr()),
