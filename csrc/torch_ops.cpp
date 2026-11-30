@@ -136,7 +136,8 @@ void attn_prefill_bf16(torch::Tensor& out, const torch::Tensor& q,
                             const torch::Tensor& tile_offsets,
                             int64_t max_tiles, double scale,
                             int64_t num_splits, int64_t window_left,
-                            const std::optional<torch::Tensor>& sinks);
+                            const std::optional<torch::Tensor>& sinks,
+                            int64_t split_keys, int64_t pack_tiles);
 void inkling_rel_attn_prefill(torch::Tensor& out, const torch::Tensor& q,
                               const torch::Tensor& key_cache,
                               const torch::Tensor& value_cache,
@@ -381,7 +382,8 @@ TORCH_LIBRARY(strix, m) {
       "Tensor value_cache, Tensor? k_scale, Tensor? v_scale, "
       "Tensor cu_seqlens_q, Tensor seq_lens, "
       "Tensor block_table, Tensor tile_offsets, int max_tiles, float scale, "
-      "int num_splits, int window_left=-1, Tensor? sinks=None) -> ()");
+      "int num_splits, int window_left=-1, Tensor? sinks=None, "
+      "int split_keys=0, int pack_tiles=0) -> ()");
   m.def(
       "inkling_rel_attn_prefill(Tensor(a!) out, Tensor q, Tensor key_cache, "
       "Tensor value_cache, Tensor? k_scale, Tensor? v_scale, Tensor rel_logits, "

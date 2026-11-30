@@ -10,7 +10,9 @@ page size. Its launcher picks split-KV (3D) or 2D by its own rule (2D when a
 sequence has more than 8 queries or queries x GQA > 64), so the baseline of a
 16-query row is the 2D launch. The header of every point prints what was
 launched. Strix runs attn_prefill(num_splits=N) for q > 1 and attn_decode for
-q = 1, over every --splits value and the one strix_vllm.attn routes.
+q = 1, over every --splits value and the one strix_vllm.attn routes; q > 1 runs
+with the split_keys and pack_tiles that strix_vllm.attn.verify_args adds (none
+with STRIX_DISABLE=attn_verify_fill).
 
 Serving fixes one split count per batch size when it captures its graphs, for
 every context, so the best split of a point is not a speed a server reaches. The
@@ -351,8 +353,14 @@ class Point:
         return run, outs
 
     def strix(self, splits: int):
-        """(run, outputs) of the call strix_vllm.attn makes, with these splits."""
+        """(run, outputs) of the call strix_vllm.attn makes, with these splits
+        (and the verify_args it adds: per-tile segments and packed tiles)."""
         outs = self.outputs()
+        c = self.case
+        layer = attn.layer_kernels(c.hd, c.hq // c.hkv, c.sinks, c.window >= 0)
+        extra = attn.verify_args(
+            layer, "verify", self.kv, self.q, self.batch, c.hkv, c.window
+        )
 
         def run():
             for out, table in zip(outs, self.tables):
@@ -366,7 +374,7 @@ class Point:
                     strix.attn_prefill(
                         out, self.queries, self.k, self.v, self.cu, self.lens, table,
                         self.scale, splits, self.case.window, self.ks, self.vs,
-                        self.sinks,
+                        self.sinks, **extra,
                     )  # fmt: skip
 
         return run, outs

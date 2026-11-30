@@ -71,6 +71,8 @@ MODELS = {
         "gemma-4-26b-a4b-fp8",
     ),
     ("gemma-31b-full", "gemma-31b-sliding"): (
+        "gemma-4-31b",
+        "gemma-4-31b-fp8",
         "gemma-4-31b-mxfp4",
         "gemma-4-31b-qat-int4",
     ),
@@ -99,7 +101,7 @@ RECIPE_LAYERS = {r: layers for layers, rs in MODELS.items() for r in rs}
 # takes it), and Inkling 2's own attention.
 OTHER_RECIPES = {
     "qwen3.8-flash-next-dflash2",
-    "inkling-2-mini",
+    "inkling-2-mini-dflash2",
     "bench-inkling-2-mini",
 }
 
@@ -362,7 +364,9 @@ def test_decode_split_counts():
     assert splits("gemma-26b-full", 1, batches=(1,), max_seq_len=10) == [1]
 
 
-def test_verify_split_counts():
+def test_verify_split_counts(monkeypatch):
+    # STRIX_DISABLE=attn_verify_fill: the measured table on every layer.
+    monkeypatch.setenv("STRIX_DISABLE", "attn_verify_fill")
     assert splits("muse-full", 16) == [15, 5, 5, 5, 5]
     assert splits("muse-sliding", 16) == [15, 5, 5, 2, 2]
     assert splits("gemma-26b-full", 16) == [10, 10, 5, 5, 3]
@@ -397,3 +401,149 @@ def test_visible_keys():
     # A verify tile sees the window of its first query up to its last.
     assert attn.visible_keys(5000, 1023, queries=16) == 1039
     assert attn.visible_keys(1030, 1023, queries=16) == 1030
+
+
+# Full-attention verify of one sequence: VERIFY_TABLE's measured launch where
+# it has one, the VERIFY_SPLITS route elsewhere.
+FILL = {
+    # layer: {(queries, KV dtype): (splits, tiles) or None for the route}
+    "qwen3.8-27b": {
+        (3, "int8"): (50, 2), (4, "int8"): (50, 2), (8, "int8"): (40, 0),
+        (16, "int8"): (20, 0), (4, "bf16"): (50, 2), (8, "bf16"): (30, 0),
+        (16, "bf16"): (20, 0), (5, "int8"): None, (12, "int8"): None, (2, "int8"): None,
+    },
+    "flint-full": {(4, "int8"): (60, 0), (8, "bf16"): (50, 0), (16, "int8"): (30, 0)},
+    "gemma-26b-full": {
+        (3, "int8"): (40, 2), (4, "int8"): (60, 2), (8, "int8"): (30, 2),
+        (16, "int8"): None, (4, "bf16"): None, (8, "bf16"): None,
+    },
+    "gemma-31b-full": {
+        (3, "int8"): (20, 2), (4, "int8"): (30, 2), (8, "int8"): (10, 2),
+        (16, "int8"): None, (4, "bf16"): (20, 2), (8, "bf16"): None, (16, "bf16"): None,
+    },
+    "muse-full": {
+        (4, "int8"): (60, 4), (8, "int8"): (60, 8), (16, "int8"): None, (4, "bf16"): None,
+    },
+    "qwen3.6-35b": {(4, "int8"): None, (8, "int8"): None, (8, "bf16"): None},
+    "lfm2.5": {(5, "int8"): None, (4, "int8"): None},
+}  # fmt: skip
+
+
+@pytest.mark.parametrize("layer", FILL)
+def test_verify_table(layer, monkeypatch):
+    _, hkv, _, window_left, _ = LAYERS[layer]
+    kernels = kernels_of(layer)
+    assert kernels.fill
+    for (queries, kv), want in FILL[layer].items():
+        args = attn.verify_args(kernels, V, kv, queries, 1, hkv, window_left)
+        monkeypatch.setenv("STRIX_DISABLE", "attn_verify_fill")
+        route = run(layer, queries, 1, kv=kv)
+        monkeypatch.delenv("STRIX_DISABLE")
+        if want is None:
+            assert run(layer, queries, 1, kv=kv) == route and args == {}, (queries, kv)
+            continue
+        splits, tiles = want
+        assert run(layer, queries, 1, kv=kv) == (V, splits), (queries, kv)
+        assert args == {"split_keys": 256, **({"pack_tiles": tiles} if tiles else {})}
+    # More than one sequence keeps the route.
+    for (queries, kv), want in FILL[layer].items():
+        for batch in (2, 4, 8):
+            assert attn.verify_args(kernels, V, kv, queries, batch, hkv, window_left) == {}
+            monkeypatch.setenv("STRIX_DISABLE", "attn_verify_fill")
+            route = run(layer, queries, batch, kv=kv)
+            monkeypatch.delenv("STRIX_DISABLE")
+            assert run(layer, queries, batch, kv=kv) == route
+
+
+def test_verify_off_table_is_the_route(monkeypatch):
+    """Every verify batch VERIFY_TABLE has no entry for makes exactly the
+    VERIFY_SPLITS launch: the same splits and no extra op arguments."""
+    for layer, (_, hkv, _, window_left, _) in LAYERS.items():
+        for kv in ("bf16", "int8"):
+            for queries in range(2, attn.VERIFY_MAX_QUERY + 1):
+                for batch in (1, 2, 4, 8):
+                    monkeypatch.delenv("STRIX_DISABLE", raising=False)
+                    kernels = kernels_of(layer)
+                    got = run(layer, queries, batch, kv=kv)
+                    args = attn.verify_args(kernels, got[0], kv, queries, batch, hkv, window_left)
+                    in_table = attn.verify_launch(kernels, kv, queries, batch, hkv) is not None
+                    monkeypatch.setenv("STRIX_DISABLE", "attn_verify_fill")
+                    route = run(layer, queries, batch, kv=kv)
+                    if not in_table:
+                        assert got == route and args == {}, (layer, kv, queries, batch)
+
+
+def test_verify_table_scope(monkeypatch):
+    # Window layers, draft blocks, decode and prefill are left alone.
+    for layer in ("muse-sliding", "flint-sliding", "gemma-26b-sliding"):
+        _, hkv, _, window_left, _ = LAYERS[layer]
+        assert not kernels_of(layer).fill
+        assert attn.verify_args(kernels_of(layer), V, "int8", 8, 1, hkv, window_left) == {}
+    full = kernels_of("qwen3.8-27b")
+    assert attn.verify_args(full, V, "int8", 8, 1, 4, -1, causal=False) == {}
+    assert attn.verify_args(full, D, "int8", 1, 1, 4, -1) == {}
+    assert attn.verify_args(full, P, "int8", 8192, 1, 4, -1) == {}
+    lfm = kernels_of("lfm2.5")
+    assert attn.route(lfm, 5, 1, "int8", 131072, -1, 8, causal=False) == (V, 15)
+    # A table entry on another KV head count is not taken.
+    assert attn.verify_launch(full, "int8", 8, 1, 8) is None
+    # A short capture length caps the segments at one per split_keys keys.
+    assert run("qwen3.8-27b", 8, 1, max_seq_len=2048) == (V, 2048 // attn.VERIFY_FILL_SPLIT_KEYS)
+    assert run("qwen3.8-27b", 1, 1) == (D, 10)
+    assert run("qwen3.8-27b", 8192, 1) == (P, 1)
+    monkeypatch.setenv("STRIX_DISABLE", "attn_verify_fill")
+    assert not kernels_of("qwen3.8-27b").fill
+    assert attn.verify_args(kernels_of("qwen3.8-27b"), V, "int8", 8, 1, 4, -1) == {}
+    assert run("qwen3.8-27b", 8, 1) == (V, 32)
+
+
+def test_verify_overrides(monkeypatch):
+    k27 = kernels_of("qwen3.8-27b")
+    monkeypatch.setattr(attn, "VERIFY_FIXED_SPLITS", 24)
+    monkeypatch.setattr(attn, "VERIFY_FIXED_TILES", 3)
+    assert run("qwen3.8-27b", 4, 1) == (V, 24)
+    assert attn.verify_args(k27, V, "int8", 4, 1, 4, -1)["pack_tiles"] == 3
+    # Overrides reach cases the table leaves on the route, at any batch.
+    assert run("qwen3.6-35b", 8, 4) == (V, 24)
+    monkeypatch.setattr(attn, "VERIFY_FIXED_SPLITS", 500)
+    assert run("qwen3.8-27b", 4, 1) == (V, 64)
+    # Tiles alone keep the route's splits where the table has no entry.
+    monkeypatch.setattr(attn, "VERIFY_FIXED_SPLITS", 0)
+    monkeypatch.setattr(attn, "VERIFY_FIXED_TILES", 2)
+    assert run("qwen3.6-35b", 4, 1) == (V, 30)
+    assert attn.verify_args(kernels_of("qwen3.6-35b"), V, "int8", 4, 1, 2, -1) == {
+        "split_keys": 256, "pack_tiles": 2}  # fmt: skip
+    monkeypatch.setattr(attn, "VERIFY_FIXED_TILES", -1)
+    monkeypatch.setattr(attn, "VERIFY_FILL_SPLIT_KEYS", 0)
+    assert attn.verify_args(k27, V, "int8", 8, 1, 4, -1) == {"split_keys": 0}
+
+
+HIP = Path(__file__).parents[1] / "csrc" / "attn" / "attn_prefill_bf16.hip"
+
+
+@pytest.mark.skipif(not HIP.exists(), reason="needs the repo's csrc/ (not in the image)")
+def test_verify_tiles_are_built():
+    """VERIFY_TABLE's tiles and PACKED_TILES are the packed tiles the HIP
+    dispatch builds, and every table entry is a fill geometry."""
+    src = HIP.read_text()
+    extra = {
+        (int(d), int(g), int(t))
+        for d, g, t in re.findall(r"STRIX_PACKED\((\d+), (\d+), \w+, (\d+), \d+, Q8\)", src)
+    }
+    default = {
+        (int(d), int(g)): int(t)
+        for d, g, t in re.findall(
+            r"STRIX_TILE\((\d+), (\d+), \w+, \d+, \d+, \d+, \d+, (\d+), \d+, Q8\)", src
+        )
+    }
+    assert extra and default
+    for key, tiles in attn.PACKED_TILES.items():
+        assert default[key] == tiles, key
+    for (head, gqa, kv, hkv), rows in attn.VERIFY_TABLE.items():
+        assert attn.layer_kernels(head, gqa, sinks=False, window=False).fill
+        assert kv in ("bf16", "int8") and hkv > 0
+        last = 0
+        for lo, hi, splits, tiles in rows:
+            assert last < lo <= hi <= attn.VERIFY_MAX_QUERY and 1 <= splits <= 64
+            assert tiles == 0 or (head, gqa, tiles) in extra, (head, gqa, tiles)
+            last = hi

@@ -1391,7 +1391,7 @@ KERNELS: list[Kernel] = [
             "rows_min": 1024,
             "max_position": Range(hi=49152),
         },
-        {"rows": (4, 8, 16), "block_n": (16, 32), "partials": "fp16"},
+        {"rows": 16, "block_n": (16, 32), "partials": "fp16"},
     ),
     Kernel(
         "qsa_kv_to_f16",
@@ -1399,7 +1399,7 @@ KERNELS: list[Kernel] = [
         "rewrites one layer's visible K/V from the paged bf16 cache into "
         "dense fp16 rows [kv_heads * 256] for qsa_union_attn_bf16 (bf16 -> "
         "fp16 is exact for cache values); one pass per layer, ~0.5 ms at 16k "
-        "tokens. Opt-in via STRIX_QSA_UNION_F16=1",
+        "tokens. The plugin uses it for int8_per_token_head caches",
         {"head_dim": 256, **_BF16, "out_dtype": "fp16"},
         {"threads": 256},
     ),
