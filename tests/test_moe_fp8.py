@@ -7,11 +7,45 @@ import pytest
 import strix
 import torch
 import torch.nn.functional as F
-from test_moe_w8a16 import align, reference
 
 pytestmark = pytest.mark.skipif(not strix.is_supported_device(), reason="needs gfx1151")
 
 E, TOP_K = 256, 8
+
+
+def align(topk_ids: torch.Tensor, block_m: int, num_experts: int):
+    """moe_align_block_size's contract: ids grouped by expert, each expert's run
+    padded to block_m with the invalid id topk_ids.numel()."""
+    flat = topk_ids.flatten().cpu()
+    pad = flat.numel()
+    sorted_ids, expert_ids = [], []
+    for e in range(num_experts):
+        ids = (flat == e).nonzero().flatten().tolist()
+        if not ids:
+            continue
+        ids += [pad] * (-len(ids) % block_m)
+        sorted_ids += ids
+        expert_ids += [e] * (len(ids) // block_m)
+    total = len(sorted_ids)
+    sorted_ids += [pad] * (block_m // 2 + 3)
+    expert_ids += [0]
+    dev = topk_ids.device
+    return (
+        torch.tensor(sorted_ids, dtype=torch.int32, device=dev),
+        torch.tensor(expert_ids, dtype=torch.int32, device=dev),
+        torch.tensor([total], dtype=torch.int32, device=dev),
+    )
+
+
+def reference(a, b, topk_ids, top_k, weights):
+    flat = topk_ids.flatten()
+    out = torch.empty(flat.numel(), b.size(1), device=a.device)
+    for e in flat.unique().tolist():
+        slots = (flat == e).nonzero().flatten()
+        out[slots] = a[slots // top_k].float() @ b[e].float().t()
+    if weights is not None:
+        out = out * weights.flatten()[:, None]
+    return out
 
 
 def make_weights(n, k, scheme, seed=0):

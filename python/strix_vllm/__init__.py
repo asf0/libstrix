@@ -122,18 +122,23 @@ def fp16_activations_ok(op: str) -> bool:
 
 
 def _cache_factor(active: bool) -> str:
-    """Whether the plugin is active, STRIX_DISABLE, STRIX_ENABLE and a digest
-    of the plugin's Python source.
+    """Whether the plugin is active, every STRIX_* env var and a digest of the
+    plugin's Python source.
 
     Some swaps (OOT norm, W8A16 apply, GEMM wrapper) live in code that
     torch.compile traces, and vLLM keys its compile caches on its own env vars
     and config only, so without this a graph traced with the plugin off (or an
     older plugin) is replayed with it on. Activity counts on its own: a host
     whose first GPU is not the gfx1151 traces with the plugin inactive.
+    Every STRIX_* switch counts, not only STRIX_DISABLE / STRIX_ENABLE: one
+    that changes the shapes of tensors the traced graph takes would make a
+    cached graph replayed with the other setting fail its size guards. An
+    unrelated one only costs a compile.
     """
     h = hashlib.sha256(b"active" if active else b"inactive")
-    h.update(os.environ.get("STRIX_DISABLE", "").encode())
-    h.update(os.environ.get("STRIX_ENABLE", "").encode())
+    # Empty counts as unset (compose passes every switch, mostly empty).
+    for key in sorted(k for k, v in os.environ.items() if k.startswith("STRIX_") and v):
+        h.update(f"{key}={os.environ[key]};".encode())
     for f in sorted(Path(__file__).parent.glob("*.py")):
         h.update(f.read_bytes())
     return h.hexdigest()[:16]

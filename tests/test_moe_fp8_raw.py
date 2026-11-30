@@ -7,7 +7,7 @@ import pytest
 import strix
 import torch
 import torch.nn.functional as F
-from test_moe_w8a16 import align
+from test_moe_fp8 import align
 
 pytestmark = pytest.mark.skipif(not strix.is_supported_device(), reason="needs gfx1151")
 
