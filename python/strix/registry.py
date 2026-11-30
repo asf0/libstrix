@@ -555,6 +555,26 @@ KERNELS: list[Kernel] = [
         "g = -exp(a_log) softplus(a + dt_bias), beta = sigmoid(b)",
         {"head_k": 128, "head_v": 128, **_BF16, "l2norm": True, "g_exp": False},
     ),
+    # ----------------------------------------------------------- short conv
+    Kernel(
+        "short_conv_bf16",
+        "short_conv",
+        "LFM2 ShortConv between in_proj and out_proj in one launch: "
+        "bf16(B * x), the causal depthwise conv over the cached window "
+        "(products truncated to bf16 as Triton's v_dot2_bf16_bf16 does, fp32 "
+        "sum: vLLM's roundings), times C, and the "
+        "conv-state update; decode, speculative verify (num_accepted offset), "
+        "varlen prefill and mixed batches. Rows bf16, stride(0) % 8 == 0, "
+        "16 B aligned",
+        {
+            **_BF16,
+            "width": Range(lo=2, hi=4),
+            "dim": Range(lo=8, multiple=8),
+            "state_dtype": "bf16",
+            "bias": (True, False),
+        },
+        {"threads": 64, "features_per_thread": 8, "tokens_per_block": "8-32 (auto)"},
+    ),
     Kernel(
         "gdn_decode_mtp_bf16",
         "gdn_mtp",

@@ -223,6 +223,17 @@ void gdn_causal_conv1d_w4_bf16(torch::Tensor& out, const torch::Tensor& x,
                                const torch::Tensor& cache_indices,
                                const std::optional<torch::Tensor>& has_initial_state,
                                bool silu);
+void short_conv_bf16(torch::Tensor& y, const torch::Tensor& bcx,
+                     const torch::Tensor& weight,
+                     const std::optional<torch::Tensor>& bias,
+                     torch::Tensor& conv_states, int64_t num_decode_tokens,
+                     const std::optional<torch::Tensor>& idx_d,
+                     const std::optional<torch::Tensor>& qsl_d,
+                     const std::optional<torch::Tensor>& num_accepted,
+                     const std::optional<torch::Tensor>& qsl_p,
+                     const std::optional<torch::Tensor>& idx_p,
+                     const std::optional<torch::Tensor>& has_init_p,
+                     int64_t tok_per_block);
 void gdn_post_conv_bf16(torch::Tensor& q, torch::Tensor& k, torch::Tensor& v,
                         torch::Tensor& g, torch::Tensor& beta,
                         const torch::Tensor& conv, const torch::Tensor& a,
@@ -461,6 +472,13 @@ TORCH_LIBRARY(strix, m) {
       "gdn_causal_conv1d_w4_bf16(Tensor(a!) out, Tensor x, Tensor weight, "
       "Tensor? bias, Tensor(b!) conv_states, Tensor cu_seqlens, "
       "Tensor cache_indices, Tensor? has_initial_state, bool silu) -> ()");
+  // LFM2 ShortConv between in_proj and out_proj: bf16(B * x), causal conv
+  // with the state update, times C, for decode / verify / prefill rows.
+  m.def(
+      "short_conv_bf16(Tensor(a!) y, Tensor bcx, Tensor weight, Tensor? bias, "
+      "Tensor(b!) conv_states, int num_decode_tokens, Tensor? idx_d, "
+      "Tensor? qsl_d, Tensor? num_accepted, Tensor? qsl_p, Tensor? idx_p, "
+      "Tensor? has_init_p, int tok_per_block=0) -> ()");
   m.def(
       "gdn_post_conv_bf16(Tensor(a!) q, Tensor(b!) k, Tensor(c!) v, "
       "Tensor(d!) g, Tensor(e!) beta, Tensor conv, Tensor a, Tensor b, "
@@ -536,6 +554,7 @@ TORCH_LIBRARY_IMPL(strix, CUDA, m) {
   m.impl("w4a16_dequant", &strix::w4a16_dequant);
   m.impl("gdn_causal_conv1d_w4_bf16", &strix::gdn_causal_conv1d_w4_bf16);
   m.impl("gdn_post_conv_bf16", &strix::gdn_post_conv_bf16);
+  m.impl("short_conv_bf16", &strix::short_conv_bf16);
   m.impl("npu_chain_pack_a", &strix::npu_chain_pack_a);
   m.impl("npu_chain_pack_a_ptr", &strix::npu_chain_pack_a_ptr);
   m.impl("npu_chain_epilogue", &strix::npu_chain_epilogue);
