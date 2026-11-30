@@ -32,8 +32,22 @@
 //
 // Rows come from libstrix's routing layout: expert tile t owns rows
 // [t * TILE, row_end[t]) of `act` / `out` (tiles = [expert..., row_end...,
-// count]). TILE >= 128: 128-row blocks with more than 64 valid rows run as
-// M128, the rest as M64. TILE == 64: every tile runs as M64.
+// count]); an expert's tiles are consecutive and all full but its last, so
+// its rows are contiguous. TILE == 64: every tile runs as one M64 block.
+// TILE >= 128: each tile is cut into 128-row blocks, and each block runs in
+// exactly one of three launches (the others' copies exit at once):
+//   M128     a block with more than 64 rows, unless M128+64 runs it;
+//   M128+64  an expert of 129-192 rows: its one full block also computes the
+//            1-64 rows after it (in its tile, or in the expert's next tile)
+//            with the weight tiles it decoded, and the block holding those
+//            rows does not run;
+//   M64      a block with 1-64 rows that M128+64 did not take.
+// A lone small block costs a whole panel decode (an M64 block holding 11 rows
+// costs as much as a full one), which is what M128+64 saves for the routing's
+// 128 +- 11 rows per expert at a 2k-token chunk. An expert with two or more
+// full blocks keeps its remainder in an M64 block: its full blocks run side by
+// side in the M128 launch (CIRU's order below), and taking the last one out
+// into the M128+64 launch measured slower (8k-token chunks, TILE 256).
 #include <ATen/hip/HIPContext.h>
 #include <hip/hip_fp16.h>
 #include <torch/all.h>
@@ -142,8 +156,35 @@ __device__ __forceinline__ float sigmoid_fast(float x) {
   return __builtin_amdgcn_rcpf(1.f + __builtin_amdgcn_exp2f(x * -1.4426950408889634f));
 }
 
-// One program: M_TILE rows of one expert tile x 128 output columns.
-template <int M_TILE, int W_M, int W_N, bool SWIGLU, bool FMT_MXFP8>
+// Rows the 128-row block `b` of expert tile `tile` takes over from the block
+// after it (TILE >= 128): when the block is its expert's first and full, and
+// the expert's next 128-row block (the rest of this tile, or the next tile
+// when it holds the same expert) has 1-64 rows, those rows, which directly
+// follow the block's own; else 0. The M128+64, M128 and M64 launches all
+// decide from this.
+__device__ __forceinline__ int spill_rows(const int32_t* __restrict__ tiles, int max_ctas,
+                                          int num_tiles, int tile_rows, int tile, int b) {
+  if (b != 0) return 0;  // a full block of the same expert comes before it
+  if (tile > 0 && tiles[tile - 1] == tiles[tile]) return 0;  // ... in the tile before
+  const int row0 = tile * tile_rows;
+  const int end = tiles[max_ctas + tile];
+  if (end - row0 < 128) return 0;
+  int next_end = end;
+  if (tile_rows == 128) {
+    if (tile + 1 >= num_tiles || tiles[tile + 1] != tiles[tile]) return 0;
+    next_end = tiles[max_ctas + tile + 1];
+  }
+  const int rest = next_end - (row0 + 128);
+  return rest > 0 && rest <= 64 ? rest : 0;
+}
+
+// One program: M_TILE rows of one expert tile x 128 output columns, plus (with
+// M_EXTRA = 64) up to 64 rows taken over from the next block; that instance's
+// blocks are the tiles' first 128-row blocks only. The extra rows'
+// 16-row WMMA tiles go to the warps round-robin along M (tile j to warp row
+// j % W_M), each multiplied by the B fragments the warp already holds, and
+// only the tiles that hold rows run.
+template <int M_TILE, int M_EXTRA, int W_M, int W_N, bool SWIGLU, bool FMT_MXFP8>
 __global__ __launch_bounds__(32 * W_M * W_N, 2) void nvfp4_moe_wmma_kernel(
     const uint16_t* __restrict__ act,  // bf16 [rows, K]
     // NVFP4: [E, N/128, K/64, 128, 8] u32 / MXFP8: e4m3 [E, N, K]
@@ -159,6 +200,11 @@ __global__ __launch_bounds__(32 * W_M * W_N, 2) void nvfp4_moe_wmma_kernel(
   constexpr int kWnCols = kNTile / W_N;
   constexpr int kBm = kWmRows / 16;
   constexpr int kBn = kWnCols / 16;
+  constexpr int kRows = M_TILE + M_EXTRA;  // A rows staged per K tile
+  constexpr int kBx = M_EXTRA / (16 * W_M);  // extra 16-row tiles per warp
+  static_assert(M_EXTRA == 0 || (M_TILE == 128 && M_EXTRA % (16 * W_M) == 0),
+                "M_EXTRA: 0, or whole 16-row tiles per warp row on M128");
+  static_assert((kRows * 8) % kThreads == 0, "A staging: whole chunks per thread");
 
   // Blocks of M_TILE rows, grouped by 4 along M per column sweep (CIRU's
   // order: neighbouring blocks share the expert's weight tile in cache).
@@ -167,23 +213,40 @@ __global__ __launch_bounds__(32 * W_M * W_N, 2) void nvfp4_moe_wmma_kernel(
   const int block = (pid / (n_tiles * 4)) * 4 + (pid & 3);
   const int n_blk = (pid % (n_tiles * 4)) / 4;
 
-  // Block -> expert tile and rows. M128 blocks are the 128-row halves of a
-  // tile; M64 blocks either the first 64 rows of a 128-row block holding at
-  // most 64 valid rows (TILE >= 128) or a whole 64-row tile.
+  // Block -> expert tile and rows. TILE >= 128: M128 and M64 index the
+  // tile's 128-row blocks (M64 runs the first 64 rows of one holding at most
+  // 64 rows), M128+64 only the first of each tile; TILE == 64: M64 blocks are
+  // whole tiles. See the header for which launch runs a block.
   const int block_rows = (M_TILE == 64 && tile_rows >= 128) ? 128 : M_TILE;
-  const int per_tile = tile_rows / block_rows;
+  const int per_tile = M_EXTRA > 0 ? 1 : tile_rows / block_rows;
   const int tile = block / per_tile;
-  if (tile >= min(tiles[2 * max_ctas], max_ctas)) return;
-  const int row0 = tile * tile_rows + (block % per_tile) * block_rows;
-  const int valid = min(tiles[max_ctas + tile] - row0, block_rows);
+  const int b = block % per_tile;
+  const int num_tiles = min(tiles[2 * max_ctas], max_ctas);
+  if (tile >= num_tiles) return;
+  const int row0 = tile * tile_rows + b * block_rows;
+  int valid = min(tiles[max_ctas + tile] - row0, block_rows);
   if (valid <= 0) return;
   if (tile_rows >= 128) {
-    if (M_TILE == 128 && valid <= 64) return;
-    if (M_TILE == 64 && valid > 64) return;
+    if constexpr (M_EXTRA > 0) {
+      const int rest = spill_rows(tiles, max_ctas, num_tiles, tile_rows, tile, b);
+      if (rest == 0) return;
+      valid = M_TILE + rest;  // rows [row0, row0 + valid), contiguous
+    } else if constexpr (M_TILE == 128) {
+      if (valid <= 64 || spill_rows(tiles, max_ctas, num_tiles, tile_rows, tile, b) > 0)
+        return;
+    } else {
+      if (valid > 64) return;
+      // Taken over by the block before it (the expert's last full one)?
+      const bool taken =
+          b > 0 ? spill_rows(tiles, max_ctas, num_tiles, tile_rows, tile, b - 1) > 0
+                : tile > 0 &&
+                      spill_rows(tiles, max_ctas, num_tiles, tile_rows, tile - 1, per_tile - 1) > 0;
+      if (taken) return;
+    }
   }
   const int expert = tiles[tile];
 
-  __shared__ uint16_t smem_a[M_TILE * kKStride];
+  __shared__ uint16_t smem_a[kRows * kKStride];
   __shared__ uint16_t smem_b[kNTile * kKStride];
 
   const int tid = threadIdx.x;
@@ -193,9 +256,13 @@ __global__ __launch_bounds__(32 * W_M * W_N, 2) void nvfp4_moe_wmma_kernel(
   const int wn = warp % W_N;
   const int lane16 = lane & 15;
   const int half_lane = lane >> 4;
+  // Extra 16-row tile s of this warp starts at row M_TILE + (s * W_M + wm) * 16
+  // and runs only while it holds rows (wave-uniform: scalar branches).
+  const int wm_u = M_EXTRA > 0 ? __builtin_amdgcn_readfirstlane(wm) : wm;
+  auto x_base = [&](int s) { return M_TILE + (s * W_M + wm_u) * 16; };
 
   // A: 8 x 16-byte chunks per row per K tile.
-  constexpr int kAIters = (M_TILE * 8) / kThreads;
+  constexpr int kAIters = (kRows * 8) / kThreads;
   const uint16_t* a_ptr[kAIters];
   int a_smem[kAIters];
   bool a_valid[kAIters];
@@ -240,9 +307,10 @@ __global__ __launch_bounds__(32 * W_M * W_N, 2) void nvfp4_moe_wmma_kernel(
     b_smem[it] = r * kKStride + kk * 16;
   }
 
-  float8 acc[kBm][kBn];
+  // Rows: [0, kBm) this warp's M_TILE rows, [kBm, kBm + kBx) its extra tiles.
+  float8 acc[kBm + kBx][kBn];
 #pragma unroll
-  for (int im = 0; im < kBm; ++im)
+  for (int im = 0; im < kBm + kBx; ++im)
 #pragma unroll
     for (int in = 0; in < kBn; ++in) acc[im][in] = float8{0, 0, 0, 0, 0, 0, 0, 0};
 
@@ -298,17 +366,47 @@ __global__ __launch_bounds__(32 * W_M * W_N, 2) void nvfp4_moe_wmma_kernel(
         uint4 pair[2] = {ap[0], ap[1]};
         __builtin_memcpy(&a_frag[im], pair, sizeof(half16));
       }
+      if constexpr (kBx == 0) {
 #pragma unroll
-      for (int in = 0; in < kBn; ++in) {
-        const int col = wn * kWnCols + in * 16 + lane16;
-        const uint4* bp = reinterpret_cast<const uint4*>(smem_b + col * kKStride + kk);
-        uint4 pair[2] = {bp[0], bp[1]};
-        half16 b_frag;
-        __builtin_memcpy(&b_frag, pair, sizeof(half16));
+        for (int in = 0; in < kBn; ++in) {
+          const int col = wn * kWnCols + in * 16 + lane16;
+          const uint4* bp = reinterpret_cast<const uint4*>(smem_b + col * kKStride + kk);
+          uint4 pair[2] = {bp[0], bp[1]};
+          half16 b_frag;
+          __builtin_memcpy(&b_frag, pair, sizeof(half16));
 #pragma unroll
-        for (int im = 0; im < kBm; ++im)
-          acc[im][in] =
-              __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_frag[im], b_frag, acc[im][in]);
+          for (int im = 0; im < kBm; ++im)
+            acc[im][in] =
+                __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_frag[im], b_frag, acc[im][in]);
+        }
+      } else {
+        half16 b_frag[kBn];
+#pragma unroll
+        for (int in = 0; in < kBn; ++in) {
+          const int col = wn * kWnCols + in * 16 + lane16;
+          const uint4* bp = reinterpret_cast<const uint4*>(smem_b + col * kKStride + kk);
+          uint4 pair[2] = {bp[0], bp[1]};
+          __builtin_memcpy(&b_frag[in], pair, sizeof(half16));
+#pragma unroll
+          for (int im = 0; im < kBm; ++im)
+            acc[im][in] =
+                __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_frag[im], b_frag[in], acc[im][in]);
+        }
+        // Rows taken over: the same decoded B fragments, no second decode.
+#pragma unroll
+        for (int s = 0; s < kBx; ++s) {
+          if (x_base(s) < valid) {
+            const uint4* ap =
+                reinterpret_cast<const uint4*>(smem_a + (x_base(s) + lane16) * kKStride + kk);
+            uint4 pair[2] = {ap[0], ap[1]};
+            half16 a_x;
+            __builtin_memcpy(&a_x, pair, sizeof(half16));
+#pragma unroll
+            for (int in = 0; in < kBn; ++in)
+              acc[kBm + s][in] =
+                  __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_x, b_frag[in], acc[kBm + s][in]);
+          }
+        }
       }
     }
     __syncthreads();
@@ -321,8 +419,9 @@ __global__ __launch_bounds__(32 * W_M * W_N, 2) void nvfp4_moe_wmma_kernel(
   const float my_inv_cap = my_cap > 0.f ? 1.f / my_cap : 0.f;
   const int col_base = n_blk * kNTile + wn * kWnCols;
 #pragma unroll
-  for (int im = 0; im < kBm; ++im) {
-    const int m_base = wm * kWmRows + im * 16;
+  for (int im = 0; im < kBm + kBx; ++im) {
+    const int m_base = im < kBm ? wm * kWmRows + im * 16 : x_base(im - kBm);
+    if (im >= kBm && m_base >= valid) continue;  // extra tile without rows
 #pragma unroll
     for (int i = 0; i < 8; ++i) {
       const int r = m_base + half_lane + 2 * i;
@@ -410,11 +509,18 @@ void launch_moe_wmma(torch::Tensor& out, const torch::Tensor& act, const void* w
   auto launch = [&](auto swiglu_tag) {
     constexpr bool kSwiglu = decltype(swiglu_tag)::value;
     if (tile_rows >= 128) {
+      // M128 and M64 run the 128-row block grid in CIRU's order, as with no
+      // M128+64 at all; M128+64 one block per tile (only a tile's first block
+      // can take rows over). Each block runs in one of the three. M128+64 is
+      // its own instance so the other full blocks keep M128's 36 KiB of LDS
+      // and its registers (M128+64: 45 KiB, 4 more fp32 accumulator tiles per
+      // warp).
       const int blocks = int(max_ctas * (tile_rows / 128));
-      args(nvfp4_moe_wmma_kernel<128, 2, 4, kSwiglu, FMT_MXFP8>, blocks, 256);
-      args(nvfp4_moe_wmma_kernel<64, 1, 4, kSwiglu, FMT_MXFP8>, blocks, 128);
+      args(nvfp4_moe_wmma_kernel<128, 0, 2, 4, kSwiglu, FMT_MXFP8>, blocks, 256);
+      args(nvfp4_moe_wmma_kernel<128, 64, 2, 4, kSwiglu, FMT_MXFP8>, int(max_ctas), 256);
+      args(nvfp4_moe_wmma_kernel<64, 0, 1, 4, kSwiglu, FMT_MXFP8>, blocks, 128);
     } else {
-      args(nvfp4_moe_wmma_kernel<64, 1, 4, kSwiglu, FMT_MXFP8>, int(max_ctas), 128);
+      args(nvfp4_moe_wmma_kernel<64, 0, 1, 4, kSwiglu, FMT_MXFP8>, int(max_ctas), 128);
     }
   };
   if (swiglu) {

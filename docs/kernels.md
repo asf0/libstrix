@@ -62,12 +62,15 @@ XDNA2 NPU; it is on by itself where the NPU is usable, see
 | `draft_head` | strix FP8 linear on vLLM's `quantized_lm_head_copy` | a DFlash or DSpark draft that shares the target's LM head gets a private FP8 copy of it when its speculative config asks for an FP8 draft (`"quantization": "fp8_per_channel"`); the target keeps its bf16 head | bf16 LM head without bias |
 | `lm_head_w8` | `w8a16_skinny_gemm` (1-8 rows), `w8a8_wmma_gemm` (more rows) | **opt-in** (`STRIX_LM_HEAD_W8=replace128`, `replace64` or `rescore`): the target's LM head in int8, see [int8 LM head](#int8-lm-head); takes the head from `dense_w8` | bf16/fp16 `ParallelLMHead`, K % 128 == 0; checked against bf16 at load |
 | `inkling2_moe` | `nvfp4_moe_wmma`, `mxfp8_moe_wmma` (prefill, fp16 WMMA with the e2m1 / e4m3 decode at the LDS commit), `nvfp4_moe_gemv` (decode-sized tiles of <= 16 rows) | the ROCm Inkling2 port's MoE forward (`Inkling2MoE.forward`): bf16 rows instead of MXFP8 activations, the experts rewritten in place to a pre-tiled layout, the port's softcapped SwiGLU and the routing weights in the w13 epilogue (hardware exp2 / rcp), w13 reading token rows directly | NVFP4 experts with e4m3 block scales and MXFP8 experts (layers 20-23 of Inkling 2 Mini, scale bytes in the fp16 range), K % 64 == 0, N % 128 == 0 |
-| `inkling2_loop` | Triton (`python/strix_vllm/inkling2_loop.py`) | the loop message controllers (`Inkling2LoopDecoderLayer.blend`): split-K down / up kernels for <= 16 tokens, and for prefill the gain/forget made in place inside the blend and RMSNorm (never stored) | rank 16-128, hidden % 128 == 0 |
+| `inkling2_route` | `inkling2_route_fused` (Triton, `python/strix_vllm/inkling2_moe.py`) | the routing inside `inkling2_moe` for batches of <= 2 tokens (single-stream decode): the port's three launches (router `k_group_partials`, `_route_tokens_kernel`, scatter) as one. Each program computes one 1024-wide K group of the router for 16 experts (24 programs on Inkling 2 Mini: 128 experts, hidden 2304) with all eight 128-wide K tiles loaded before the first dot (the port's loop waits for each tile); the last to finish selects every token's top-k and lays out the rows with no waiting on other programs. Same dot chain, selection and weight math as the port: experts and routing weights match its kernels bitwise; a tile's rows are in token order instead of atomic order. The MXFP8 blocks (bf16 rows copied into the layout) take a second launch for the copy. Larger batches keep the port's kernels | needs `inkling2_moe`; top-k a power of two, <= 256 local experts |
+| `inkling2_loop` | Triton (`python/strix_vllm/inkling2_loop.py`) | the loop message controllers (`Inkling2LoopDecoderLayer.blend`): by batch size: a two-launch split-K blend for 1-2 tokens, split-K controllers + blend for 3-16 and 129-383, the port's hipBLAS bmm for 17-128, and from 384 one launch that makes gain/forget in place inside the blend and RMSNorm (never stored) | rank 16-128, hidden % 128 == 0 |
 | `inkling2_attention` | `inkling_rel_attn_prefill` (`attn_prefill_bf16` with Inkling's relative logits and gate/sink epilogue) | the port's `gated_rel_attention` (prefill and mixed batches) and its `rel_attention_prefill` hook: window layers compute their relative logits in the kernel from the clipped r (one WMMA per 16 distances, sheared through LDS), so the prologue skips the 315 MB sheared table of a 5k-token chunk; full layers read the table. The output gate and the per-token sink are applied in the epilogue (bf16 out) | head 128, GQA 3, bf16 or int8 KV (`int8_per_token_head`), page % 32 == 0; 4 query tiles per block on full layers, 2 on window layers |
 | `inkling2_rel_decode` | `inkling_rel_attn_decode` | the port's `rel_decode_attention` (decode and verify batches, <= 16 queries per request): one block per (query token, KV head, key segment), split-KV over the token's visible keys, the relative logits from the sheared table, the gate and the per-token sink after the segments combine | head 128, GQA 3, bf16 or int8 KV (`int8_per_token_head`) |
 | `inkling2_kv_conv` | `inkling2_kv_conv` | the K/V short convolutions of the port's attention prologue, with the K clip, V RMS norm and the KV- and conv-cache writes (prefill batches >= 2048 tokens: 1.15-1.19 -> 0.78-0.85 ms a layer at 5k tokens; every batch for an int8 cache - the port's Triton prologue stores bf16 only), the int8 values with the per-(token, head) scale stored inline in the cache | W = 4 taps (static or dynamic), head 128, bf16 or int8 KV (`int8_per_token_head`), power-of-two KV page and conv block |
-| `inkling2_linear` | `w8a16_skinny_gemm` / vLLM's `wvSplitK_int4_g` | the port's `inkling2_linear` (attention projections) for decode batches: int4-g32 copies for <= 5 rows (`STRIX_INKLING2_W4=0` keeps int8), `dense_w8`'s int8 copies otherwise | needs `dense_w8`; bf16 weights, K % 32 == 0 |
+| `inkling2_linear` | `w4a16_skinny_gemm` (vLLM's `wvSplitK_int4_g` with `STRIX_DISABLE=inkling2_w4_skinny`) / `w8a16_skinny_gemm` | the port's `inkling2_linear` (attention projections) for decode and verify batches: int4-g32 copies for <= 16 rows (a verify step reads the decode steps' weights; vLLM's kernel runs in slices of 8 past 8 rows), `dense_w8`'s int8 copies with `STRIX_INKLING2_W4=0` | needs `dense_w8`; bf16 weights, K % 32 == 0 |
 | `inkling2_draft_head` | `w8a16_skinny_gemm` on `dense_w8` copies | the DSpark draft's base logits and draft-layer GEMMs (`draft_linear`) for skinny batches | needs `dense_w8` |
+| `inkling2_w4_skinny` | `w4a16_skinny_gemm` | vLLM's `wvSplitK_int4_g` on `inkling2_linear`'s int4-g32 copies (<= 16 rows): the same dequantized weights summed in fp32 in another order, so some outputs differ from vLLM's in the last bf16 bit. A row's output does not depend on the row count (vLLM's moves by a bf16 ulp from 2 rows on), so decode and verify rows agree bitwise. With `inkling2_w4_qkv`: 3.246 -> 3.162 ms per step | needs `inkling2_linear`, `STRIX_INKLING2_W4=1` |
+| `inkling2_w4_qkv` | `w4a16_skinny_gemm` | the port's three projections of a layer whose q, k and v inputs differ (full layers, loop passes after the first: 6552 + 1024 + 1024 rows on Inkling 2 Mini): when the inputs are the rows of one (3, T, D) tensor, one call on the 3T rows against the whole `qkvr` copy, keeping the q-side columns of rows [0, T), k of [T, 2T) and v of [2T, 3T). An output's sum does not depend on the row count: bitwise three calls of the kernel | needs `inkling2_w4_skinny`; <= 5 tokens |
 | `npu` | the NPU's chain programs (`csrc/npu`), with `npu_chain_pack_a` and `npu_chain_epilogue` on the GPU | the input projections of a prefill step of 4,096 tokens or more (Qwen3.8-Flash-Next: GDN `in_proj_qkvz` + `in_proj_ba`, QSA `qkv_proj`; Qwen3.8-27B bf16: GDN `in_proj_qkvz` + `in_proj_ba`) | a usable NPU, `--gpu-memory-utilization` <= 0.82, bf16 weights with K = 2,560 (Flash-Next) or 5,120 (the 27B); see [NPU prefill](#npu-prefill) |
 
 Some swaps live in code that `torch.compile` traces. vLLM keys its compile
@@ -339,13 +342,31 @@ names the scripts that measure it:
 - **QSA** (Qwen3.8-Flash-Next): its cost depends on the real token
   selections. `bench/kernels/qsa_union.py` (`--indices` takes dumped real
   selections), `qsa_indexer.py`, `qsa_sparse.py`.
-- **Inkling 2**: the relative attention, the KV convs and the NVFP4 / MXFP8
-  experts need the port's routing plan and caches.
-  `bench/kernels/inkling_rel_decode.py`, `bench_inkling_rel_attn.py`,
-  `nvfp4_moe_wmma.py`, `nvfp4_gemv_experts.py`; the expert rows still carry
-  their floor.
 - **Attention pages**: every case uses vLLM's default 64-token page; the
   hybrid models serve larger ones.
+
+Paths that depend on the model code, not only on the format:
+
+- **dense_w8**: where it is on for the architecture (`ARCH_GATED`), the
+  strix column of a bf16 linear is its int8 copy at the rows it serves (up
+  to 5, or 8 for weights of at least 8M elements) and the floor reads the
+  int8 bytes; above, the bf16 GEMM without `gemm_rows` slicing (dense_w8's
+  apply bypasses it). Where it is off, the int8 time is in
+  `extra["dense_w8_us"]`.
+- **Inkling 2**: the port multiplies q, r, gate, sink, k and v as one merged
+  `qkvr` weight, so the inventory adds `qkvr` (local layers, one GEMM),
+  `qkvr_q` and `qkvr_kv` (full layers: row slices) and takes the checkpoint's
+  six tensors out of the budget. These and `wo_ud` run the plugin's
+  `inkling2_linear`: int4-g32 copy up to 16 rows (`w4a16_skinny_gemm`), bf16
+  above.
+  The router weight is read inside the MoE block, and the dynamic conv taps
+  (`k_sconv` / `v_sconv.weight_proj`) are a bare `F.linear` dense_w8 does not
+  reach. The MoE rows time the plugin's whole `moe_forward` (routing,
+  scatter, both GEMMs, SwiGLU, combine) with the router forced onto the
+  routing's experts; the relative attention, KV convs, loop controllers and
+  short convs are timed on the plugin's and the port's own entry points
+  (`bench/arch/inkling.py`). The port's kernels are bf16 only, so int8 KV
+  rows have no stock column; the attention-residual mixing is not timed.
 
 ### Reading the tables
 

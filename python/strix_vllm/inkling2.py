@@ -21,15 +21,22 @@ import torch
 
 from strix_vllm import dense_w8, disabled
 
-# int4 copies (RTN, group 32) of the attention weights for batches of <= 5
-# rows, on vLLM's skinny int4 GEMV: half the int8 bytes. Inkling 2 Mini decode
-# 35.4 -> 40.2 tok/s; GSM8K 211 / 213 of 250 int8 / int4, McNemar p = 0.77.
-# STRIX_INKLING2_W4=0 keeps the int8 copies.
+# int4 copies (RTN, group 32) of the attention weights for batches of <= 16
+# rows, on strix::w4a16_skinny_gemm (vLLM's skinny int4 GEMV with
+# STRIX_DISABLE=inkling2_w4_skinny): half the int8 bytes. Inkling 2 Mini
+# decode 35.4 -> 40.2 tok/s on vLLM's GEMV; GSM8K 211 / 213 of 250 int8 /
+# int4, McNemar p = 0.77. STRIX_INKLING2_W4=0 keeps the int8 copies.
 _W4 = os.environ.get("STRIX_INKLING2_W4", "1") == "1"
-# Experimental (off): the same for the LM head (201k x 2304 on Mini).
-_W4_HEAD = os.environ.get("STRIX_INKLING2_W4_HEAD", "0") == "1"
 _W4_GROUP = 32
-_W4_MAX_ROWS = 5
+# A verify step must read the weights its decode steps read: the int4 copy
+# is another model than the int8 / bf16 weights (a qkvr output moves by up
+# to half its mean magnitude), so verify rows past the int4 limit changed the
+# greedy output at confident positions (DFlash 2 with 5-7 drafts, 6-8 rows:
+# logprob gaps of 0.7-1.0 flipped). 16 rows: one request's verify with up to
+# 15 drafts, two with 7.
+_W4_MAX_ROWS = 16
+# wvSplitK_int4_g takes 1-8 rows; larger batches run in slices of 8.
+_W4_VLLM_ROWS = 8
 
 
 def register() -> None:
@@ -39,7 +46,6 @@ def register() -> None:
     _register_moe()
     _register_loop()
     _register_linear()
-    _register_head()
     _register_draft_head()
 
 
@@ -364,6 +370,78 @@ def _register_moe() -> None:
     moe.Inkling2MoE.forward = inkling2_moe.moe_forward
 
 
+def _w4_skinny_ok() -> bool:
+    """Whether the int4 copies run strix::w4a16_skinny_gemm (else vLLM's
+    wvSplitK_int4_g, with STRIX_DISABLE=inkling2_w4_skinny). Its sums do not
+    depend on the row count (1-16), so decode and verify projections agree
+    bitwise; 3.246 -> 3.162 ms per step with inkling2_w4_qkv."""
+    return not disabled("inkling2_w4_skinny") and hasattr(torch.ops.strix, "w4a16_skinny_gemm")
+
+
+def _w4_gemm(x_2d: torch.Tensor, w_q: torch.Tensor, w_s: torch.Tensor, cu: int) -> torch.Tensor:
+    """`x_2d @ W.T` from an int4-g32 copy (`_w4_copy`, or a row slice of
+    one): strix::w4a16_skinny_gemm (1-16 rows), or vLLM's wvSplitK_int4_g
+    with STRIX_DISABLE=inkling2_w4_skinny. Both dequantize exactly and sum in
+    fp32; they differ in summation order (and so in the last bf16 bit of
+    some outputs). In the strix kernel an output's sum does not depend on the
+    row count or the tile (a lane's K slices, the same reduction tree), so
+    rows stacked into one call give the outputs of separate calls bitwise;
+    in wvSplitK_int4_g a row's output can change in the last bf16 bit with
+    the row count (2-8 rows against 1). Past 8 rows wvSplitK_int4_g runs in
+    slices of 8."""
+    if _w4_skinny_ok():
+        from strix_vllm.linear import _w4_skinny_cfg
+
+        if x_2d.stride(1) != 1 or x_2d.stride(0) % 8 or x_2d.data_ptr() % 16:
+            x_2d = x_2d.contiguous()
+        return torch.ops.strix.w4a16_skinny_gemm(
+            x_2d, w_q, w_s, None, _W4_GROUP, _w4_skinny_cfg(x_2d.size(0), w_q.size(0))
+        )
+    return _wvsplitk_int4(x_2d, w_q, w_s, cu)
+
+
+def _wvsplitk_int4(x_2d: torch.Tensor, w_q: torch.Tensor, w_s: torch.Tensor, cu: int) -> torch.Tensor:
+    """vLLM's wvSplitK_int4_g on an int4-g32 copy, in slices of at most
+    `_W4_VLLM_ROWS` rows (its limit)."""
+    import vllm._custom_ops as ops
+
+    if x_2d.size(0) <= _W4_VLLM_ROWS:
+        return ops.wvSplitK_int4_g(w_q, x_2d, w_s, cu, _W4_GROUP, None, None)
+    return torch.cat([
+        ops.wvSplitK_int4_g(w_q, x_2d[r : r + _W4_VLLM_ROWS], w_s, cu, _W4_GROUP, None, None)
+        for r in range(0, x_2d.size(0), _W4_VLLM_ROWS)
+    ])
+
+
+def _w4_slice(base: torch.Tensor, weight: torch.Tensor) -> tuple:
+    """The int4 copy of `base` (`_w4_copy`) cut to the rows of `weight`, a row
+    slice of `base`: (w_q, w_s, cu)."""
+    w_q, w_s, cu = _w4_copy(base)
+    rows = weight.size(0)
+    first = (weight.data_ptr() - base.data_ptr()) // (base.stride(0) * base.element_size())
+    return w_q[first : first + rows], w_s[first : first + rows], cu
+
+
+def _stacked_rows(x_q: torch.Tensor, x_k: torch.Tensor, x_v: torch.Tensor):
+    """`[3T, D]` view of q/k/v inputs that are the three rows of one
+    contiguous `(3, T, D)` tensor (the AttnRes mixes of a full layer and the
+    loop blend's output), or None."""
+    if x_q.dim() != 2 or x_q.shape != x_k.shape or x_q.shape != x_v.shape:
+        return None
+    t, d = x_q.shape
+    step = t * d * x_q.element_size()
+    for x in (x_q, x_k, x_v):
+        if x.dtype != x_q.dtype or x.stride() != (d, 1):
+            return None
+    if (
+        x_k.untyped_storage().data_ptr() != x_q.untyped_storage().data_ptr()
+        or x_k.data_ptr() - x_q.data_ptr() != step
+        or x_v.data_ptr() - x_k.data_ptr() != step
+    ):
+        return None
+    return x_q.as_strided((3 * t, d), (d, 1))
+
+
 def _register_linear() -> None:
     if disabled("dense_w8") or disabled("inkling2_linear"):
         return
@@ -375,31 +453,15 @@ def _register_linear() -> None:
         return
     bf16_linear = attention.inkling2_linear
 
-    def w4_copy(base: torch.Tensor) -> tuple:
-        return _w4_copy(base)
-
     def inkling2_linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         base = weight if weight._base is None else weight._base
         x_2d = x.reshape(-1, x.shape[-1])
         if _W4 and base.size(1) % _W4_GROUP == 0:
-            w_q, w_s, cu = w4_copy(base)
+            # Made at first use (the profile run), whatever the row count.
+            w_q, w_s, cu = _w4_slice(base, weight)
             if x_2d.size(0) <= _W4_MAX_ROWS:
-                import vllm._custom_ops as ops
-
-                rows = weight.size(0)
-                first = (weight.data_ptr() - base.data_ptr()) // (
-                    base.stride(0) * base.element_size()
-                )
-                out = ops.wvSplitK_int4_g(
-                    w_q[first : first + rows],
-                    x_2d,
-                    w_s[first : first + rows],
-                    cu,
-                    _W4_GROUP,
-                    None,
-                    None,
-                )
-                return out.reshape(*x.shape[:-1], rows)
+                out = _w4_gemm(x_2d, w_q, w_s, cu)
+                return out.reshape(*x.shape[:-1], weight.size(0))
         entry = dense_w8.lookup(base)
         if entry is None or not dense_w8.skinny_ok(x_2d.size(0), entry[0]):
             return bf16_linear(x, weight)
@@ -414,6 +476,50 @@ def _register_linear() -> None:
         return out.reshape(*x.shape[:-1], rows)
 
     attention.inkling2_linear = inkling2_linear
+    _register_qkv_rows(attention)
+
+
+def _register_qkv_rows(attention) -> None:
+    """Full layers and loop passes after the first project q (with r, gate
+    and sink), k and v from three inputs: the port's `_project` makes three
+    int4 GEMVs of it (6552 + 1024 + 1024 rows on Inkling 2 Mini, the k and v
+    ones 7.5 us for 1.3 MB each). When the inputs are the rows of one
+    (3, T, D) tensor (they are: the AttnRes mixes and the loop blend write
+    them that way), one strix::w4a16_skinny_gemm of all 3T rows against the
+    whole `qkvr` copy reads the same weight bytes once, and the q-side
+    columns of rows [0, T), k of [T, 2T) and v of [2T, 3T) are the separate
+    calls' outputs bitwise (`_w4_gemm`); the other products are discarded.
+    Off with STRIX_DISABLE=inkling2_w4_qkv or inkling2_w4_skinny."""
+    if disabled("inkling2_w4_qkv") or not _W4 or not _w4_skinny_ok():
+        return
+    cls = getattr(attention, "Inkling2Attention", None)
+    if cls is None or not hasattr(cls, "_project"):
+        return
+    port_project = cls._project
+
+    def _project(self, x_q, x_k, x_v):
+        if x_k is x_q and x_v is x_q or not _w4_skinny_ok():
+            return port_project(self, x_q, x_k, x_v)
+        weight = self.qkvr.weight
+        t = x_q.shape[0]
+        stacked = _stacked_rows(x_q, x_k, x_v) if 3 * t <= 16 else None
+        if (
+            stacked is None
+            or t > _W4_MAX_ROWS
+            or weight._base is not None
+            or weight.size(1) % _W4_GROUP
+        ):
+            return port_project(self, x_q, x_k, x_v)
+        q_side, kv_size = sum(self.split_sizes[:4]), self.split_sizes[4]
+        k_end = q_side + kv_size
+        w_q, w_s, cu = _w4_copy(weight)
+        out = _w4_gemm(stacked, w_q[: k_end + kv_size], w_s[: k_end + kv_size], cu)
+        projected = out[:t, : sum(self.q_side_splits)]
+        k = out[t : 2 * t, q_side:k_end]
+        v = out[2 * t :, k_end : k_end + kv_size]
+        return [*projected.split(self.q_side_splits, dim=-1)[:4], k, v]
+
+    cls._project = _project
 
 
 _W4_COPIES: dict[int, tuple] = {}
@@ -445,33 +551,3 @@ def _w4_copy(base: torch.Tensor) -> tuple:
     del q
     _W4_COPIES[base.data_ptr()] = entry
     return entry
-
-
-def _register_head() -> None:
-    """With STRIX_INKLING2_W4_HEAD=1: decode logits of the Inkling2 fp32 head
-    from an int4 copy (bf16 output, upcast)."""
-    if not _W4_HEAD:
-        return
-    from vllm.model_executor.layers.logits_processor import LogitsProcessor
-
-    apply_head = LogitsProcessor._apply_head
-
-    def inkling2_apply_head(self, lm_head, hidden_states, embedding_bias):
-        x_2d = hidden_states.reshape(-1, hidden_states.shape[-1])
-        weight = getattr(lm_head, "weight", None)
-        if (
-            self.head_dtype != torch.float32
-            or embedding_bias is not None
-            or weight is None
-            or weight.dtype != torch.bfloat16
-            or weight.size(1) % _W4_GROUP
-            or x_2d.size(0) > _W4_MAX_ROWS
-        ):
-            return apply_head(self, lm_head, hidden_states, embedding_bias)
-        import vllm._custom_ops as ops
-
-        w_q, w_s, cu = _w4_copy(weight)
-        out = ops.wvSplitK_int4_g(w_q, x_2d, w_s, cu, _W4_GROUP, None, None)
-        return out.float().reshape(*hidden_states.shape[:-1], -1)
-
-    LogitsProcessor._apply_head = inkling2_apply_head

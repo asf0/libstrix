@@ -11,8 +11,8 @@ import torch
 pytestmark = pytest.mark.skipif(not strix.is_supported_device(), reason="needs gfx1151")
 
 # Ops the plugin implements without a torch.ops.strix kernel: a weight layout
-# transform, and a Python-side wrapper around hipBLASLt.
-_PLUGIN_ONLY = {"moe_pad", "row_sliced_gemm"}
+# transform, a Python-side wrapper around hipBLASLt and a Triton kernel.
+_PLUGIN_ONLY = {"moe_pad", "row_sliced_gemm", "inkling2_route_fused"}
 
 
 def test_every_registered_op_is_in_the_table():
@@ -102,6 +102,25 @@ def test_range_reason_names_the_bound():
     # 32-element groups at small M stay on the W4A8 op.
     assert strix.select("w4a16", **geometry) == "w4a8_wmma_gemm"
     assert strix.select("w4a16", **{**geometry, "rows": 512}) == "w4a16_wmma_gemm"
+
+
+def test_inkling2_moe_wmma_tile_rows_match_the_launcher():
+    # csrc/moe/nvfp4_moe_wmma.hip takes tile_rows 64 or a multiple of 128.
+    formats = {
+        "nvfp4_moe_wmma": {"weight_dtype": "uint8", "weight_bits": 4, "quant": "nvfp4",
+                           "group_size": 16},
+        "mxfp8_moe_wmma": {"weight_dtype": torch.float8_e4m3fn, "weight_bits": 8,
+                           "quant": "mxfp8", "group_size": 32},
+    }
+    for name, fmt in formats.items():
+        geometry = {"dtype": torch.bfloat16, "swiglu": True, **fmt}
+        for tile in (64, 128, 256, 384, 512):
+            assert strix.select("inkling2_moe", **geometry, tile_rows=tile) == name
+        for tile in (16, 32, 96, 192, 320):
+            assert strix.select("inkling2_moe", **geometry, tile_rows=tile) != name
+            rows = {r["name"]: r for r in strix.explain("inkling2_moe", **geometry,
+                                                        tile_rows=tile)}
+            assert "multiple of 128" in rows[name]["reason"]
 
 
 def test_missing_geometry_is_reported():
