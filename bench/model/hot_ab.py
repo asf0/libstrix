@@ -32,6 +32,10 @@ after a second restore + recapture (the engine's own run-to-run noise).
 Arms whose token ids diverge are not benchmarked unless
 --allow-divergence. Each round re-checks one prompt.
 
+An edited HIP kernel (a strix op's .hip source) comes in as its own small
+library: build it on the host with hot_hip_build.py (one op, ~15-40 s), then
+arm hot_candidates/hip_op.py:lib=<the .so under /work>; no image rebuild.
+
 `--no-recapture NAME` swaps that arm without recapturing (negative control:
 captured decode keeps the baseline kernels). Lines starting with HOTAB are
 printed as results come in; everything is in --out (JSON).
