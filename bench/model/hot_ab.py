@@ -1,0 +1,549 @@
+# SPDX-License-Identifier: GPL-3.0-only
+"""In-process A/B of kernel candidates: one engine, candidates hot-swapped.
+
+One `vllm.LLM` is built from a recipe; each arm is either the baseline (no
+patch) or a candidate file (`patch() -> undo`, see hot_swap_ext.py). Rounds
+run every arm once, in an order shuffled per round; before each arm the
+engine is drained and the arm swapped in (`strix_swap`) or the baseline
+restored (`strix_restore`), both with a full CUDA graph recapture, so every
+arm is measured on graphs captured the same way.
+
+    VLLM_ENABLE_V1_MULTIPROCESSING=0 STRIX_HOT_IMAGE=$IMAGE bench/container/run.sh \\
+      python bench/model/hot_ab.py \\
+        --recipe 'bench-inkling-2-mini:KV=auto,NO_SPEC=1,STRIX_DISABLE=inkling2_rel_decode' \\
+        --arm baseline --arm noop=bench/model/hot_candidates/noop.py \\
+        --rounds 10 --depths 2048,8192 --batches 1,4 --decode-steps 128 \\
+        --text-file /wikitext/wiki.test.raw --out /work/profiles/hot-ab/x.json
+
+Per round and arm, for each depth: a prefill (1 token; `prefill_s_<d>` from
+the engine timestamps, `prefill_wall_s_<d>`), then for each batch size a
+greedy decode of --decode-steps tokens after that depth:
+`decode_tok_s_b<bs>_ctx<d>` = batch size / time per token of the request
+submitted last (first to last token, engine timestamps; the others hold the
+batch full through its window, as profile_model.py measures), and
+`decode_ms_b<bs>_ctx<d>`. A speculative recipe adds `accept_b<bs>_ctx<d>`
+(tokens per engine step). The prompts are fixed: the same for every arm and
+round, a different corpus offset per batch slot.
+
+Correctness: greedy 48 tokens with logprobs=2 on a few prompts at
+--check-depth (one by one) and one batch of 4, against the baseline taken
+in-process after a recapture; the baseline is also compared with itself
+after a second restore + recapture (the engine's own run-to-run noise).
+Arms whose token ids diverge are not benchmarked unless
+--allow-divergence. Each round re-checks one prompt.
+
+`--no-recapture NAME` swaps that arm without recapturing (negative control:
+captured decode keeps the baseline kernels). Lines starting with HOTAB are
+printed as results come in; everything is in --out (JSON).
+"""
+
+from __future__ import annotations
+
+import argparse
+import json
+import math
+import os
+import random
+import statistics
+import sys
+import time
+from pathlib import Path
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import hot_ab_util as util  # noqa: E402
+from text_prompts import TextPrompts  # noqa: E402
+
+# Decode steps of slack for requests that must outlive the timed one
+# (profile_model.py).
+HOLD_MARGIN_STEPS = 16
+# Baseline top-1 / top-2 log-probability gap below which a divergence is
+# reported as a near-tie.
+TIE_GAP = 0.1
+EXTENSION = "hot_swap_ext.StrixHotSwap"
+
+
+def hold_tokens(lens: list[int], steps: int, budget: int, per_step: int) -> int:
+    """max_tokens keeping a batch member decoding through the timed window
+    (profile_model.py's hold_tokens)."""
+    chunk = budget - len(lens) * per_step
+    if chunk <= 0:
+        raise ValueError(f"max_num_batched_tokens {budget} leaves no prefill chunk")
+    prefill_steps = sum(-(-n // chunk) for n in lens)
+    return 1 + per_step * (steps + prefill_steps + HOLD_MARGIN_STEPS)
+
+
+def alive_through_last(metrics: list) -> int:
+    """Requests decoding from the first to the last token of the one
+    submitted last (profile_model.py)."""
+    last = metrics[-1]
+    return sum(
+        m.first_token_ts <= last.first_token_ts and m.last_token_ts >= last.last_token_ts
+        for m in metrics
+    )
+
+
+def hotab(*parts) -> None:
+    print("HOTAB", *parts, flush=True)
+
+
+def parse_arms(specs: list[str]) -> dict[str, str | None]:
+    arms: dict[str, str | None] = {}
+    for s in specs:
+        name, sep, path = s.partition("=")
+        if not sep:
+            if name != "baseline":
+                raise SystemExit(f"--arm {s}: give NAME=PATH (or baseline)")
+            arms["baseline"] = None
+            continue
+        if name == "baseline" or name in arms:
+            raise SystemExit(f"--arm {s}: duplicate or reserved name")
+        p = Path(path).resolve()
+        if not p.is_file():
+            raise SystemExit(f"--arm {s}: no file {p}")
+        arms[name] = str(p)
+    arms.setdefault("baseline", None)
+    return {"baseline": None, **{k: v for k, v in arms.items() if k != "baseline"}}
+
+
+def ints(s: str) -> list[int]:
+    return [int(x) for x in s.split(",") if x]
+
+
+def versions() -> dict:
+    out: dict = {"image": os.environ.get("STRIX_HOT_IMAGE")}
+    try:
+        import vllm
+
+        out["vllm"] = vllm.__version__
+    except Exception as e:  # pragma: no cover
+        out["vllm"] = repr(e)
+    try:
+        from importlib.metadata import version
+
+        out["libstrix"] = version("libstrix")
+    except Exception:
+        out["libstrix"] = None
+    for name in ("libstrix", "strix-vllm"):
+        ref = Path(f"/opt/strix/{name}.ref")
+        out[f"{name}_ref"] = ref.read_text().strip() if ref.exists() else None
+    return out
+
+
+def top2(entry) -> list[float]:
+    vals = sorted((lp.logprob for lp in entry.values()), reverse=True)
+    return vals[:2]
+
+
+def record(out) -> dict:
+    o = out.outputs[0]
+    return {"ids": list(o.token_ids), "lp": [top2(e) for e in (o.logprobs or [])]}
+
+
+def compare(base: list[dict], new: list[dict]) -> dict:
+    """Per request: identical (ids and top-2 logprobs bit-equal), or the
+    first divergence, max |d top-1 logprob| before it, and the baseline gap
+    there."""
+    reqs = []
+    for a, b in zip(base, new):
+        n = util.first_divergence(a["ids"], b["ids"])
+        upto = len(a["ids"]) if n is None else n
+        d = [abs(x[0] - y[0]) for x, y in zip(a["lp"][:upto], b["lp"][:upto]) if x and y]
+        r: dict = {
+            "diverge": n,
+            "lp_equal": a["lp"][:upto] == b["lp"][:upto],
+            "max_dlogprob": max(d) if d else 0.0,
+        }
+        if n is not None and n < len(a["lp"]) and len(a["lp"][n]) > 1:
+            gap = a["lp"][n][0] - a["lp"][n][1]
+            r["base_gap"] = gap
+            r["near_tie"] = gap < TIE_GAP
+        reqs.append(r)
+    if all(r["diverge"] is None and r["lp_equal"] for r in reqs):
+        status = "identical"
+    elif all(r["diverge"] is None for r in reqs):
+        status = "ids_equal"
+    else:
+        status = "diverged"
+    return {"status": status, "requests": reqs}
+
+
+def describe(c: dict) -> str:
+    if c["status"] == "identical":
+        return "identical"
+    parts = []
+    for i, r in enumerate(c["requests"]):
+        if r["diverge"] is None:
+            parts.append(f"{i}:ids= dlp<={r['max_dlogprob']:.3g}")
+        else:
+            gap = r.get("base_gap")
+            parts.append(
+                f"{i}:@{r['diverge']} dlp<={r['max_dlogprob']:.3g}"
+                + ("" if gap is None else f" gap {gap:.3f}{' (near-tie)' if r['near_tie'] else ''}")
+            )
+    return f"{c['status']} [{'; '.join(parts)}]"
+
+
+def main() -> int:
+    ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
+    ap.add_argument("--recipe", required=True, help="recipe[:ENV=VAL,...] (KV=, NO_SPEC=1 too)")
+    ap.add_argument("--arm", action="append", default=[], help="baseline or NAME=PATH")
+    ap.add_argument("--rounds", type=int, default=10)
+    ap.add_argument("--depths", default="2048,8192")
+    ap.add_argument("--batches", default="1,4")
+    ap.add_argument("--decode-steps", type=int, default=128)
+    ap.add_argument("--text-file", help="UTF-8 corpus for the prompts (else random tokens)")
+    ap.add_argument("--out", required=True)
+    ap.add_argument("--recompile", action="store_true", help="swap with a compile reset")
+    ap.add_argument("--no-recapture", action="append", default=[], metavar="NAME")
+    ap.add_argument("--allow-divergence", action="store_true")
+    ap.add_argument("--seed", type=int, default=0)
+    ap.add_argument("--gpu-util", type=float)
+    ap.add_argument("--max-model-len", type=int)
+    ap.add_argument("--language-model-only", action="store_true")
+    ap.add_argument("--check-depth", type=int, default=2048)
+    ap.add_argument("--check-prompts", type=int, default=2, help="single prompts checked")
+    ap.add_argument("--check-tokens", type=int, default=48)
+    args = ap.parse_args()
+
+    arms = parse_arms(args.arm or ["baseline"])
+    for name in args.no_recapture:
+        if name not in arms or name == "baseline":
+            raise SystemExit(f"--no-recapture {name}: not a candidate arm")
+    depths, batches = ints(args.depths), ints(args.batches)
+
+    if os.environ.get("VLLM_ENABLE_V1_MULTIPROCESSING") != "0":
+        raise SystemExit("set VLLM_ENABLE_V1_MULTIPROCESSING=0: the swap runs in-process")
+    if os.environ.get("STRIX_HOT_CANDIDATE"):
+        raise SystemExit("unset STRIX_HOT_CANDIDATE: it would patch the engine at startup")
+    kwargs, env = util.recipe_llm_kwargs(args.recipe)
+    ignored = util.recipe_ignored_flags(args.recipe)
+    # STRIX_* are read when the plugin registers: before vllm is imported.
+    os.environ.update(env)
+    if args.gpu_util is not None:
+        kwargs["gpu_memory_utilization"] = args.gpu_util
+    if args.max_model_len is not None:
+        kwargs["max_model_len"] = args.max_model_len
+    if args.language_model_only:
+        kwargs["language_model_only"] = True
+    kwargs.update(
+        worker_extension_cls=EXTENSION, enable_prefix_caching=False, disable_log_stats=False
+    )
+    max_seqs = kwargs.get("max_num_seqs")
+    check_bs = 4 if max_seqs is None else min(4, max_seqs)
+    if max_seqs is not None and max(batches) > max_seqs:
+        raise SystemExit(f"--batches {args.batches}: the recipe's max_num_seqs is {max_seqs}")
+    settings = {
+        "recipe": args.recipe,
+        "llm_kwargs": kwargs,
+        "recipe_env": env,
+        "ignored_flags": ignored,
+        "arms": arms,
+        "rounds": args.rounds,
+        "depths": depths,
+        "batches": batches,
+        "decode_steps": args.decode_steps,
+        "text_file": args.text_file,
+        "recompile": args.recompile,
+        "no_recapture": args.no_recapture,
+        "allow_divergence": args.allow_divergence,
+        "seed": args.seed,
+        "check": {"depth": args.check_depth, "prompts": args.check_prompts,
+                  "batch": check_bs, "tokens": args.check_tokens},
+    }
+    hotab("settings", json.dumps(settings))
+
+    from vllm import LLM, SamplingParams
+    from vllm.inputs import TokensPrompt
+
+    t_start = time.perf_counter()
+    llm = LLM(**kwargs)
+    build_s = time.perf_counter() - t_start
+    hotab(f"engine built in {build_s:.1f} s")
+    vinfo = versions()
+    cfg = llm.llm_engine.vllm_config
+    spec = cfg.speculative_config
+    per_step = 1 + ((spec.num_speculative_tokens or 0) if spec else 0)
+    budget = cfg.scheduler_config.max_num_batched_tokens
+    max_len = cfg.model_config.max_model_len
+
+    def hold_for(bs: int, depth: int) -> int | None:
+        if bs == 1:
+            return None
+        h = hold_tokens([depth] * bs, args.decode_steps, budget, per_step)
+        if depth + h > max_len:
+            raise SystemExit(
+                f"batch {bs} at {depth}: {depth + h} tokens > max_model_len {max_len}"
+            )
+        return h
+
+    for bs in batches:
+        for d in depths:
+            hold_for(bs, d)
+
+    # Fixed prompts: built once, the same for every arm and round.
+    tok = llm.get_tokenizer()
+    rng = random.Random(args.seed)
+    text = TextPrompts(tok, args.text_file, seed=args.seed) if args.text_file else None
+    vocab_hi = min(150000, len(tok))
+
+    def make(n: int, depth: int) -> list[list[int]]:
+        if text is not None:
+            return text.batch(n, depth)
+        return [[rng.randrange(1000, vocab_hi) for _ in range(depth)] for _ in range(n)]
+
+    prefill_p = {d: make(1, d)[0] for d in depths}
+    decode_p = {(bs, d): make(bs, d) for bs in batches for d in depths}
+    check_single = make(args.check_prompts, args.check_depth)
+    check_batch = make(check_bs, args.check_depth)
+
+    def sp(n: int, **kw) -> SamplingParams:
+        return SamplingParams(max_tokens=n, temperature=0.0, ignore_eos=True, **kw)
+
+    def gen(prompts: list[list[int]], sps):
+        t0 = time.perf_counter()
+        outs = llm.generate(
+            [TokensPrompt(prompt_token_ids=p) for p in prompts], sps, use_tqdm=False
+        )
+        return outs, time.perf_counter() - t0
+
+    def spec_counts() -> tuple[float, float]:
+        drafts = accepted = 0.0
+        for m in llm.get_metrics():
+            if m.name == "vllm:spec_decode_num_drafts":
+                drafts += getattr(m, "value", 0.0)
+            elif m.name == "vllm:spec_decode_num_accepted_tokens":
+                accepted += getattr(m, "value", 0.0)
+        return drafts, accepted
+
+    def workload(label: str, timed: bool = True) -> tuple[dict, list[str]]:
+        metrics: dict[str, float] = {}
+        invalid: list[str] = []
+        for d in depths:
+            outs, wall = gen([prefill_p[d]], sp(1))
+            m = outs[0].metrics
+            metrics[f"prefill_s_{d}"] = m.first_token_ts - m.scheduled_ts
+            metrics[f"prefill_wall_s_{d}"] = wall
+            if timed:
+                hotab(label, f"prefill_s_{d}={metrics[f'prefill_s_{d}']:.4f}")
+            for bs in batches:
+                batch = decode_p[(bs, d)]
+                h = hold_for(bs, d)
+                sps = [sp(1 + args.decode_steps)] if h is None else (
+                    [sp(h) for _ in batch[1:]] + [sp(1 + args.decode_steps)]
+                )
+                d0, a0 = spec_counts() if spec else (0.0, 0.0)
+                outs, wall = gen(batch, sps)
+                o = outs[-1]
+                n_out = len(o.outputs[0].token_ids)
+                key = f"b{bs}_ctx{d}"
+                ok = n_out == 1 + args.decode_steps
+                if bs > 1:
+                    ms = [x.metrics for x in outs]
+                    alive = alive_through_last(ms)
+                    pre = sum(x.num_preemptions for x in ms)
+                    ok = ok and alive == bs and pre == 0
+                    if not ok:
+                        invalid.append(f"{key}: alive {alive}/{bs}, {pre} preemptions")
+                if ok:
+                    step = (o.metrics.last_token_ts - o.metrics.first_token_ts) / (n_out - 1)
+                    metrics[f"decode_tok_s_{key}"] = bs / step
+                    metrics[f"decode_ms_{key}"] = step * 1e3
+                if spec:
+                    d1, a1 = spec_counts()
+                    if d1 > d0:
+                        metrics[f"accept_{key}"] = 1 + (a1 - a0) / (d1 - d0)
+                if timed:
+                    hotab(label, f"decode_{key}",
+                          f"tok_s={metrics.get(f'decode_tok_s_{key}', float('nan')):.2f}",
+                          f"ms={metrics.get(f'decode_ms_{key}', float('nan')):.3f}",
+                          "" if ok else "INVALID")
+        return metrics, invalid
+
+    def short_pass() -> None:
+        """Untimed: every batch size at the shallowest depth, a few tokens
+        (Triton variants compile on first eager use)."""
+        for bs in batches:
+            gen(decode_p[(bs, depths[0])], sp(4))
+
+    def check(full: bool) -> list[dict]:
+        csp = sp(args.check_tokens, logprobs=2)
+        recs = [record(gen([p], csp)[0][0]) for p in (check_single if full else check_single[:1])]
+        if full:
+            recs += [record(o) for o in gen(check_batch, csp)[0]]
+        return recs
+
+    core = llm.llm_engine.engine_core.engine_core  # InprocClient -> EngineCore
+
+    def drain() -> None:
+        if llm.llm_engine.has_unfinished_requests():
+            raise RuntimeError("drain: the engine still has unfinished requests")
+        for _ in range(10000):
+            if (
+                not core.scheduler.has_requests()
+                and not core.batch_queue
+                and core.deferred_step is None
+            ):
+                return
+            _, executed = core.step_fn()
+            core.post_step(executed)
+            if not executed:
+                time.sleep(0.001)
+        raise RuntimeError("drain: the engine core did not go idle")
+
+    swaps: list[dict] = []
+
+    def rpc(method: str, *a, **kw) -> dict:
+        drain()
+        return llm.collective_rpc(method, args=a, kwargs=kw)[0]
+
+    def switch(name: str, rnd) -> dict:
+        if arms[name] is None:
+            res = rpc("strix_restore", recapture=True, recompile=args.recompile)
+        else:
+            res = rpc("strix_swap", arms[name], recompile=args.recompile,
+                      recapture=name not in args.no_recapture)
+        res = {"round": rnd, "arm": name, **res}
+        swaps.append(res)
+        hotab(f"swap round={rnd} arm={name} mode={res['mode']} swap_s={res['swap_s']:.2f}",
+              f"release_s={res['release_s']:.2f} capture_s={res['capture_s']:.2f}",
+              f"graph_MiB={res['graph_bytes'] / 2**20:.0f} capture_calls={res['capture_calls']}",
+              f"descs={res['num_capture_descs']} graphs_of={res['graphs_of']}",
+              f"free_GiB={res['gpu_mem_after']['free'] / 2**30:.2f}")
+        return res
+
+    def state() -> dict:
+        drain()
+        return llm.collective_rpc("strix_state")[0]
+
+    st0 = state()
+    hotab("state", json.dumps(st0))
+
+    # Untimed warmup of the whole workload on the startup graphs.
+    t0 = time.perf_counter()
+    workload("warmup", timed=False)
+    hotab(f"warmup pass {time.perf_counter() - t0:.1f} s")
+
+    # Baseline reference after a recapture, then baseline vs itself after a
+    # second restore + recapture.
+    switch("baseline", "ref")
+    ref = check(True)
+    switch("baseline", "ref2")
+    bb = compare(ref, check(True))
+    hotab("baseline_vs_baseline", describe(bb))
+    if bb["status"] != "identical":
+        hotab("NOTE baseline is not bit-identical to itself after a recapture:"
+              " compare candidates with that in mind")
+
+    arm_info: dict[str, dict] = {
+        "baseline": {"path": None, "status": "baseline", "correctness": bb}
+    }
+    active = ["baseline"]
+    failed = False
+    for name, path in arms.items():
+        if path is None:
+            continue
+        info: dict = {"path": path, "recapture": name not in args.no_recapture}
+        arm_info[name] = info
+        try:
+            switch(name, "qualify")
+        except Exception as e:
+            info["status"] = "rejected"
+            info["error"] = str(e)
+            hotab(f"REJECTED {name}: {e}")
+            failed = True
+            continue
+        short_pass()
+        c = compare(ref, check(True))
+        info["correctness"] = c
+        info["status"] = c["status"]
+        hotab(f"correctness {name}: {describe(c)}")
+        if c["status"] == "diverged" and not args.allow_divergence:
+            hotab(f"EXCLUDED {name}: token ids diverge from the baseline "
+                  "(--allow-divergence benchmarks it anyway)")
+            failed = True
+            continue
+        active.append(name)
+
+    rounds: list[dict] = []
+    first_result: dict[str, float] = {}
+    order_rng = random.Random(args.seed)
+
+    def save(summary=None) -> None:
+        summary = summary or util.summarize(rounds)
+        util.write_results(
+            args.out, settings, vinfo.get("image"), arm_info, rounds, summary,
+            extra={
+                "versions": vinfo,
+                "engine_build_s": build_s,
+                "time_to_first_result_s": first_result,
+                "baseline_vs_baseline": bb,
+                "swaps": swaps,
+                "startup_state": st0,
+            },
+        )
+
+    for rnd in range(args.rounds):
+        order = active[:]
+        order_rng.shuffle(order)
+        hotab(f"round {rnd} order {order}")
+        for name in order:
+            res = switch(name, rnd)
+            short_pass()
+            c = compare(ref[:1], check(False))
+            before = state()["counters"]
+            metrics, invalid = workload(f"round={rnd} arm={name}")
+            after = state()["counters"]
+            rounds.append({
+                "round": rnd,
+                "arm": name,
+                "metrics": metrics,
+                "invalid": invalid,
+                "check": describe(c),
+                "swap_s": res["swap_s"],
+                "counters_before": before,
+                "counters_after": after,
+            })
+            hotab(f"round={rnd} arm={name} check {describe(c)}"
+                  + (f" INVALID {invalid}" if invalid else ""))
+            first_result.setdefault(name, time.perf_counter() - t_start)
+        save()
+
+    summary = util.summarize(rounds)
+    save(summary)
+    print_table(summary, rounds, swaps, active)
+    hotab(f"engine_build_s={build_s:.1f}", "time_to_first_result_s",
+          json.dumps({k: round(v, 1) for k, v in first_result.items()}))
+    hotab(f"results {args.out}")
+    return 1 if failed else 0
+
+
+def print_table(summary: dict, rounds: list, swaps: list, active: list[str]) -> None:
+    metrics = list(dict.fromkeys(m for r in rounds for m in r["metrics"]))
+    swap_med = {
+        a: statistics.median(
+            s["swap_s"] for s in swaps if s["arm"] == a and isinstance(s["round"], int)
+        )
+        for a in active
+        if any(s["arm"] == a and isinstance(s["round"], int) for s in swaps)
+    }
+    for m in metrics:
+        print(f"\n{m}")
+        print(f"  {'arm':<24} {'median':>12} {'rel vs base':>12} {'95% CI (t)':>22} {'swap_s':>8}")
+        for a in active:
+            st = summary["arms"].get(a, {}).get(m)
+            if not st or st["median"] is None:
+                continue
+            p = summary["paired"].get(a, {}).get(m)
+            rel = ci = ""
+            if p and p["rel_diff_mean"] is not None:
+                rel = f"{100 * p['rel_diff_mean']:+.2f}%"
+                if p["ci95_t"]:
+                    lo, hi = p["ci95_t"]
+                    ci = f"[{100 * lo:+.2f}, {100 * hi:+.2f}]%"
+            sw = swap_med.get(a)
+            print(f"  {a:<24} {st['median']:>12.4f} {rel:>12} {ci:>22} "
+                  f"{'' if sw is None or math.isnan(sw) else f'{sw:.2f}':>8}")
+
+
+if __name__ == "__main__":
+    sys.exit(main())
