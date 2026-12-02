@@ -4,17 +4,24 @@
 Loaded with `worker_extension_cls="hot_swap_ext.StrixHotSwap"` (this
 directory on sys.path), driven by hot_ab.py through `collective_rpc`:
 
-- `strix_swap(path, recompile=False, recapture=True)`: undo the current
-  candidate, import `path` (a Python file with `patch() -> undo`), call
-  `patch()`, then release every CUDA graph and capture them again into a
-  fresh graph pool, so kernels baked into decode graphs change too.
+- `strix_swap(path, recompile=False, recapture=True, params=None)`: undo
+  the current candidate, import `path` (a Python file with `patch() ->
+  undo`), call `patch(**params)`, then release every CUDA graph and capture
+  them again into a fresh graph pool, so kernels baked into decode graphs
+  change too.
 - `strix_restore(recapture=True, recompile=False)`: back to no patch,
-  same recapture.
+  same recapture. Every recapture runs on the stream of the startup
+  capture (see _strix_one_capture_stream).
 - `strix_state()`: current candidate, compile and graph modes, counters.
 
 A candidate replaces module attributes (an op, or launch constants read as
 module globals at call time) and returns a zero-argument function restoring
-them. It wraps the function it expects to run in `counted(fn)` (imported
+them. A parametrized candidate defines `patch(key=default, ...)` (or
+`patch(**params)`) and optionally `PARAMS = {"key": default, ...}`; `params`
+is a plain dict of JSON scalars, refused unless `patch` accepts every key
+(and PARAMS, when defined, lists it).
+
+A candidate wraps the function it expects to run in `counted(fn)` (imported
 from this module): after a recapture the swap fails unless a counted
 function ran during graph capture, so a candidate whose target is owned by
 another implementation (or never captured) is refused, not benchmarked.
@@ -34,11 +41,12 @@ from __future__ import annotations
 import functools
 import gc
 import importlib.util
+import inspect
 import logging
 import os
 import sys
 import time
-from contextlib import nullcontext
+from contextlib import contextmanager, nullcontext
 from pathlib import Path
 from typing import Any, Callable
 
@@ -102,6 +110,33 @@ def _counters() -> list[dict]:
     return [c.as_dict() for c in _COUNTERS]
 
 
+def _call_patch(mod, p: Path, params: dict | None):
+    """`mod.patch(**params)`, after checking that params are JSON scalars
+    the candidate accepts."""
+    if not params:
+        return mod.patch()
+    if not isinstance(params, dict) or not all(
+        isinstance(k, str) and (v is None or isinstance(v, (bool, int, float, str)))
+        for k, v in params.items()
+    ):
+        raise TypeError(f"strix_swap: {p.name}: params must be a dict of JSON scalars, "
+                        f"got {params!r}")
+    declared = getattr(mod, "PARAMS", None)
+    if declared is not None and set(params) - set(declared):
+        raise TypeError(
+            f"strix_swap: {p.name} takes params {sorted(declared)}, not "
+            f"{sorted(set(params) - set(declared))}"
+        )
+    sig = inspect.signature(mod.patch)
+    try:
+        sig.bind(**params)
+    except TypeError as e:
+        raise TypeError(
+            f"strix_swap: {p.name}: patch{sig} does not accept params {params} ({e})"
+        ) from None
+    return mod.patch(**params)
+
+
 def _gpu_mem() -> dict:
     free, total = torch.cuda.mem_get_info()
     return {
@@ -124,6 +159,7 @@ class StrixHotSwap:
             st = {
                 "candidate": "baseline",  # what is patched now
                 "path": None,
+                "params": None,
                 "undo": None,
                 "modules": [],  # strong refs to every imported candidate
                 "n": 0,
@@ -233,6 +269,44 @@ class StrixHotSwap:
         for w in (*CUDAGraphWrapper._all_instances, *BreakableCUDAGraphWrapper._all_instances):
             w.graph_pool = pool
 
+    @contextmanager
+    def _strix_one_capture_stream(self):
+        """Every capture on one stream: the one the startup capture used.
+
+        vLLM's graph_capture(device, stream=None) takes a new stream from
+        torch's pool (32 per priority, handed out round-robin) for every
+        capture, and the HIP runtime creates a hardware queue (ring buffer,
+        kernarg pool) on a stream's first launch, about 42 MiB of device
+        memory never returned while the process lives. A recapture per swap
+        thus cost 42 MiB per capture until all 32 pool streams had a queue
+        (~1.3 GiB). graph_capture accepts a stream to reuse; this passes the
+        runner's own capture stream for the duration of a capture.
+        """
+        from vllm.distributed import parallel_state as ps
+
+        st = self._strix_st()
+        if st.get("capture_stream") is None:
+            mgr = self.model_runner.cudagraph_manager
+            st["capture_stream"] = getattr(mgr, "capture_stream", None) or torch.cuda.Stream(
+                device=self.device
+            )
+        stream = st["capture_stream"]
+        orig = ps.graph_capture
+
+        def graph_capture(device, stream_arg=None):
+            return orig(device, stream if stream_arg is None else stream_arg)
+
+        # Modules that imported the function by name hold their own binding.
+        mods = [m for m in list(sys.modules.values())
+                if getattr(m, "__dict__", {}).get("graph_capture") is orig]
+        for m in mods:
+            m.graph_capture = graph_capture
+        try:
+            yield
+        finally:
+            for m in mods:
+                m.graph_capture = orig
+
     def _strix_capture(self, recompile: bool) -> None:
         """capture_model() as compile_or_warm_up_model runs it; with
         recompile, elastic EP's warm_and_capture minus its EP state."""
@@ -241,7 +315,9 @@ class StrixHotSwap:
         runner = self.model_runner
         eplb = getattr(runner, "eplb", None)
         suppress = eplb.suppress if eplb is not None else nullcontext
-        with set_current_vllm_config(self.vllm_config):
+        fixed = (nullcontext() if self._strix_st().get("new_capture_stream")
+                 else self._strix_one_capture_stream())
+        with set_current_vllm_config(self.vllm_config), fixed:
             if recompile:
                 from vllm.v1.worker.gpu.eplb_utils import preserve_serving_state
                 from vllm.v1.worker.workspace import lock_workspace, unlock_workspace
@@ -288,7 +364,8 @@ class StrixHotSwap:
         torch.accelerator.synchronize()
         free1 = torch.cuda.mem_get_info()[0]
         t2 = time.perf_counter()
-        return {"release_s": t1 - t0, "capture_s": t2 - t1, "graph_bytes": int(free0 - free1)}
+        return {"release_s": t1 - t0, "capture_s": t2 - t1, "graph_bytes": int(free0 - free1),
+                "free_after_release": int(free0)}
 
     # -- candidates -------------------------------------------------------
 
@@ -296,11 +373,11 @@ class StrixHotSwap:
         st = self._strix_st()
         undo = st["undo"]
         st["undo"] = None
-        st["candidate"], st["path"] = "baseline", None
+        st["candidate"], st["path"], st["params"] = "baseline", None, None
         if undo is not None:
             undo()
 
-    def _strix_patch(self, path: str) -> None:
+    def _strix_patch(self, path: str, params: dict | None = None) -> None:
         st = self._strix_st()
         p = Path(path).resolve()
         if not p.is_file():
@@ -316,11 +393,12 @@ class StrixHotSwap:
         if not callable(getattr(mod, "patch", None)):
             raise RuntimeError(f"strix_swap: {p} has no patch() function")
         _COUNTERS.clear()
-        undo = mod.patch()
+        undo = _call_patch(mod, p, params)
         if not callable(undo):
             raise RuntimeError(f"strix_swap: {p}: patch() must return an undo function")
         st["modules"].append(mod)
         st["undo"], st["candidate"], st["path"] = undo, p.stem, str(p)
+        st["params"] = dict(params) if params else None
 
     def _strix_check_idle(self, what: str) -> None:
         n = self.model_runner.req_states.num_reqs
@@ -362,10 +440,12 @@ class StrixHotSwap:
         return {
             "candidate": st["candidate"],
             "path": st["path"],
+            "params": st["params"],
             "swap_s": time.perf_counter() - t0,
             "release_s": timing.get("release_s", 0.0),
             "capture_s": timing.get("capture_s", 0.0),
             "graph_bytes": timing.get("graph_bytes", 0),
+            "free_after_release": timing.get("free_after_release"),
             "mode": mode,
             "graphs_of": st["graphs_of"],
             "cudagraph_mode": info["cudagraph_mode"],
@@ -381,7 +461,10 @@ class StrixHotSwap:
 
     # -- RPC entry points -------------------------------------------------
 
-    def strix_swap(self, path: str, recompile: bool = False, recapture: bool = True) -> dict:
+    def strix_swap(
+        self, path: str, recompile: bool = False, recapture: bool = True,
+        params: dict | None = None,
+    ) -> dict:
         t0 = time.perf_counter()
         self._strix_check_idle("strix_swap")
         st = self._strix_st()
@@ -407,7 +490,7 @@ class StrixHotSwap:
             timing = self._strix_recapture(False)
             st["graphs_of"] = "baseline"
         self._strix_undo()
-        self._strix_patch(path)
+        self._strix_patch(path, params)
         cap = None
         if recapture:
             try:
@@ -433,7 +516,11 @@ class StrixHotSwap:
         mode = "recompile" if recompile else "recapture" if recapture else "no-recapture"
         return self._strix_result(mode, t0, mem0, timing, cap)
 
-    def strix_restore(self, recapture: bool = True, recompile: bool = False) -> dict:
+    def strix_restore(self, recapture: bool = True, recompile: bool = False,
+                      new_capture_stream: bool = False) -> dict:
+        # new_capture_stream: capture on a new pool stream as vLLM does by
+        # default (_strix_one_capture_stream), to measure the memory it costs.
+        self._strix_st()["new_capture_stream"] = new_capture_stream
         t0 = time.perf_counter()
         self._strix_check_idle("strix_restore")
         st = self._strix_st()
@@ -454,6 +541,7 @@ class StrixHotSwap:
         return {
             "candidate": st["candidate"],
             "path": st["path"],
+            "params": st["params"],
             "graphs_of": st["graphs_of"],
             "num_reqs": self.model_runner.req_states.num_reqs,
             "counters": _counters(),
