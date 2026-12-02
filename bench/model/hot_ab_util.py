@@ -15,6 +15,7 @@ apart, next to the interval of the in-process A/A comparison of one start.
 from __future__ import annotations
 
 import argparse
+import functools
 import itertools
 import json
 import math
@@ -184,15 +185,97 @@ def _t975(df: int) -> float:
     return T975[df - 1] if 1 <= df <= len(T975) else 1.96
 
 
-def paired_stats(a: list[float], b: list[float], seed: int = 0) -> dict:
+def _betacf(a: float, b: float, x: float) -> float:
+    """Continued fraction of the regularized incomplete beta function
+    (modified Lentz, as in Numerical Recipes' betacf)."""
+    tiny = 1e-300
+    qab, qap, qam = a + b, a + 1.0, a - 1.0
+    c, d = 1.0, 1.0 - qab * x / qap
+    d = 1.0 / (d if abs(d) > tiny else tiny)
+    h = d
+    for m in range(1, 1000):
+        m2 = 2 * m
+        for aa in (m * (b - m) * x / ((qam + m2) * (a + m2)),
+                   -(a + m) * (qab + m) * x / ((a + m2) * (qap + m2))):
+            d = 1.0 + aa * d
+            d = 1.0 / (d if abs(d) > tiny else tiny)
+            c = 1.0 + aa / c
+            c = c if abs(c) > tiny else tiny
+            h *= d * c
+        if abs(d * c - 1.0) < 1e-15:
+            break
+    return h
+
+
+def _betai(a: float, b: float, x: float) -> float:
+    """Regularized incomplete beta function I_x(a, b)."""
+    if x <= 0.0:
+        return 0.0
+    if x >= 1.0:
+        return 1.0
+    bt = math.exp(math.lgamma(a + b) - math.lgamma(a) - math.lgamma(b)
+                  + a * math.log(x) + b * math.log1p(-x))
+    if x < (a + 1.0) / (a + b + 2.0):
+        return bt * _betacf(a, b, x) / a
+    return 1.0 - bt * _betacf(b, a, 1.0 - x) / b
+
+
+def t_sf(t: float, df: float) -> float:
+    """P(T > t) of Student's t with df degrees of freedom."""
+    p = 0.5 * _betai(df / 2.0, 0.5, df / (df + t * t))
+    return p if t >= 0 else 1.0 - p
+
+
+@functools.lru_cache(maxsize=None)
+def t_crit(alpha: float, df: int) -> float:
+    """Two-sided critical value: P(|T| > t) = alpha (bisection on t_sf)."""
+    if not 0 < alpha < 1 or df < 1:
+        raise ValueError(f"t_crit: alpha {alpha} must be in (0, 1), df {df} >= 1")
+    target = alpha / 2.0
+    lo, hi = 0.0, 2.0
+    while t_sf(hi, df) > target:
+        lo, hi = hi, 2.0 * hi
+    for _ in range(200):
+        mid = 0.5 * (lo + hi)
+        if t_sf(mid, df) > target:
+            lo = mid
+        else:
+            hi = mid
+        if hi - lo <= 1e-12 * hi:
+            break
+    return 0.5 * (lo + hi)
+
+
+def rel_diffs(a: list[float], b: list[float]) -> list[float]:
+    """(b - a) / a per pair; pairs with a == 0 dropped."""
+    return [(y - x) / x for x, y in zip(a, b) if x != 0]
+
+
+def t_interval(d: list[float], alpha: float = 0.05) -> dict:
+    """Mean of `d` and its two-sided (1 - alpha) Student t interval (exact
+    critical value from t_crit); no interval for n < 2."""
+    n = len(d)
+    mean = statistics.fmean(d) if n else None
+    if n < 2:
+        return {"n": n, "mean": mean, "ci": None, "halfwidth": None}
+    half = t_crit(alpha, n - 1) * statistics.stdev(d) / math.sqrt(n)
+    return {"n": n, "mean": mean, "ci": [mean - half, mean + half], "halfwidth": half}
+
+
+def paired_stats(a: list[float], b: list[float], seed: int = 0,
+                 alpha: float | None = None) -> dict:
     """Relative difference (b - a) / a over pairs of the same round.
 
     The 95 % intervals are of the mean per-pair relative difference: Student t
     and a percentile bootstrap (10000 resamples). `significant`: the t
     interval excludes 0. Pairs with a == 0 are dropped; n < 2 has no CI.
+
+    With `alpha`, also `alpha`, `ci_t` and `ci_halfwidth`: the (1 - alpha)
+    Student t interval with the exact critical value (t_crit), and
+    `significant_alpha` (it excludes 0). The ci95_* keys do not change.
     """
     pairs = [(x, y) for x, y in zip(a, b) if x != 0]
-    d = [(y - x) / x for x, y in pairs]
+    d = rel_diffs(a, b)
     n = len(d)
     out: dict = {
         "n": n,
@@ -205,6 +288,11 @@ def paired_stats(a: list[float], b: list[float], seed: int = 0) -> dict:
         "ci95_halfwidth": None,
         "significant": None,
     }
+    if alpha is not None:
+        iv = t_interval(d, alpha)
+        out.update(alpha=alpha, ci_t=iv["ci"], ci_halfwidth=iv["halfwidth"],
+                   significant_alpha=None if iv["ci"] is None
+                   else iv["ci"][0] > 0 or iv["ci"][1] < 0)
     if n < 2:
         return out
     mean = out["rel_diff_mean"]
@@ -216,6 +304,273 @@ def paired_stats(a: list[float], b: list[float], seed: int = 0) -> dict:
     means = sorted(statistics.fmean(rng.choices(d, k=n)) for _ in range(10000))
     out["ci95_boot"] = [means[int(0.025 * len(means))], means[int(0.975 * len(means)) - 1]]
     return out
+
+
+# -- metric direction and the sequential design (hot_ab.py --eliminate,
+#    --stop-when-decided) ---------------------------------------------------
+
+# Prefix -> +1 when higher is better, -1 when lower is better.
+DIRECTIONS = (
+    ("decode_tok_s_", 1),
+    ("accept_", 1),
+    ("decode_ms_", -1),
+    ("prefill_wall_s_", -1),
+    ("prefill_s_", -1),
+)
+
+
+def metric_direction(name: str) -> int:
+    """+1 if a larger value of metric `name` is better, -1 if smaller is."""
+    for prefix, sign in DIRECTIONS:
+        if name.startswith(prefix):
+            return sign
+    raise ValueError(f"metric {name!r}: unknown direction (prefixes "
+                     f"{', '.join(p for p, _ in DIRECTIONS)})")
+
+
+def metric_names(depths: list[int], batches: list[int], spec: bool) -> list[str]:
+    """Metrics hot_ab.py's workload produces, in its order."""
+    out = []
+    for d in depths:
+        out += [f"prefill_s_{d}", f"prefill_wall_s_{d}"]
+        for bs in batches:
+            key = f"b{bs}_ctx{d}"
+            out += [f"decode_tok_s_{key}", f"decode_ms_{key}"] + ([f"accept_{key}"] if spec else [])
+    return out
+
+
+def default_primary(depths: list[int], batches: list[int]) -> str:
+    """The first decode_tok_s_* metric of the workload."""
+    return next(m for m in metric_names(depths, batches, False) if m.startswith("decode_tok_s_"))
+
+
+def look_alpha(alpha: float, rounds: int, min_rounds: int) -> float:
+    """Bonferroni per-look alpha: alpha over the planned looks, one after
+    each round from min_rounds to rounds."""
+    looks = rounds - min_rounds + 1
+    if looks < 1:
+        raise ValueError(f"min_rounds {min_rounds} > rounds {rounds}: no look is planned")
+    return alpha / looks
+
+
+def sequential_decision(
+    rounds: list[dict],
+    alive: list[str],
+    primary: str,
+    alpha: float,
+    resolution: float,
+    eliminate: bool = True,
+    baseline: str = "baseline",
+) -> dict:
+    """One look of the sequential design on the primary metric.
+
+    For every surviving non-baseline arm: the relative difference to the
+    baseline of the same round (the rounds the arm ran), its (1 - alpha)
+    t interval (alpha = the per-look alpha), and `gain` = the mean signed so
+    that > 0 is better. An arm is `losing` when the interval lies entirely on
+    the worse side of 0; with `eliminate`, losing arms are dropped except the
+    current best (largest gain). `decided`: every arm left has an interval
+    that excludes 0 or a half-width below `resolution`.
+    """
+    sign = metric_direction(primary)
+    base = {r["round"]: r["metrics"].get(primary) for r in rounds if r["arm"] == baseline}
+    arms: dict[str, dict] = {}
+    for arm in alive:
+        if arm == baseline:
+            continue
+        pairs = [(base[r["round"]], r["metrics"][primary]) for r in rounds
+                 if r["arm"] == arm and _finite(r["metrics"].get(primary))
+                 and _finite(base.get(r["round"]))]
+        iv = t_interval(rel_diffs([x for x, _ in pairs], [y for _, y in pairs]), alpha)
+        ci = iv["ci"]
+        arms[arm] = {
+            "n": iv["n"],
+            "rel_diff_mean": iv["mean"],
+            "gain": None if iv["mean"] is None else sign * iv["mean"],
+            "ci": ci,
+            "halfwidth": iv["halfwidth"],
+            "losing": ci is not None and (ci[1] < 0 if sign > 0 else ci[0] > 0),
+            "excludes_0": ci is not None and (ci[0] > 0 or ci[1] < 0),
+        }
+    scored = [a for a in arms if arms[a]["gain"] is not None]
+    best = max(scored, key=lambda a: arms[a]["gain"]) if scored else None
+    drop = [a for a, s in arms.items() if eliminate and s["losing"] and a != best]
+    for a, s in arms.items():
+        s["verdict"] = (
+            "eliminated" if a in drop
+            else "undecided" if s["ci"] is None
+            else ("better" if s["gain"] > 0 else "worse") if s["excludes_0"]
+            else "equal within resolution" if s["halfwidth"] < resolution
+            else "undecided"
+        )
+    left = [a for a in arms if a not in drop]
+    decided = all(arms[a]["verdict"] not in ("undecided",) for a in left)
+    return {"alpha": alpha, "primary": primary, "direction": sign, "best": best,
+            "arms": arms, "eliminate": drop, "decided": decided}
+
+
+# -- arms, parameters and sweeps --------------------------------------------
+
+
+def parse_value(s: str):
+    """A parameter value: int, float, bool (true/false), None (none/null),
+    else the string itself."""
+    low = s.lower()
+    if low in ("true", "false"):
+        return low == "true"
+    if low in ("none", "null"):
+        return None
+    for conv in (int, float):
+        try:
+            return conv(s)
+        except ValueError:
+            pass
+    return s
+
+
+def _split_params(text: str, what: str) -> list[tuple[str, str]]:
+    out = []
+    for item in text.split(","):
+        key, sep, val = item.partition("=")
+        if not sep or not key.isidentifier():
+            raise ValueError(f"{what}: {item!r} is not key=value")
+        if key in (k for k, _ in out):
+            raise ValueError(f"{what}: {key} given twice")
+        out.append((key, val))
+    return out
+
+
+def _candidate_file(path: str, what: str) -> str:
+    p = Path(path).resolve()
+    if not p.is_file():
+        raise ValueError(f"{what}: no file {p}")
+    return str(p)
+
+
+def candidate_params(path: str) -> dict | None:
+    """Parameters a candidate file accepts, read without importing it: its
+    literal `PARAMS` dict, else the keyword parameters of `def patch(...)`
+    with their defaults (non-literal defaults as their source). None when
+    unknown: `patch` takes **kwargs, or is not a plain def."""
+    import ast
+
+    tree = ast.parse(Path(path).read_text())
+    for node in tree.body:
+        if isinstance(node, ast.Assign) and any(
+            isinstance(t, ast.Name) and t.id == "PARAMS" for t in node.targets
+        ):
+            return dict(ast.literal_eval(node.value))
+    fn = next((n for n in tree.body if isinstance(n, ast.FunctionDef) and n.name == "patch"),
+              None)
+    if fn is None or fn.args.kwarg is not None:
+        return None
+    a = fn.args
+    pos = a.posonlyargs + a.args
+    defaults = [None] * (len(pos) - len(a.defaults)) + list(a.defaults)
+    out = {}
+    for arg, dflt in [*zip(pos, defaults), *zip(a.kwonlyargs, a.kw_defaults)]:
+        try:
+            out[arg.arg] = None if dflt is None else ast.literal_eval(dflt)
+        except ValueError:
+            out[arg.arg] = ast.unparse(dflt)
+    return out
+
+
+def check_params(path: str, params: dict, what: str) -> None:
+    """ValueError when `params` names a parameter the candidate does not
+    accept (as far as candidate_params can tell)."""
+    accepted = candidate_params(path)
+    if accepted is None:
+        return
+    unknown = sorted(set(params) - set(accepted))
+    if unknown:
+        raise ValueError(f"{what}: {Path(path).name} takes no parameter {', '.join(unknown)} "
+                         f"(accepts {sorted(accepted) or 'none'})")
+
+
+def parse_arm(spec: str) -> tuple[str, str | None, dict | None]:
+    """`baseline`, `NAME=path.py` or `NAME=path.py:key=val,key=val` ->
+    (name, absolute path or None, params or None)."""
+    name, sep, rest = spec.partition("=")
+    if not sep:
+        if name != "baseline":
+            raise ValueError(f"--arm {spec}: give NAME=PATH (or baseline)")
+        return "baseline", None, None
+    if name == "baseline":
+        raise ValueError(f"--arm {spec}: duplicate or reserved name")
+    path, sep, ptext = rest.partition(":")
+    path = _candidate_file(path, f"--arm {spec}")
+    if not sep:
+        return name, path, None
+    params = {k: parse_value(v) for k, v in _split_params(ptext, f"--arm {spec}")}
+    check_params(path, params, f"--arm {spec}")
+    return name, path, params
+
+
+def parse_sweep(spec: str) -> list[tuple[str, str, dict]]:
+    """`path.py:key=v1|v2,key2=a|b` -> one arm per combination (cartesian
+    product, keys in the given order), named `<stem>[key=v1,key2=a]` with
+    the values as written."""
+    path, sep, ptext = spec.partition(":")
+    if not sep or not ptext:
+        raise ValueError(f"--sweep {spec}: give path.py:key=v1|v2,...")
+    path = _candidate_file(path, f"--sweep {spec}")
+    axes = [(k, v.split("|")) for k, v in _split_params(ptext, f"--sweep {spec}")]
+    check_params(path, {k: None for k, _ in axes}, f"--sweep {spec}")
+    stem = Path(path).stem
+    out = []
+    for combo in itertools.product(*(vals for _, vals in axes)):
+        label = ",".join(f"{k}={v}" for (k, _), v in zip(axes, combo))
+        out.append((f"{stem}[{label}]", path,
+                    {k: parse_value(v) for (k, _), v in zip(axes, combo)}))
+    return out
+
+
+def build_arms(
+    arm_specs: list[str], sweep_specs: list[str], max_arms: int
+) -> tuple[dict[str, str | None], dict[str, dict]]:
+    """(arms, params): arms is `{"baseline": None, name: path, ...}` (the
+    --arm arms, then the sweep arms, in order), params `{name: params}` for
+    the parametrized ones. ValueError on duplicate names or more than
+    `max_arms` candidate arms."""
+    arms: dict[str, str | None] = {}
+    params: dict[str, dict] = {}
+    entries = [parse_arm(s) for s in arm_specs]
+    entries += [e for s in sweep_specs for e in parse_sweep(s)]
+    for name, path, p in entries:
+        if name in arms and name != "baseline":
+            raise ValueError(f"arm {name}: duplicate name")
+        arms[name] = path
+        if p is not None:
+            params[name] = p
+    n = sum(1 for a in arms if a != "baseline")
+    if n > max_arms:
+        raise ValueError(f"{n} candidate arms > --max-arms {max_arms}: narrow the sweep "
+                         "or raise --max-arms")
+    return {"baseline": None, **{k: v for k, v in arms.items() if k != "baseline"}}, params
+
+
+def qualify_verdict(info: dict, allow_divergence: bool) -> tuple[bool, str]:
+    """(benchmarked, one-line verdict) of an arm after qualification
+    (`info`: hot_ab.py's arm_info entry)."""
+    if info.get("status") == "rejected":
+        return False, f"REJECTED: {info.get('error')}"
+    c = info.get("correctness") or {}
+    reqs = c.get("requests", [])
+    status = info.get("status")
+    if status == "identical":
+        return True, "benchmarked: identical to the baseline"
+    lp = max((r["max_dlogprob"] for r in reqs), default=0.0)
+    if status == "ids_equal":
+        return True, f"benchmarked: token ids equal, logprobs differ (max |dlogprob| {lp:.3g})"
+    div = [r for r in reqs if r["diverge"] is not None]
+    first = min(div, key=lambda r: r["diverge"]) if div else {}
+    ties = sum(1 for r in div if r.get("near_tie"))
+    what = (f"{len(div)}/{len(reqs)} requests diverge, first at token {first.get('diverge')}"
+            f", {ties} at a baseline near-tie, max |dlogprob| before {lp:.3g}")
+    if allow_divergence:
+        return True, f"benchmarked (--allow-divergence): {what}"
+    return False, f"EXCLUDED: {what}"
 
 
 def spread_stats(xs: list[float]) -> dict:

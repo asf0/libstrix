@@ -35,6 +35,36 @@ Arms whose token ids diverge are not benchmarked unless
 `--no-recapture NAME` swaps that arm without recapturing (negative control:
 captured decode keeps the baseline kernels). Lines starting with HOTAB are
 printed as results come in; everything is in --out (JSON).
+
+Parameters and sweeps: a candidate may define `patch(key=default, ...)` and
+`PARAMS` (hot_swap_ext.py). `--arm NAME=path.py:key=val,key=val` is one
+parametrized arm (values parsed as int, float, true/false, none, else
+string); `--sweep path.py:key=v1|v2,key2=a|b` adds one arm per combination,
+named `<stem>[key=v1,key2=a]`. More than --max-arms candidate arms is an
+error. In a sweep many arms change the summation order and diverge from the
+baseline; they are excluded as above unless --allow-divergence, and the
+qualification block prints one verdict line per arm.
+
+Sequential design (`--eliminate`, `--stop-when-decided`), on --primary (the
+first decode_tok_s_* metric by default; tok/s and accept higher is better,
+seconds and ms lower): after every round from --min-rounds on (a "look"),
+each surviving arm gets a t interval of its paired relative difference to
+the baseline over the rounds it ran. `--eliminate` drops an arm from later
+rounds when that interval lies entirely on the worse side of 0, unless it is
+the current best arm; the baseline always runs. `--stop-when-decided` ends
+the run when every surviving arm's interval excludes 0 or is narrower than
++-resolution. --rounds stays the maximum.
+
+Looking at a 95 % interval after every round and acting on it inflates the
+error rate (optional stopping). The decisions therefore use a Bonferroni
+per-look alpha, 0.05 / planned looks (planned looks = rounds - min_rounds +
+1): the chance that an arm which does not differ from the baseline is ever
+eliminated stays below 2.5 % per arm (one-sided), whichever look it happens
+at. With several null arms the chance that one of them is dropped grows
+with their number (about 4 % for 3 arms at 8 rounds, min 3, in
+tests/test_hot_ab.py's simulation). The reported intervals are the plain
+95 % ones over the rounds each arm ran (fewer for an eliminated arm), and
+the result block states how many looks were taken.
 """
 
 from __future__ import annotations
@@ -86,23 +116,18 @@ def hotab(*parts) -> None:
     print("HOTAB", *parts, flush=True)
 
 
-def parse_arms(specs: list[str]) -> dict[str, str | None]:
-    arms: dict[str, str | None] = {}
-    for s in specs:
-        name, sep, path = s.partition("=")
-        if not sep:
-            if name != "baseline":
-                raise SystemExit(f"--arm {s}: give NAME=PATH (or baseline)")
-            arms["baseline"] = None
-            continue
-        if name == "baseline" or name in arms:
-            raise SystemExit(f"--arm {s}: duplicate or reserved name")
-        p = Path(path).resolve()
-        if not p.is_file():
-            raise SystemExit(f"--arm {s}: no file {p}")
-        arms[name] = str(p)
-    arms.setdefault("baseline", None)
-    return {"baseline": None, **{k: v for k, v in arms.items() if k != "baseline"}}
+# Family alpha of the sequential decisions (split over the planned looks).
+SEQ_ALPHA = 0.05
+
+
+def parse_arms(
+    specs: list[str], sweeps: list[str] | None = None, max_arms: int = 24
+) -> tuple[dict[str, str | None], dict[str, dict]]:
+    """(arms, params) from --arm and --sweep (hot_ab_util.build_arms)."""
+    try:
+        return util.build_arms(specs, sweeps or [], max_arms)
+    except ValueError as e:
+        raise SystemExit(str(e)) from None
 
 
 def ints(s: str) -> list[int]:
@@ -186,7 +211,21 @@ def describe(c: dict) -> str:
 def main() -> int:
     ap = argparse.ArgumentParser(description=__doc__.split("\n\n")[0])
     ap.add_argument("--recipe", required=True, help="recipe[:ENV=VAL,...] (KV=, NO_SPEC=1 too)")
-    ap.add_argument("--arm", action="append", default=[], help="baseline or NAME=PATH")
+    ap.add_argument("--arm", action="append", default=[],
+                    help="baseline, NAME=PATH or NAME=PATH:key=val,key=val")
+    ap.add_argument("--sweep", action="append", default=[], metavar="PATH:key=v1|v2,...",
+                    help="one arm per combination of the listed values")
+    ap.add_argument("--max-arms", type=int, default=24,
+                    help="most candidate arms (--arm and --sweep together)")
+    ap.add_argument("--eliminate", action="store_true",
+                    help="drop arms that are clearly worse on --primary (sequential)")
+    ap.add_argument("--stop-when-decided", action="store_true",
+                    help="end once every arm is decided on --primary (sequential)")
+    ap.add_argument("--min-rounds", type=int, default=3, help="first look of the sequential design")
+    ap.add_argument("--primary", help="metric of the sequential decisions "
+                    "(default: the first decode_tok_s_*)")
+    ap.add_argument("--resolution", type=float, default=0.005,
+                    help="relative half-width that counts as decided (default 0.5 %%)")
     ap.add_argument("--rounds", type=int, default=10)
     ap.add_argument("--depths", default="2048,8192")
     ap.add_argument("--batches", default="1,4")
@@ -205,11 +244,33 @@ def main() -> int:
     ap.add_argument("--check-tokens", type=int, default=48)
     args = ap.parse_args()
 
-    arms = parse_arms(args.arm or ["baseline"])
+    arms, arm_params = parse_arms(args.arm or ["baseline"], args.sweep, args.max_arms)
     for name in args.no_recapture:
         if name not in arms or name == "baseline":
             raise SystemExit(f"--no-recapture {name}: not a candidate arm")
     depths, batches = ints(args.depths), ints(args.batches)
+    sequential = None
+    if args.eliminate or args.stop_when_decided:
+        primary = args.primary or util.default_primary(depths, batches)
+        try:
+            util.metric_direction(primary)
+            alpha_look = util.look_alpha(SEQ_ALPHA, args.rounds, args.min_rounds)
+        except ValueError as e:
+            raise SystemExit(f"--primary/--min-rounds: {e}") from None
+        if args.min_rounds < 2:
+            raise SystemExit("--min-rounds must be >= 2 (no interval from one round)")
+        sequential = {
+            "primary": primary,
+            "direction": util.metric_direction(primary),
+            "eliminate": args.eliminate,
+            "stop_when_decided": args.stop_when_decided,
+            "min_rounds": args.min_rounds,
+            "max_rounds": args.rounds,
+            "planned_looks": args.rounds - args.min_rounds + 1,
+            "alpha": SEQ_ALPHA,
+            "alpha_look": alpha_look,
+            "resolution": args.resolution,
+        }
 
     if os.environ.get("VLLM_ENABLE_V1_MULTIPROCESSING") != "0":
         raise SystemExit("set VLLM_ENABLE_V1_MULTIPROCESSING=0: the swap runs in-process")
@@ -238,6 +299,7 @@ def main() -> int:
         "recipe_env": env,
         "ignored_flags": ignored,
         "arms": arms,
+        "arm_params": arm_params,
         "rounds": args.rounds,
         "depths": depths,
         "batches": batches,
@@ -249,6 +311,7 @@ def main() -> int:
         "seed": args.seed,
         "check": {"depth": args.check_depth, "prompts": args.check_prompts,
                   "batch": check_bs, "tokens": args.check_tokens},
+        "sequential": sequential,
     }
     hotab("settings", json.dumps(settings))
 
@@ -279,6 +342,9 @@ def main() -> int:
     for bs in batches:
         for d in depths:
             hold_for(bs, d)
+    if sequential and sequential["primary"] not in util.metric_names(depths, batches, bool(spec)):
+        raise SystemExit(f"--primary {sequential['primary']}: not a metric of this workload "
+                         f"({', '.join(util.metric_names(depths, batches, bool(spec)))})")
 
     # Fixed prompts: built once, the same for every arm and round.
     tok = llm.get_tokenizer()
@@ -400,8 +466,9 @@ def main() -> int:
         if arms[name] is None:
             res = rpc("strix_restore", recapture=True, recompile=args.recompile)
         else:
+            kw = {"params": arm_params[name]} if name in arm_params else {}
             res = rpc("strix_swap", arms[name], recompile=args.recompile,
-                      recapture=name not in args.no_recapture)
+                      recapture=name not in args.no_recapture, **kw)
         res = {"round": rnd, "arm": name, **res}
         swaps.append(res)
         hotab(f"swap round={rnd} arm={name} mode={res['mode']} swap_s={res['swap_s']:.2f}",
@@ -443,6 +510,8 @@ def main() -> int:
         if path is None:
             continue
         info: dict = {"path": path, "recapture": name not in args.no_recapture}
+        if name in arm_params:
+            info["params"] = arm_params[name]
         arm_info[name] = info
         try:
             switch(name, "qualify")
@@ -464,12 +533,49 @@ def main() -> int:
             continue
         active.append(name)
 
+    hotab(f"qualification: {len(active) - 1} of {len(arms) - 1} candidate arms benchmarked")
+    for name, info in arm_info.items():
+        if name == "baseline":
+            continue
+        _, info["verdict"] = util.qualify_verdict(info, args.allow_divergence)
+        hotab(f"  {name}: {info['verdict']}")
+
     rounds: list[dict] = []
     first_result: dict[str, float] = {}
     order_rng = random.Random(args.seed)
+    alive = active[:]  # arms still run (all of them without --eliminate)
+    looks: list[dict] = []
+    eliminated: dict[str, dict] = {}
+    stopped_at = None
+
+    def seq_summary() -> dict:
+        walls = [r["wall_s"] for r in rounds]
+        mean_wall = statistics.fmean(walls) if walls else None
+        full = sequential["max_rounds"] * len(active)
+        return {
+            **sequential,
+            "label": "sequential, Bonferroni-corrected over looks (per-look alpha "
+                     f"{sequential['alpha_look']:.4g}); reported CIs are plain 95 %",
+            "n_looks": len(looks),
+            "rounds_run": 1 + max((r["round"] for r in rounds), default=-1),
+            "stopped_at_round": stopped_at,
+            "eliminated": eliminated,
+            "survivors": alive,
+            "arm_rounds_run": len(rounds),
+            "arm_rounds_full": full,
+            "mean_arm_round_s": mean_wall,
+            "est_full_rounds_s": None if mean_wall is None else full * mean_wall,
+            "looks": looks,
+        }
+
+    def full_summary() -> dict:
+        out = util.summarize(rounds)
+        if sequential:
+            out["sequential"] = seq_summary()
+        return out
 
     def save(summary=None) -> None:
-        summary = summary or util.summarize(rounds)
+        summary = summary or full_summary()
         util.write_results(
             args.out, settings, vinfo.get("image"), arm_info, rounds, summary,
             extra={
@@ -483,10 +589,11 @@ def main() -> int:
         )
 
     for rnd in range(args.rounds):
-        order = active[:]
+        order = alive[:]
         order_rng.shuffle(order)
         hotab(f"round {rnd} order {order}")
         for name in order:
+            t_arm = time.perf_counter()
             res = switch(name, rnd)
             short_pass()
             c = compare(ref[:1], check(False))
@@ -502,22 +609,73 @@ def main() -> int:
                 "swap_s": res["swap_s"],
                 "counters_before": before,
                 "counters_after": after,
+                "wall_s": time.perf_counter() - t_arm,
             })
             hotab(f"round={rnd} arm={name} check {describe(c)}"
                   + (f" INVALID {invalid}" if invalid else ""))
             first_result.setdefault(name, time.perf_counter() - t_start)
+        if sequential and rnd + 1 >= args.min_rounds:
+            dec = util.sequential_decision(
+                rounds, alive, sequential["primary"], sequential["alpha_look"],
+                args.resolution, eliminate=args.eliminate,
+            )
+            looks.append({"round": rnd, "alive": alive[:], "best": dec["best"],
+                          "eliminate": dec["eliminate"], "decided": dec["decided"],
+                          "arms": dec["arms"]})
+            for a, st_a in dec["arms"].items():
+                ci = st_a["ci"]
+                hotab(f"look {len(looks)} round={rnd} {a}: {st_a['verdict']}",
+                      "" if ci is None else
+                      f"rel {100 * st_a['rel_diff_mean']:+.2f}% "
+                      f"CI({1 - dec['alpha']:.4f}) [{100 * ci[0]:+.2f}, {100 * ci[1]:+.2f}]%"
+                      f" n={st_a['n']}")
+            for a in dec["eliminate"]:
+                st_a = dec["arms"][a]
+                eliminated[a] = {"round": rnd, "n": st_a["n"], "ci": st_a["ci"],
+                                 "rel_diff_mean": st_a["rel_diff_mean"], "alpha": dec["alpha"]}
+                arm_info[a]["eliminated_at_round"] = rnd
+                arm_info[a]["eliminated_ci"] = st_a["ci"]
+                alive.remove(a)
+                hotab(f"ELIMINATED {a} after round {rnd}")
+            if args.stop_when_decided and dec["decided"]:
+                stopped_at = rnd
+                hotab(f"STOP after round {rnd}: every surviving arm is decided on "
+                      f"{sequential['primary']}")
+                break
         save()
 
-    summary = util.summarize(rounds)
+    summary = full_summary()
     save(summary)
-    print_table(summary, rounds, swaps, active)
+    print_table(summary, rounds, swaps, active, eliminated)
+    if sequential:
+        q = summary["sequential"]
+        hotab(f"sequential: {q['n_looks']} looks (after rounds {args.min_rounds - 1}.."
+              f"{q['rounds_run'] - 1} of max {args.rounds - 1}), decisions at per-look alpha "
+              f"{q['alpha_look']:.4g} (0.05 / {q['planned_looks']} planned looks); "
+              f"{'stopped early' if stopped_at is not None and stopped_at + 1 < args.rounds else 'ran to --rounds'}"
+              f"; eliminated {json.dumps({a: e['round'] for a, e in eliminated.items()})};"
+              f" {q['arm_rounds_run']} of {q['arm_rounds_full']} arm-rounds run"
+              + ("" if q["est_full_rounds_s"] is None else
+                 f" (~{q['mean_arm_round_s']:.1f} s each, full rounds ~{q['est_full_rounds_s']:.0f} s)"))
+        hotab("sequential: the CIs above are plain 95 % over the rounds each arm ran;"
+              " eliminate/stop verdicts are sequential, Bonferroni-corrected over looks")
+    if len(swaps) > 1:
+        # Each swap ends with empty_cache, so free memory after one swap and
+        # after the next should match; a drift is memory the runtime keeps.
+        d = swaps[-1]["gpu_mem_after"]["free"] - swaps[0]["gpu_mem_after"]["free"]
+        hotab(f"device free memory after swap 1 vs swap {len(swaps)}: {d / 2**20:+.0f} MiB "
+              f"({d / 2**20 / (len(swaps) - 1):+.1f} MiB per swap)")
+    hotab(f"total_s={time.perf_counter() - t_start:.1f}")
     hotab(f"engine_build_s={build_s:.1f}", "time_to_first_result_s",
           json.dumps({k: round(v, 1) for k, v in first_result.items()}))
     hotab(f"results {args.out}")
     return 1 if failed else 0
 
 
-def print_table(summary: dict, rounds: list, swaps: list, active: list[str]) -> None:
+def print_table(summary: dict, rounds: list, swaps: list, active: list[str],
+                eliminated: dict | None = None) -> None:
+    eliminated = eliminated or {}
+    w = max([24, *(len(a) for a in active)])
     metrics = list(dict.fromkeys(m for r in rounds for m in r["metrics"]))
     swap_med = {
         a: statistics.median(
@@ -528,7 +686,7 @@ def print_table(summary: dict, rounds: list, swaps: list, active: list[str]) -> 
     }
     for m in metrics:
         print(f"\n{m}")
-        print(f"  {'arm':<24} {'median':>12} {'rel vs base':>12} {'95% CI (t)':>22} {'swap_s':>8}")
+        print(f"  {'arm':<{w}} {'median':>12} {'rel vs base':>12} {'95% CI (t)':>22} {'swap_s':>8}")
         for a in active:
             st = summary["arms"].get(a, {}).get(m)
             if not st or st["median"] is None:
@@ -541,8 +699,10 @@ def print_table(summary: dict, rounds: list, swaps: list, active: list[str]) -> 
                     lo, hi = p["ci95_t"]
                     ci = f"[{100 * lo:+.2f}, {100 * hi:+.2f}]%"
             sw = swap_med.get(a)
-            print(f"  {a:<24} {st['median']:>12.4f} {rel:>12} {ci:>22} "
-                  f"{'' if sw is None or math.isnan(sw) else f'{sw:.2f}':>8}")
+            print(f"  {a:<{w}} {st['median']:>12.4f} {rel:>12} {ci:>22} "
+                  f"{'' if sw is None or math.isnan(sw) else f'{sw:.2f}':>8}"
+                  + (f"  eliminated after round {eliminated[a]['round']} (n={st['n']})"
+                     if a in eliminated else ""))
 
 
 if __name__ == "__main__":
