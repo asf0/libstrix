@@ -544,10 +544,19 @@ VLLM_ENABLE_V1_MULTIPROCESSING=0 bench/container/run.sh python bench/model/hot_a
 Prefill is noisier: half-width 0.24 % at 2k and 0.28 % at 8k in one engine,
 0.60 % and 1.53 % across the 6 starts.
 
+**HIP kernels.** `bench/model/hot_hip_build.py` (on the host, in the build
+environment of the image) compiles one op's `.hip` source, or an edited copy
+given with `--src`, into a side library that registers it under its own
+name; `hot_candidates/hip_op.py:lib=<file>.so` loads it and points
+`torch.ops.strix.<op>` at it. An edit gives a new library; libraries stay
+loaded. `inkling_rel_attn_decode` compiles in 15 s, and rebuilt unchanged it
+is bit-identical and within noise of the built-in (+0.16 %, 95 % interval
+-0.20 to +0.52 %, batch 1 after 16k). An op that calls into another source
+file needs `--extra-src`; a changed signature needs `--schema` and its own
+candidate; `w8a16_skinny_gemm` takes 345 s to compile.
+
 **Limits**
 
-- HIP kernels are compiled into `_C.so`: a candidate can change the
-  arguments a `torch.ops.strix.*` call gets, not the kernel.
 - A model under torch.compile is refused without `--recompile`. Inkling 2
   Mini runs uncompiled with `FULL_DECODE_ONLY` graphs.
 - Decode kernels are captured in graphs; prefill and mixed batches run them
