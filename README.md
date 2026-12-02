@@ -181,6 +181,8 @@ which of the three dominates decides the next tile change.
 `bench/model/e2e_check.py` and `bench/model/gsm8k_check.py` are greedy and
 accuracy A/B checks with and without the plugin; `bench/model/kld_check.py`
 needs a wikitext-2-raw directory via `--corpus` or `STRIX_WIKITEXT`.
+`bench/model/hot_ab.py` ranks kernel variants inside one running engine,
+edited HIP kernels included ([docs/hot-ab.md](docs/hot-ab.md)).
 
 ## Layout
 
