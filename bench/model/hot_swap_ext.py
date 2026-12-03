@@ -24,7 +24,11 @@ is a plain dict of JSON scalars, refused unless `patch` accepts every key
 A candidate wraps the function it expects to run in `counted(fn)` (imported
 from this module): after a recapture the swap fails unless a counted
 function ran during graph capture, so a candidate whose target is owned by
-another implementation (or never captured) is refused, not benchmarked.
+another implementation (or never captured) is refused, not benchmarked. A
+candidate for an eager-only path (prefill kernels outside the decode graphs)
+sets `EAGER_ONLY = True`: the capture check is skipped, the swap result says
+`eager_only`, and hot_ab.py refuses the arm instead if no counted function
+ran in its correctness pass.
 
 Compiled models (torch.compile, compiled submodules) are refused unless
 `recompile=True`: a swapped function may be traced into the compiled graph,
@@ -374,6 +378,7 @@ class StrixHotSwap:
         undo = st["undo"]
         st["undo"] = None
         st["candidate"], st["path"], st["params"] = "baseline", None, None
+        st["eager_only"] = False
         if undo is not None:
             undo()
 
@@ -398,6 +403,7 @@ class StrixHotSwap:
             raise RuntimeError(f"strix_swap: {p}: patch() must return an undo function")
         st["modules"].append(mod)
         st["undo"], st["candidate"], st["path"] = undo, p.stem, str(p)
+        st["eager_only"] = bool(getattr(mod, "EAGER_ONLY", False))
         st["params"] = dict(params) if params else None
 
     def _strix_check_idle(self, what: str) -> None:
@@ -419,6 +425,8 @@ class StrixHotSwap:
                 "the function it expects to run"
             )
         cap = sum(c.capture for c in _COUNTERS)
+        if cap == 0 and st.get("eager_only"):
+            return 0  # checked on the eager calls instead (hot_ab.py)
         if cap == 0:
             raise RuntimeError(
                 f"strix_swap {st['candidate']}: patched function never ran during "
@@ -453,6 +461,7 @@ class StrixHotSwap:
             "breakable": info["breakable"],
             "compiled": info["compiled"],
             "capture_calls": cap,
+            "eager_only": bool(st.get("eager_only")),
             "num_capture_descs": info["num_capture_descs"],
             "counters": _counters(),
             "gpu_mem_before": mem0,
@@ -543,6 +552,7 @@ class StrixHotSwap:
             "path": st["path"],
             "params": st["params"],
             "graphs_of": st["graphs_of"],
+            "eager_only": bool(st.get("eager_only")),
             "num_reqs": self.model_runner.req_states.num_reqs,
             "counters": _counters(),
             **self._strix_compile_info(),
@@ -584,7 +594,8 @@ class StrixHotSwap:
                     "hot_swap_ext: %s after capture: %d capture descs, counters %s",
                     st["candidate"], info["num_capture_descs"], _counters(),
                 )
-                if info["num_capture_descs"] > 0 and _COUNTERS and cap == 0:
+                if (info["num_capture_descs"] > 0 and _COUNTERS and cap == 0
+                        and not st.get("eager_only")):
                     raise RuntimeError(
                         f"STRIX_HOT_CANDIDATE {path}: patched function never ran "
                         "during graph capture: another implementation owns this "

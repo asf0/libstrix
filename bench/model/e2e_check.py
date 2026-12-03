@@ -119,6 +119,11 @@ def main() -> None:
         help="vLLM KV cache dtype, e.g. int8_per_token_head",
     )
     p.add_argument(
+        "--attention-backend",
+        default="TRITON_ATTN",
+        help="'' lets vLLM pick (MLA models, e.g. Raon-1-mini, need their own)",
+    )
+    p.add_argument(
         "--ctx",
         type=int,
         default=0,
@@ -153,7 +158,7 @@ def main() -> None:
         gpu_memory_utilization=args.gpu_memory_utilization,
         max_num_seqs=8,
         enable_prefix_caching=False,
-        attention_backend="TRITON_ATTN",
+        attention_backend=args.attention_backend or None,
         kv_cache_dtype=args.kv_cache_dtype,
         # Same prefill chunk as profile_model for long prompts.
         **({"max_num_batched_tokens": 8192} if args.ctx else {}),

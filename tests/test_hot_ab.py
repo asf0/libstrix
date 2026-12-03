@@ -672,3 +672,58 @@ def test_one_capture_stream(monkeypatch):
     assert seen == ["startup-stream", "startup-stream", "given"]
     with w._strix_one_capture_stream():  # cached for later swaps
         assert user.graph_capture("dev") == "startup-stream"
+
+
+def test_eager_only_skips_capture_check(monkeypatch, tmp_path):
+    """EAGER_ONLY = True: a candidate whose counted function never runs under
+    graph capture is accepted (hot_ab.py checks its eager calls instead);
+    without the flag the swap is refused. Undo clears the flag."""
+    ext = _real_ext(monkeypatch)
+    body = (
+        '"""test candidate"""\n'
+        "from hot_swap_ext import counted\n"
+        "def patch():\n"
+        "    f = counted(lambda: None, name='prefill_op')\n"
+        "    return lambda: None\n"
+    )
+    eager, plain = tmp_path / "eager.py", tmp_path / "plain.py"
+    eager.write_text(body + "EAGER_ONLY = True\n")
+    plain.write_text(body)
+    w = ext.StrixHotSwap()
+    w._strix_patch(str(eager))
+    assert w._strix_st()["eager_only"] is True
+    assert w._strix_took_effect(False) == 0
+    w._strix_undo()
+    assert w._strix_st()["eager_only"] is False
+    w._strix_patch(str(plain))
+    with pytest.raises(RuntimeError, match="never ran during graph capture"):
+        w._strix_took_effect(False)
+    w._strix_undo()
+
+
+def test_raon_prefill_candidates_are_eager_only():
+    """The Raon-1-mini prefill side-library candidates swap ops that only run
+    eagerly (prefill chunks are not graph-captured)."""
+    for name in ("raon_moe_wmma", "raon_kda_chunk", "raon_prefill7"):
+        tree = ast.parse((CAND / f"{name}.py").read_text())
+        flags = {
+            t.id: n.value.value for n in tree.body if isinstance(n, ast.Assign)
+            for t in n.targets if isinstance(t, ast.Name) and isinstance(n.value, ast.Constant)
+        }
+        assert flags.get("EAGER_ONLY") is True, name
+
+
+def test_w8s_v2_candidate_params():
+    """w8s_v2.py: the sweep parses, and a bad yt / occ or a missing lib is
+    refused before torch is touched."""
+    arms = util.parse_sweep(f"{CAND / 'w8s_v2.py'}:lib=/x.so,yt=0|1|4,occ=0|3")
+    assert len(arms) == 6
+    sys.path.insert(0, str(CAND))
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("w8s_v2_cand", CAND / "w8s_v2.py")
+    mod = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(mod)
+    for kw in ({"lib": None}, {"lib": "/x.so", "yt": 3}, {"lib": "/x.so", "occ": 8}):
+        with pytest.raises(ValueError):
+            mod.patch(**kw)
