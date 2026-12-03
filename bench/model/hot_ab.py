@@ -70,6 +70,31 @@ tests/test_hot_ab.py's simulation). The reported intervals are the plain
 95 % ones over the rounds each arm ran (fewer for an eliminated arm), and
 the result block states how many looks were taken.
 
+Screen (`--screen N`, N >= 3): before the main rounds, N rounds over every
+qualified arm on the primary's cell only (its depth and batch with
+--screen-steps decode steps, or its depth's prefill for a prefill metric),
+then one look: an arm whose interval lies entirely on the worse side of the
+baseline is dropped unless it is the best arm (the --eliminate rule), and
+--screen-keep K keeps at most the K best of the rest. The look takes its
+share of the Bonferroni split (planned looks = 1 + the main looks). Screen
+rounds are kept apart (JSON `screen`), never pooled with the main rounds.
+
+Workload (`--workload both|prefill|decode`): what a round times; prefill
+only for EAGER_ONLY candidates (the primary defaults to prefill_s_<first
+depth>), decode only for decode kernels. `--prefill-reps R` times each
+prefill R times per round and records the median (samples in the round's
+`prefill_samples`). The correctness check decodes in every workload.
+
+`.hip` arms: `--arm NAME=file.hip[:op=OP,D=A=1;B=2,extra=x.hip,eager=1]` (and
+`--sweep file.hip:D=A=1|A=2`) is an edited strix op source. `--submit`
+builds it on the host (hot_hip_build.build: the library under the checkout's
+profiles/hot-ab/hip) and queues the arm as hot_candidates/hip_op.py (or
+hip_op_eager.py with eager=1) with that library; a one-shot run or a server
+finds a library built before (the tag is computed from the files, no
+compiler) and otherwise stops before the engine starts, printing the host
+command. op defaults to the file's stem when that is an op, else the one op
+the file defines.
+
 Persistent engine: `--serve DIR` builds the engine once (the engine flags
 --recipe, --gpu-util, --max-model-len, --language-model-only) and runs the
 jobs queued in DIR one after another, each ending with a restore to the
@@ -101,6 +126,7 @@ from pathlib import Path
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import hot_ab_util as util  # noqa: E402
+import hot_hip_build as hip_build  # noqa: E402
 from text_prompts import TextPrompts  # noqa: E402
 
 # The checkout: relative paths of --serve / --submit resolve against it.
@@ -122,7 +148,8 @@ ENGINE_FLAGS = {"recipe": "--recipe", "gpu_util": "--gpu-util",
 JOB_DESTS = ("arm", "sweep", "max_arms", "eliminate", "stop_when_decided", "min_rounds",
              "primary", "resolution", "rounds", "depths", "batches", "decode_steps",
              "text_file", "out", "recompile", "no_recapture", "allow_divergence", "seed",
-             "check_depth", "check_prompts", "check_tokens")
+             "check_depth", "check_prompts", "check_tokens", "screen", "screen_steps",
+             "screen_keep", "workload", "prefill_reps")
 
 
 def alive_through_last(metrics: list) -> int:
@@ -255,6 +282,19 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--check-depth", type=int, default=2048)
     ap.add_argument("--check-prompts", type=int, default=2, help="single prompts checked")
     ap.add_argument("--check-tokens", type=int, default=48)
+    s = ap.add_argument_group("screen and workload")
+    s.add_argument("--screen", type=int, default=0, metavar="N",
+                   help="N >= 3 short rounds on --primary's cell first; drop arms clearly "
+                   "worse than the baseline (default 0: off)")
+    s.add_argument("--screen-steps", type=int, metavar="STEPS",
+                   help="decode steps of a screen round (default: --decode-steps)")
+    s.add_argument("--screen-keep", type=int, metavar="K",
+                   help="after the screen keep at most the K best candidate arms")
+    s.add_argument("--workload", choices=util.WORKLOADS, default="both",
+                   help="what a round times: prefill and decode (default), prefill only "
+                   "(EAGER_ONLY candidates), decode only")
+    s.add_argument("--prefill-reps", type=int, default=1, metavar="R",
+                   help="time each prefill R times per round, record the median")
     g = ap.add_argument_group("persistent engine")
     g.add_argument("--serve", metavar="DIR",
                    help="build the engine once (engine flags) and run the jobs queued in DIR")
@@ -277,7 +317,8 @@ def job_from_args(args) -> util.Job:
         allow_divergence=args.allow_divergence, no_recapture=list(args.no_recapture),
         recompile=args.recompile, check_depth=args.check_depth,
         check_prompts=args.check_prompts, check_tokens=args.check_tokens, seed=args.seed,
-        text_file=args.text_file,
+        text_file=args.text_file, screen=args.screen, screen_steps=args.screen_steps,
+        screen_keep=args.screen_keep, workload=args.workload, prefill_reps=args.prefill_reps,
     )
 
 
@@ -287,6 +328,17 @@ def make_plan(job: util.Job) -> dict:
         return util.plan_job(job)
     except ValueError as e:
         raise SystemExit(str(e)) from None
+
+
+def resolve_hip(job: util.Job, mode: str, lib_root: str | None = None) -> util.Job:
+    """util.resolve_hip_arms against this checkout, its errors as SystemExit
+    (mode "build" on the host for --submit, "lookup" where the engine runs)."""
+    try:
+        return util.resolve_hip_arms(job, ROOT, mode, lib_root=lib_root)
+    except (ValueError, FileNotFoundError, hip_build.ToolchainError) as e:
+        raise SystemExit(str(e)) from None
+    except hip_build.BuildError as e:
+        raise SystemExit(f"{e} (the compiler's output is above)") from None
 
 
 class Session:
@@ -412,7 +464,7 @@ class Session:
 def job_settings(session: Session, job: util.Job, plan: dict, serve: dict | None = None) -> dict:
     """The settings block of the results (printed before the run)."""
     max_seqs = session.max_seqs
-    if max_seqs is not None and max(job.batches) > max_seqs:
+    if max_seqs is not None and job.workload != "prefill" and max(job.batches) > max_seqs:
         raise SystemExit(f"--batches {','.join(map(str, job.batches))}: the recipe's "
                          f"max_num_seqs is {max_seqs}")
     settings = {
@@ -435,6 +487,16 @@ def job_settings(session: Session, job: util.Job, plan: dict, serve: dict | None
                   "batch": session.check_bs, "tokens": job.check_tokens},
         "sequential": plan["sequential"],
     }
+    # Keys of the newer options only when used: a default run's settings
+    # keep their shape.
+    if job.workload != "both":
+        settings["workload"] = job.workload
+    if job.prefill_reps != 1:
+        settings["prefill_reps"] = job.prefill_reps
+    if plan.get("screen"):
+        settings["screen"] = plan["screen"]
+    if job.hip:
+        settings["hip_arms"] = job.hip
     if serve is not None:
         settings["serve"] = serve
     return settings
@@ -456,22 +518,28 @@ def run_job(session: Session, job: util.Job, plan: dict, settings: dict,
     sp, gen, state = session.sp, session.gen, session.state
     spec_counts, rpc = session.spec_counts, session.rpc
 
-    def hold_for(bs: int, depth: int) -> int | None:
+    screen = plan.get("screen")
+
+    def hold_for(bs: int, depth: int, steps: int | None = None) -> int | None:
         if bs == 1:
             return None
-        h = hold_tokens([depth] * bs, job.decode_steps, budget, per_step)
+        h = hold_tokens([depth] * bs, job.decode_steps if steps is None else steps,
+                        budget, per_step)
         if depth + h > max_len:
             raise SystemExit(
                 f"batch {bs} at {depth}: {depth + h} tokens > max_model_len {max_len}"
             )
         return h
 
-    for bs in batches:
-        for d in depths:
-            hold_for(bs, d)
-    if sequential and sequential["primary"] not in util.metric_names(depths, batches, bool(spec)):
-        raise SystemExit(f"--primary {sequential['primary']}: not a metric of this workload "
-                         f"({', '.join(util.metric_names(depths, batches, bool(spec)))})")
+    if job.workload != "prefill":
+        for bs in batches:
+            for d in depths:
+                hold_for(bs, d)
+    names = util.metric_names(depths, batches, bool(spec), job.workload)
+    primary = (sequential or screen or {}).get("primary")
+    if primary and primary not in names:
+        raise SystemExit(f"--primary {primary}: not a metric of this workload "
+                         f"({', '.join(names)})")
 
     # Fixed prompts: built once, the same for every arm and round.
     tok = session.llm.get_tokenizer()
@@ -489,28 +557,50 @@ def run_job(session: Session, job: util.Job, plan: dict, settings: dict,
     check_single = make(job.check_prompts, job.check_depth)
     check_batch = make(check_bs, job.check_depth)
 
-    def workload(label: str, timed: bool = True) -> tuple[dict, list[str]]:
+    # What a round times: the main workload, or the screen's cell.
+    main_wl = {"workload": job.workload, "depths": depths,
+               "batches": [] if job.workload == "prefill" else batches,
+               "decode_steps": job.decode_steps, "prefill_reps": job.prefill_reps}
+
+    def workload(label: str, timed: bool = True, wl: dict | None = None
+                 ) -> tuple[dict, list[str], dict]:
+        """(metrics, invalid cells, prefill samples when repeated)."""
+        wl = wl or main_wl
+        steps, reps = wl["decode_steps"], wl["prefill_reps"]
         metrics: dict[str, float] = {}
         invalid: list[str] = []
-        for d in depths:
-            outs, wall = gen([prefill_p[d]], sp(1))
-            m = outs[0].metrics
-            metrics[f"prefill_s_{d}"] = m.first_token_ts - m.scheduled_ts
-            metrics[f"prefill_wall_s_{d}"] = wall
-            if timed:
-                hotab(label, f"prefill_s_{d}={metrics[f'prefill_s_{d}']:.4f}")
-            for bs in batches:
+        samples: dict[str, list[float]] = {}
+        for d in wl["depths"]:
+            if wl["workload"] != "decode":
+                vals, walls = [], []
+                for _ in range(reps):
+                    outs, wall = gen([prefill_p[d]], sp(1))
+                    m = outs[0].metrics
+                    vals.append(m.first_token_ts - m.scheduled_ts)
+                    walls.append(wall)
+                metrics[f"prefill_s_{d}"] = statistics.median(vals)
+                metrics[f"prefill_wall_s_{d}"] = statistics.median(walls)
+                if reps > 1:
+                    samples[f"prefill_s_{d}"] = vals
+                    samples[f"prefill_wall_s_{d}"] = walls
+                if timed:
+                    hotab(label, f"prefill_s_{d}={metrics[f'prefill_s_{d}']:.4f}"
+                          + (f" (median of {reps}: {min(vals):.4f}..{max(vals):.4f})"
+                             if reps > 1 else ""))
+            if wl["workload"] == "prefill":
+                continue
+            for bs in wl["batches"]:
                 batch = decode_p[(bs, d)]
-                h = hold_for(bs, d)
-                sps = [sp(1 + job.decode_steps)] if h is None else (
-                    [sp(h) for _ in batch[1:]] + [sp(1 + job.decode_steps)]
+                h = hold_for(bs, d, steps)
+                sps = [sp(1 + steps)] if h is None else (
+                    [sp(h) for _ in batch[1:]] + [sp(1 + steps)]
                 )
                 d0, a0 = spec_counts() if spec else (0.0, 0.0)
                 outs, wall = gen(batch, sps)
                 o = outs[-1]
                 n_out = len(o.outputs[0].token_ids)
                 key = f"b{bs}_ctx{d}"
-                ok = n_out == 1 + job.decode_steps
+                ok = n_out == 1 + steps
                 if bs > 1:
                     ms = [x.metrics for x in outs]
                     alive = alive_through_last(ms)
@@ -531,7 +621,7 @@ def run_job(session: Session, job: util.Job, plan: dict, settings: dict,
                           f"tok_s={metrics.get(f'decode_tok_s_{key}', float('nan')):.2f}",
                           f"ms={metrics.get(f'decode_ms_{key}', float('nan')):.3f}",
                           "" if ok else "INVALID")
-        return metrics, invalid
+        return metrics, invalid, samples
 
     def short_pass() -> None:
         """Untimed: every batch size at the shallowest depth, a few tokens
@@ -644,6 +734,93 @@ def run_job(session: Session, job: util.Job, plan: dict, settings: dict,
         _, info["verdict"] = util.qualify_verdict(info, job.allow_divergence)
         hotab(f"  {name}: {info['verdict']}")
 
+    def timed_round(rnd, label: str, name: str, wl: dict | None = None) -> dict:
+        """Swap `name` in, re-check one prompt, time the workload: the
+        round record."""
+        t_arm = time.perf_counter()
+        res = switch(name, rnd)
+        short_pass()
+        c = compare(ref[:1], check(False))
+        before = state()["counters"]
+        metrics, invalid, samples = workload(label, wl=wl)
+        after = state()["counters"]
+        rec = {
+            "round": rnd if isinstance(rnd, int) else int(rnd.removeprefix("screen")),
+            "arm": name,
+            "metrics": metrics,
+            "invalid": invalid,
+            "check": describe(c),
+            "swap_s": res["swap_s"],
+            "counters_before": before,
+            "counters_after": after,
+            "wall_s": time.perf_counter() - t_arm,
+        }
+        if samples:
+            rec["prefill_samples"] = samples
+        hotab(f"{label} check {describe(c)}" + (f" INVALID {invalid}" if invalid else ""))
+        return rec
+
+    # The screen: short rounds on the primary's cell, one look, the losers
+    # dropped before the main rounds (whose statistics never see these).
+    screen_out = None
+    if screen:
+        screen_rounds: list[dict] = []
+        dropped: dict[str, dict] = {}
+        swl = {k: screen[k] for k in ("workload", "depths", "batches", "decode_steps",
+                                       "prefill_reps")}
+        t_screen = time.perf_counter()
+        screen_active = active[:]
+        dec = None
+        if len(active) < 2:
+            hotab("screen: no candidate arm qualified; skipped")
+        else:
+            cell = (f"prefill at {swl['depths'][0]}" if swl["workload"] == "prefill" else
+                    f"batch {swl['batches'][0]} at {swl['depths'][0]}, "
+                    f"{swl['decode_steps']} decode steps")
+            hotab(f"screen: {screen['rounds']} rounds of {len(active)} arms on "
+                  f"{screen['primary']} ({cell}); one look at alpha {screen['alpha_look']:.4g} "
+                  f"(0.05 / {screen['planned_looks']} planned looks)")
+            srng = random.Random(f"screen-{job.seed}")
+            for r in range(screen["rounds"]):
+                order = active[:]
+                srng.shuffle(order)
+                hotab(f"screen round {r} order {order}")
+                for name in order:
+                    screen_rounds.append(timed_round(f"screen{r}", f"screen round={r} arm={name}",
+                                                     name, swl))
+            dec = util.sequential_decision(screen_rounds, active, screen["primary"],
+                                           screen["alpha_look"], job.resolution, eliminate=True)
+            for a, st_a in dec["arms"].items():
+                ci = st_a["ci"]
+                hotab(f"screen {a}: {st_a['verdict']}",
+                      "" if ci is None else
+                      f"rel {100 * st_a['rel_diff_mean']:+.2f}% "
+                      f"CI({1 - dec['alpha']:.4f}) [{100 * ci[0]:+.2f}, {100 * ci[1]:+.2f}]%"
+                      f" n={st_a['n']}")
+            dropped = util.screen_drop(dec, active, screen["keep"])
+            for a, d in dropped.items():
+                arm_info[a]["status"] = "dropped_in_screen"
+                arm_info[a]["screen"] = d
+                hotab(f"DROPPED {a} in the screen: {d['reason']}")
+            active = [a for a in active if a not in dropped]
+        wall = time.perf_counter() - t_screen
+        screen_out = {
+            "rounds": screen_rounds,
+            "summary": util.summarize(screen_rounds),
+            "dropped": dropped,
+            "arms": screen_active,
+            "survivors": active,
+            "look": None if dec is None else {k: dec[k] for k in
+                                              ("alpha", "primary", "direction", "best", "arms")},
+            "wall_s": wall,
+        }
+        if dec is not None:
+            hotab(f"screen: {len(active) - 1} of {len(screen_active) - 1} candidate arms go on "
+                  f"({', '.join(active[1:]) or 'none'}); {len(screen_rounds)} arm-rounds in "
+                  f"{wall:.0f} s")
+            print(f"\nscreen ({screen['rounds']} rounds, kept apart from the main rounds)")
+            print_table(screen_out["summary"], screen_rounds, swaps, screen_active)
+
     rounds: list[dict] = []
     first_result: dict[str, float] = {}
     order_rng = random.Random(job.seed)
@@ -689,36 +866,24 @@ def run_job(session: Session, job: util.Job, plan: dict, settings: dict,
                 "baseline_vs_baseline": bb,
                 "swaps": swaps,
                 "startup_state": st0,
+                **({} if screen_out is None else {"screen": screen_out}),
                 **({} if serve is None else
                    {"serve": {**serve, "baseline_ref_from": ref_from}}),
             },
         )
 
-    for rnd in range(job.rounds):
+    if screen_out is not None:
+        save()  # the screen's results, before the main rounds
+    main_rounds = job.rounds
+    if screen and len(active) < 2:
+        hotab("screen: no candidate arm left; the main rounds are skipped")
+        main_rounds = 0
+    for rnd in range(main_rounds):
         order = alive[:]
         order_rng.shuffle(order)
         hotab(f"round {rnd} order {order}")
         for name in order:
-            t_arm = time.perf_counter()
-            res = switch(name, rnd)
-            short_pass()
-            c = compare(ref[:1], check(False))
-            before = state()["counters"]
-            metrics, invalid = workload(f"round={rnd} arm={name}")
-            after = state()["counters"]
-            rounds.append({
-                "round": rnd,
-                "arm": name,
-                "metrics": metrics,
-                "invalid": invalid,
-                "check": describe(c),
-                "swap_s": res["swap_s"],
-                "counters_before": before,
-                "counters_after": after,
-                "wall_s": time.perf_counter() - t_arm,
-            })
-            hotab(f"round={rnd} arm={name} check {describe(c)}"
-                  + (f" INVALID {invalid}" if invalid else ""))
+            rounds.append(timed_round(rnd, f"round={rnd} arm={name}", name))
             first_result.setdefault(name, time.perf_counter() - t_start)
         if sequential and rnd + 1 >= job.min_rounds:
             dec = util.sequential_decision(
@@ -757,7 +922,8 @@ def run_job(session: Session, job: util.Job, plan: dict, settings: dict,
         q = summary["sequential"]
         hotab(f"sequential: {q['n_looks']} looks (after rounds {job.min_rounds - 1}.."
               f"{q['rounds_run'] - 1} of max {job.rounds - 1}), decisions at per-look alpha "
-              f"{q['alpha_look']:.4g} (0.05 / {q['planned_looks']} planned looks); "
+              f"{q['alpha_look']:.4g} (0.05 / {q['planned_looks']} planned looks"
+              f"{', the screen one of them' if q.get('screen_looks') else ''}); "
               f"{'stopped early' if stopped_at is not None and stopped_at + 1 < job.rounds else 'ran to --rounds'}"
               f"; eliminated {json.dumps({a: e['round'] for a, e in eliminated.items()})};"
               f" {q['arm_rounds_run']} of {q['arm_rounds_full']} arm-rounds run"
@@ -901,6 +1067,7 @@ def run_spooled(session: Session, spool: util.Spool, server: Server, path: Path)
                 job = util.Job.from_dict(rec.get("job")).with_paths(
                     lambda p: util.repo_path(p, ROOT))
                 recompile = job.recompile
+                job = resolve_hip(job, "lookup")
                 plan = make_plan(job)
                 info = {"job": jid, "spool": str(spool.root), "submitted": rec.get("submitted"),
                         "submit_root": rec.get("root")}
@@ -1089,6 +1256,19 @@ def submit(args, ap) -> int:
     job = job_from_args(args).with_paths(lambda p: util.repo_path(p, ROOT))
     try:
         job.validate()
+        hip = bool(util.hip_arms(job))
+    except ValueError as e:
+        raise SystemExit(str(e)) from None
+    if hip:
+        # Build the .hip arms here, on the host (the engine side has no HIP
+        # compiler), once a server is there to run them; lib= names the
+        # library as the server sees the checkout.
+        alive, why = spool.alive()
+        if not alive:
+            print(why, file=sys.stderr)
+            return NO_SERVER
+        job = resolve_hip(job, "build", lib_root=(spool.server() or {}).get("root"))
+    try:
         plan = util.plan_job(job)
     except ValueError as e:
         raise SystemExit(str(e)) from None
@@ -1126,7 +1306,7 @@ def main(argv: list[str] | None = None) -> int:
     if args.stop:
         ap.error("--stop goes with --submit")
 
-    job = job_from_args(args)
+    job = resolve_hip(job_from_args(args), "lookup")
     plan = make_plan(job)
     session = Session(args.recipe, args.gpu_util, args.max_model_len, args.language_model_only)
     settings = job_settings(session, job, plan)

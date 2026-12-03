@@ -23,6 +23,7 @@ import json
 import math
 import os
 import random
+import re
 import shlex
 import statistics
 import sys
@@ -331,20 +332,45 @@ def metric_direction(name: str) -> int:
                      f"{', '.join(p for p, _ in DIRECTIONS)})")
 
 
-def metric_names(depths: list[int], batches: list[int], spec: bool) -> list[str]:
+# hot_ab.py --workload: what each round times.
+WORKLOADS = ("both", "prefill", "decode")
+_DECODE_CELL = re.compile(r"^(?:decode_tok_s|decode_ms|accept)_b(\d+)_ctx(\d+)$")
+_PREFILL_CELL = re.compile(r"^(?:prefill_s|prefill_wall_s)_(\d+)$")
+
+
+def metric_names(depths: list[int], batches: list[int], spec: bool,
+                 workload: str = "both") -> list[str]:
     """Metrics hot_ab.py's workload produces, in its order."""
     out = []
     for d in depths:
-        out += [f"prefill_s_{d}", f"prefill_wall_s_{d}"]
+        if workload != "decode":
+            out += [f"prefill_s_{d}", f"prefill_wall_s_{d}"]
+        if workload == "prefill":
+            continue
         for bs in batches:
             key = f"b{bs}_ctx{d}"
             out += [f"decode_tok_s_{key}", f"decode_ms_{key}"] + ([f"accept_{key}"] if spec else [])
     return out
 
 
-def default_primary(depths: list[int], batches: list[int]) -> str:
-    """The first decode_tok_s_* metric of the workload."""
+def default_primary(depths: list[int], batches: list[int], workload: str = "both") -> str:
+    """The first decode_tok_s_* metric of the workload; prefill_s_<first
+    depth> when it times prefill only."""
+    if workload == "prefill":
+        return f"prefill_s_{depths[0]}"
     return next(m for m in metric_names(depths, batches, False) if m.startswith("decode_tok_s_"))
+
+
+def metric_cell(name: str) -> dict:
+    """The workload cell a metric is measured in: {"kind": "decode",
+    "depth", "batch"} or {"kind": "prefill", "depth"}; ValueError otherwise."""
+    m = _DECODE_CELL.match(name)
+    if m:
+        return {"kind": "decode", "depth": int(m.group(2)), "batch": int(m.group(1))}
+    m = _PREFILL_CELL.match(name)
+    if m:
+        return {"kind": "prefill", "depth": int(m.group(1))}
+    raise ValueError(f"metric {name!r}: not a prefill_s_<depth> or *_b<batch>_ctx<depth> metric")
 
 
 def look_alpha(alpha: float, rounds: int, min_rounds: int) -> float:
@@ -491,10 +517,28 @@ def check_params(path: str, params: dict, what: str) -> None:
                          f"(accepts {sorted(accepted) or 'none'})")
 
 
+def split_arm(spec: str) -> tuple[str, str, str]:
+    """`NAME=REST` as (NAME, "=", REST), like str.partition("="), except that
+    a NAME holding `[...]` (a sweep arm's name, `stem[key=val]`) keeps the
+    `=` inside the brackets."""
+    head = spec.partition("=")[0]
+    if "[" in head:
+        close = spec.find("]", spec.index("["))
+        if close != -1 and spec[close + 1:close + 2] == "=":
+            return spec[:close + 1], "=", spec[close + 2:]
+    return spec.partition("=")
+
+
+def _no_hip(path: str, what: str) -> None:
+    if is_hip(path):
+        raise ValueError(f"{what}: a .hip arm is built into a side library first "
+                         "(resolve_hip_arms; hot_ab.py does it before planning)")
+
+
 def parse_arm(spec: str) -> tuple[str, str | None, dict | None]:
     """`baseline`, `NAME=path.py` or `NAME=path.py:key=val,key=val` ->
     (name, absolute path or None, params or None)."""
-    name, sep, rest = spec.partition("=")
+    name, sep, rest = split_arm(spec)
     if not sep:
         if name != "baseline":
             raise ValueError(f"--arm {spec}: give NAME=PATH (or baseline)")
@@ -502,6 +546,7 @@ def parse_arm(spec: str) -> tuple[str, str | None, dict | None]:
     if name == "baseline":
         raise ValueError(f"--arm {spec}: duplicate or reserved name")
     path, sep, ptext = rest.partition(":")
+    _no_hip(path, f"--arm {spec}")
     path = _candidate_file(path, f"--arm {spec}")
     if not sep:
         return name, path, None
@@ -517,6 +562,7 @@ def parse_sweep(spec: str) -> list[tuple[str, str, dict]]:
     path, sep, ptext = spec.partition(":")
     if not sep or not ptext:
         raise ValueError(f"--sweep {spec}: give path.py:key=v1|v2,...")
+    _no_hip(path, f"--sweep {spec}")
     path = _candidate_file(path, f"--sweep {spec}")
     axes = [(k, v.split("|")) for k, v in _split_params(ptext, f"--sweep {spec}")]
     check_params(path, {k: None for k, _ in axes}, f"--sweep {spec}")
@@ -698,6 +744,15 @@ class Job:
     check_tokens: int = 48
     seed: int = 0
     text_file: str | None = None
+    # --screen N rounds on the primary's cell before the main rounds.
+    screen: int = 0
+    screen_steps: int | None = None
+    screen_keep: int | None = None
+    # --workload both|prefill|decode, --prefill-reps R (median per round).
+    workload: str = "both"
+    prefill_reps: int = 1
+    # Set by resolve_hip_arms: arm name -> the .hip build behind its library.
+    hip: dict = dataclasses.field(default_factory=dict)
 
     def to_dict(self) -> dict:
         return dataclasses.asdict(self)
@@ -729,6 +784,10 @@ class Job:
                 "strs": isinstance(v, list) and all(isinstance(x, str) for x in v),
                 "posints": isinstance(v, list) and len(v) > 0 and all(
                     isinstance(x, int) and not isinstance(x, bool) and x >= 1 for x in v),
+                "nonneg": isinstance(v, int) and not isinstance(v, bool) and v >= 0,
+                "optpos": v is None or (isinstance(v, int) and not isinstance(v, bool) and v >= 1),
+                "workload": v in WORKLOADS,
+                "dict": isinstance(v, dict),
             }[kind]
             if not ok:
                 raise ValueError(f"job: {name}={v!r} is not {_KIND_TEXT[kind]}")
@@ -751,13 +810,21 @@ _JOB_KINDS = {
     "stop_when_decided": "bool", "min_rounds": "int", "primary": "optstr",
     "resolution": "float", "allow_divergence": "bool", "no_recapture": "strs",
     "recompile": "bool", "check_depth": "pos", "check_prompts": "pos", "check_tokens": "pos",
-    "seed": "int", "text_file": "optstr",
+    "seed": "int", "text_file": "optstr", "screen": "nonneg", "screen_steps": "optpos",
+    "screen_keep": "optpos", "workload": "workload", "prefill_reps": "pos", "hip": "dict",
 }
 _KIND_TEXT = {
     "int": "an integer", "pos": "an integer >= 1", "float": "a number", "bool": "true/false",
     "str": "a non-empty string", "optstr": "a non-empty string or null",
     "strs": "a list of strings", "posints": "a non-empty list of integers >= 1",
+    "nonneg": "an integer >= 0", "optpos": "an integer >= 1 or null",
+    "workload": f"one of {', '.join(WORKLOADS)}", "dict": "an object",
 }
+# The screen's t interval from 2 rounds has 1 degree of freedom: critical
+# value 12.7 at alpha 0.05, 89 at 0.05 / 7 (a screen plus 6 main looks), an
+# interval of 0.6-4 % at the in-engine decode noise (per-round sd ~0.06 %).
+# From 3 rounds it is 4.3 / 11.8 (0.16-0.43 %), from 5 rounds 2.8 / 5.1.
+MIN_SCREEN_ROUNDS = 3
 
 
 def map_spec_path(spec: str, fn, sweep: bool = False) -> str:
@@ -766,7 +833,7 @@ def map_spec_path(spec: str, fn, sweep: bool = False) -> str:
     if sweep:
         path, sep, rest = spec.partition(":")
         return fn(path) + sep + rest
-    name, sep, rest = spec.partition("=")
+    name, sep, rest = split_arm(spec)
     if not sep:
         return spec
     path, sep2, params = rest.partition(":")
@@ -797,14 +864,23 @@ def plan_job(job: Job) -> dict:
     for name in job.no_recapture:
         if name not in arms or name == "baseline":
             raise ValueError(f"--no-recapture {name}: not a candidate arm")
-    sequential = None
-    if job.eliminate or job.stop_when_decided:
-        primary = job.primary or default_primary(job.depths, job.batches)
+    check_workload(job)
+    sequential = screen = None
+    seq = job.eliminate or job.stop_when_decided
+    primary = job.primary or default_primary(job.depths, job.batches, job.workload)
+    if seq or job.screen:
         try:
             metric_direction(primary)
-            alpha_look = look_alpha(SEQ_ALPHA, job.rounds, job.min_rounds)
+            if seq:
+                look_alpha(SEQ_ALPHA, job.rounds, job.min_rounds)
         except ValueError as e:
             raise ValueError(f"--primary/--min-rounds: {e}") from None
+        check_primary(primary, job)
+    # Every look, the screen's included, takes an equal share of the family
+    # alpha (Bonferroni over all planned looks).
+    main_looks = job.rounds - job.min_rounds + 1 if seq else 0
+    planned = main_looks + (1 if job.screen else 0)
+    if seq:
         if job.min_rounds < 2:
             raise ValueError("--min-rounds must be >= 2 (no interval from one round)")
         sequential = {
@@ -814,12 +890,274 @@ def plan_job(job: Job) -> dict:
             "stop_when_decided": job.stop_when_decided,
             "min_rounds": job.min_rounds,
             "max_rounds": job.rounds,
-            "planned_looks": job.rounds - job.min_rounds + 1,
+            "planned_looks": planned,
             "alpha": SEQ_ALPHA,
-            "alpha_look": alpha_look,
+            "alpha_look": SEQ_ALPHA / planned,
             "resolution": job.resolution,
         }
-    return {"arms": arms, "arm_params": arm_params, "sequential": sequential}
+        if job.screen:
+            sequential["screen_looks"] = 1
+    if job.screen:
+        screen = plan_screen(job, primary, arms, SEQ_ALPHA / planned, planned)
+    elif job.screen_steps is not None or job.screen_keep is not None:
+        raise ValueError("--screen-steps / --screen-keep go with --screen N")
+    return {"arms": arms, "arm_params": arm_params, "sequential": sequential, "screen": screen}
+
+
+def check_workload(job: Job) -> None:
+    """ValueError for --workload / --prefill-reps combinations that make no
+    sense."""
+    if job.workload == "decode" and job.prefill_reps > 1:
+        raise ValueError(f"--prefill-reps {job.prefill_reps}: --workload decode times no prefill")
+    if job.workload == "prefill":
+        given = [f for f, v, d in (("--batches", job.batches, [1, 4]),
+                                   ("--decode-steps", job.decode_steps, 128)) if v != d]
+        if given:
+            raise ValueError(f"{', '.join(given)}: --workload prefill runs no timed decode "
+                             "(leave them at their defaults)")
+
+
+def check_primary(primary: str, job: Job) -> None:
+    """ValueError when `primary` is not measured by the job's workload
+    (accept_* is allowed: whether there is a draft is known at run time)."""
+    names = metric_names(job.depths, job.batches, False, job.workload)
+    try:
+        cell = metric_cell(primary)
+    except ValueError:
+        cell = None
+    ok = cell is not None and (primary in names or (
+        primary.startswith("accept_") and job.workload != "prefill"
+        and cell["depth"] in job.depths and cell["batch"] in job.batches))
+    if not ok:
+        raise ValueError(f"--primary {primary}: not a metric of this workload "
+                         f"({', '.join(names)})")
+
+
+def plan_screen(job: Job, primary: str, arms: dict, alpha_look: float, planned: int) -> dict:
+    """The screen of --screen N: N rounds over the primary's cell only (its
+    depth and batch, --screen-steps decode steps; its depth's prefill for a
+    prefill metric), one look at alpha_look; ValueError when it cannot work."""
+    n = job.screen
+    if n < MIN_SCREEN_ROUNDS:
+        raise ValueError(f"--screen {n}: give >= {MIN_SCREEN_ROUNDS} rounds (the screen drops an "
+                         "arm on a t interval; from 2 rounds it has 1 degree of freedom, a "
+                         f"critical value of {t_crit(alpha_look, 1):.0f} at this alpha, and "
+                         "drops only grossly slower arms)" if n == 2 else
+                         f"--screen {n}: give >= {MIN_SCREEN_ROUNDS} rounds (no t interval "
+                         "from one round)")
+    if sum(1 for a in arms if a != "baseline") == 0:
+        raise ValueError("--screen: no candidate arm to screen")
+    cell = metric_cell(primary)
+    if cell["kind"] == "prefill":
+        if job.screen_steps is not None:
+            raise ValueError(f"--screen-steps: the screen times {primary}, a prefill metric "
+                             "(no decode steps)")
+        wl = {"workload": "prefill", "depths": [cell["depth"]], "batches": [],
+              "decode_steps": None, "prefill_reps": job.prefill_reps}
+    else:
+        steps = job.decode_steps if job.screen_steps is None else job.screen_steps
+        if steps > job.decode_steps:
+            raise ValueError(f"--screen-steps {steps} > --decode-steps {job.decode_steps}: "
+                             "the screen is the reduced workload")
+        wl = {"workload": "decode", "depths": [cell["depth"]], "batches": [cell["batch"]],
+              "decode_steps": steps, "prefill_reps": 1}
+    return {"rounds": n, "primary": primary, "direction": metric_direction(primary), **wl,
+            "keep": job.screen_keep, "alpha": SEQ_ALPHA, "alpha_look": alpha_look,
+            "planned_looks": planned, "resolution": job.resolution}
+
+
+def screen_drop(decision: dict, alive: list[str], keep: int | None,
+                baseline: str = "baseline") -> dict[str, dict]:
+    """The arms the screen drops, from one sequential_decision look over
+    `alive`: those it eliminates (interval entirely worse than the baseline,
+    not the best arm), then with `keep` all but the `keep` best survivors by
+    gain. {arm: {"reason", "n", "rel_diff_mean", "ci", "alpha"}}."""
+    def rec(a: str, reason: str) -> dict:
+        st = decision["arms"][a]
+        return {"reason": reason, "n": st["n"], "rel_diff_mean": st["rel_diff_mean"],
+                "ci": st["ci"], "alpha": decision["alpha"]}
+
+    dropped = {a: rec(a, "interval entirely worse than the baseline")
+               for a in decision["eliminate"]}
+    left = [a for a in alive if a != baseline and a not in dropped]
+    if keep is not None and len(left) > keep:
+        def gain(a):
+            g = decision["arms"][a]["gain"]
+            return -math.inf if g is None else g
+        ranked = sorted(left, key=gain, reverse=True)  # stable: ties keep arm order
+        for a in ranked[keep:]:
+            dropped[a] = rec(a, f"not among the {keep} best (--screen-keep)")
+    return dropped
+
+
+# -- .hip files as arms ------------------------------------------------------
+
+HIP_OPTIONS = ("op", "D", "extra", "eager")
+HIP_OUT = "profiles/hot-ab/hip"  # side libraries, under the checkout
+HIP_CANDIDATE = "bench/model/hot_candidates/hip_op.py"
+HIP_CANDIDATE_EAGER = "bench/model/hot_candidates/hip_op_eager.py"
+
+
+def is_hip(path: str) -> bool:
+    return str(path).endswith(".hip")
+
+
+@dataclasses.dataclass
+class HipArm:
+    """One arm given as a .hip file: `NAME=file.hip[:op=..,D=A=1;B=2,
+    extra=x.hip;y.hip,eager=1]`."""
+
+    name: str
+    src: str
+    op: str | None = None
+    defines: list = dataclasses.field(default_factory=list)
+    extra: list = dataclasses.field(default_factory=list)
+    eager: bool = False
+
+
+def _hip_options(pairs: list[tuple[str, str]], what: str) -> dict:
+    out: dict = {}
+    for key, val in pairs:
+        if key not in HIP_OPTIONS:
+            raise ValueError(f"{what}: a .hip arm takes {', '.join(HIP_OPTIONS)}, not {key}")
+        if key == "D":
+            defs = [d for d in val.split(";") if d]
+            for d in defs:
+                if not re.fullmatch(r"[A-Za-z_]\w*(=.*)?", d):
+                    raise ValueError(f"{what}: D={val}: {d!r} is not NAME or NAME=VAL")
+            out["defines"] = defs
+        elif key == "extra":
+            out["extra"] = [str(Path(e).resolve()) for e in val.split(";") if e]
+            for e in out["extra"]:
+                if not Path(e).is_file():
+                    raise ValueError(f"{what}: extra={val}: no file {e}")
+        elif key == "eager":
+            v = parse_value(val)
+            if not isinstance(v, bool) and v not in (0, 1):
+                raise ValueError(f"{what}: eager={val}: give true/false")
+            out["eager"] = bool(v)
+        else:
+            if not val:
+                raise ValueError(f"{what}: op= is empty")
+            out["op"] = val
+    return out
+
+
+def parse_hip_arm(spec: str) -> HipArm:
+    """`NAME=file.hip[:options]` -> HipArm (paths absolute)."""
+    name, _, rest = split_arm(spec)
+    path, sep, ptext = rest.partition(":")
+    what = f"--arm {spec}"
+    if name == "baseline":
+        raise ValueError(f"{what}: duplicate or reserved name")
+    src = _candidate_file(path, what)
+    opts = _hip_options(_split_params(ptext, what), what) if sep else {}
+    return HipArm(name=name, src=src, **opts)
+
+
+def parse_hip_sweep(spec: str) -> list[HipArm]:
+    """`file.hip:key=v1|v2,...` -> one HipArm per combination, named
+    `<stem>[key=v1,...]` as parse_sweep names them; a D value is one
+    `;`-separated list of defines (`D=A=1;B=2|A=2;B=2`)."""
+    path, sep, ptext = spec.partition(":")
+    what = f"--sweep {spec}"
+    if not sep or not ptext:
+        raise ValueError(f"{what}: give file.hip:key=v1|v2,...")
+    src = _candidate_file(path, what)
+    axes = [(k, v.split("|")) for k, v in _split_params(ptext, what)]
+    stem = Path(src).stem
+    out = []
+    for combo in itertools.product(*(vals for _, vals in axes)):
+        pairs = [(k, v) for (k, _), v in zip(axes, combo)]
+        label = ",".join(f"{k}={v}" for k, v in pairs)
+        out.append(HipArm(name=f"{stem}[{label}]", src=src, **_hip_options(pairs, what)))
+    return out
+
+
+def hip_arms(job: Job) -> list[tuple[int | None, HipArm]]:
+    """The .hip arms of a job: (index in job.arms, arm) for --arm, (None,
+    arm) for each combination of a .hip --sweep."""
+    out: list[tuple[int | None, HipArm]] = []
+    for i, spec in enumerate(job.arms):
+        name, sep, rest = split_arm(spec)
+        if sep and is_hip(rest.partition(":")[0]):
+            out.append((i, parse_hip_arm(spec)))
+    for spec in job.sweeps:
+        if is_hip(spec.partition(":")[0]):
+            out += [(None, a) for a in parse_hip_sweep(spec)]
+    return out
+
+
+def resolve_hip_arms(job: Job, root, mode: str, out=None, lib_root=None, build=None,
+                     log=None) -> Job:
+    """`job` with every .hip arm (and .hip sweep) turned into an arm of
+    hot_candidates/hip_op.py (hip_op_eager.py with eager=1) and
+    `lib=<side library>`, and `job.hip` recording each build.
+
+    mode "build" (host, hot_ab.py --submit): build(spec, out) builds each
+    library (default hot_hip_build.build); mode "lookup" (the engine side,
+    no compiler): only libraries built before are used, and a missing one is
+    a ValueError giving the host commands. The tag is computed from the
+    files in either mode (hot_hip_build.plan). Libraries go to `out`
+    (default <root>/profiles/hot-ab/hip), which must lie inside the
+    checkout `root`; `lib=` names it as the engine sees the checkout,
+    `lib_root` (default root). Sweep arms come after the --arm arms."""
+    import hot_hip_build as hb
+
+    found = hip_arms(job)
+    if not found:
+        return job
+    if mode not in ("build", "lookup"):
+        raise ValueError(f"resolve_hip_arms: mode {mode!r}")
+    log = log or (lambda s: print(s, flush=True))
+    build = build or hb.build
+    root = Path(root)
+    out = Path(out) if out else root / HIP_OUT
+    csrc = root / "csrc"
+    arms, extra_arms, missing = list(job.arms), [], []
+    records = dict(job.hip)
+    for idx, a in found:
+        try:
+            op = a.op or hb.infer_op(Path(a.src), csrc)
+            spec = hb.plan(op, a.src, a.extra, a.defines, csrc)
+        except (ValueError, FileNotFoundError) as e:
+            raise ValueError(f"arm {a.name}: {e}") from None
+        if mode == "build":
+            t0 = time.perf_counter()
+            res = build(spec, out)
+            lib = Path(res["lib"])
+            log(f"HOTAB hip arm={a.name} op={op} tag={spec.tag} "
+                + (f"built in {time.perf_counter() - t0:.1f} s (precompiled headers: "
+                   f"{res.get('pch')})" if res.get("built") else "built before, reused")
+                + f" lib={repo_relative(str(lib), root)}")
+        else:
+            lib = hb.existing(spec, out)
+            if lib is None:
+                missing.append((a, spec))
+                continue
+            log(f"HOTAB hip arm={a.name} op={op} tag={spec.tag} built before: {lib}")
+        rel = repo_relative(str(lib), root)
+        if Path(rel).is_absolute():
+            raise ValueError(f"arm {a.name}: the library {lib} lies outside the checkout "
+                             f"{root}, which the engine sees")
+        cand = root / (HIP_CANDIDATE_EAGER if a.eager else HIP_CANDIDATE)
+        new = f"{a.name}={cand}:lib={repo_path(rel, lib_root or root)}"
+        if idx is None:
+            extra_arms.append(new)
+        else:
+            arms[idx] = new
+        records[a.name] = {"src": a.src, "op": op, "defines": list(a.defines),
+                           "extra": list(a.extra), "eager": a.eager, "tag": spec.tag,
+                           "lib": rel}
+    if missing:
+        cmds = "\n".join(f"  {s.command(root)}" for _, s in missing)
+        raise ValueError(
+            f"no side library built yet for arm {', '.join(a.name for a, _ in missing)} "
+            f"(the image has no HIP compiler); on the host, in the checkout:\n{cmds}\n"
+            "or queue the run with hot_ab.py --submit, which builds them")
+    return dataclasses.replace(
+        job, arms=arms + extra_arms,
+        sweeps=[s for s in job.sweeps if not is_hip(s.partition(":")[0])], hip=records)
 
 
 def limit_errors(job: Job, plan: dict, limits: dict) -> list[str]:
@@ -829,18 +1167,21 @@ def limit_errors(job: Job, plan: dict, limits: dict) -> list[str]:
     errs = []
     max_len = limits.get("max_model_len")
     seqs = limits.get("max_num_seqs")
-    if seqs is not None and max(job.batches) > seqs:
+    decode = job.workload != "prefill"
+    if seqs is not None and decode and max(job.batches) > seqs:
         errs.append(f"batch {max(job.batches)} > the server's max_num_seqs {seqs}")
     if max_len is not None:
         d = max(job.depths)
-        if d + 1 + job.decode_steps > max_len:
+        if decode and d + 1 + job.decode_steps > max_len:
             errs.append(f"depth {d} + 1 + {job.decode_steps} decode steps > the server's "
                         f"max_model_len {max_len}")
+        elif not decode and d + 1 > max_len:
+            errs.append(f"depth {d} + 1 > the server's max_model_len {max_len}")
         if job.check_depth + job.check_tokens > max_len:
             errs.append(f"check depth {job.check_depth} + {job.check_tokens} tokens > the "
                         f"server's max_model_len {max_len}")
         budget = limits.get("max_num_batched_tokens")
-        if budget is not None:
+        if budget is not None and decode:
             per_step = 1 + (limits.get("spec_tokens") or 0)
             for bs in job.batches:
                 for d in job.depths:
@@ -854,9 +1195,9 @@ def limit_errors(job: Job, plan: dict, limits: dict) -> list[str]:
                     if need > max_len:
                         errs.append(f"batch {bs} at {d}: {need} tokens > the server's "
                                     f"max_model_len {max_len}")
-    seq = plan.get("sequential")
+    seq = plan.get("sequential") or plan.get("screen")
     if seq and limits.get("draft") is not None:
-        names = metric_names(job.depths, job.batches, bool(limits["draft"]))
+        names = metric_names(job.depths, job.batches, bool(limits["draft"]), job.workload)
         if seq["primary"] not in names:
             errs.append(f"--primary {seq['primary']}: not a metric of this workload "
                         f"({', '.join(names)})")
