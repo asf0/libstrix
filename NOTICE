@@ -32,6 +32,8 @@ Copyright (c) 2026 CIRU AI:
 
   csrc/moe/nvfp4_moe_wmma.hip                     derived from
                                                   overlay/vllm/models/inkling2/amd/ops/hip_moe_prefill.hip
+  csrc/moe/raon_moe_mxfp8_wmma.hip                Raon-only copy of the MXFP8 path of
+                                                  nvfp4_moe_wmma.hip
 
 Formats and register maps the NPU runtime implements (csrc/npu/aie,
 GPL-3.0-only files written from these sources' headers and documentation;

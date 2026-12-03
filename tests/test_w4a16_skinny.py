@@ -150,8 +150,10 @@ def test_cuda_graph_replay(n, k, m):
 
 
 # The plugin's dispatcher (strix_vllm.linear._w4_apply_impl) across the
-# crossover: skinny op up to W4_SKINNY_MAX_ROWS, then the W4A8 WMMA op (int8
-# activations per 128-group, looser tolerance).
+# crossover: the skinny op, the W4A16 stream op for N >= W4_STREAM_MIN_N from
+# W4_STREAM_MIN_ROWS to W4_STREAM_MAX_ROWS (tests/test_w4a16_stream.py), the
+# W4A8 WMMA op (int8 activations per 128-group, looser tolerance) past
+# W4_SKINNY_MAX_ROWS on the other shapes.
 @pytest.mark.parametrize("n,k", [(640, 1152), (5120, 6144)])
 @pytest.mark.parametrize("m", [1, 4, 5, 6, 8, 12, 16, 17, 64])
 def test_w4_apply_dispatch(n, k, m):
@@ -164,5 +166,7 @@ def test_w4_apply_dispatch(n, k, m):
     out = linear._w4_apply_impl(x, _pack(w_u4), s, bias, 40, 128)
     assert out.shape == (m, n) and out.dtype == x.dtype
     ref = x.float() @ _dequant(w_u4, s, 128).t() + bias.float()
-    skinny = m <= linear.W4_SKINNY_MAX_ROWS
-    _check(out, ref, 8e-3 if skinny else 6e-2)
+    w4a16 = m <= linear.W4_SKINNY_MAX_ROWS or (
+        m <= linear.W4_STREAM_MAX_ROWS and n >= linear.W4_STREAM_MIN_N
+    )
+    _check(out, ref, 8e-3 if w4a16 else 6e-2)

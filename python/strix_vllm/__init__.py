@@ -40,7 +40,13 @@ ARCH_GATED = {
         # McNemar p = 1.0.
         "Inkling2LoopForConditionalGeneration",
         "Inkling2ForConditionalGeneration",
+        # Raon-1-mini: decode 32.2 -> 23.4 ms/step at 2k, 39.6 -> 30.7 ms at
+        # 32k; GSM8K 239 / 238 of 250 stock / on, McNemar p = 1.0.
+        "Raon1MiniForCausalLM",
     ),
+    # dense_w8 copies also for 9-64 rows (speculative verify) on
+    # strix::w8a16_stream_gemm instead of the bf16 GEMM; needs dense_w8.
+    "dense_w8_verify": ("Raon1MiniForCausalLM",),
     # int8 activations in the int4 MoE GEMM.
     "moe_w4a8": ("Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM"),
     # int4 experts at <= STRIX_MOE_W4_DECODE_MAX_TOKENS (16) tokens on
@@ -234,6 +240,9 @@ def register() -> None:
         mxfp4,
         norm,
         qwen4_exp,
+        raon1_decode,
+        raon1_mini,
+        raon1_prefill,
         short_conv,
     )
 
@@ -253,6 +262,9 @@ def register() -> None:
     lm_head_w8.register()
     draft_head.register()
     inkling2.register()
+    raon1_mini.register()
+    raon1_prefill.register()
+    raon1_decode.register()
     # On where the XDNA2 NPU is usable (npu.unavailable()); STRIX_DISABLE=npu turns it off.
     from strix_vllm import gemma4_npu, npu, qwen3_5_npu, qwen4_exp_npu
 

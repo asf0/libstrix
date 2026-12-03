@@ -860,7 +860,8 @@ def swiglu_bf16(x, gammas, gate_cap, up_cap, rows, tile):
     routed, num_routed = rows
     max_rows = routed.numel()
     if max_rows <= 512:
-        head, tail = 256 if n % 256 == 0 else 128, 0
+        # A program per 256, 128 or 64 columns (Raon-1-mini's 1,088 needs 64).
+        head, tail = next(h for h in (256, 128, 64) if n % h == 0), 0
     else:
         head = 1 << (n.bit_length() - 1)
         tail = n - head

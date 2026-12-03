@@ -17,6 +17,9 @@
 #include <type_traits>
 #include <utility>  // std::in_range
 
+#include "../strix_common.h"  // barrier()
+#include "w8a16_skinny_plan.h"
+
 namespace strix {
 
 
@@ -481,6 +484,355 @@ __global__ void wvSplitK_int8_hf_sml_(
 }
 #endif  // defined(__HIP__GFX1X__)
 
+// ---------------------------------------------------------------------------
+// v2 schedule (gfx115x default): the arithmetic of wvSplitK_int8_hf_sml_,
+// bit for bit, with the loads pipelined.
+//
+// The kernel above waits on memory several times per output tile: each wave
+// loads one K step, waits (s_waitcnt vmcnt(0)) and computes, and the group
+// scale it needs is loaded inside the compute and waited on again, so every
+// (row, K step) pays a round trip; its persistent m loop drains the pipeline
+// once per tile as well. A call that moves 13 MB in four m rounds (5,120 x
+// 2,560) spent 18 us over its read floor that way, one of 576 x 2,560 4.5 us.
+//
+// Here a wave's work is one stream of items, an item being one 512-k pass
+// (32 lanes x 16 bytes) of YT weight rows, across all of the wave's tiles.
+// Items are loaded U = STRIX_W8S_DEPTH / YT at a time, one group ahead of
+// the group being computed (two register buffers), weights and their scales
+// together, so the stream only waits at the start. A tile's reduction and
+// store happen at its last item, inside the stream.
+// The activations sit in LDS: all of K for the whole kernel when N rows of it
+// fit (filled once, a batch of loads in flight per thread), else (CHUNKED,
+// 4 rows per wave, one item per group) in chunks of passes staged per tile.
+// A chunk is requested by the load stream with the weights of its first item,
+// one item ahead, and stored to LDS between two barriers when the compute
+// stream reaches it, so neither the weight stream nor the chunk's L2 reads
+// stall on it.
+//
+// What stays identical, per output: lane l sums the 16-k chunks at
+// k = 512 j + 16 l in ascending j, each chunk as eight fdot2 products from a
+// zero accumulator added in order into a partial, the partial added (times
+// its group scale) into the lane sum; then the same DPP tree across lanes,
+// the per-channel scale, the bias and the rounding. Lanes past K (a K that is
+// not a multiple of 512) read zero activations from LDS and add exactly +0,
+// where the kernel above skips them: the lane sum starts at +0 and adding +0
+// changes no value (decoded weights and scales are finite).
+//
+// Knobs, the kernel choice and the launch plan: w8a16_skinny_plan.h. Run
+// time: CuCount >> 16 is a bench config, 0 = auto.
+
+#if defined(__HIP__GFX1X__)
+// One 16-byte activation piece (8 elements) from registers to fp16: the
+// conversion of copy_piece8_one (fp16 a straight copy, bf16 element-wise).
+// Zero for a piece past K. Built word by word: a struct written through a
+// half pointer stays in scratch.
+template <typename scalar_t>
+__device__ __forceinline__ void cvt_piece8(const uint32_t (&u)[4], bool keep,
+                                           uint32_t (&o)[4]) {
+#pragma unroll
+  for (int i = 0; i < 4; i++) {
+    uint32_t w = u[i];
+    if constexpr (!std::is_same_v<scalar_t, half>) {
+      __hip_bfloat16 b0, b1;
+      __builtin_memcpy(&b0, &w, 2);
+      const uint32_t whi = w >> 16;
+      __builtin_memcpy(&b1, &whi, 2);
+      const uint32_t h0 = __half_as_ushort(__float2half(__bfloat162float(b0)));
+      const uint32_t h1 = __half_as_ushort(__float2half(__bfloat162float(b1)));
+      w = h0 | (h1 << 16);
+    }
+    o[i] = keep ? w : 0u;
+  }
+}
+
+template <typename scalar_t, int N, int YT, int GS, bool CHUNKED>
+__global__ void __launch_bounds__(STRIX_W8S_WV * 32)
+    w8s_v2_kernel(const int K, const int M, const int Bx, const int By,
+                  const uint8_t* __restrict__ B, const scalar_t* __restrict__ A,
+                  const scalar_t* __restrict__ scale,
+                  const scalar_t* __restrict__ BIAS, scalar_t* __restrict__ C,
+                  const int group_stride, const int ldb, const int span,
+                  const int ntiles, const int nchunks) {
+  constexpr int WV = STRIX_W8S_WV;
+  constexpr int NT = WV * 32;
+  constexpr int DEPTH = N >= 5 ? STRIX_W8S_DEPTH_WIDE : STRIX_W8S_DEPTH;
+  // CHUNKED: one item per group, so a group holds at most one chunk start.
+  constexpr int U = CHUNKED ? 1 : (DEPTH / YT > 0 ? DEPTH / YT : 1);
+  constexpr int PIECES = kW8sPass / ACT_LDS_PIECE8;  // 64 per row per pass
+  // Pieces per thread: a whole chunk (CHUNKED) / the initial fill's batch.
+  constexpr int PF = CHUNKED ? (STRIX_W8S_CHUNK_KB * 1024 / 16 + NT - 1) / NT : 1;
+  constexpr int FB = 8;
+  // [N][span / 8] fp16 pieces; within a pass, lane l's two pieces sit at
+  // l and 32 + l (piece-major, as the CHUNKED kernel above).
+  extern __shared__ lds_piece8 s_act[];
+
+  union bigTypeA2 {
+    lds_piece8 p[2];
+    float f[8];
+  };
+
+  const half2 magic_bias2 = *(const half2*)&MAGIC_BIAS_8;
+  const int lane = threadIdx.x & 31;
+  const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
+  const int npass = (K + kW8sPass - 1) / kW8sPass;
+  const int ppr = span / ACT_LDS_PIECE8;  // allocated pieces per row
+  // This workgroup's tiles: blockIdx.x + j * gridDim.x, j < tw (the host
+  // keeps gridDim.x <= ntiles). Every wave of it runs the same item sequence,
+  // so the chunk barriers below are reached by all of them.
+  const int tw = (ntiles - static_cast<int>(blockIdx.x) +
+                  static_cast<int>(gridDim.x) - 1) /
+                 static_cast<int>(gridDim.x);
+
+  auto tile_row0 = [&](int j) __attribute__((always_inline)) {
+    return (static_cast<int>(blockIdx.x) + j * static_cast<int>(gridDim.x)) *
+               (WV * YT) +
+           wave * YT;
+  };
+
+  // Piece idx (< N x ppc) of the activation passes [cs, cs + ppc / 64): row
+  // n = idx / ppc, LDS slot n * ppr + r. Loads are clamped and unpredicated
+  // (a predicated load would make the wait cover later loads too); the store
+  // writes zero past K and nothing past the chunk.
+  auto stage_load = [&](int idx, int ppc, int cs, uint32_t (&v)[4])
+      __attribute__((always_inline)) {
+    idx = min(idx, N * ppc - 1);
+    const int n = idx / ppc, r = idx - n * ppc;
+    const int s = r % PIECES;
+    const int k = (cs + r / PIECES) * kW8sPass + (s % 32) * 16 + (s / 32) * 8;
+    const uint32_t* src = reinterpret_cast<const uint32_t*>(
+        &A[static_cast<int64_t>(K) * n + min(k, K - 8)]);
+#pragma unroll
+    for (int i = 0; i < 4; i++) v[i] = src[i];
+  };
+  auto stage_store = [&](int idx, int ppc, int cs, const uint32_t (&v)[4])
+      __attribute__((always_inline)) {
+    if (idx >= N * ppc) return;
+    const int n = idx / ppc, r = idx - n * ppc;
+    const int s = r % PIECES;
+    const int k = (cs + r / PIECES) * kW8sPass + (s % 32) * 16 + (s / 32) * 8;
+    uint32_t o[4];
+    cvt_piece8<scalar_t>(v, k < K, o);
+    *reinterpret_cast<uint4*>(&s_act[n * ppr + r]) = make_uint4(o[0], o[1], o[2], o[3]);
+  };
+
+  // All of K for all N rows, FB loads in flight per thread at a time.
+  auto fill_all = [&]() __attribute__((always_inline)) {
+    const int total = N * ppr;
+    for (int base = threadIdx.x; base < total; base += NT * FB) {
+      uint32_t v[FB][4];
+#pragma unroll
+      for (int i = 0; i < FB; ++i) stage_load(base + i * NT, ppr, 0, v[i]);
+#pragma unroll
+      for (int i = 0; i < FB; ++i) stage_store(base + i * NT, ppr, 0, v[i]);
+    }
+  };
+
+  // CHUNKED: chunk c of a tile covers passes [c * npass / nchunks,
+  // (c + 1) * npass / nchunks). The load stream requests a chunk's pieces
+  // with the weights of its first item, into that item's buffer (pf0 / pf1
+  // next to w0 / w1: one shared buffer would let the compiler assume the next
+  // item's request lands in it and wait for every load); the compute stream
+  // stores them into LDS between two barriers when it reaches that item.
+  int l_c = 0, l_next = 0, c_c = 0, c_next = 0, c_end = 0;
+  int chunk_q0 = 0;  // first pass of the chunk in LDS
+
+  // One group of U items into (wb, sb), unpredicated: an item past the
+  // stream re-reads the last one, a lane past K the row's last 16 bytes
+  // (both unused or multiplied by zero activations).
+  auto load_group = [&](uint32_t(&wb)[U][YT][4], scalar_t(&sb)[U][YT],
+                        uint32_t(&pf)[PF][4], int& lj, int& lq)
+      __attribute__((always_inline)) {
+#pragma unroll
+    for (int p = 0; p < U; ++p) {
+      const bool past = lj >= tw;
+      const int j = past ? tw - 1 : lj;
+      const int q = past ? npass - 1 : lq;
+      const int mb = tile_row0(j);
+      // Unsigned lane offset on a uniform row pointer: the loads take the
+      // scalar-base form (saddr + voffset), no 64-bit address math per lane.
+      const uint32_t koff =
+          static_cast<uint32_t>(min(q * kW8sPass + lane * 16, K - 16));
+#pragma unroll
+      for (int y = 0; y < YT; ++y) {
+        const int m = min(mb + y, M - 1);
+        const uint8_t* rowp = B + static_cast<int64_t>(m) * ldb;
+        const uint32_t* src = reinterpret_cast<const uint32_t*>(rowp + koff);
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+          wb[p][y][i] = loadnt8(const_cast<uint32_t*>(&src[i]));
+        if constexpr (GS > 0)
+          sb[p][y] = (scale + static_cast<int64_t>(m) * group_stride)[koff / GS];
+        else
+          sb[p][y] = scale[m];
+      }
+      if constexpr (CHUNKED) {
+        if (!past && lq == l_next) {
+          const int ce = ((l_c + 1) * npass) / nchunks;
+          const int ppc = (ce - lq) * PIECES;
+#pragma unroll
+          for (int i = 0; i < PF; ++i)
+            stage_load(static_cast<int>(threadIdx.x) + i * NT, ppc, lq, pf[i]);
+          if (++l_c == nchunks) {
+            l_c = 0;
+            l_next = 0;
+          } else {
+            l_next = ce;
+          }
+        }
+      }
+      if (++lq == npass) {
+        lq = 0;
+        ++lj;
+      }
+    }
+  };
+
+  float sum[N][YT];
+#pragma unroll
+  for (int n = 0; n < N; ++n)
+#pragma unroll
+    for (int y = 0; y < YT; ++y) sum[n][y] = 0;
+
+  auto compute_group = [&](const uint32_t(&wb)[U][YT][4],
+                           const scalar_t(&sb)[U][YT], const uint32_t(&pf)[PF][4],
+                           int& cj, int& cq) __attribute__((always_inline)) {
+#pragma unroll
+    for (int p = 0; p < U; ++p) {
+      if (cj >= tw) break;
+      if constexpr (CHUNKED) {
+        if (cq == c_next) {
+          c_end = ((c_c + 1) * npass) / nchunks;
+          const int ppc = (c_end - cq) * PIECES;
+          barrier();  // every wave is done with the previous chunk
+#pragma unroll
+          for (int i = 0; i < PF; ++i)
+            stage_store(static_cast<int>(threadIdx.x) + i * NT, ppc, cq, pf[i]);
+          barrier();
+          chunk_q0 = cq;
+          if (++c_c == nchunks) {
+            c_c = 0;
+            c_next = 0;
+          } else {
+            c_next = c_end;
+          }
+        }
+      }
+      const int qq = cq - chunk_q0;
+
+      bigTypeA2 bigA[N];
+#pragma unroll
+      for (int n = 0; n < N; ++n) {
+        const lds_piece8* src = &s_act[n * ppr + qq * PIECES + lane];
+        bigA[n].p[0] = src[0];
+        bigA[n].p[1] = src[32];
+      }
+
+#pragma unroll
+      for (int y = 0; y < YT; ++y) {
+        half2 wd[8];
+#pragma unroll
+        for (int w = 0; w < 4; w++) {
+          const uint32_t qa = wb[p][y][w];
+          uint32_t lo = 0x64006400u | (qa & 0x000000FFu) |
+                        ((qa << 8) & 0x00FF0000u);
+          uint32_t hi = 0x64006400u | ((qa >> 16) & 0x000000FFu) |
+                        ((qa & 0xFF000000u) >> 8);
+          wd[2 * w] = __hsub2(*(half2*)(&lo), magic_bias2);
+          wd[2 * w + 1] = __hsub2(*(half2*)(&hi), magic_bias2);
+        }
+#pragma unroll
+        for (int n = 0; n < N; ++n) {
+          float partial = 0;
+#pragma unroll
+          for (int w = 0; w < 4; w++) {
+            partial += __builtin_amdgcn_fdot2(
+                *((half2*)(&bigA[n].f[2 * w])), *((half2*)(&wd[2 * w])), 0.0f,
+                false);
+            partial += __builtin_amdgcn_fdot2(
+                *((half2*)(&bigA[n].f[2 * w + 1])),
+                *((half2*)(&wd[2 * w + 1])), 0.0f, false);
+          }
+          if constexpr (GS > 0) {
+            sum[n][y] += partial * __s2float8(sb[p][y]);
+          } else {
+            sum[n][y] += partial;
+          }
+        }
+      }
+
+      if (cq == npass - 1) {
+#pragma unroll
+        for (int n = 0; n < N; n++)
+#pragma unroll
+          for (int y = 0; y < YT; y++) REDUCE_SUM_DPP_WAVE32_8(sum[n][y]);
+        if (lane == 31) {
+          const int mb = tile_row0(cj);
+#pragma unroll
+          for (int n = 0; n < N; n++) {
+#pragma unroll
+            for (int i = 0; i < YT; i++) {
+              const int m = mb + i;
+              if (m < M) {
+                if constexpr (GS == 0) {
+                  sum[n][i] *= __s2float8(sb[p][i]);
+                }
+                if (BIAS) sum[n][i] += __s2float8(BIAS[m % Bx + (n % By) * M]);
+                C[m + n * M] = __float2s8<scalar_t>(sum[n][i]);
+              }
+            }
+          }
+        }
+#pragma unroll
+        for (int n = 0; n < N; ++n)
+#pragma unroll
+          for (int y = 0; y < YT; ++y) sum[n][y] = 0;
+      }
+      if (++cq == npass) {
+        cq = 0;
+        ++cj;
+      }
+    }
+  };
+
+  uint32_t w0[U][YT][4], w1[U][YT][4];
+  scalar_t s0[U][YT], s1[U][YT];
+  uint32_t pf0[PF][4], pf1[PF][4];
+  int lj = 0, lq = 0, cj = 0, cq = 0;
+  // The first group's weights (and, CHUNKED, the first chunk) are requested
+  // before the activation fill, so the latencies overlap.
+  load_group(w0, s0, pf0, lj, lq);
+  __builtin_amdgcn_sched_barrier(0);
+  if constexpr (!CHUNKED) {
+    fill_all();
+    barrier();
+  }
+  for (;;) {
+    load_group(w1, s1, pf1, lj, lq);
+    __builtin_amdgcn_sched_barrier(0);
+    compute_group(w0, s0, pf0, cj, cq);
+    __builtin_amdgcn_sched_barrier(0);
+    if (cj >= tw) break;
+    load_group(w0, s0, pf0, lj, lq);
+    __builtin_amdgcn_sched_barrier(0);
+    compute_group(w1, s1, pf1, cj, cq);
+    __builtin_amdgcn_sched_barrier(0);
+    if (cj >= tw) break;
+  }
+}
+#else   // !defined(__HIP__GFX1X__)
+template <typename scalar_t, int N, int YT, int GS, bool CHUNKED>
+__global__ void w8s_v2_kernel(const int K, const int M, const int Bx,
+                              const int By, const uint8_t* __restrict__ B,
+                              const scalar_t* __restrict__ A,
+                              const scalar_t* __restrict__ scale,
+                              const scalar_t* __restrict__ BIAS,
+                              scalar_t* __restrict__ C, const int group_stride,
+                              const int ldb, const int span, const int ntiles,
+                              const int nchunks) {
+  UNREACHABLE_CODE
+}
+#endif  // defined(__HIP__GFX1X__)
+
 static int mindiv_int8(int N, int div1, int div2) {
   int nPrRnd = div1 * div2;
   int limit = div2 < 13 ? div2 : 13;
@@ -497,7 +849,7 @@ static int mindiv_int8(int N, int div1, int div2) {
 // W8A16 skinny GEMM: uint8 weights (uint8b128, one byte per element) with
 // group-wise scales.
 // in_a: weights [M, >=K] uint8; rows may be padded past K (stride >= K)
-// in_b: activations [N, K] (fp16/bf16), contiguous, N in [1, 5]
+// in_b: activations [N, K] (fp16/bf16), contiguous, N in [1, 8]
 // in_scale: group scales [M, K/group_size] or per-channel scales [M]
 // in_bias: optional bias [M] or [N, M]
 // group_size: 0 (per-channel), 32, 64, or 128. Symmetric (uint8b128)
@@ -513,7 +865,7 @@ torch::Tensor w8a16_skinny_gemm(const at::Tensor& in_a, const at::Tensor& in_b,
 
   auto M_in = in_a.size(0);  // weight rows = output features
   auto K_in = in_b.size(1);
-  auto N_in = in_b.size(0);  // activation rows = batch, must be 1..5
+  auto N_in = in_b.size(0);  // activation rows = batch, 1..8
   auto Bx_in =
       (in_bias.has_value() && in_bias->numel() > 0)
           ? (in_bias->sizes().size() == 2) ? in_bias->size(1) : in_bias->size(0)
@@ -581,12 +933,37 @@ torch::Tensor w8a16_skinny_gemm(const at::Tensor& in_a, const at::Tensor& in_b,
               "K must be divisible by 16, got ", K_in);
   TORCH_CHECK(in_b.is_contiguous(), "Activation must be contiguous");
 
-  // gfx115x walks K in LDS-sized chunks, so K * N is unbounded there.
-  // Elsewhere the activation must fit LDS outright.
-  const int max_lds_len = get_lds_size_int8() / 2;
   TORCH_CHECK(N_in >= 1 && N_in <= 8, "w8a16_skinny_gemm takes 1-8 rows, got ",
               N_in);
-  TORCH_CHECK(on_gfx115x_int8() || K_in * N_in <= max_lds_len,
+  TORCH_CHECK(M_in >= 1 && M_in * 8 <= INT_MAX, "M out of range: ", M_in);
+  TORCH_CHECK(K_in >= 16 && K_in <= INT_MAX, "K out of range: ", K_in);
+  // CuCount: the GPU's CU count in the low 16 bits; above them a bench config
+  // (w8a16_skinny_plan.h: bit 0 the wvSplitK kernel, bit 6 the wvSplitK
+  // kernel where v2 would stage activation chunks, bits 1-5 v2's launch),
+  // 0 = auto.
+  const int cu = static_cast<int>(CuCount & 0xffff);
+  const int cfg = static_cast<int>(CuCount >> 16);
+  TORCH_CHECK(cu >= 1, "CuCount must be at least 1, got ", CuCount);
+  bool use_v2 = STRIX_W8S_V2 && (!STRIX_W8S_LEGACY || on_gfx115x_int8());
+  if (cfg & kW8sCfgLegacy) {
+    TORCH_CHECK(STRIX_W8S_LEGACY,
+                "w8a16_skinny_gemm: cfg bit 0 selects the wvSplitK kernel, which "
+                "this build leaves out (STRIX_W8S_LEGACY=0)");
+    use_v2 = false;
+  }
+  // v2 takes the call unless the config asks for the wvSplitK kernel
+  // (w8s_v2_plan).
+  W8sPlan pl{};
+  if (use_v2) {
+    pl = w8s_v2_plan(M_in, K_in, N_in, cu, cfg);
+    use_v2 = pl.v2;
+  }
+
+  // gfx115x walks K in LDS-sized chunks, so K * N is unbounded there.
+  // Elsewhere the activation must fit LDS outright (v2 chunks it when the
+  // wvSplitK kernel is left out).
+  [[maybe_unused]] const int max_lds_len = get_lds_size_int8() / 2;
+  TORCH_CHECK(use_v2 || on_gfx115x_int8() || K_in * N_in <= max_lds_len,
               "K*N exceeds LDS capacity on this GPU (deep-K requires gfx115x);"
               " K=",
               K_in, " N=", N_in);
@@ -595,28 +972,92 @@ torch::Tensor w8a16_skinny_gemm(const at::Tensor& in_a, const at::Tensor& in_b,
       {N_in, M_in},
       torch::TensorOptions().dtype(in_b.dtype()).device(in_b.device()));
 
-  dim3 grid(CuCount);
   const c10::cuda::OptionalCUDAGuard device_guard(device_of(in_a));
   const hipStream_t stream = at::hip::getCurrentHIPStreamMasqueradingAsCUDA();
+
+  if (use_v2) {
+#define W8S_V2_LAUNCH(_N, _YT, _GS, _CH)                                      \
+  w8s_v2_kernel<fptype, _N, _YT, _GS, _CH>                                    \
+      <<<dim3(pl.grid), dim3(STRIX_W8S_WV * 32), pl.lds, stream>>>(           \
+          static_cast<int>(K_in), static_cast<int>(M_in),                     \
+          static_cast<int>(Bx_in), static_cast<int>(By_in), wptr, aptr, sptr, \
+          biasptr, cptr, group_stride_i32, b_row_stride_bytes_i32, pl.span,   \
+          pl.ntiles, pl.nchunks)
+#define W8S_V2_GS(_N, _YT, _CH)                                               \
+  {                                                                           \
+    if (group_size == 0)                                                      \
+      W8S_V2_LAUNCH(_N, _YT, 0, _CH);                                         \
+    else if (group_size == 32)                                                \
+      W8S_V2_LAUNCH(_N, _YT, 32, _CH);                                        \
+    else if (group_size == 64)                                                \
+      W8S_V2_LAUNCH(_N, _YT, 64, _CH);                                        \
+    else                                                                      \
+      W8S_V2_LAUNCH(_N, _YT, 128, _CH);                                       \
+  }
+#define W8S_V2_N(_N)                                                          \
+  case _N:                                                                    \
+    if (pl.chunked)                                                           \
+      W8S_V2_GS(_N, 4, true)                                                  \
+    else if (pl.yt == 4)                                                      \
+      W8S_V2_GS(_N, 4, false)                                                 \
+    else if (pl.yt == 2)                                                      \
+      W8S_V2_GS(_N, 2, false)                                                 \
+    else                                                                      \
+      W8S_V2_GS(_N, 1, false)                                                 \
+    break;
+    AT_DISPATCH_REDUCED_FLOATING_TYPES(
+        in_b.scalar_type(), "w8a16_skinny_gemm", [&] {
+          using fptype = typename scalar8<scalar_t>::type;
+          const uint8_t* wptr =
+              reinterpret_cast<const uint8_t*>(in_a.data_ptr());
+          const fptype* aptr = reinterpret_cast<const fptype*>(in_b.data_ptr());
+          const fptype* sptr =
+              reinterpret_cast<const fptype*>(in_scale.data_ptr());
+          const fptype* biasptr =
+              (in_bias.has_value() && in_bias->numel() > 0)
+                  ? reinterpret_cast<const fptype*>(in_bias->data_ptr())
+                  : nullptr;
+          fptype* cptr = reinterpret_cast<fptype*>(out_c.data_ptr());
+          switch (N_in) {
+            W8S_V2_N(1)
+            W8S_V2_N(2)
+            W8S_V2_N(3)
+            W8S_V2_N(4)
+            W8S_V2_N(5)
+            W8S_V2_N(6)
+            W8S_V2_N(7)
+            W8S_V2_N(8)
+            default:
+              break;
+          }
+        });
+#undef W8S_V2_N
+#undef W8S_V2_GS
+#undef W8S_V2_LAUNCH
+    return out_c;
+  }
+
+#if STRIX_W8S_LEGACY
+  dim3 grid(cu);
 
 // Ragged M (weight rows) must not straddle an m tile when the write happens,
 // so YTILE is snapped to the largest of {4, 2, 1} that divides M.
 #define WVSPLITK_INT8G_LAUNCH(_YTILE, _UNRL, _N, _GS)                         \
   {                                                                          \
     dim3 block(_THRDS8, 16);                                                 \
-    int __wvPrGrp = mindiv_int8(M_in, CuCount * _YTILE, 16);                 \
+    int __wvPrGrp = mindiv_int8(M_in, cu * _YTILE, 16);                 \
     if (K_in * N_in <= max_lds_len)                                          \
       wvSplitK_int8_hf_sml_<fptype, _THRDS8, _YTILE, 16, A_CHUNK8, _UNRL,    \
                             _N, _GS, false, lds_elems8>                      \
           <<<grid, block, 0, stream>>>(                                      \
           K_in, M_in, Bx_in, By_in, wptr, aptr, sptr, biasptr, cptr,         \
-          __wvPrGrp, CuCount, group_stride_i32, b_row_stride_bytes_i32);     \
+          __wvPrGrp, cu, group_stride_i32, b_row_stride_bytes_i32);     \
     else                                                                     \
       wvSplitK_int8_hf_sml_<fptype, _THRDS8, _YTILE, 16, A_CHUNK8, _UNRL,    \
                             _N, _GS, /*CHUNKED=*/true, lds_elems8>           \
           <<<grid, block, 0, stream>>>(                                      \
           K_in, M_in, Bx_in, By_in, wptr, aptr, sptr, biasptr, cptr,         \
-          __wvPrGrp, CuCount, group_stride_i32, b_row_stride_bytes_i32);     \
+          __wvPrGrp, cu, group_stride_i32, b_row_stride_bytes_i32);     \
   }
 
 #define WVSPLIT_INT8G_GS(_YTILE, _UNRL, _N)                                   \
@@ -676,7 +1117,7 @@ torch::Tensor w8a16_skinny_gemm(const at::Tensor& in_a, const at::Tensor& in_b,
 
         // Largest of {4, 2, 1} dividing M keeps every m tile inside M: the
         // tile choice happens at runtime inside WVSPLIT_INT8G_TILE.
-        int sYT = (M_in + CuCount * 4 - 1) / (CuCount * 4);
+        int sYT = (M_in + cu * 4 - 1) / (cu * 4);
         switch (N_in) {
           case 1:
             WVSPLIT_INT8G_TILE(sYT, 1)
@@ -710,6 +1151,7 @@ torch::Tensor w8a16_skinny_gemm(const at::Tensor& in_a, const at::Tensor& in_b,
 #undef WVSPLIT_INT8G_TILE
 #undef WVSPLIT_INT8G_GS
 #undef WVSPLITK_INT8G_LAUNCH
+#endif  // STRIX_W8S_LEGACY
 
   return out_c;
 }

@@ -337,7 +337,9 @@ def _register_draft_head() -> None:
         if entry is None or not dense_w8.skinny_ok(x_2d.size(0), entry[0]):
             return bf16_linear(x, weight)
         w_q, w_s, group, cu = entry
-        out = torch.ops.strix.w8a16_skinny_gemm(w_q, x_2d, w_s, None, cu, group)
+        out = torch.ops.strix.w8a16_skinny_gemm(
+            w_q, dense_w8.skinny_rows(x_2d), w_s, None, cu, group
+        )
         return out.reshape(*x.shape[:-1], weight.size(0))
 
     dspark.draft_linear = draft_linear
@@ -463,15 +465,36 @@ def _register_linear() -> None:
                 out = _w4_gemm(x_2d, w_q, w_s, cu)
                 return out.reshape(*x.shape[:-1], weight.size(0))
         entry = dense_w8.lookup(base)
-        if entry is None or not dense_w8.skinny_ok(x_2d.size(0), entry[0]):
+        # Past the skinny rows, strix::w8a16_stream_gemm where dense_w8's
+        # 9-64-row path is on (dense_w8_verify; off for Inkling2 by default).
+        stream = entry is not None and (
+            not dense_w8.skinny_ok(x_2d.size(0), entry[0])
+            and dense_w8.stream_ok(x_2d.size(0), entry[0], entry[2])
+        )
+        if entry is None or not (stream or dense_w8.skinny_ok(x_2d.size(0), entry[0])):
             return bf16_linear(x, weight)
         w_q, w_s, group, cu = entry
         rows = weight.size(0)
         first = (weight.data_ptr() - base.data_ptr()) // (
             base.stride(0) * base.element_size()
         )
+        if stream:
+            out = torch.ops.strix.w8a16_stream_gemm(
+                dense_w8.stream_rows(x_2d),
+                w_q[first : first + rows],
+                w_s[first : first + rows],
+                None,
+                group,
+                -1,
+            )
+            return out.reshape(*x.shape[:-1], rows)
         out = torch.ops.strix.w8a16_skinny_gemm(
-            w_q[first : first + rows], x_2d, w_s[first : first + rows], None, cu, group
+            w_q[first : first + rows],
+            dense_w8.skinny_rows(x_2d),
+            w_s[first : first + rows],
+            None,
+            cu,
+            group,
         )
         return out.reshape(*x.shape[:-1], rows)
 
