@@ -10,6 +10,10 @@ import sys
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[3]
+# Names load_module put into sys.modules: hot_swap_ext drops them with this
+# directory's modules between jobs of a long-lived engine (hot_ab.py --serve),
+# so a later job reads the edited plugin files again.
+HOT_MODULES: set[str] = set()
 
 
 def load_module(relpath: str, name: str):
@@ -23,6 +27,7 @@ def load_module(relpath: str, name: str):
         raise ImportError(f"cannot load {path}")
     mod = importlib.util.module_from_spec(spec)
     sys.modules[name] = mod
+    HOT_MODULES.add(name)
     try:
         spec.loader.exec_module(mod)
     except BaseException:
