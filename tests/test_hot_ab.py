@@ -1083,3 +1083,575 @@ def test_checkout_registers_loaded_names(monkeypatch, tmp_path):
     mod = co.load_module("m.py", "strix_hot_m_t")
     assert mod.X == 3 and co.HOT_MODULES == {"strix_hot_m_t"}
     sys.modules.pop("strix_hot_m_t")
+
+
+# -- workload choice ----------------------------------------------------------
+
+
+def test_metric_names_per_workload():
+    both = util.metric_names([2048, 8192], [1, 4], spec=True)
+    assert util.metric_names([2048, 8192], [1, 4], True, "both") == both
+    pre = util.metric_names([2048, 8192], [1, 4], True, "prefill")
+    assert pre == ["prefill_s_2048", "prefill_wall_s_2048", "prefill_s_8192", "prefill_wall_s_8192"]
+    dec = util.metric_names([2048, 8192], [1, 4], True, "decode")
+    assert dec == [m for m in both if not m.startswith("prefill")]
+    assert util.default_primary([2048, 8192], [4, 1], "prefill") == "prefill_s_2048"
+    assert util.default_primary([2048, 8192], [4, 1], "decode") == "decode_tok_s_b4_ctx2048"
+    assert util.metric_cell("accept_b4_ctx8192") == {"kind": "decode", "depth": 8192, "batch": 4}
+    assert util.metric_cell("prefill_wall_s_2048") == {"kind": "prefill", "depth": 2048}
+    with pytest.raises(ValueError):
+        util.metric_cell("decode_tok_s_2048")
+
+
+def test_plan_workload_primary_and_refusals():
+    plan = util.plan_job(util.Job(out="o", workload="prefill", eliminate=True))
+    assert plan["sequential"]["primary"] == "prefill_s_2048"
+    assert plan["sequential"]["direction"] == -1  # seconds: lower is better
+    plan = util.plan_job(util.Job(out="o", workload="decode", stop_when_decided=True))
+    assert plan["sequential"]["primary"] == "decode_tok_s_b1_ctx2048"
+    # accept_* passes the plan (whether there is a draft is known at run time)
+    util.plan_job(util.Job(out="o", eliminate=True, primary="accept_b4_ctx8192"))
+    for job, match in (
+        (util.Job(out="o", workload="decode", prefill_reps=3), "--workload decode times no prefill"),
+        (util.Job(out="o", workload="prefill", batches=[1, 8]), "--batches: --workload prefill"),
+        (util.Job(out="o", workload="prefill", decode_steps=64), "--decode-steps: --workload pref"),
+        (util.Job(out="o", workload="prefill", eliminate=True, primary="decode_tok_s_b1_ctx2048"),
+         "not a metric of this workload"),
+        (util.Job(out="o", workload="decode", eliminate=True, primary="prefill_s_2048"),
+         "not a metric of this workload"),
+        (util.Job(out="o", eliminate=True, primary="decode_tok_s_b2_ctx2048"),
+         "not a metric of this workload"),
+        (util.Job(out="o", workload="prefill", eliminate=True, primary="accept_b1_ctx2048"),
+         "not a metric of this workload"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            util.plan_job(job)
+    for field, bad in (("workload", "bogus"), ("prefill_reps", 0), ("screen", -1),
+                       ("screen_steps", 0), ("screen_keep", 0), ("hip", [])):
+        with pytest.raises(ValueError, match=f"job: {field}="):
+            util.Job.from_dict({**util.Job(out="o").to_dict(), field: bad})
+
+
+def test_limit_errors_prefill_workload():
+    limits = {"max_model_len": 9000, "max_num_seqs": 2, "max_num_batched_tokens": 8192,
+              "spec_tokens": 0, "draft": False}
+    job = util.Job(out="o", depths=[8192], workload="prefill")
+    plan = util.plan_job(util.Job(out="o", depths=[8192], workload="prefill", eliminate=True))
+    assert util.limit_errors(job, plan, limits) == []  # no batch 4, no decode steps
+    errs = util.limit_errors(util.Job(out="o", depths=[8192]), {"sequential": None}, limits)
+    assert any("batch 4 > the server's max_num_seqs 2" in e for e in errs)
+    errs = util.limit_errors(util.Job(out="o", depths=[9000], workload="prefill"),
+                             {"sequential": None}, limits)
+    assert errs == ["depth 9000 + 1 > the server's max_model_len 9000"]
+
+
+# -- screening stage ----------------------------------------------------------
+
+
+def _cands(tmp_path, *names):
+    out = []
+    for n in names:
+        p = tmp_path / f"{n}.py"
+        p.write_text('"""test candidate"""\ndef patch():\n    return lambda: None\n')
+        out.append(f"{n}={p}")
+    return out
+
+
+def test_plan_screen_alpha_accounting(tmp_path):
+    arms = ["baseline", *_cands(tmp_path, "a", "b")]
+    plain = util.plan_job(util.Job(out="o", arms=arms, eliminate=True, rounds=8, min_rounds=3))
+    assert plain["screen"] is None
+    assert plain["sequential"]["planned_looks"] == 6 and "screen_looks" not in plain["sequential"]
+    assert plain["sequential"]["alpha_look"] == util.look_alpha(0.05, 8, 3)
+    both = util.plan_job(util.Job(out="o", arms=arms, eliminate=True, rounds=8, min_rounds=3,
+                                  screen=4))
+    assert both["sequential"]["planned_looks"] == 7 and both["sequential"]["screen_looks"] == 1
+    assert both["sequential"]["alpha_look"] == pytest.approx(0.05 / 7)
+    assert both["screen"]["alpha_look"] == pytest.approx(0.05 / 7)
+    only = util.plan_job(util.Job(out="o", arms=arms, screen=3))
+    assert only["sequential"] is None
+    assert only["screen"]["alpha_look"] == 0.05 and only["screen"]["planned_looks"] == 1
+
+
+def test_plan_screen_cell(tmp_path):
+    arms = ["baseline", *_cands(tmp_path, "a")]
+    s = util.plan_job(util.Job(out="o", arms=arms, screen=5, screen_steps=32, screen_keep=2,
+                               primary="decode_ms_b4_ctx8192"))["screen"]
+    assert (s["workload"], s["depths"], s["batches"], s["decode_steps"]) == (
+        "decode", [8192], [4], 32)
+    assert s["primary"] == "decode_ms_b4_ctx8192" and s["direction"] == -1 and s["keep"] == 2
+    s = util.plan_job(util.Job(out="o", arms=arms, screen=3))["screen"]
+    assert s["decode_steps"] == 128 and s["batches"] == [1] and s["depths"] == [2048]
+    s = util.plan_job(util.Job(out="o", arms=arms, screen=3, workload="prefill",
+                               prefill_reps=5))["screen"]
+    assert (s["workload"], s["depths"], s["batches"], s["prefill_reps"]) == (
+        "prefill", [2048], [], 5)
+    assert s["primary"] == "prefill_s_2048"
+
+
+def test_plan_screen_refusals(tmp_path):
+    arms = ["baseline", *_cands(tmp_path, "a")]
+    for job, match in (
+        (util.Job(out="o", arms=arms, screen=2), "give >= 3 rounds"),
+        (util.Job(out="o", arms=arms, screen=1), "give >= 3 rounds"),
+        (util.Job(out="o", screen=3), "no candidate arm to screen"),
+        (util.Job(out="o", arms=arms, screen_steps=16), "go with --screen N"),
+        (util.Job(out="o", arms=arms, screen_keep=1), "go with --screen N"),
+        (util.Job(out="o", arms=arms, screen=3, screen_steps=256), "> --decode-steps 128"),
+        (util.Job(out="o", arms=arms, screen=3, screen_steps=16, primary="prefill_s_2048"),
+         "a prefill metric"),
+        (util.Job(out="o", arms=arms, screen=3, primary="bogus"), "--primary/--min-rounds"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            util.plan_job(job)
+    assert util.MIN_SCREEN_ROUNDS == 3
+
+
+def test_screen_drop_rule_and_keep():
+    rounds = _seq_rounds({"baseline": 0, "slow": -0.10, "slower": -0.2, "same": 0.0,
+                          "fast": 0.05}, 4, 0.002)
+    alive = ["baseline", "slow", "slower", "same", "fast"]
+    dec = util.sequential_decision(rounds, alive, P, 0.05, 0.005)
+    dropped = util.screen_drop(dec, alive, keep=None)
+    assert set(dropped) == {"slow", "slower"}
+    assert dropped["slow"]["reason"].startswith("interval entirely worse")
+    assert dropped["slow"]["n"] == 4 and dropped["slow"]["alpha"] == 0.05
+    kept1 = util.screen_drop(dec, alive, keep=1)
+    assert set(kept1) == {"slow", "slower", "same"}
+    assert "not among the 1 best" in kept1["same"]["reason"]
+    assert util.screen_drop(dec, alive, keep=5) == dropped
+    # every arm worse: the best of them stays (the --eliminate rule)
+    rounds = _seq_rounds({"baseline": 0, "a": -0.10, "b": -0.2}, 4, 0.002)
+    dec = util.sequential_decision(rounds, ["baseline", "a", "b"], P, 0.05, 0.005)
+    assert set(util.screen_drop(dec, ["baseline", "a", "b"], None)) == {"b"}
+
+
+def test_screen_null_false_drop():
+    """2000 screens of 4 rounds, 3 arms equal to the baseline, the screen as
+    the only look (alpha 0.05): a null arm is dropped in about 2.5 % of them
+    (the one-sided half of the two-sided interval, a little less for the
+    best-arm exemption; Monte Carlo SE 0.2 %)."""
+    import random
+
+    rng = random.Random(7)
+    drops = 0
+    for _ in range(2000):
+        alive = ["baseline", "a0", "a1", "a2"]
+        rs = []
+        for r in range(4):
+            shift = rng.gauss(0, 0.02)
+            for a in alive:
+                rs.append({"round": r, "arm": a,
+                           "metrics": {P: 100 * (1 + shift + rng.gauss(0, 0.01))}})
+        dec = util.sequential_decision(rs, alive, P, 0.05, 0.005)
+        drops += len(util.screen_drop(dec, alive, None))
+    assert 0.015 < drops / (2000 * 3) < 0.033
+
+
+# -- run_job against a fake engine ------------------------------------------
+
+
+class _LP:
+    def __init__(self, v):
+        self.logprob = v
+
+
+class _EngineSession:
+    """A Session whose engine is simulated: token ids depend on the prompt
+    only, times on the arm swapped in (candidate file stem -> (prefill
+    factor, decode step factor)) with 0.1 % noise."""
+
+    recipe, kwargs, env, ignored = "fake", {"model": "/models/x"}, {}, []
+    max_seqs, check_bs = None, 4
+    spec, per_step, budget, max_len = None, 1, 8192, 100000
+    build_s, t_start = 1.0, 0.0
+
+    def __init__(self, factors):
+        import random
+
+        self.factors, self.arm, self.clock = factors, "baseline", 0.0
+        self.rng = random.Random(3)
+        self.vinfo = {"image": "fake"}
+        self.refs = {}
+        self.llm = type("L", (), {"get_tokenizer": lambda s: [0] * 50000})()
+        self.prefills = 0
+
+    def sp(self, n, **kw):
+        return {"n": n, **kw}
+
+    def gen(self, prompts, sps):
+        import types
+
+        sps = sps if isinstance(sps, list) else [sps] * len(prompts)
+        fp, fd = self.factors.get(self.arm, (1.0, 1.0))
+        noise = lambda: 1 + self.rng.gauss(0, 0.001)  # noqa: E731
+        pre = 1e-4 * len(prompts[0]) * fp * noise()
+        step = 0.01 * (1 + 0.1 * len(prompts)) * fd * noise()
+        t, first, outs = self.clock, self.clock + pre, []
+        self.prefills += all(s["n"] == 1 for s in sps)
+        for p, s in zip(prompts, sps):
+            n = s["n"]
+            lps = [{1: _LP(-0.1), 2: _LP(-2.0)} for _ in range(n)] if s.get("logprobs") else None
+            m = types.SimpleNamespace(scheduled_ts=t, first_token_ts=first,
+                                      last_token_ts=first + step * (n - 1), num_preemptions=0)
+            outs.append(types.SimpleNamespace(
+                outputs=[types.SimpleNamespace(token_ids=[(sum(p[:8]) + i) % 997
+                                                          for i in range(n)], logprobs=lps)],
+                metrics=m))
+        self.clock = first + step * max(s["n"] for s in sps) + 1
+        return outs, pre
+
+    def spec_counts(self):
+        return 0.0, 0.0
+
+    def state(self):
+        return {"counters": [{"name": "op", "total": 1, "capture": 1, "compiling": 0}]}
+
+    def rpc(self, method, *a, **kw):
+        self.arm = Path(a[0]).stem if method == "strix_swap" else "baseline"
+        return {"mode": "recapture", "swap_s": 0.1, "release_s": 0.01, "capture_s": 0.05,
+                "graph_bytes": 2 ** 20, "capture_calls": 1, "num_capture_descs": 3,
+                "graphs_of": self.arm, "gpu_mem_after": {"free": 2 ** 30}, "eager_only": False}
+
+
+def _run_fake(tmp_path, capsys, factors, arms, **job_kw):
+    hot_ab = _hot_ab()
+    kw = {"depths": [64, 128], "check_depth": 64, "check_prompts": 1, "check_tokens": 8,
+          **({} if job_kw.get("workload") == "prefill" else {"batches": [1, 2],
+                                                             "decode_steps": 16}), **job_kw}
+    job = util.Job(out=str(tmp_path / "r.json"), arms=["baseline", *_cands(tmp_path, *arms)],
+                   **kw)
+    plan = util.plan_job(job)
+    session = _EngineSession(factors)
+    settings = hot_ab.job_settings(session, job, plan)
+    code = hot_ab.run_job(session, job, plan, settings)
+    out = capsys.readouterr().out
+    return code, json.loads(Path(job.out).read_text()), out, session
+
+
+def test_run_job_screen_drops_losers(tmp_path, capsys):
+    code, data, out, _ = _run_fake(
+        tmp_path, capsys, {"fast": (1, 0.95), "slow": (1, 1.25), "same": (1, 1.0)},
+        ["fast", "slow", "same"], rounds=3, screen=3, screen_steps=8)
+    assert code == 0
+    sc = data["screen"]
+    assert set(sc) >= {"rounds", "summary", "dropped", "survivors"}
+    assert len(sc["rounds"]) == 3 * 4 and {r["round"] for r in sc["rounds"]} == {0, 1, 2}
+    # the screen times the primary's cell only, with --screen-steps
+    assert all(set(r["metrics"]) == {"decode_tok_s_b1_ctx64", "decode_ms_b1_ctx64"}
+               for r in sc["rounds"])
+    assert set(sc["dropped"]) == {"slow"} and sc["survivors"] == ["baseline", "fast", "same"]
+    assert data["arms"]["slow"]["status"] == "dropped_in_screen"
+    assert data["arms"]["slow"]["screen"]["alpha"] == 0.05
+    assert data["settings"]["screen"]["rounds"] == 3
+    # the main rounds: survivors only, full workload, no screen record mixed in
+    assert len(data["rounds"]) == 3 * 3 and "slow" not in {r["arm"] for r in data["rounds"]}
+    assert "slow" not in data["summary"]["paired"]
+    assert "prefill_s_128" in data["rounds"][0]["metrics"]
+    assert "HOTAB DROPPED slow in the screen: interval entirely worse" in out
+    assert "HOTAB screen: 2 of 3 candidate arms go on (fast, same)" in out
+    assert [s["round"] for s in data["swaps"] if str(s["round"]).startswith("screen")]
+
+
+def test_run_job_screen_keep_and_all_dropped(tmp_path, capsys):
+    code, data, out, _ = _run_fake(
+        tmp_path, capsys, {"fast": (1, 0.95), "same": (1, 1.0)}, ["fast", "same"],
+        rounds=2, screen=3, screen_keep=1, eliminate=True, min_rounds=2)
+    assert set(data["screen"]["dropped"]) == {"same"}
+    assert data["settings"]["sequential"]["planned_looks"] == 2  # 1 main look + the screen
+    assert "the screen one of them" in out
+    # A lone candidate is the best arm: worse, but never dropped (the
+    # --eliminate rule); the main rounds measure it.
+    code, data, out, _ = _run_fake(tmp_path, capsys, {"slow": (1, 1.3)}, ["slow"],
+                                   rounds=2, screen=3)
+    assert data["screen"]["survivors"] == ["baseline", "slow"]
+    assert data["screen"]["look"]["arms"]["slow"]["verdict"] == "worse"
+    assert len(data["rounds"]) == 4 and code == 0
+
+
+def test_run_job_prefill_workload_reps(tmp_path, capsys):
+    code, data, out, session = _run_fake(
+        tmp_path, capsys, {"pfast": (0.8, 1.0), "pslow": (1.3, 1.0)}, ["pfast", "pslow"],
+        rounds=3, workload="prefill", prefill_reps=3, eliminate=True, min_rounds=2)
+    assert data["settings"]["workload"] == "prefill" and data["settings"]["prefill_reps"] == 3
+    r0 = data["rounds"][0]
+    assert set(r0["metrics"]) == {"prefill_s_64", "prefill_wall_s_64", "prefill_s_128",
+                                  "prefill_wall_s_128"}
+    import statistics
+
+    for r in data["rounds"]:
+        s = r["prefill_samples"]["prefill_s_128"]
+        assert len(s) == 3 and r["metrics"]["prefill_s_128"] == statistics.median(s)
+    seq = data["summary"]["sequential"]
+    assert seq["primary"] == "prefill_s_64" and "pslow" in seq["eliminated"]
+    assert "(median of 3:" in out
+    # correctness still decodes: the reference check ran with logprobs
+    assert data["baseline_vs_baseline"]["status"] == "identical"
+    assert data["arms"]["pfast"]["status"] == "identical"
+
+
+def test_run_job_default_shape(tmp_path, capsys):
+    """Default flags: no new keys in the settings, results or round records."""
+    code, data, out, _ = _run_fake(tmp_path, capsys, {"same": (1, 1)}, ["same"], rounds=2)
+    assert code == 0
+    assert list(data) == ["settings", "image", "arms", "rounds", "summary", "versions",
+                          "engine_build_s", "time_to_first_result_s", "baseline_vs_baseline",
+                          "swaps", "startup_state"]
+    assert list(data["settings"]) == [
+        "recipe", "llm_kwargs", "recipe_env", "ignored_flags", "arms", "arm_params", "rounds",
+        "depths", "batches", "decode_steps", "text_file", "recompile", "no_recapture",
+        "allow_divergence", "seed", "check", "sequential"]
+    assert list(data["rounds"][0]) == ["round", "arm", "metrics", "invalid", "check", "swap_s",
+                                       "counters_before", "counters_after", "wall_s"]
+    assert "screen" not in out
+
+
+def test_run_job_decode_workload(tmp_path, capsys):
+    _, data, out, session = _run_fake(tmp_path, capsys, {}, ["same"], rounds=1,
+                                      workload="decode")
+    assert not any(m.startswith("prefill") for r in data["rounds"] for m in r["metrics"])
+    assert "prefill_s_" not in out
+
+
+# -- .hip arms ----------------------------------------------------------------
+
+DECODE_OP = "inkling_rel_attn_decode"
+
+
+def _hip_root(tmp_path):
+    """A checkout for resolve_hip_arms: this one's csrc and bench, its own
+    profiles/."""
+    root = tmp_path / "repo"
+    root.mkdir()
+    for d in ("csrc", "bench"):
+        (root / d).symlink_to(ROOT / d)
+    src = ROOT / "csrc" / "attn" / "inkling_rel_attn_decode_bf16.hip"
+    copy = tmp_path / "mine.hip"
+    copy.write_text(src.read_text() + "\n// edited\n")
+    return root, copy
+
+
+def test_split_arm_and_hip_specs(tmp_path):
+    assert util.split_arm("a=x.py:k=1") == ("a", "=", "x.py:k=1")
+    assert util.split_arm("k[D=A=1]=x.py:lib=/a.so") == ("k[D=A=1]", "=", "x.py:lib=/a.so")
+    assert util.split_arm("baseline") == ("baseline", "", "")
+    assert util.map_spec_path("k[D=A=1]=x.py:lib=a", lambda p: "/r/" + p) == "k[D=A=1]=/r/x.py:lib=a"
+    hip = tmp_path / "k.hip"
+    hip.write_text("// k\n")
+    extra = tmp_path / "e.hip"
+    extra.write_text("// e\n")
+    a = util.parse_hip_arm(f"n={hip}:op=foo,D=A=1;B,extra={extra},eager=1")
+    assert (a.name, a.src, a.op, a.defines, a.extra, a.eager) == (
+        "n", str(hip), "foo", ["A=1", "B"], [str(extra)], True)
+    assert util.parse_hip_arm(f"n={hip}").defines == []
+    for bad, match in ((f"n={hip}:lib=x", "takes op, D, extra, eager"),
+                       (f"n={hip}:D=1A", "not NAME or NAME=VAL"),
+                       (f"n={hip}:extra=/no/such.hip", "no file"),
+                       (f"n={hip}:eager=maybe", "true/false"),
+                       ("n=/no/such.hip", "no file")):
+        with pytest.raises(ValueError, match=match):
+            util.parse_hip_arm(bad)
+    arms = util.parse_hip_sweep(f"{hip}:D=A=1|A=2;B=3")
+    assert [(x.name, x.defines) for x in arms] == [("k[D=A=1]", ["A=1"]),
+                                                   ("k[D=A=2;B=3]", ["A=2", "B=3"])]
+    with pytest.raises(ValueError, match="resolve_hip_arms"):
+        util.parse_arm(f"n={hip}")
+    with pytest.raises(ValueError, match="resolve_hip_arms"):
+        util.parse_sweep(f"{hip}:D=A|B")
+
+
+def test_resolve_hip_arms_build(tmp_path):
+    root, copy = _hip_root(tmp_path)
+    eager_src = tmp_path / f"{DECODE_OP}.hip"  # op from the stem
+    eager_src.write_text(copy.read_text())
+    built, lines = [], []
+
+    def fake_build(spec, out):
+        built.append(spec)
+        return {"lib": spec.library(out), "built": True, "pch": "warm"}
+
+    job = util.Job(out="o", arms=["baseline", f"mine={copy}:D=X=1", f"pf={eager_src}:eager=1"],
+                   sweeps=[f"{copy}:D=X=1|X=2"])
+    new = util.resolve_hip_arms(job, root, "build", lib_root="/work", build=fake_build,
+                                log=lines.append)
+    assert [s.op for s in built] == [DECODE_OP] * 4  # the copy: the one op it defines
+    assert built[0].defines == ("X=1",) and built[2].tag == built[0].tag  # same build twice
+    tag = built[0].tag
+    assert new.arms[0] == "baseline"
+    assert new.arms[1] == (f"mine={root}/{util.HIP_CANDIDATE}:lib=/work/profiles/hot-ab/hip/"
+                           f"{DECODE_OP}_{tag}.so")
+    assert new.arms[2].startswith(f"pf={root}/{util.HIP_CANDIDATE_EAGER}:lib=/work/")
+    assert [a.partition("=")[0] for a in new.arms[3:]] == ["mine[D", "mine[D"]
+    assert [util.split_arm(a)[0] for a in new.arms[3:]] == ["mine[D=X=1]", "mine[D=X=2]"]
+    assert new.sweeps == []
+    assert new.hip["mine"] == {"src": str(copy), "op": DECODE_OP, "defines": ["X=1"],
+                               "extra": [], "eager": False, "tag": tag,
+                               "lib": f"profiles/hot-ab/hip/{DECODE_OP}_{tag}.so"}
+    assert any("built in" in s and "precompiled headers: warm" in s for s in lines)
+    plan = util.plan_job(new)  # the rewritten arms plan like hand-written hip_op arms
+    assert plan["arm_params"]["mine"] == {"lib": f"/work/profiles/hot-ab/hip/{DECODE_OP}_{tag}.so"}
+    # a library outside the checkout is refused
+    with pytest.raises(ValueError, match="outside the checkout"):
+        util.resolve_hip_arms(job, root, "build", out=tmp_path / "elsewhere", build=fake_build,
+                              log=lines.append)
+    assert util.resolve_hip_arms(util.Job(out="o"), root, "build", build=fake_build) == \
+        util.Job(out="o")
+
+
+def test_resolve_hip_arms_lookup(tmp_path):
+    root, copy = _hip_root(tmp_path)
+    job = util.Job(out="o", arms=["baseline", f"mine={copy}:D=X=1;Y"])
+    with pytest.raises(ValueError) as e:
+        util.resolve_hip_arms(job, root, "lookup", log=lambda s: None)
+    msg = str(e.value)
+    assert "no side library built yet for arm mine" in msg
+    assert (f"python bench/model/hot_hip_build.py --op {DECODE_OP} --src {copy} -D X=1 -D Y"
+            in msg)
+    assert "--submit" in msg
+    import hot_hip_build as hb
+
+    spec = hb.plan(DECODE_OP, copy, (), ["X=1", "Y"], root / "csrc")
+    lib = spec.library(root / util.HIP_OUT)
+    lib.parent.mkdir(parents=True)
+    lib.write_bytes(b"")
+    lib.with_suffix(".so.json").write_text("{}")
+    new = util.resolve_hip_arms(job, root, "lookup", log=lambda s: None)
+    assert new.arms[1] == f"mine={root}/{util.HIP_CANDIDATE}:lib={lib}"
+    assert new.hip["mine"]["tag"] == spec.tag
+
+
+def test_submit_builds_hip_arms(tmp_path, monkeypatch, capsys):
+    """--submit: no server -> NO_SERVER before any build; with a server the
+    arm is built on the host and queued as hip_op.py with the library as the
+    server sees the checkout."""
+    hot_ab = _hot_ab()
+    _, copy = _hip_root(tmp_path)
+    calls = []
+
+    def fake_build(spec, out):
+        calls.append(spec)
+        return {"lib": spec.library(out), "built": True, "pch": "warm"}
+
+    monkeypatch.setattr(hot_ab.hip_build, "build", fake_build)
+    spool = util.Spool(tmp_path / "spool")
+    argv = ["--submit", str(spool.root), "--arm", "baseline", "--arm", f"mine={copy}",
+            "--out", "profiles/x.json"]
+    assert hot_ab.main(argv) == hot_ab.NO_SERVER and calls == []
+    spool.create()
+    spool.write_server({"heartbeat": 1e18, "state": "idle", "root": "/work", "limits": {}})
+    monkeypatch.setattr(hot_ab, "follow", lambda spool, jid: 0)
+    assert hot_ab.main(argv) == 0 and len(calls) == 1
+    rec = json.loads(spool.pending()[0].read_text())
+    job = util.Job.from_dict(rec["job"])
+    assert job.arms[1] == (f"mine={util.HIP_CANDIDATE}:lib=/work/profiles/hot-ab/hip/"
+                           f"{DECODE_OP}_{calls[0].tag}.so")
+    assert job.hip["mine"]["tag"] == calls[0].tag
+    assert "HOTAB hip arm=mine" in capsys.readouterr().out
+
+
+def test_one_shot_missing_hip_library_stops_before_the_engine(tmp_path):
+    hot_ab = _hot_ab()
+    _, copy = _hip_root(tmp_path)
+    with pytest.raises(SystemExit) as e:
+        hot_ab.main(["--recipe", "raon-1-mini", "--arm", "baseline", "--arm", f"m={copy}",
+                     "--out", str(tmp_path / "x.json")])
+    assert "hot_hip_build.py --op inkling_rel_attn_decode" in str(e.value.code)
+
+
+def test_new_flags_reach_the_job():
+    hot_ab = _hot_ab()
+    args = hot_ab.build_parser().parse_args(
+        ["--out", "x", "--screen", "4", "--screen-steps", "32", "--screen-keep", "2",
+         "--workload", "prefill", "--prefill-reps", "5"])
+    job = hot_ab.job_from_args(args)
+    assert (job.screen, job.screen_steps, job.screen_keep, job.workload, job.prefill_reps) == (
+        4, 32, 2, "prefill", 5)
+    with pytest.raises(SystemExit):
+        hot_ab.build_parser().parse_args(["--out", "x", "--workload", "both,decode"])
+
+
+# -- tracked launcher (bench/model/hot_ab_run.sh) -----------------------------
+
+LAUNCHER = ROOT / "bench" / "model" / "hot_ab_run.sh"
+FAKE_DOCKER = """#!/usr/bin/env bash
+case "$1" in
+  ps) [ -f "$FAKE_PS" ] && cat "$FAKE_PS"; exit 0 ;;
+  run) shift; echo "fake docker run $*"; trap 'echo fake got TERM; exit 143' TERM
+       for _ in $(seq "${FAKE_TICKS:-1}"); do sleep 0.1; done; exit "${FAKE_RC:-0}" ;;
+esac
+"""
+
+
+def _launch(tmp_path, *args, **env):
+    import os
+    import subprocess
+
+    bindir = tmp_path / "bin"
+    bindir.mkdir(exist_ok=True)
+    (bindir / "docker").write_text(FAKE_DOCKER)
+    (bindir / "docker").chmod(0o755)
+    meminfo = tmp_path / "meminfo"
+    if not meminfo.exists():
+        meminfo.write_text("MemTotal: 131072000 kB\nMemAvailable: 104857600 kB\n")
+    base = {k: v for k, v in os.environ.items() if not k.startswith(("STRIX_", "VLLM_"))}
+    base.pop("MODELS", None)
+    full = {**base, "PATH": f"{bindir}:{os.environ['PATH']}", "MODELS": str(tmp_path),
+            "CACHE": str(tmp_path / "cache"), "STRIX_DRI": "/dev/null", "IDLE_S": "0",
+            "POLL_S": "0.2", "MEMINFO": str(meminfo), "FAKE_PS": str(tmp_path / "ps"), **env}
+    full = {k: v for k, v in full.items() if v is not None}
+    log = tmp_path / "logs" / "run.log"
+    r = subprocess.run(["bash", str(LAUNCHER), str(log), *args], env=full,
+                       capture_output=True, text=True, timeout=60)
+    return r, (log.read_text().splitlines() if log.exists() else [])
+
+
+def test_launcher_syntax():
+    import shutil
+    import subprocess
+
+    assert subprocess.run(["bash", "-n", str(LAUNCHER)]).returncode == 0
+    if shutil.which("shellcheck"):
+        assert subprocess.run(["shellcheck", str(LAUNCHER)]).returncode == 0
+
+
+def test_launcher_usage_and_models(tmp_path):
+    r, _ = _launch(tmp_path)
+    assert r.returncode == 2 and "usage" in r.stderr
+    r, log = _launch(tmp_path, "python", "x.py", MODELS=None)
+    assert r.returncode == 2 and "set MODELS" in r.stderr and log == []
+    r, _ = _launch(tmp_path, "python", "x.py", TIMEOUT_S="soon")
+    assert r.returncode == 2 and "TIMEOUT_S" in r.stderr
+
+
+def test_launcher_runs_and_logs_exit_code(tmp_path):
+    r, log = _launch(tmp_path, "python", "bench/model/hot_ab.py", "--rounds", "2", FAKE_RC="7")
+    assert r.returncode == 7
+    assert log[0].startswith("start ") and log[0].endswith("MemAvailable 100 GiB")
+    assert log[-1] == "exit 7"
+    run = next(line for line in log if line.startswith("fake docker run"))
+    assert "-e VLLM_ENABLE_V1_MULTIPROCESSING" in run
+    assert run.endswith("python bench/model/hot_ab.py --rounds 2")
+
+
+def test_launcher_guards_send_sigterm(tmp_path):
+    r, log = _launch(tmp_path, "python", "x.py", TIMEOUT_S="1", FAKE_TICKS="200")
+    assert r.returncode == 143 and "timeout after TIMEOUT_S 1 s: SIGTERM" in "\n".join(log)
+    assert log[-2:] == ["fake got TERM", "exit 143"]
+    (tmp_path / "meminfo").write_text("MemAvailable: 10485760 kB\n")  # 10 GiB
+    r, log = _launch(tmp_path, "python", "x.py", FAKE_TICKS="200")
+    assert r.returncode == 143 and "MemAvailable 10 GiB < MIN_FREE_GIB 20" in "\n".join(log)
+    (tmp_path / "meminfo").write_text("MemAvailable: 104857600 kB\n")
+    (tmp_path / "ps").write_text("aaa\nbbb\n")  # ours and another one
+    r, log = _launch(tmp_path, "python", "x.py", FAKE_TICKS="200")
+    assert r.returncode == 143 and "another container started" in "\n".join(log)
+
+
+def test_launcher_waits_for_idle(tmp_path):
+    import threading
+
+    ps = tmp_path / "ps"
+    ps.write_text("busy\n")
+    threading.Timer(1.5, ps.unlink).start()
+    r, log = _launch(tmp_path, "python", "x.py", IDLE_S="1")
+    assert r.returncode == 0 and "waiting for the running container" in r.stderr
+    assert log[-1] == "exit 0"
