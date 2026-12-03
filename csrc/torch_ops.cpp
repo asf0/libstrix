@@ -44,6 +44,19 @@ void moe_gemm_w4a16(torch::Tensor& c, const torch::Tensor& a,
                     int64_t group_size);
 void hc_up_gate_mix_bf16(torch::Tensor& y, const torch::Tensor& x,
                          const torch::Tensor& a, const torch::Tensor& w);
+void mhc_pre_bf16(torch::Tensor& branch_in, torch::Tensor& coef,
+                  const torch::Tensor& stream, const torch::Tensor& phi,
+                  const torch::Tensor& params, const torch::Tensor& norm_weight,
+                  torch::Tensor& counters, double sel_eps, double norm_eps,
+                  double post_factor);
+void mhc_post_pre_bf16(torch::Tensor& new_stream, torch::Tensor& branch_in,
+                       torch::Tensor& coef, const torch::Tensor& stream,
+                       const torch::Tensor& branch_out, const torch::Tensor& coef_in,
+                       const torch::Tensor& phi, const torch::Tensor& params,
+                       const torch::Tensor& norm_weight, torch::Tensor& counters,
+                       double sel_eps, double norm_eps, double post_factor);
+void mhc_post_bf16(torch::Tensor& new_stream, const torch::Tensor& stream,
+                   const torch::Tensor& branch_out, const torch::Tensor& coef_in);
 void qsa_indexer_bf16(torch::Tensor& logits, torch::Tensor& visible,
                       const torch::Tensor& q, const torch::Tensor& k_cache,
                       const torch::Tensor& block_table,
@@ -110,6 +123,15 @@ void moe_decode(torch::Tensor& out, const torch::Tensor& act, const torch::Tenso
                 const std::optional<torch::Tensor>& w_scale, const torch::Tensor& topk_ids,
                 const std::optional<torch::Tensor>& topk_weights, int64_t a_top_k,
                 c10::string_view mode, c10::string_view activation);
+void raon_moe_mxfp8_decode(torch::Tensor& out, const torch::Tensor& act,
+                           const torch::Tensor& w, const torch::Tensor& w_scale,
+                           const torch::Tensor& ids, int64_t a_top_k, double gate_cap,
+                           double up_cap, int64_t tb);
+void raon_moe_mxfp8_wmma(torch::Tensor& out, const torch::Tensor& act,
+                         const torch::Tensor& weight, const torch::Tensor& scales,
+                         const torch::Tensor& tiles, int64_t max_ctas, int64_t tile_rows,
+                         const std::optional<torch::Tensor>& gammas, double gate_cap,
+                         double up_cap, const std::optional<torch::Tensor>& row_token);
 void gdn_chunk_fwd_k128_v128_c64_bf16(
     torch::Tensor& o, torch::Tensor& final_state, torch::Tensor& a,
     torch::Tensor& p, torch::Tensor& gc, const torch::Tensor& q,
@@ -117,6 +139,26 @@ void gdn_chunk_fwd_k128_v128_c64_bf16(
     const torch::Tensor& beta, const torch::Tensor& initial_state,
     const torch::Tensor& cu_seqlens, const torch::Tensor& chunk_offsets,
     int64_t max_chunks, double scale);
+void kda_chunk_fwd_k128_v128_c64_bf16(
+    torch::Tensor& o, torch::Tensor& final_state,
+    const std::optional<torch::Tensor>& checkpoint_state,
+    const std::optional<torch::Tensor>& checkpoint_offsets, torch::Tensor& ws,
+    torch::Tensor& egl, const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v,
+    const torch::Tensor& raw_g, const torch::Tensor& raw_beta,
+    const std::optional<torch::Tensor>& v_scale, const torch::Tensor& A_log,
+    const torch::Tensor& dt_bias, const torch::Tensor& initial_state,
+    const torch::Tensor& cu_seqlens, const torch::Tensor& chunk_offsets, int64_t max_chunks,
+    double scale, double lower_bound);
+void mla_prefill_bf16(torch::Tensor& out, const std::optional<torch::Tensor>& lse,
+                      const torch::Tensor& q, const torch::Tensor& k,
+                      const torch::Tensor& v, const torch::Tensor& cu_seqlens_q,
+                      const torch::Tensor& cu_seqlens_k, int64_t max_tiles,
+                      double scale, bool causal);
+void mla_decode_bf16(torch::Tensor& out, const std::optional<torch::Tensor>& lse,
+                     const torch::Tensor& q_nope, const torch::Tensor& q_pe,
+                     const torch::Tensor& kv_cache, const torch::Tensor& seq_lens,
+                     const torch::Tensor& block_table, int64_t num_splits,
+                     int64_t min_chunk, double scale, bool causal);
 void attn_prefill32_bf16(torch::Tensor& out, const torch::Tensor& q,
                          const torch::Tensor& key_cache,
                          const torch::Tensor& value_cache,
@@ -199,6 +241,13 @@ void gdn_recoverssm_verify_bf16(
     torch::Tensor& correction, torch::Tensor& keys, torch::Tensor& decays,
     const torch::Tensor& cu_seqlens, const torch::Tensor& state_indices,
     torch::Tensor& out, double scale, int64_t null_block);
+void kda_decode_bf16(torch::Tensor& out, const torch::Tensor& qkv, const torch::Tensor& raw_g,
+                     const torch::Tensor& raw_beta, const torch::Tensor& v_scale,
+                     const torch::Tensor& a_log, const torch::Tensor& dt_bias,
+                     torch::Tensor& state, const torch::Tensor& state_indices,
+                     const std::optional<torch::Tensor>& cu_seqlens,
+                     const std::optional<torch::Tensor>& num_accepted, double scale,
+                     double lower_bound);
 torch::Tensor w8a16_skinny_gemm(const at::Tensor& in_a, const at::Tensor& in_b,
                                 const at::Tensor& in_scale,
                                 const std::optional<at::Tensor>& in_bias,
@@ -248,6 +297,14 @@ torch::Tensor w8a8_wmma_gemm_cfg(const at::Tensor& in_w8,
 torch::Tensor w4a8_wmma_gemm(const at::Tensor& in_w4, const at::Tensor& in_act,
                              const at::Tensor& in_scale);
 torch::Tensor w4a16_skinny_gemm(const torch::Tensor& x, const torch::Tensor& w,
+                                const torch::Tensor& scales,
+                                const std::optional<torch::Tensor>& bias,
+                                int64_t group_size, int64_t cfg);
+torch::Tensor w4a16_stream_gemm(const torch::Tensor& x, const torch::Tensor& w,
+                                const torch::Tensor& scales,
+                                const std::optional<torch::Tensor>& bias,
+                                int64_t group_size, int64_t cfg);
+torch::Tensor w8a16_stream_gemm(const torch::Tensor& x, const torch::Tensor& w,
                                 const torch::Tensor& scales,
                                 const std::optional<torch::Tensor>& bias,
                                 int64_t group_size, int64_t cfg);
@@ -310,6 +367,21 @@ TORCH_LIBRARY(strix, m) {
       "float gate_cap=0.0, float up_cap=0.0, Tensor? row_token=None) -> ()");
   // Qwen3.8-Flash-Next hyper-connection up GEMM fused with the gated mix.
   m.def("hc_up_gate_mix_bf16(Tensor(a!) y, Tensor x, Tensor a, Tensor w) -> ()");
+  // Raon-1-mini mHC residual sites (4 streams): route + aggregate + RMSNorm of a
+  // site, the mix of a site fused with the next site's route, the mix alone.
+  // coef [T, 24] fp32 = h_pre, h_post, h_res; counters int32, zeroed once.
+  m.def(
+      "mhc_pre_bf16(Tensor(a!) branch_in, Tensor(b!) coef, Tensor stream, "
+      "Tensor phi, Tensor params, Tensor norm_weight, Tensor(c!) counters, "
+      "float sel_eps, float norm_eps, float post_factor) -> ()");
+  m.def(
+      "mhc_post_pre_bf16(Tensor(a!) new_stream, Tensor(b!) branch_in, "
+      "Tensor(c!) coef, Tensor stream, Tensor branch_out, Tensor coef_in, "
+      "Tensor phi, Tensor params, Tensor norm_weight, Tensor(d!) counters, "
+      "float sel_eps, float norm_eps, float post_factor) -> ()");
+  m.def(
+      "mhc_post_bf16(Tensor(a!) new_stream, Tensor stream, Tensor branch_out, "
+      "Tensor coef_in) -> ()");
   // Qwen3.8-Flash-Next QSA indexer scores (single request).
   m.def(
       "qsa_indexer_bf16(Tensor(a!) logits, Tensor(b!) visible, Tensor q, "
@@ -371,12 +443,51 @@ TORCH_LIBRARY(strix, m) {
       "moe_decode(Tensor(a!) out, Tensor act, Tensor w, Tensor? w_scale, "
       "Tensor topk_ids, Tensor? topk_weights, int a_top_k, str mode, "
       "str activation) -> ()");
+  // Raon-1-mini MXFP8 experts at decode / verify sizes (<= 512 routed
+  // slots): w13 + SiTU-GLU (gate_cap > 0) or w2, each touched expert read
+  // once for up to tb tokens routed to it.
+  m.def(
+      "raon_moe_mxfp8_decode(Tensor(a!) out, Tensor act, Tensor w, Tensor w_scale, "
+      "Tensor ids, int a_top_k, float gate_cap, float up_cap, int tb) -> ()");
+  // Raon-1-mini MXFP8 experts at prefill sizes (mxfp8_moe_wmma's layout and
+  // launches): 16-row tiles past a block's rows skipped, fp16 activations in
+  // (w2) and fp16 SiTU output (w13, out fp16).
+  m.def(
+      "raon_moe_mxfp8_wmma(Tensor(a!) out, Tensor act, Tensor weight, Tensor scales, "
+      "Tensor tiles, int max_ctas, int tile_rows, Tensor? gammas=None, "
+      "float gate_cap=0.0, float up_cap=0.0, Tensor? row_token=None) -> ()");
+  // 1: both Raon MXFP8 expert ops above take the ktile weight layout (a 5-D
+  // view, strix_vllm/raon1_moe_layout.py); the plugin repacks only then.
+  m.def("raon_moe_ktile() -> int", []() -> int64_t { return 1; });
   m.def(
       "gdn_chunk_fwd_k128_v128_c64_bf16(Tensor(a!) o, Tensor(b!) final_state, "
       "Tensor(c!) a, Tensor(d!) p, Tensor(e!) gc, "
       "Tensor q, Tensor k, Tensor v, Tensor g, Tensor beta, "
       "Tensor initial_state, Tensor cu_seqlens, Tensor chunk_offsets, "
       "int max_chunks, float scale) -> ()");
+  // Raon-1-mini RDA (Kimi Delta Attention, per-key-channel decay) chunked
+  // prefill: gate, l2 norm, initial / final state and prefix-cache checkpoint
+  // as the fork's chunk_kda_with_fused_gate; ws / egl are workspaces.
+  m.def(
+      "kda_chunk_fwd_k128_v128_c64_bf16(Tensor(a!) o, Tensor(b!) final_state, "
+      "Tensor(c!)? checkpoint_state, Tensor? checkpoint_offsets, Tensor(d!) ws, "
+      "Tensor(e!) egl, Tensor q, Tensor k, Tensor v, Tensor raw_g, Tensor raw_beta, "
+      "Tensor? v_scale, Tensor A_log, Tensor dt_bias, Tensor initial_state, "
+      "Tensor cu_seqlens, Tensor chunk_offsets, int max_chunks, float scale, "
+      "float lower_bound) -> ()");
+  // MLA prefill attention, q/k head 192, v head 128, one KV head per query
+  // head, causal (new tokens) or not (context chunk), optional LSE [H, Tq].
+  m.def(
+      "mla_prefill_bf16(Tensor(a!) out, Tensor(b!)? lse, Tensor q, Tensor k, "
+      "Tensor v, Tensor cu_seqlens_q, Tensor cu_seqlens_k, int max_tiles, "
+      "float scale, bool causal) -> ()");
+  // Absorbed MLA decode / verify attention: q_nope [B, H, 512] + q_pe
+  // [B, H, 64] over one paged latent KV head [blocks, block_size, 576] (V =
+  // its first 512), qlen = B / N query tokens per request, split-KV.
+  m.def(
+      "mla_decode_bf16(Tensor(a!) out, Tensor(b!)? lse, Tensor q_nope, "
+      "Tensor q_pe, Tensor kv_cache, Tensor seq_lens, Tensor block_table, "
+      "int num_splits, int min_chunk, float scale, bool causal) -> ()");
   m.def(
       "attn_prefill_bf16(Tensor(a!) out, Tensor q, Tensor key_cache, "
       "Tensor value_cache, Tensor? k_scale, Tensor? v_scale, "
@@ -446,6 +557,13 @@ TORCH_LIBRARY(strix, m) {
       "Tensor dt_bias, Tensor state, Tensor! correction, Tensor! keys, "
       "Tensor! decays, Tensor cu_seqlens, Tensor state_indices, Tensor! out, "
       "float scale, int null_block) -> ()");
+  // Raon-1-mini RDA recurrence (per-key-channel decay, v scale folded in) at
+  // decode (state_indices [T]) and verify (cu_seqlens / num_accepted).
+  m.def(
+      "kda_decode_bf16(Tensor(a!) out, Tensor qkv, Tensor raw_g, Tensor raw_beta, "
+      "Tensor v_scale, Tensor A_log, Tensor dt_bias, Tensor(b!) state, "
+      "Tensor state_indices, Tensor? cu_seqlens, Tensor? num_accepted, "
+      "float scale, float lower_bound) -> ()");
   m.def("w8a8_wmma_gemm(Tensor in_w8, Tensor in_act, Tensor in_scale) -> Tensor");
   // Bench-only: the same GEMM on one of the fixed tile configs, for
   // bench/kernels/w8a8_gemm.py. M must be a multiple of 128.
@@ -457,6 +575,18 @@ TORCH_LIBRARY(strix, m) {
   // the tile, bench sweeps pass bit 0 (one row per wave) / bit 1 (64 KiB chunks).
   m.def(
       "w4a16_skinny_gemm(Tensor x, Tensor w, Tensor scales, Tensor? bias, "
+      "int group_size, int cfg=-1) -> Tensor");
+  // W4A16 for 1-64 rows (served for 15-64, speculative verify with several
+  // requests) on the same layout: bf16 WMMA, weights streamed into registers.
+  // cfg -1 default, bit 0 = no K stagger between workgroups (bench sweeps).
+  m.def(
+      "w4a16_stream_gemm(Tensor x, Tensor w, Tensor scales, Tensor? bias, "
+      "int group_size, int cfg=-1) -> Tensor");
+  // W8A16 for 1-64 rows (served past the skinny kernel's rows: speculative
+  // verify) on dense_w8's uint8b128 copies: bf16 WMMA, weights streamed into
+  // registers. group_size 128 or 0 (per channel); cfg bits 1-3 force split-K.
+  m.def(
+      "w8a16_stream_gemm(Tensor x, Tensor w, Tensor scales, Tensor? bias, "
       "int group_size, int cfg=-1) -> Tensor");
   // Native MXFP4 W4A16: packed e2m1 weights read in place, bf16 activations.
   m.def(
@@ -520,6 +650,9 @@ TORCH_LIBRARY_IMPL(strix, CUDA, m) {
   m.impl("qsa_kv_to_f16", &strix::qsa_kv_to_f16);
   m.impl("qsa_indexer_bf16", &strix::qsa_indexer_bf16);
   m.impl("hc_up_gate_mix_bf16", &strix::hc_up_gate_mix_bf16);
+  m.impl("mhc_pre_bf16", &strix::mhc_pre_bf16);
+  m.impl("mhc_post_pre_bf16", &strix::mhc_post_pre_bf16);
+  m.impl("mhc_post_bf16", &strix::mhc_post_bf16);
   m.impl("moe_gemm_w4a8", &strix::moe_gemm_w4a8);
   m.impl("moe_gemm_fp8", &strix::moe_gemm_fp8);
   m.impl("moe_gemm_fp8_raw", &strix::moe_gemm_fp8_raw);
@@ -527,8 +660,13 @@ TORCH_LIBRARY_IMPL(strix, CUDA, m) {
   m.impl("moe_gemm_w8a8", &strix::moe_gemm_w8a8);
   m.impl("moe_w8a8_decode", &strix::moe_w8a8_decode);
   m.impl("moe_decode", &strix::moe_decode);
+  m.impl("raon_moe_mxfp8_decode", &strix::raon_moe_mxfp8_decode);
+  m.impl("raon_moe_mxfp8_wmma", &strix::raon_moe_mxfp8_wmma);
   m.impl("gdn_chunk_fwd_k128_v128_c64_bf16",
          &strix::gdn_chunk_fwd_k128_v128_c64_bf16);
+  m.impl("kda_chunk_fwd_k128_v128_c64_bf16", &strix::kda_chunk_fwd_k128_v128_c64_bf16);
+  m.impl("mla_prefill_bf16", &strix::mla_prefill_bf16);
+  m.impl("mla_decode_bf16", &strix::mla_decode_bf16);
   m.impl("attn_prefill_bf16", &strix::attn_prefill_bf16);
   m.impl("inkling_rel_attn_prefill", &strix::inkling_rel_attn_prefill);
   m.impl("inkling_rel_attn_decode", &strix::inkling_rel_attn_decode);
@@ -545,10 +683,13 @@ TORCH_LIBRARY_IMPL(strix, CUDA, m) {
   m.impl("w8a8_wmma_gemm_cfg", &strix::w8a8_wmma_gemm_cfg);
   m.impl("gdn_decode_mtp_bf16", &strix::gdn_decode_mtp_bf16);
   m.impl("gdn_recoverssm_verify_bf16", &strix::gdn_recoverssm_verify_bf16);
+  m.impl("kda_decode_bf16", &strix::kda_decode_bf16);
   m.impl("w4a16_wmma_gemm", &strix::w4a16_wmma_gemm);
   m.impl("attn_decode_bf16", &strix::attn_decode_bf16);
   m.impl("w4a8_wmma_gemm", &strix::w4a8_wmma_gemm);
   m.impl("w4a16_skinny_gemm", &strix::w4a16_skinny_gemm);
+  m.impl("w4a16_stream_gemm", &strix::w4a16_stream_gemm);
+  m.impl("w8a16_stream_gemm", &strix::w8a16_stream_gemm);
   m.impl("mxfp4_wmma_gemm", &strix::mxfp4_wmma_gemm);
   m.impl("mxfp4_wmma_gemm_cfg", &strix::mxfp4_wmma_gemm_cfg);
   m.impl("mxfp4_gemv", &strix::mxfp4_gemv);

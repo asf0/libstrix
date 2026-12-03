@@ -3,16 +3,20 @@
 
 Decode (M <= 5) runs strix::w8a16_skinny_gemm on the int8 weights; larger M
 runs strix::w8a8_wmma_gemm (activations quantized per 128-element group
-inside the op, native iu8 WMMA). 32-element weight groups have no W8 WMMA
+inside the op, native iu8 WMMA), or with STRIX_ENABLE=w8a16_stream 9-64 rows
+strix::w8a16_stream_gemm (bf16 activations). 32-element weight groups have no W8 WMMA
 kernel, so above 5 rows they decode the weight and run hipBLASLt. Weights
 are stored once as uint8 [N, K] (raw byte - 128 is the signed value) with
 row strides moved off the 1 KiB-multiple cliff. Moved from the fork's
 RDNAHybridW8A16LinearKernel.
 
-W4A16 keeps vLLM's packed int4 buffer: 1-16 rows run strix::w4a16_skinny_gemm
-(fp16/bf16 activations), larger M strix::w4a8_wmma_gemm.
+W4A16 keeps vLLM's packed int4 buffer: decode and small verify steps run
+strix::w4a16_skinny_gemm, from 8 (group 128) or 9 (group 32 / 64) rows to 64
+strix::w4a16_stream_gemm (both fp16/bf16 activations), larger M
+strix::w4a8_wmma_gemm (int8 activations).
 """
 
+import os
 import weakref
 
 import torch
@@ -33,8 +37,9 @@ _W8A8_PREP: dict[int, tuple[weakref.ref, torch.Tensor]] = {}
 
 
 # W4A16: up to this many rows run strix::w4a16_skinny_gemm (bf16/fp16
-# activations, every weight byte read once for all rows); above it the W4A8
-# WMMA op. The decode step and a speculative verify step (4-8 rows per
+# activations, every weight byte read once for all rows) on the shapes the
+# stream op does not take (W4_STREAM_MIN_ROWS for the others); above it the
+# W4A8 WMMA op. The decode step and a speculative verify step (4-8 rows per
 # sequence) are a pure weight stream; the WMMA op (16-row tile, a separate
 # int8 activation pass) took 209 us there against 141 us for vLLM's skinny
 # kernel on the 27B's in_proj_qkv at 8 rows. From 15 rows the WMMA op is
@@ -42,6 +47,56 @@ _W8A8_PREP: dict[int, tuple[weakref.ref, torch.Tensor]] = {}
 # to 5 rows (the dispatch before this kernel), 27B AWQ INT4 decode 73.2 ->
 # 68.9 ms/step.
 W4_SKINNY_MAX_ROWS = 14
+
+
+# W4A16: up to this many rows (a speculative verify step with several
+# requests) run strix::w4a16_stream_gemm: bf16/fp16 activations on the WMMA,
+# every weight byte read once for all rows, straight into registers. Its
+# rows from 15 on ran on the W4A8 WMMA op before, which quantizes the
+# activations to int8 per (row, 128-group) in a separate pass and stages the
+# weights through LDS (all linears of a 27B AWQ INT4 step, lm_head included, in the
+# architecture profiler: 98.1 / 107.0 / 138.5 ms at 16 / 32 / 64 rows against
+# 64.3 at 1 row).
+W4_STREAM_MAX_ROWS = 64
+# ... and from this many rows on (by group size), where its flat cost per
+# step passes the skinny op's, which grows with the rows
+# (bench/kernels/w4a16_stream.py, W4 linears per step, us, stream / skinny:
+# 27B AWQ group 128 at 7 rows 58,124 / 56,805, at 8 58,283 / 58,948, at 14
+# 58,582 / 73,518; 31B QAT group 32 at 8 rows 71,240 / 70,584, at 9 71,452 /
+# 77,755, at 14 71,719 / 93,059).
+# Group 64 has no checkpoint here and takes group 32's.
+W4_STREAM_MIN_ROWS = {128: 8, 64: 9, 32: 9}
+# The stream op runs N / 128 workgroups of 8 waves, a wave per 16 output
+# columns (split-K over up to 4 workgroups when N / 128 fills the WGPs
+# unevenly); below this N there are too few waves to keep the weight stream
+# busy, and the skinny / W4A8 ops keep those shapes.
+W4_STREAM_MIN_N = 2048
+_W4_STREAM_ON: bool | None = None
+
+
+def _w4_stream_ok(
+    x_2d: torch.Tensor, w_q: torch.Tensor, w_s: torch.Tensor, group_size: int
+) -> bool:
+    """Whether strix::w4a16_stream_gemm takes this call (rows checked by the
+    caller): group 32 / 64 / 128 scales in the activation dtype, contiguous
+    along K, K % 256 == 0, N >= W4_STREAM_MIN_N."""
+    global _W4_STREAM_ON
+    if _W4_STREAM_ON is None:
+        _W4_STREAM_ON = not disabled("w4a16_stream") and hasattr(
+            torch.ops.strix, "w4a16_stream_gemm"
+        )
+    if not _W4_STREAM_ON or group_size not in (32, 64, 128):
+        return False
+    gps = 256 // group_size  # scales per 256-k stage and row
+    return (
+        w_q.size(0) >= W4_STREAM_MIN_N
+        and (2 * w_q.size(1)) % 256 == 0
+        and w_s.dtype == x_2d.dtype
+        and w_s.dim() == 2
+        and w_s.stride(1) == 1
+        and w_s.stride(0) % gps == 0
+        and w_s.data_ptr() % (2 * gps) == 0
+    )
 
 
 def _w4_skinny_cfg(m: int, n: int) -> int:
@@ -105,6 +160,44 @@ def _w8a8_scales(
     return s
 
 
+# W8A16 rows W8_STREAM_MIN_ROWS..64 (batched decode, speculative verify) on
+# strix::w8a16_stream_gemm instead of the W8A8 WMMA op: bf16 activations and
+# the exact dequantized weight on the WMMA, every weight byte read once for
+# all rows (the W8A8 op quantizes the activations to int8 per (row,
+# 128-group) first). Not measured on a model yet, so opt-in:
+# STRIX_ENABLE=w8a16_stream; STRIX_W8A16_STREAM_MIN moves the lower bound.
+W8_STREAM_MAX_ROWS = 64
+_W8_STREAM: dict[str, object] = {"on": None, "min": None}
+
+
+def _w8_stream_ok(x_2d: torch.Tensor, w_s: torch.Tensor, group_size: int) -> bool:
+    """Whether strix::w8a16_stream_gemm takes this W8A16 call: opted in, rows
+    in range, bf16 activations and scales, group 128 or per channel."""
+    if _W8_STREAM["on"] is None:
+        from strix_vllm import _env_names
+
+        on = "w8a16_stream" in _env_names("STRIX_ENABLE") and not disabled("w8a16_stream")
+        try:
+            torch.ops.strix.w8a16_stream_gemm  # noqa: B018
+        except (AttributeError, RuntimeError):
+            on = False
+        _W8_STREAM["on"] = on
+    if not _W8_STREAM["on"]:
+        return False
+    if _W8_STREAM["min"] is None:
+        try:
+            _W8_STREAM["min"] = int(os.environ.get("STRIX_W8A16_STREAM_MIN", "") or 9)
+        except ValueError:
+            _W8_STREAM["min"] = 9
+    m = x_2d.size(0)
+    return (
+        int(_W8_STREAM["min"]) <= m <= W8_STREAM_MAX_ROWS
+        and group_size in (0, 128)
+        and x_2d.dtype == torch.bfloat16
+        and w_s.dtype == torch.bfloat16
+    )
+
+
 def _apply_impl(
     x_2d: torch.Tensor,
     w_q: torch.Tensor,
@@ -113,9 +206,13 @@ def _apply_impl(
     cu_count: int,
     group_size: int,
 ) -> torch.Tensor:
+    if _w8_stream_ok(x_2d, w_s, group_size):
+        if x_2d.stride(1) != 1 or x_2d.stride(0) % 8 or x_2d.data_ptr() % 16:
+            x_2d = x_2d.contiguous()
+        return torch.ops.strix.w8a16_stream_gemm(x_2d, w_q, w_s, bias, group_size, -1)
     if x_2d.size(0) <= MAX_SKINNY_BATCH_SIZE:
         return torch.ops.strix.w8a16_skinny_gemm(
-            w_q, x_2d, w_s, bias, cu_count, group_size
+            w_q, x_2d.contiguous(), w_s, bias, cu_count, group_size
         )
     if group_size == 32:
         # w8a8_wmma_gemm folds weight scales per 128-element group only (its
@@ -148,15 +245,29 @@ def _w4_apply_impl(
     cu_count: int,
     group_size: int,
 ) -> torch.Tensor:
-    """1-16 rows run strix's W4A16 skinny kernel, larger M the W4A8 WMMA op
-    (or, at 32-element groups and prefill sizes, the W4A16 WMMA op / a
-    decoded copy), all on the same packed buffer."""
+    """Decode and small verify steps run strix's W4A16 skinny kernel, from
+    W4_STREAM_MIN_ROWS to 64 rows its W4A16 stream WMMA op, larger M (and
+    shapes the stream op does not take, after the skinny op's 14 rows) the
+    W4A8 WMMA op (or, at 32-element groups and prefill sizes, the W4A16 WMMA
+    op / a decoded copy), all on the same packed buffer."""
     m = x_2d.size(0)
-    if m <= W4_SKINNY_MAX_ROWS and w_s.dtype == x_2d.dtype:
+    stream = (
+        W4_STREAM_MIN_ROWS.get(group_size, W4_STREAM_MAX_ROWS + 1)
+        <= m
+        <= W4_STREAM_MAX_ROWS
+        and _w4_stream_ok(x_2d, w_q, w_s, group_size)
+    )
+    if m <= W4_SKINNY_MAX_ROWS and w_s.dtype == x_2d.dtype and not stream:
         if x_2d.stride(1) != 1 or x_2d.stride(0) % 8 or x_2d.data_ptr() % 16:
             x_2d = x_2d.clone(memory_format=torch.contiguous_format)
         return torch.ops.strix.w4a16_skinny_gemm(
             x_2d, w_q, w_s, bias, group_size, _w4_skinny_cfg(m, w_q.size(0))
+        )
+    if stream:
+        if x_2d.stride(1) != 1 or x_2d.stride(0) % 8 or x_2d.data_ptr() % 16:
+            x_2d = x_2d.clone(memory_format=torch.contiguous_format)
+        return torch.ops.strix.w4a16_stream_gemm(
+            x_2d, w_q, w_s, bias, group_size, -1
         )
     if m <= MAX_SKINNY_BATCH_SIZE:
         import vllm._custom_ops as ops
@@ -282,8 +393,8 @@ def register() -> None:
 
     class StrixW4A16LinearKernel(RDNAHybridW4A16LinearKernel):
         """vLLM's RDNA int4 kernel class (same packed weights) with decode
-        and verify on strix's W4A16 skinny op and prefill on the W4A8 WMMA
-        op instead of HIP skinny / Triton."""
+        and verify on strix's W4A16 skinny and stream ops and prefill on the
+        W4A8 WMMA op instead of HIP skinny / Triton."""
 
         @classmethod
         def can_implement(cls, c: MPLinearLayerConfig) -> tuple[bool, str | None]:

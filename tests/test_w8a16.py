@@ -243,3 +243,41 @@ def test_w4a16_dequant_matches_reference(n, k, group_size):
     )
     out = torch.ops.strix.w4a16_dequant(pack_skinny_int4(w_u4), s, group_size)
     assert torch.equal(out, ref)
+
+
+# A linear whose input is a column slice of a wider projection (Raon-1-mini's
+# RDA f_b_proj(f_a): f_a is 128 of the merged in_proj's ~20.7k columns, so its
+# rows are strided): dense_w8's op and the W8A16 dispatcher take it at decode
+# row counts and give the same bits as on a packed copy.
+@pytest.mark.parametrize("m", [1, 3, 8])
+@pytest.mark.parametrize("group_size", [0, 128])
+def test_w8_skinny_takes_strided_rows(m, group_size):
+    from strix_vllm import dense_w8
+    from strix_vllm.linear import _apply_impl, _pack_w8_rows
+
+    torch.manual_seed(0)
+    n, k, width = 5120, 128, 20704
+    projected = torch.randn(m, width, device="cuda", dtype=torch.bfloat16)
+    x = projected[:, 15360 + 5120 : 15360 + 5120 + k]
+    # One row of a column slice counts as contiguous in torch.
+    assert m == 1 or not x.is_contiguous()
+    w = (torch.randn(n, k, device="cuda") * 0.05).to(torch.bfloat16)
+    w_q, w_s, group = dense_w8._quantize(w)
+    packed = dense_w8._impl(x.contiguous(), w, w_q, w_s, None, 40, group)
+    strided = dense_w8._impl(x, w, w_q, w_s, None, 40, group)
+    assert torch.equal(strided, packed)
+    ref = x.float() @ w.float().t()
+    torch.testing.assert_close(
+        strided.float() / ref.abs().amax(), ref / ref.abs().amax(), rtol=0, atol=3e-2
+    )
+
+    w_i32 = torch.randint(0, 256, (n, k), device="cuda", dtype=torch.int32)
+    q = _pack_w8_rows(w_i32)
+    g = k // group_size if group_size else 1
+    s = (torch.rand(n, g, device="cuda") * 0.01 + 1e-4).to(torch.bfloat16)
+    if group_size == 0:
+        s = s.reshape(n)
+    assert torch.equal(
+        _apply_impl(x, q, s, None, 40, group_size),
+        _apply_impl(x.contiguous(), q, s, None, 40, group_size),
+    )

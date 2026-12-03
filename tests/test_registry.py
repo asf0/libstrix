@@ -11,8 +11,13 @@ import torch
 pytestmark = pytest.mark.skipif(not strix.is_supported_device(), reason="needs gfx1151")
 
 # Ops the plugin implements without a torch.ops.strix kernel: a weight layout
-# transform, a Python-side wrapper around hipBLASLt and a Triton kernel.
-_PLUGIN_ONLY = {"moe_pad", "row_sliced_gemm", "inkling2_route_fused"}
+# transform, a Python-side wrapper around hipBLASLt and Triton kernels.
+_PLUGIN_ONLY = {
+    "moe_pad",
+    "row_sliced_gemm",
+    "inkling2_route_fused",
+    "raon1_moe_decode",
+}
 
 
 def test_every_registered_op_is_in_the_table():
@@ -22,8 +27,9 @@ def test_every_registered_op_is_in_the_table():
     registered = set(re.findall(r'm\.def\(\s*"(\w+)\(', source))
     assert registered, "no m.def found in csrc/torch_ops.cpp"
     described = {k["name"] for k in strix.kernels()} | _PLUGIN_ONLY
-    # _wmma_bf16_tile is a layout probe for tests/test_wmma_layout.py.
-    assert registered - described == {"_wmma_bf16_tile"}, (
+    # _wmma_bf16_tile is a layout probe for tests/test_wmma_layout.py;
+    # raon_moe_ktile reports that the Raon expert ops take the ktile layout.
+    assert registered - described == {"_wmma_bf16_tile", "raon_moe_ktile"}, (
         f"registered but not in the table: {registered - described}"
     )
     assert described - registered == _PLUGIN_ONLY, (
@@ -99,9 +105,24 @@ def test_range_reason_names_the_bound():
     rows = {r["name"]: r for r in strix.explain("w4a16", **geometry)}
     assert rows["w4a16_wmma_gemm"]["ok"] is False
     assert "rows=64, needs >= 129" in rows["w4a16_wmma_gemm"]["reason"]
-    # 32-element groups at small M stay on the W4A8 op.
+    # The stream op needs the weight shape; without it 64 rows stay on W4A8.
+    stream_rows = [r for r in strix.explain("w4a16", **geometry)
+                   if r["name"] == "w4a16_stream_gemm"]
+    assert [r["reason"] for r in stream_rows] == [
+        "group_size=32, needs == 128", "n not given"]
     assert strix.select("w4a16", **geometry) == "w4a8_wmma_gemm"
     assert strix.select("w4a16", **{**geometry, "rows": 512}) == "w4a16_wmma_gemm"
+    # gemma-4-31B down_proj (group 32): 9-64 rows on the stream op, 8 on the
+    # skinny op, 65 and N < 2048 on the W4A8 op; group 128 from 8 rows.
+    shape = {**geometry, "n": 5376, "k": 21504}
+    assert strix.select("w4a16", **shape) == "w4a16_stream_gemm"
+    assert strix.select("w4a16", **{**shape, "rows": 9}) == "w4a16_stream_gemm"
+    assert strix.select("w4a16", **{**shape, "rows": 8}) == "w4a16_skinny_gemm"
+    assert strix.select("w4a16", **{**shape, "rows": 65}) == "w4a8_wmma_gemm"
+    assert strix.select("w4a16", **{**shape, "n": 1024}) == "w4a8_wmma_gemm"
+    g128 = {**shape, "group_size": 128, "n": 5120, "k": 17408}
+    assert strix.select("w4a16", **{**g128, "rows": 8}) == "w4a16_stream_gemm"
+    assert strix.select("w4a16", **{**g128, "rows": 7}) == "w4a16_skinny_gemm"
 
 
 def test_inkling2_moe_wmma_tile_rows_match_the_launcher():
@@ -142,3 +163,13 @@ def test_missing_geometry_is_reported():
 def test_unknown_op_explains_nothing():
     assert strix.explain("no_such_op", head_dim=256) == []
     assert strix.select("no_such_op") is None
+
+
+def test_raon_moe_prefill_tile_rows_match_the_launcher():
+    # csrc/moe/raon_moe_mxfp8_wmma.hip takes tile_rows 64 or a multiple of 128.
+    geometry = {"dtype": torch.bfloat16, "swiglu": True, "weight_dtype": torch.float8_e4m3fn,
+                "weight_bits": 8, "quant": "mxfp8", "group_size": 32}
+    for tile in (64, 128, 256, 384):
+        assert strix.select("raon1_moe_prefill", **geometry, tile_rows=tile) == "raon_moe_mxfp8_wmma"
+    for tile in (16, 32, 96, 192):
+        assert strix.select("raon1_moe_prefill", **geometry, tile_rows=tile) is None

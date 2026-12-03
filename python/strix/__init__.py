@@ -568,6 +568,198 @@ def _(w, scales):
     return w.new_empty((w.size(0), w.size(1)), dtype=torch.bfloat16)
 
 
+def _fake_if_built(name: str):
+    """register_fake for an op that a stale _C.so may lack (the Python-only
+    test image layers this package on an older build): skipped there, so the
+    import still works and the plugin keeps the op's fallback."""
+
+    def deco(fn):
+        try:
+            getattr(torch.ops.strix, name)
+        except (AttributeError, RuntimeError):
+            return fn
+        return torch.library.register_fake(f"strix::{name}")(fn)
+
+    return deco
+
+
+@_fake_if_built("mhc_pre_bf16")
+def _(branch_in, coef, stream, phi, params, norm_weight, counters, sel_eps, norm_eps, pf):
+    return None
+
+
+@_fake_if_built("mhc_post_pre_bf16")
+def _(
+    new_stream, branch_in, coef, stream, branch_out, coef_in, phi, params,
+    norm_weight, counters, sel_eps, norm_eps, pf,
+):
+    return None
+
+
+@_fake_if_built("mhc_post_bf16")
+def _(new_stream, stream, branch_out, coef_in):
+    return None
+
+
+@_fake_if_built("mla_prefill_bf16")
+def _(out, lse, q, k, v, cu_seqlens_q, cu_seqlens_k, max_tiles, scale, causal):
+    return None
+
+
+@_fake_if_built("mla_decode_bf16")
+def _(out, lse, q_nope, q_pe, kv_cache, seq_lens, block_table, num_splits, min_chunk, scale,
+      causal):
+    return None
+
+
+@_fake_if_built("kda_chunk_fwd_k128_v128_c64_bf16")
+def _(
+    o, final_state, checkpoint_state, checkpoint_offsets, ws, egl, q, k, v, raw_g,
+    raw_beta, v_scale, A_log, dt_bias, initial_state, cu_seqlens, chunk_offsets,
+    max_chunks, scale, lower_bound,
+):
+    return None
+
+
+@_fake_if_built("raon_moe_mxfp8_decode")
+def _(out, act, w, w_scale, ids, a_top_k, gate_cap, up_cap, tb):
+    return None
+
+
+@_fake_if_built("w8a16_stream_gemm")
+def _(x, w, scales, bias, group_size, cfg=-1):
+    return x.new_empty((x.size(0), w.size(0)))
+
+
+@_fake_if_built("kda_decode_bf16")
+def _(
+    out, qkv, raw_g, raw_beta, v_scale, A_log, dt_bias, state, state_indices,
+    cu_seqlens, num_accepted, scale, lower_bound,
+):
+    return None
+
+
+@_fake_if_built("raon_moe_mxfp8_wmma")
+def _(
+    out, act, weight, scales, tiles, max_ctas, tile_rows, gammas=None, gate_cap=0.0,
+    up_cap=0.0, row_token=None,
+):
+    return None
+
+
+MLA_PREFILL_QK = 192
+MLA_PREFILL_V = 128
+MLA_PREFILL_BLOCK_M = 128  # queries per workgroup (csrc/attn/mla_prefill_bf16.hip kBM)
+
+
+def mla_prefill(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    cu_seqlens_q: torch.Tensor,
+    cu_seqlens_k: torch.Tensor,
+    scale: float,
+    causal: bool,
+    return_lse: bool,
+    out: torch.Tensor | None = None,
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """MLA prefill attention (no host sync): q [Tq, H, 192] over k [Tk, H, 192],
+    v [Tk, H, 128] (bf16, ragged by the cu seqlens; causal is bottom-right
+    aligned). Returns out [Tq, H, 128] and, with return_lse, the natural-log
+    lse [H, Tq] fp32 (-inf for a row with no key)."""
+    tq, heads = q.shape[0], q.shape[1]
+    if out is None:
+        out = q.new_empty((tq, heads, MLA_PREFILL_V))
+    lse = (
+        torch.empty((heads, tq), dtype=torch.float32, device=q.device)
+        if return_lse
+        else None
+    )
+    nseq = cu_seqlens_q.numel() - 1
+    cu_q = cu_seqlens_q if cu_seqlens_q.dtype == torch.int32 else cu_seqlens_q.int()
+    cu_k = cu_seqlens_k if cu_seqlens_k.dtype == torch.int32 else cu_seqlens_k.int()
+    max_tiles = (tq + MLA_PREFILL_BLOCK_M - 1) // MLA_PREFILL_BLOCK_M + nseq
+    if tq and nseq:
+        torch.ops.strix.mla_prefill_bf16(
+            out, lse, q, k, v, cu_q.contiguous(), cu_k.contiguous(), max_tiles,
+            float(scale), bool(causal),
+        )
+    elif lse is not None:
+        lse.fill_(float("-inf"))
+    return (out, lse) if return_lse else out
+
+
+KDA_WS_ELEMS = 4 * 64 * 128 + 64 * 64  # bf16 per (chunk, head), kda_chunk kWsElems
+
+
+def kda_chunk_fwd(
+    q: torch.Tensor,
+    k: torch.Tensor,
+    v: torch.Tensor,
+    raw_g: torch.Tensor,
+    raw_beta: torch.Tensor,
+    A_log: torch.Tensor,
+    dt_bias: torch.Tensor,
+    lower_bound: float,
+    initial_state: torch.Tensor,
+    cu_seqlens: torch.Tensor,
+    scale: float | None = None,
+    v_scale: torch.Tensor | None = None,
+    checkpoint_state: torch.Tensor | None = None,
+    checkpoint_offsets: torch.Tensor | None = None,
+    out: torch.Tensor | None = None,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Chunked Kimi Delta Attention with the gate fused (no host sync), the
+    fork's chunk_kda_with_fused_gate with use_qk_l2norm_in_kernel and a lower
+    bound. q, k, v: [T, H, 128] bf16 (q / k before the l2 norm); raw_g:
+    [T, H, 128] bf16; raw_beta: [T, H] bf16; A_log [H], dt_bias [H * 128]
+    fp32; initial_state [N, H, 128 (V), 128 (K)] fp32 or bf16; v_scale:
+    optional [T, H] fp32 applied to v (rounded to bf16) first. Returns
+    (o [T, H, 128] bf16, final_state [N, H, 128, 128] fp32); checkpoint_state
+    (state dtype) receives the state after checkpoint_offsets[n] tokens."""
+    tokens, heads = q.shape[0], q.shape[1]
+    cu = cu_seqlens if cu_seqlens.dtype == torch.int32 else cu_seqlens.int()
+    cu = cu.contiguous()
+    nseq = cu.numel() - 1
+    chunks = (cu[1:] - cu[:-1] + 63) // 64
+    offsets = torch.zeros_like(cu)
+    torch.cumsum(chunks, 0, out=offsets[1:])
+    max_chunks = (tokens + 63) // 64 + nseq
+    o = q.new_empty((tokens, heads, 128)) if out is None else out
+    final_state = torch.empty(
+        (nseq, heads, 128, 128), dtype=torch.float32, device=q.device
+    )
+    ws = q.new_empty((max(max_chunks, 1) * heads * KDA_WS_ELEMS,))
+    egl = torch.empty(
+        (max(max_chunks, 1) * heads * 128,), dtype=torch.float32, device=q.device
+    )
+    if checkpoint_offsets is not None and checkpoint_offsets.dtype != torch.int32:
+        checkpoint_offsets = checkpoint_offsets.int()
+    torch.ops.strix.kda_chunk_fwd_k128_v128_c64_bf16(
+        o,
+        final_state,
+        checkpoint_state,
+        None if checkpoint_offsets is None else checkpoint_offsets.contiguous(),
+        ws,
+        egl,
+        q,
+        k,
+        v,
+        raw_g,
+        raw_beta,
+        v_scale,
+        A_log.float().contiguous().reshape(-1),
+        dt_bias.float().contiguous().reshape(-1),
+        initial_state.contiguous(),
+        cu,
+        offsets,
+        max_chunks if tokens else 0,
+        q.size(-1) ** -0.5 if scale is None else float(scale),
+        float(lower_bound),
+    )
+    return o, final_state
+
+
 @torch.library.register_fake("strix::w4a16_dequant")
 def _(w, scales, group_size):
     return w.new_empty((w.size(0), w.size(1) * 2), dtype=torch.bfloat16)

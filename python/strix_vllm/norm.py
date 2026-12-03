@@ -33,6 +33,17 @@ def register() -> None:
                 norm_before_gate=self.norm_before_gate,
                 activation=self.activation,
             )
+            from vllm.logger import init_logger
+
+            # One line per geometry, for bench/container/smoke.py's kernel list.
+            init_logger(f"vllm.{__name__}").info_once(
+                "libstrix: RMSNormGated(%d, %s) -> %s",
+                hidden_size,
+                self.activation,
+                "strix gdn_gated_rmsnorm_h128_bf16"
+                if self._strix_kernel is not None
+                else "vLLM",
+            )
 
         def forward_hip(
             self, x: torch.Tensor, z: torch.Tensor | None = None

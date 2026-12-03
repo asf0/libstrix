@@ -535,6 +535,32 @@ KERNELS: list[Kernel] = [
         },
     ),
     Kernel(
+        "kda_chunk_fwd_k128_v128_c64_bf16",
+        "kda_chunk",
+        "chunked Kimi Delta Attention (Raon-1-mini RDA prefill): one decay per "
+        "key channel with the fused gate lb * sigmoid(exp(A_log) (g + dt_bias)), "
+        "beta = sigmoid(b), in-kernel l2 norm of q / k, optional fp32 v scale, "
+        "initial / final state and the prefix-cache checkpoint as the fork's "
+        "chunk_kda_with_fused_gate. A prep kernel per (chunk, head) builds P "
+        "and A from fp32 sums (decay factors around a reference row, all <= 1 "
+        "off the diagonal), w = A (beta k 2^G) and u = A (beta v); the scan "
+        "walks one sequence per head, each of its 8 waves owning 16 V columns "
+        "of the state in registers (accumulators turned into B fragments by a "
+        "lane-half swap, the A operands read from the workspace: no LDS), four "
+        "GEMMs per chunk. STRIX_KDA_SCAN=1 runs the LDS scan over 64-wide V "
+        "slices instead",
+        {
+            "head_k": 128,
+            "head_v": 128,
+            "chunk": 64,
+            **_BF16,
+            "l2norm_in_kernel": True,
+            "lower_bound": True,
+            "state_dtype": ("fp32", "bf16"),
+        },
+        {"threads": 256, "scan_v_per_wave": 16, "workspace_per_chunk_head_kib": 72.5},
+    ),
+    Kernel(
         "gdn_causal_conv1d_w4_bf16",
         "gdn_conv",
         "width-4 causal depthwise conv over varlen rows, with the conv-state "
@@ -600,6 +626,60 @@ KERNELS: list[Kernel] = [
         {"head_k": 128, "head_v": 128, **_BF16, "spec_query_len": Range(hi=8)},
     ),
     # ----------------------------------------------------------- attention
+    Kernel(
+        "mla_prefill_bf16",
+        "mla_prefill",
+        "MLA prefill attention (vLLM's MLA prefill backend contract: new "
+        "tokens causal, context chunks non-causal, natural-log LSE [H, Tq] for "
+        "the context merge): q / k head 192, v head 128, one KV head per query "
+        "head, contiguous varlen rows (not paged). 128 queries (8 waves) of one "
+        "head per block, 32-key steps, Q channels 0-127 in registers and "
+        "128-191 in LDS (3 blocks per WGP), S^T = K Q^T and O^T = V^T P^T as "
+        "attn_prefill_bf16; fp32 softmax, P rounded to bf16. Blocks run in "
+        "groups of 16 query tiles x every head, head-major in a group",
+        {
+            "qk_head_dim": 192,
+            "v_head_dim": 128,
+            "gqa": 1,
+            **_BF16,
+            "causal": (True, False),
+            "paged": False,
+        },
+        {"block_m": 128, "bn": 32, "waves": 8, "group_tiles": 16},
+    ),
+    Kernel(
+        "mla_decode_bf16",
+        "mla_decode",
+        "absorbed MLA decode / speculative verify attention (vLLM's Triton MLA "
+        "forward_mqa contract): q = [ql_nope 512 | q_pe 64] per (token, head) "
+        "over one paged latent KV head of 576 (V = its first 512), causal or "
+        "not over a request's query tokens. 48 query rows (3 x 16, token-major; "
+        "32 for verify batches of >= 4 requests) "
+        "of one request and one key segment per workgroup, the 8 waves split "
+        "the latent dims (64 each, plus a 16-dim pe slice for waves 0-3): K "
+        "rows straight from the cache into WMMA fragments (read once per "
+        "workgroup), partial S^T summed through LDS in a fixed order by one "
+        "owner wave per tile, which runs the fp32 online softmax and hands P "
+        "(bf16) and the rescale factors back; accumulators rescaled only when "
+        "a row's max moved; O^T += V^T P^T from a per-wave V^T "
+        "slice. Segment length from the device seq_len (graph-safe grid), "
+        "segments combined by a second kernel",
+        {
+            "latent_dim": 512,
+            "rope_dim": 64,
+            **_BF16,
+            "kv_dtype": "bf16",
+            "query_len": Range(lo=1),
+        },
+        {
+            "block_rows": {"decode": 48, "verify_lt_4_requests": 48, "verify_ge_4_requests": 32},
+            "waves": 8,
+            "keys_per_step": 16,
+            "min_chunk": 128,
+            "lds_bytes": {"48_rows": 52608, "32_rows": 43264},
+            "vgprs": {"48_rows": 255, "32_rows": 219},
+        },
+    ),
     Kernel(
         "attn_prefill_bf16",
         "attn_prefill",
@@ -1037,6 +1117,94 @@ KERNELS: list[Kernel] = [
         },
         {"block_m": 16, "block_n": 16, "block_k": 128, "threads": 128},
     ),
+    Kernel(
+        "raon1_moe_decode",
+        "raon1_route",
+        "(Triton, python/strix_vllm/raon1_mini_kernels.py) Raon-1-mini MoE "
+        "for decode and verify batches in four launches: Inkling 2's split-K "
+        "router programs, the last to finish selecting every token's top-6 "
+        "(sigmoid + selection bias, top 8 sort keys with two lanes dropped) "
+        "and the renormalized weights; per-(token, slot) MXFP8 GEMVs (w13 "
+        "with the SiTU-GLU in its epilogue, w2), no expert layout; a combine "
+        "that adds the slots in fp32 in slot order, then the shared expert "
+        "and the steering vector, each rounded as the fork rounds them",
+        {
+            **_BF16,
+            "tokens": Range(lo=1, hi=16),
+            "top_k": Range(lo=1, hi=8),
+            "weight_format": "mxfp8",
+        },
+        {"route_block_n": 16, "gemv_block_n": 32, "gemv_block_k": (128, 64)},
+    ),
+    Kernel(
+        "kda_decode_bf16",
+        "raon1_kda_decode",
+        "Raon-1-mini RDA recurrence at decode (one token per request) and "
+        "speculative verify (a request's draft positions from the slot of its "
+        "last accepted one, each position's state to its slot): per-key-channel "
+        "decay lb * sigmoid(exp(A_log) (g + dt_bias)), beta sigmoid, the RDA v "
+        "scale folded in (bf16(v * scale)), l2-normalized q / k, fp32 state in "
+        "registers for the request's tokens (a workgroup per request x head, "
+        "16 rows x 4 columns per thread), row sums by wave reduce-scatter",
+        {
+            "head_dim": 128,
+            **_BF16,
+            "state_dtype": ("fp32", "bf16"),
+            "tokens_per_request": Range(lo=1, hi=8),
+        },
+        {"threads": 256, "rows_per_thread": 16, "cols_per_thread": 4},
+    ),
+    Kernel(
+        "raon_moe_mxfp8_decode",
+        "raon1_moe_hip",
+        "Raon-1-mini MXFP8 experts (e4m3, e8m0 scale per 32 k) for decode "
+        "and verify batches between the raon1_route route and combine: w13 "
+        "(interleaved gate / up rows, bf16-rounded sums, SiTU-GLU in the "
+        "epilogue) and w2, each touched expert's rows read once for up to tb "
+        "tokens routed to it (moe_decode's leader-slot routing, no layout). "
+        "Exact products (e4m3 -> bf16 via fp16, v_dot2_f32_bf16), fp32 sums "
+        "in an order fixed by the lane mapping alone. On the raon1_moe_ktile "
+        "layout (a 5-D weight view) a second kernel: a lane's 16-k slice of "
+        "1-2 rows across K, 4 lanes per row, a block's own tokens only",
+        {
+            **_BF16,
+            "tokens": Range(lo=1, hi=64),
+            "top_k": Range(lo=1, hi=8),
+            "weight_format": "mxfp8",
+            "k": (2560, 1088),
+        },
+        {
+            "threads": 256,
+            "rows_per_wave": {"w13": 16, "w2": 8},
+            "loads_in_flight_per_wave": {"w13": 10, "w2": 17},
+            "token_width": (1, 2, 4, 8),
+        },
+    ),
+    Kernel(
+        "raon_moe_mxfp8_wmma",
+        "raon1_moe_prefill",
+        "Raon-1-mini MXFP8 experts at prefill sizes: mxfp8_moe_wmma's fp16 "
+        "WMMA grouped GEMM (routing layout, M128 / M128+64 / M64 launches, "
+        "e4m3 -> fp16 decode in LDS staging, exact while every scale byte is "
+        "in 105..134) as a Raon-only copy. 16-row tiles past a block's rows "
+        "are skipped (WMMA, A fragments, staging, epilogue); w13 writes its "
+        "SiTU-GLU output as fp16 (the bf16-rounded values, exact) and w2 "
+        "stages fp16 activations without conversion; two K tiles in flight "
+        "in registers behind LDS-only barriers, a block's 16-row tiles "
+        "alternating between warp rows; reads rows or the raon1_moe_ktile "
+        "layout (a 5-D weight view, one 8 KiB block per K tile, same bits). "
+        "n % 128 == 0, k % 64 == 0",
+        {
+            **_BF16,
+            "weight_dtype": "fp8_e4m3",
+            "weight_bits": 8,
+            "quant": "mxfp8",
+            "group_size": (32,),
+            "swiglu": (True, False),
+            "tile_rows": (64, Range(lo=128, multiple=128)),
+        },
+        {"block_m": (64, 128, 192), "block_n": 128, "block_k": 64},
+    ),
     # ----------------------------------------------------- quantized dense
     Kernel(
         "w8a16_skinny_gemm",
@@ -1135,6 +1303,25 @@ KERNELS: list[Kernel] = [
         {"threads": 256},
     ),
     Kernel(
+        "w8a16_stream_gemm",
+        "dense_w8_verify",
+        "dense_w8 int8 copies (uint8b128, bf16 scales per 128-k group or per "
+        "channel) at 1-64 rows, served past w8a16_skinny_gemm's rows "
+        "(speculative verify, batched decode): bf16 WMMA with the weights "
+        "streamed into registers once for all rows (a wave per 16 columns, "
+        "no duplicate loads across the half-waves, 256-k units with the next "
+        "in flight), exact q - 128 bf16 weights, activations "
+        "staged in LDS as A fragments, split-K with an in-order last-block "
+        "sum for small N. No activation quantization",
+        {
+            "weight_bits": 8,
+            "group_size": (0, 128),
+            "rows": Range(lo=1, hi=64),
+            "dtype": "bf16",
+        },
+        {"waves": 8, "cols_per_wave": 16, "stage_k": 128, "split_k": (1, 2, 3, 4)},
+    ),
+    Kernel(
         "w8a8_wmma_gemm",
         "w8a16",
         "prefill GEMM: int8 activations quantized per (row, 128-element "
@@ -1169,6 +1356,54 @@ KERNELS: list[Kernel] = [
             "rows": Range(lo=129),
             "dtype": "bf16",
             "scale_dtype": "bf16",
+        },
+    ),
+    Kernel(
+        "w4a16_stream_gemm",
+        "w4a16",
+        "speculative-verify GEMM with several requests (8-64 rows at group "
+        "128; the op takes 1-64) on vLLM's skinny int4 layout, fp16/bf16 "
+        "activations (no int8 quantize, unlike w4a8_wmma_gemm): bf16/fp16 "
+        "WMMA, a wave owns 16 weight rows for the whole of K and reads them "
+        "straight into registers, so every weight byte is read once for all "
+        "rows and decoded once; the activation rows are staged in LDS as WMMA "
+        "fragments, shared by the 8 waves of a workgroup. bf16: weights "
+        "staged as the exact 128 + q, the group sum starts at -136 * row sum "
+        "and the group scale folds it into fp32 (fp16: exact q - 8). Split-K "
+        "over up to 4 workgroups when N / 128 fills the WGPs unevenly (the "
+        "last split to finish adds the partials in split order). "
+        "K % 256 == 0, N >= 2048 (fewer columns stay on the skinny / W4A8 "
+        "ops). STRIX_DISABLE=w4a16_stream keeps those ops",
+        {
+            "weight_bits": 4,
+            "group_size": 128,
+            "rows": Range(lo=8, hi=64),
+            "dtype": ("bf16", "fp16"),
+            "n": Range(lo=2048),
+            "k": Range(lo=256, multiple=256),
+        },
+        {
+            "tile": "16 * ceil(M / 16) rows (48 staged as 64) x 128 cols, "
+            "8 waves x 16 cols, 256 k per weight stage (two register "
+            "buffers), A chunk 256 k (128 k at 33-64 rows), double buffered",
+            "lds_kb": "16-17 at 1-16 rows, 33-34 at 17-64 rows",
+            "cfgs": "-1 auto | bit 0: no K stagger between workgroups | "
+            "bits 1-3: split-K count (0 auto) | bit 4: permlanex16 weight "
+            "exchange instead of duplicate loads at 33-64 rows",
+        },
+    ),
+    Kernel(
+        "w4a16_stream_gemm",
+        "w4a16",
+        "the same op at 32 / 64-element groups, from 9 rows (the skinny op "
+        "is ahead at 8 on gemma-4-31B QAT)",
+        {
+            "weight_bits": 4,
+            "group_size": (32, 64),
+            "rows": Range(lo=9, hi=64),
+            "dtype": ("bf16", "fp16"),
+            "n": Range(lo=2048),
+            "k": Range(lo=256, multiple=256),
         },
     ),
     Kernel(
@@ -1442,6 +1677,41 @@ KERNELS: list[Kernel] = [
             "rows_min": 128,
         },
         {"block_m": 64, "block_n": 64, "waves": 4},
+    ),
+    Kernel(
+        "mhc_pre_bf16",
+        "mhc",
+        "Raon-1-mini Raon_mHC site from its four streams: selector GEMV "
+        "[4C -> 17] (bf16-rounded output), RMS, sigmoid, the Helmert chart "
+        "-> h_pre / h_post / h_res, the aggregate and the site's RMSNorm "
+        "(fp32 sums, the checkpoint's bf16 roundings). One launch up to 64 "
+        "tokens (the last of a token's C / 256 workgroups finalizes it); in "
+        "prefill one pass, a C / 4-thread workgroup per 4 tokens with their "
+        "streams in registers (read and written once), sums in the split "
+        "path's order (STRIX_MHC_SPLIT=1: partials, then a workgroup per token)",
+        {"streams": 4, **_BF16, "hidden": Range(lo=256, hi=4096, multiple=256)},
+        {
+            "threads": 256,
+            "channels_per_workgroup": 256,
+            "prefill_threads": "hidden / 4",
+            "prefill_tokens_per_workgroup": 4,
+        },
+    ),
+    Kernel(
+        "mhc_post_pre_bf16",
+        "mhc",
+        "the mix of a Raon_mHC site (bf16(h_res @ streams + h_post * "
+        "branch_out)) fused with the next site's mhc_pre: the mixed streams "
+        "are written once and read back only by the aggregate",
+        {"streams": 4, **_BF16, "hidden": Range(lo=256, hi=4096, multiple=256)},
+        {"threads": 256, "channels_per_workgroup": 256},
+    ),
+    Kernel(
+        "mhc_post_bf16",
+        "mhc",
+        "the mix of the last Raon_mHC site alone",
+        {"streams": 4, **_BF16, "hidden": Range(lo=256, hi=4096, multiple=256)},
+        {"threads": 64, "channels_per_workgroup": 256},
     ),
     Kernel(
         "hc_up_gate_mix_bf16",

@@ -1,0 +1,41 @@
+# Raon-1-mini (KRAFTON/Raon-1-mini): 25 layers on a 4-stream mHC residual,
+# 18 RDA layers (Kimi Delta Attention with a split write gate, fixed-size
+# recurrent state) and 7 NoPE MLA layers, a 128-expert top-6 MoE with MXFP8
+# experts and one bf16 shared expert, an untied 259,840-token LM head.
+#
+# Needs an image built from the strix-vllm raon1-mini branch or later (the
+# fork runs the model; libstrix takes its experts, conv and gated norm).
+#
+# KV cache: bf16 (auto). Only the 7 MLA layers keep KV, a 576-wide latent per
+# token and layer; vLLM's MLA backend has no int8_per_token_head path.
+#
+# Reasoning effort: one level for every request, RAON_REASONING_EFFORT =
+# none | low | medium | high | xhigh | max (empty: the config's default,
+# high). vLLM hands the model no per-request effort here. Thinking off also
+# needs "chat_template_kwargs": {"enable_thinking": false} in the request.
+#
+#   docker compose -f raon-1-mini.yaml up -d
+#
+# Overrides go in .env (see .env.example) or the shell.
+services:
+  raon-1-mini:
+    extends:
+      file: common.yaml
+      service: strix
+    environment:
+      MTP: 0
+      HF_REPO: KRAFTON/Raon-1-mini
+      RAON_REASONING_EFFORT: ${RAON_REASONING_EFFORT:-}
+    command:
+      - /models/Raon-1-mini
+      - --kv-cache-dtype=auto
+      - --gpu-memory-utilization=${GPU_UTIL:-0.85}
+      - --max-model-len=${MAX_MODEL_LEN:-262144}
+      - --max-num-batched-tokens=${MAX_BATCHED_TOKENS:-8192}
+      - --max-num-seqs=${MAX_NUM_SEQS:-8}
+      # Tool calls and reasoning come back parsed, as chat clients expect.
+      - --enable-auto-tool-choice
+      - --tool-call-parser=qwen3_coder
+      - --reasoning-parser=qwen3
+      # Sampling defaults (Raon-1-mini generation_config.json); a request's own values win.
+      - '--override-generation-config={"temperature": 1.0, "top_p": 0.95, "top_k": 20, "presence_penalty": 1.5}'
