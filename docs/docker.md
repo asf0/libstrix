@@ -25,19 +25,21 @@ request in this configuration.
 | `qwen3.8-27b-awq-int4` | amd/Qwen3.8-27B-Quark-AWQ-INT4-W4A16 + incoai/Qwen3.8-27B-DFlash2 (7 draft tokens) | 20.5 GiB | 81.1 GiB | 2,338,889 | 17.8 | ✓ |
 | `qwen3.8-27b-awq-mxfp4` | amd/Qwen3.8-27B-Quark-AWQ-MXFP4 + incoai/Qwen3.8-27B-DFlash2 (7 draft tokens, not benchmarked) | 20.8 GiB | 81.7 GiB | 2,356,156 | 18.0 | ✓ |
 | `qwen3.8-27b-fp8-dflash2` | Qwen/Qwen3.8-27B-FP8 + incoai/Qwen3.8-27B-DFlash2 (7 draft tokens) | 30.0 GiB | 72.1 GiB | 2,081,454 | 15.9 | ✓ |
-| `qwen3.8-flash-next-dflash2` | wtdcode/Qwen3.8-Flash-Next-AWQ-W4A16 (n-gram table streamed from disk) + incoai/Qwen3.8-Flash-Next-DFlash2 (4 draft tokens) | 75.5 GiB | 8.6 GiB | 530,529 | 4.0 | ✓ |
+| `qwen3.8-flash-next-dflash2` | wtdcode/Qwen3.8-Flash-Next-AWQ-W4A16 (n-gram table streamed from disk) + incoai/Qwen3.8-Flash-Next-DFlash2 (4 draft tokens, 8 sequences) | 75.5 GiB | 8.6 GiB | 530,529 | 4.0 | ✓ |
 | `lfm2.5-24b-a2b` | LiquidAI/LFM2.5-24B-A2B | 46.2 GiB | 58.1 GiB | 5,709,883 | 43.6 | text model |
 | `lfm2.5-24b-a2b-fp8-dspark` | LiquidAI/LFM2.5-24B-A2B-FP8 + LiquidAI/LFM2.5-24B-A2B-DSpark (4 draft tokens) | 24.1 GiB | 79.5 GiB | 5,198,129 | 39.7 | text model |
 | `muse-glimmer-30b-fp8-dflash2` | RedHatAI/Muse-Glimmer-30B-FP8-block + meta-models/Muse-Glimmer-30B-assistant (15 draft tokens) | 36.2 GiB | 64.8 GiB | 6,231,033 | 47.5 | ✓ |
 | `flint-fp8` | HawkBearPig/flint-FP8-BF16 + incoai/Flint-DFlash2 (3 draft tokens) | 42.9 GiB | 60.1 GiB | 3,509,994 | 26.8 | text model |
-| `inkling-2-mini-dflash2` | thinkingmachines/Inkling-2-Mini + incoai/Inkling-2-Mini-DFlash2 (7 draft tokens; `GPU_UTIL` 0.75; `MAX_BATCHED_TOKENS` 8192; `bench-inkling-2-mini` is the 32k benchmark variant without a draft) | 21.4 GiB | 68.5 GiB | 2,472,806 | 18.9 | ✓ |
-| `gemma-4-26b-a4b` | google/gemma-4-26B-A4B-it + z-lab/gemma-4-26B-A4B-it-DFlash (15 draft tokens) | 52.8 GiB | 49.0 GiB | 2,400,460 | 18.3 | ✓ |
-| `gemma-4-26b-a4b-awq-int4` | cyankiwi/gemma-4-26B-A4B-it-AWQ-4bit + z-lab/gemma-4-26B-A4B-it-DFlash (15 draft tokens) | 17.6 GiB | 83.8 GiB | 4,107,951 | 31.3 | ✓ |
-| `gemma-4-26b-a4b-fp8` | RedHatAI/gemma-4-26B-A4B-it-FP8-dynamic + z-lab/gemma-4-26B-A4B-it-DFlash (15 draft tokens) | 27.1 GiB | 74.6 GiB | 3,656,525 | 27.9 | ✓ |
+| `inkling-2-mini-dflash2` | thinkingmachines/Inkling-2-Mini + incoai/Inkling-2-Mini-DFlash2 (7 draft tokens; `GPU_UTIL` 0.75; 8 sequences; `MAX_BATCHED_TOKENS` 8192; `bench-inkling-2-mini` is the 32k benchmark variant without a draft) | 21.4 GiB | 68.5 GiB | 2,472,806 | 18.9 | ✓ |
+| `gemma-4-26b-a4b` | google/gemma-4-26B-A4B-it + z-lab/gemma-4-26B-A4B-it-DFlash (3 draft tokens) | 52.8 GiB | 49.0 GiB | 2,400,460 | 18.3 | ✓ |
+| `gemma-4-26b-a4b-awq-int4` | cyankiwi/gemma-4-26B-A4B-it-AWQ-4bit + z-lab/gemma-4-26B-A4B-it-DFlash (7 draft tokens) | 17.6 GiB | 84.1 GiB | 4,120,470 | 31.4 | ✓ |
+| `gemma-4-26b-a4b-fp8` | RedHatAI/gemma-4-26B-A4B-it-FP8-dynamic + z-lab/gemma-4-26B-A4B-it-DFlash (3 draft tokens) | 27.1 GiB | 74.9 GiB | 3,672,337 | 28.0 | ✓ |
 | `gemma-4-31b` | google/gemma-4-31B-it + z-lab/gemma-4-31B-it-DFlash (7 draft tokens) | 62.0 GiB | 39.0 GiB | 416,920 | 3.2 | ✓ |
 | `gemma-4-31b-fp8` | RedHatAI/gemma-4-31B-it-FP8-dynamic + z-lab/gemma-4-31B-it-DFlash (7 draft tokens) | 34.8 GiB | 66.3 GiB | 709,391 | 5.4 | ✓ |
-| `gemma-4-31b-mxfp4` | amd/gemma-4-31B-it-MXFP4 + z-lab/gemma-4-31B-it-DFlash (15 draft tokens) | 20.7 GiB | 80.2 GiB | 857,952 | 6.5 | text only |
-| `gemma-4-31b-qat-int4` | google/gemma-4-31B-it-qat-w4a16-ct + z-lab/gemma-4-31B-it-DFlash (15 draft tokens) | 23.0 GiB | 73.8 GiB | 789,465 | 6.0 | ✓ |
+| `gemma-4-31b-mxfp4` | amd/gemma-4-31B-it-MXFP4 + z-lab/gemma-4-31B-it-DFlash (3 draft tokens) | 20.7 GiB | 80.8 GiB | 864,220 | 6.6 | text only |
+| `gemma-4-31b-qat-int4` | google/gemma-4-31B-it-qat-w4a16-ct + z-lab/gemma-4-31B-it-DFlash (3 draft tokens) | 23.0 GiB | 73.8 GiB | 789,465 | 6.0 | ✓ |
+| `raon-1-mini` | KRAFTON/Raon-1-mini (bf16 KV) | 33.1 GiB | 69.8 GiB | 8,563,370 | 65.3 | text model |
+| `raon-1-mini-dflash2` | KRAFTON/Raon-1-mini + KRAFTON/Raon-1-mini-dflash2 (3 draft tokens, int4 draft head; bf16 KV) | 35.3 GiB | 66.4 GiB | 6,653,831 | 50.8 | text model |
 
 Rows for recipes that gained a draft after their last smoke run still show the
 no-draft weights/KV numbers; they are re-measured at the next smoke.
@@ -68,9 +70,9 @@ Use the AWQ W4A16 checkpoint; bf16 does not fit.
   0.88 holds more KV but leaves only about 11 GiB of host memory free, 2 GiB
   above the memory guard.
 - 16k prefill chunks (`MAX_BATCHED_TOKENS`) are the measured best.
-- Speculation runs with the incoai/Qwen3.8-Flash-Next-DFlash2 draft: 19 %
-  faster for one request and 16 % with 8 at once at the default 4 draft
-  tokens ([speculative decoding](performance.md#speculative-decoding)).
+- Speculation runs with the incoai/Qwen3.8-Flash-Next-DFlash2 draft: 1.95x
+  for one request and 1.42x with 8 at once at the default 4 draft tokens
+  ([speculative decoding](performance.md#speculative-decoding)).
   ReplaySSM is not supported for this architecture.
 - Keep `gdn_conv` enabled: with vLLM's own GDN causal conv this model fails at
   startup, so `STRIX_DISABLE=all` does not run.
@@ -87,8 +89,8 @@ calls in the GLM layout, so its recipes use the `glm45` tool and reasoning
 parsers.
 
 Every recipe sets the tool-call and reasoning parsers its chat template needs
-(`qwen3_coder` + `qwen3` for Qwen and Sage, `gemma4`, `lfm2` + `deepseek_r1`,
-`glm45`, `muse_glimmer`, `qwen3_coder` + `minicpmv`), so chat clients that send
+(`qwen3_coder` + `qwen3` for Qwen, Sage and Raon-1-mini, `gemma4`, `lfm2` +
+`deepseek_r1`, `glm45`, `muse_glimmer`, `qwen3_coder` + `minicpmv`), so chat clients that send
 `tool_choice: auto` work and the thinking comes back as `reasoning` instead of
 in the answer. `minicpm-v-4.7-35b-a3b-fp8` also sets
 `--default-chat-template-kwargs` to turn thinking on: its template leaves
@@ -107,10 +109,38 @@ request's own values win.
 | MiniCPM-V-4.7, Qwen3.8-27B (all), Qwen3.8-Flash-Next, Flint | 1.0 | 0.95 | 20 | |
 | LFM2.5-24B-A2B (bf16, FP8) | 0.1 | | 50 | repetition_penalty 1.05 |
 | gemma-4 (all) | 1.0 | 0.95 | 64 | |
+| Raon-1-mini | 1.0 | 0.95 | 20 | presence_penalty 1.5 |
 
 Sage-A1.5 needs them for tool calls: greedy, it reasons in circles past 4,096
 tokens without calling the tool; with its defaults it called it in 7 of 8
 tries, after 52-251 tokens.
+
+`raon-1-mini` and `raon-1-mini-dflash2` need the strix-vllm fork (it runs
+Raon-1-mini on ROCm; there is no stock vLLM support).
+
+- **KV cache:** bf16 (`--kv-cache-dtype=auto`). Only the 7 MLA layers keep KV
+  (a 576-wide latent per token), vLLM's MLA backend has no
+  `int8_per_token_head` path, and the 18 RDA layers keep fixed-size recurrent
+  state.
+- **Reasoning effort:** the checkpoint's steering applies one level to every
+  request, `RAON_REASONING_EFFORT` (`none`, `low`, `medium`, `high`, `xhigh`,
+  `max`; empty: the config's default, `high`), because vLLM hands the model no
+  per-request effort; `none` (thinking off) also needs
+  `"chat_template_kwargs": {"enable_thinking": false}` in the request.
+- **Draft:** `raon-1-mini-dflash2` speculates with KRAFTON/Raon-1-mini-dflash2
+  at `SPEC_TOKENS` 3 by default: 4 is level for one request (inside the
+  noise) and slower with 8 at once
+  ([speculative decoding](performance.md#speculative-decoding)). The RDA
+  layers keep one recurrent state per verified position; ReplaySSM does not
+  cover them, so leave `REPLAYSSM` unset.
+- **Draft head:** the draft shares the target's LM head and reads an int4
+  shortlist of it, `STRIX_DRAFT_HEAD_W4` (the int4 group: the recipe sets
+  128, 32 and 64 also work; `0` reads the head's int8 copy instead): int4
+  logits for every token, the top `STRIX_DRAFT_HEAD_W4_K` (default 64)
+  recomputed from the bf16 rows, so the draft proposes what the bf16 head
+  would, at the same acceptance. It takes 327 MB (38,551 fewer KV tokens).
+  The target's own head is unchanged, and so is every verified token
+  ([kernels.md](kernels.md#turning-kernels-on-and-off), `draft_head`).
 
 ## NPU prefill
 

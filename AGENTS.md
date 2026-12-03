@@ -70,6 +70,8 @@ plain name for bf16.
 | amd/gemma-4-31B-it-MXFP4 | gemma-4-31B MXFP4 | `gemma-4-31b-mxfp4` |
 | google/gemma-4-31B-it-qat-w4a16-ct | gemma-4-31B QAT W4A16 | `gemma-4-31b-qat-int4` |
 | z-lab/gemma-4-31B-it-DFlash | gemma-4-31B DFlash draft | draft of `gemma-4-31b` (all quants) |
+| KRAFTON/Raon-1-mini | Raon-1-mini | `raon-1-mini`, `raon-1-mini-dflash2` |
+| KRAFTON/Raon-1-mini-dflash2 | Raon-1-mini DFlash 2 draft | draft of `raon-1-mini-dflash2` |
 
 Recipe files are `<model>-<size>[-<quant>][-dflash2|-dspark].yaml`, lowercase, with the
 compose service named like the file. Quant suffixes come from a fixed set:
@@ -90,6 +92,7 @@ first and then the quantized variants in the order above:
 4. Muse-Glimmer-30B FP8
 5. Flint FP8
 6. gemma-4-26B-A4B (bf16, AWQ, FP8), then gemma-4-31B (bf16, FP8, MXFP4, QAT W4A16)
+7. Raon-1-mini
 
 A `-dflash2` or `-dspark` recipe sits directly under its base recipe.
 
