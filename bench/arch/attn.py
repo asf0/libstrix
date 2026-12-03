@@ -401,6 +401,11 @@ def _case(env: _Env, geo: _Geo, kv_name: str, depth: int, kind: str, seqs: int, 
         )
         t.extra.update(verify_extra)
     notes = []
+    if keys < seq_len:
+        # A sliding window caps the keys: the floor (and the work of a kernel
+        # that skips masked keys) is the same at every depth past it.
+        notes.append(f"window {geo.window_left}: {keys:,} of {seq_len:,} keys visible")
+        t.extra["visible_keys"] = keys
     if kernel == "triton":
         t.backend = TRITON
         vendored = not env.disabled("attn_decode")

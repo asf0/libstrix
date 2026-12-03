@@ -17,8 +17,12 @@ family module builds its batch:
                    expert pass a block
     attn           R sequences x 1 query  1 sequence x R queries 1 sequence, a chunk of R
                    at `depth`             at `depth`             queries on `depth` tokens
+    mla            as attn (absorbed MQA over the latent cache; prefill per head)
     gdn            decode + gated_rmsnorm recoverssm_verify      chunk + conv + post_conv
                    for R sequences        (window of R tokens)   + gated_rmsnorm
+    kda            decode + write_gate    verify + write_gate    conv + write_gate + chunk
+                   + gated_rmsnorm        + gated_rmsnorm        + gated_rmsnorm
+    mhc            route + aggregate + mix of one site for R rows (any regime)
     conv           R sequences            not timed              one sequence
 
 Multiplier: Layer.calls_per_step (instances x loop passes) for every family
@@ -29,7 +33,8 @@ computes logits for the sampled positions only, so in a prefill chunk (one
 sequence) it counts its 1-row time.
 
 Where the plugin leaves a layer on vLLM's path and the strix column is empty
-(GDN decode, LFM2.5 short convs), the stock time stands in for the plugin's.
+(GDN decode, KDA, MLA, mHC, LFM2.5 short convs), the stock time stands in for
+the plugin's.
 A layer with no time at a row count is listed under the budget as "not
 timed" with its bytes, never counted as zero.
 """
@@ -51,6 +56,9 @@ from .schema import (
     HIP,
     HIPBLASLT,
     INKLING,
+    KDA,
+    MHC,
+    MLA,
     MOE,
     NORM,
     QSA,
@@ -73,6 +81,10 @@ COMPONENT_ORDER = (TEXT, DRAFT, "vision", "audio")
 POINTERS = {
     QSA: "QSA: bench/kernels/qsa_union.py, qsa_indexer.py, qsa_sparse.py",
 }
+# Families whose layer is timed as several sub-ops (Timing.extra["sub_op"]).
+SUBOP_FAMILIES = (GDN, KDA, MHC)
+# Families timed per context depth and KV dtype.
+DEPTH_FAMILIES = (ATTN, MLA)
 
 
 # ---------------------------------------------------------------- formatting
@@ -148,8 +160,9 @@ def _fam_rank(f: str) -> int:
 
 
 def label(t: Timing) -> str:
-    """The results-DB label of a Timing: the layer key, '#sub_op' for GDN."""
-    sub = t.extra.get("sub_op") if t.family == GDN else None
+    """The results-DB label of a Timing: the layer key, '#sub_op' for the
+    families timed by sub-op (GDN, KDA, mHC)."""
+    sub = t.extra.get("sub_op") if t.family in SUBOP_FAMILIES else None
     return f"{t.layer_key}#{sub}" if sub else t.layer_key
 
 
@@ -370,7 +383,7 @@ def timing_tables(timings: list[Timing], inv: Inventory | None = None, verbose: 
             key=lambda t: (order.get(t.layer_key, 1 << 30), t.layer_key, t.kv_dtype or "", t.depth or 0, t.rows,
                            str(t.extra.get("sub_op") or "")),
         )
-        attn = fam == ATTN
+        attn = fam in DEPTH_FAMILIES
         sub = any(t.extra.get("sub_op") for t in ts)
         tfl = any(_tflops(t) for t in ts)
         headers = ["layer", "rows"]
@@ -466,7 +479,11 @@ class _Index:
         attention and KV conv included) at the step's depth and KV dtype
         where they carry one."""
         ts = self.by.get((layer.key, effective_rows(layer, rows)), [])
-        if layer.family == ATTN:
+        if layer.family == MLA:
+            # The latent cache is bf16 whatever the KV dtype: its bf16 row
+            # counts for every line (older runs also stored copies per dtype).
+            return [t for t in ts if t.depth == depth and t.kv_dtype in (None, "bf16")]
+        if layer.family in DEPTH_FAMILIES:
             return [t for t in ts if t.depth == depth and t.kv_dtype == kv]
         if layer.family == INKLING:
             return [t for t in ts if (t.depth is None or t.depth == depth)
@@ -476,7 +493,8 @@ class _Index:
 
 def _combos(inv: Inventory, timings: list[Timing], rows: int) -> list[tuple[int | None, str | None]]:
     deep = {t.layer_key for t in timings if t.depth}
-    attn_keys = {x.key for x in budget_layers(inv) if x.family == ATTN or (x.family == INKLING and x.key in deep)}
+    attn_keys = {x.key for x in budget_layers(inv)
+                 if x.family in DEPTH_FAMILIES or (x.family == INKLING and x.key in deep)}
     if not attn_keys:
         return [(None, None)]
     here = {(t.depth, t.kv_dtype) for t in timings if t.layer_key in attn_keys and t.rows == rows and t.depth}
@@ -515,7 +533,7 @@ def budget_data(inv: Inventory, timings: list[Timing]) -> list[dict[str, Any]]:
                 for t in ts:
                     p = plugin_us(t)
                     if p is None:
-                        untimed.append({"layer": x.key, "sub_op": t.extra.get("sub_op") if x.family == GDN else None,
+                        untimed.append({"layer": x.key, "sub_op": t.extra.get("sub_op") if x.family in SUBOP_FAMILIES else None,
                                         "family": x.family, "bytes": x.nbytes, "reason": _why_untimed(idx, x, rows, t)})
                         continue
                     c = per[x.family]
@@ -546,7 +564,7 @@ def budget_data(inv: Inventory, timings: list[Timing]) -> list[dict[str, Any]]:
 
 MULTIPLIER_NOTE = (
     "Each cell sums one call's time x the calls a step makes: Layer.calls_per_step "
-    "(instances x loop passes) for linear, attention, GDN and conv layers; for MoE the "
+    "(instances x loop passes) for linear, attention, MLA, GDN, KDA, mHC and conv layers; for MoE the "
     "blocks a token passes (calls_per_step / top_k), each Timing being a whole expert pass "
     "for the step's tokens; the LM head counts 1 row in a prefill chunk. Cells read "
     "`strix (share of the strix total) / stock`, microseconds; * = some layers have no stock "
@@ -618,7 +636,7 @@ def gap_data(inv: Inventory, verdicts: list[Verdict] | None, timings: list[Timin
                 p = plugin_us(t)
                 unit = {
                     "layer": x.key, "family": x.family, "multiplier": m,
-                    "sub_op": t.extra.get("sub_op") if x.family == GDN else None,
+                    "sub_op": t.extra.get("sub_op") if x.family in SUBOP_FAMILIES else None,
                     "depth": t.depth, "kv_dtype": t.kv_dtype, "rows": t.rows, "rows_asked": rows,
                     "strix_us": p, "floor_us": t.floor_us, "floor_kind": t.floor_kind,
                     "kernel": t.strix_kernel or (t.stock_kernel if t.strix_us is None else None),

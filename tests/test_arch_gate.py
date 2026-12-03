@@ -27,7 +27,10 @@ def arch(monkeypatch):
 
 @pytest.mark.parametrize("op", sorted(strix_vllm.ARCH_GATED))
 def test_on_for_qfn(arch, op):
-    arch(QFN)
+    # QFN, or the first architecture of a swap measured elsewhere only
+    # (dense_w8_verify: Raon-1-mini).
+    gated = strix_vllm.ARCH_GATED[op]
+    arch(QFN if QFN[0] in gated else [gated[0]])
     assert strix_vllm.model_gate(op)
 
 

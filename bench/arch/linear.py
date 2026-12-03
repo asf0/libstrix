@@ -626,8 +626,17 @@ def _strix_w4a16(s: _Spec, copies: int, cu: int, opts: Options) -> _Path:
         lambda x, q=q, sc=sc: p._w4_apply_impl(x, q, sc, bias, cu, s.group) for q, sc in sets
     ]
 
+    def x_probe(rows: int) -> torch.Tensor:
+        # _w4_stream_ok reads only the activation dtype.
+        return torch.empty(rows, s.k, dtype=torch.bfloat16, device="meta")
+
     def label(rows: int) -> tuple[str, str]:
         # The branch order of strix_vllm/linear.py _w4_apply_impl (bf16 scales).
+        lo = p.W4_STREAM_MIN_ROWS.get(s.group, p.W4_STREAM_MAX_ROWS + 1)
+        if lo <= rows <= p.W4_STREAM_MAX_ROWS and p._w4_stream_ok(
+            x_probe(rows), *sets[0], s.group
+        ):
+            return "w4a16_stream_gemm", HIP
         if rows <= p.W4_SKINNY_MAX_ROWS:
             return "w4a16_skinny_gemm", HIP
         if rows <= p.MAX_SKINNY_BATCH_SIZE:
