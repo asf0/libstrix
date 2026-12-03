@@ -518,7 +518,7 @@ def main() -> int:
             info["params"] = arm_params[name]
         arm_info[name] = info
         try:
-            switch(name, "qualify")
+            qres = switch(name, "qualify")
         except Exception as e:
             info["status"] = "rejected"
             info["error"] = str(e)
@@ -527,6 +527,17 @@ def main() -> int:
             continue
         short_pass()
         c = compare(ref, check(True))
+        if qres.get("eager_only"):
+            # EAGER_ONLY candidates skip the capture check: their counted
+            # functions must have run in the eager passes just made.
+            calls = sum(cn["total"] for cn in state()["counters"])
+            info["eager_calls"] = calls
+            if calls == 0:
+                info["status"] = "rejected"
+                info["error"] = "eager-only candidate: patched function never ran"
+                hotab(f"REJECTED {name}: {info['error']}")
+                failed = True
+                continue
         info["correctness"] = c
         info["status"] = c["status"]
         hotab(f"correctness {name}: {describe(c)}")

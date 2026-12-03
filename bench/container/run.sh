@@ -8,7 +8,7 @@
 #       --depth 32768 --out /work/profiles/kld/ref.json
 #
 # STRIX_NPU=1 adds the NPU device and unlimited memlock (the NPU prefill path).
-# STRIX_*, VLLM_* and HF_TOKEN from the shell are passed through; STRIX_WIKITEXT
+# STRIX_*, VLLM_*, RAON_* and HF_TOKEN from the shell are passed through; STRIX_WIKITEXT
 # (the KLD corpus directory) is mounted at /wikitext. IMAGE
 # defaults to strix-vllm:test (docker/build-test-image.sh).
 set -euo pipefail
@@ -26,7 +26,7 @@ else
 fi
 envs=()
 while IFS='=' read -r k _; do
-  case $k in STRIX_WIKITEXT) ;; STRIX_*|VLLM_*|HF_TOKEN) envs+=(-e "$k") ;; esac
+  case $k in STRIX_WIKITEXT) ;; STRIX_*|VLLM_*|RAON_*|HF_TOKEN) envs+=(-e "$k") ;; esac
 done < <(env)
 # The KLD corpus lives on the host: mount it and point the script at it.
 if [ -n "${STRIX_WIKITEXT:-}" ]; then

@@ -12,6 +12,7 @@ final check for whatever wins.
 - [Writing a candidate](#writing-a-candidate)
 - [Sweeps and early stopping](#sweeps-and-early-stopping)
 - [HIP kernels](#hip-kernels)
+- [Changing a weight layout](#changing-a-weight-layout)
 - [Reading the output](#reading-the-output)
 - [A candidate in a served container](#a-candidate-in-a-served-container)
 - [Models checked](#models-checked)
@@ -27,7 +28,8 @@ final check for whatever wins.
 | `bench/model/hot_swap_ext.py` | vLLM worker extension: `strix_swap`, `strix_restore`, `strix_state`, `counted()` |
 | `bench/model/hot_ab_util.py` | recipe to `LLM` arguments, statistics, `sessions` comparison (no torch) |
 | `bench/model/hot_hip_build.py` | host: one op's `.hip` source into a side library |
-| `bench/model/hot_candidates/` | candidates: `noop`, `launch_*`, `verify_*`, `hip_op` |
+| `bench/model/spec_step_profile.py` | one engine: CUDA-event time per phase of a speculative step (target verify, draft, sampling, host gap) and the draft's parts under graphs |
+| `bench/model/hot_candidates/` | candidates: `noop`, `launch_*`, `verify_*`, `hip_op`; `raon_moe_wmma`, `raon_kda_chunk`, `raon_mhc`, `raon_prefill_all`, `raon_prefill7` (Raon-1-mini prefill side libraries); `raon_mla_decode`, `raon_mla_verify`, `raon_moe_gate` (Raon-1-mini decode); `raon_moe_ktile` (Raon-1-mini experts repacked in place into the ktile layout with every expert kernel swapped, see [Changing a weight layout](#changing-a-weight-layout)); `raon_draft_head`, `raon_draft_bf16` (the DFlash 2 draft's LM head and linears; `_runner.py` finds the live model runner); `w8s_v2` (`w8a16_skinny_gemm` side library at a forced launch config); `w8st_v2` (`w8a16_stream_gemm` side library, a forced kernel / split, and per-arm routing of more 9-64-row calls to it) |
 | `tests/test_hot_ab.py`, `tests/test_hot_hip_build.py` | CPU tests |
 
 ## Quick start
@@ -94,6 +96,10 @@ def patch(block_n=None):
   during graph capture: "patched function never ran during graph capture"
   means another implementation owns that path (a plugin HIP op in front of a
   Triton kernel, for example), or nothing was captured.
+- **`EAGER_ONLY = True`** for a candidate whose op only runs outside the
+  captured graphs (prefill kernels): the capture check is skipped and the
+  arm is refused instead when no counted function ran in its correctness
+  pass (`eager_calls` in the JSON).
 - **Constants** that the code reads as module globals at call time can be
   set directly; wrap the function that uses them in `counted()`.
 - **Keep two parts of one computation consistent.** A split count used by a
@@ -157,6 +163,24 @@ python bench/model/hot_hip_build.py --op inkling_rel_attn_decode \
 `w8a16_skinny_gemm` in 345 s (many template variants: trim the dispatch in
 the candidate copy to the shapes the model uses).
 
+## Changing a weight layout
+
+A candidate may repack weights in place when it swaps every consumer of
+those weights in the same patch and its undo restores the original bytes
+before it puts the functions back. `raon_moe_ktile.py` does this for
+Raon-1-mini's routed experts (about 25 GB, permuted one expert chunk at a
+time, ~89 MiB scratch): it takes the expert modules from the model runner's
+model (`_runner.py`), loads both side libraries, swaps this checkout's
+Triton GEMVs and MoE forward, and compiles the new Triton kernels before
+returning, so none compiles during graph capture.
+
+```sh
+python bench/model/hot_hip_build.py --op raon_moe_mxfp8_wmma    # prints .../raon_moe_mxfp8_wmma_<a>.so
+python bench/model/hot_hip_build.py --op raon_moe_mxfp8_decode  # prints .../raon_moe_mxfp8_decode_<b>.so
+... hot_ab.py --arm baseline \
+  --arm kt=bench/model/hot_candidates/raon_moe_ktile.py:moe=/work/.../raon_moe_mxfp8_wmma_<a>.so,dec=/work/.../raon_moe_mxfp8_decode_<b>.so
+```
+
 ## Reading the output
 
 | line or key | meaning |
@@ -199,7 +223,7 @@ Swappable from Python on these:
 | --- | --- |
 | Inkling 2 Mini, Triton decode (`STRIX_DISABLE=inkling2_rel_decode`, bf16 KV) | `vllm.models.inkling2.amd.ops.attention`: `_launch`, `_RDNA_DECODE_BLOCK_N`, `_RDNA_DECODE_WARPS`, `_RDNA_SPLIT_PROGRAMS_PER_CU` |
 | Inkling 2 Mini, HIP decode | `strix_vllm.inkling2._verify_plan`; `inkling_rel_attn_decode` as a side library |
-| Raon-1-mini | `strix_vllm.raon1_mini_kernels`: `route_decode`, `expert_gemv`, `combine`, `_GEMV_BN`, `_COMBINE_BH`, `_ROUTE_BN`; `strix_vllm.raon1_mini.moe_forward` |
+| Raon-1-mini | `strix_vllm.raon1_mini_kernels`: `route_decode`, `expert_gemv`, `expert_mxfp8`, `expert_tb`, `combine`, `_GEMV_BN`, `_COMBINE_BH`, `_ROUTE_BN`; `strix_vllm.raon1_mini.moe_forward`, `_routed_layout`; the routed experts' weight layout (`raon_moe_ktile.py`); `strix_vllm.raon1_decode`: `set_op`, `VERIFY_BLOCK_ROWS`, `VERIFY_BLOCKS_PER_CU`, `VERIFY_MIN_SEQS` |
 
 ## Adding a model
 
