@@ -30,7 +30,14 @@ Inkling 2's NVFP4 / MXFP8 experts: the strix column is the plugin's whole
 with the softcapped SwiGLU, combine) on a stand-in Inkling2MoE whose router
 picks exactly the routing's experts (one-hot gate rows, a token's chosen
 experts set in its row of x). No stock column: no kernel outside the plugin
-runs NVFP4 experts on gfx1151 (docs/kernels.md).
+runs NVFP4 experts on gfx1151 (docs/kernels.md). The same path times other
+checkpoints in these formats (Raon-1-mini MXFP8 with SiTU = the softcapped
+SwiGLU at caps 4 / 25, Qwen3.8-Flash-Next modelopt NVFP4 with plain SwiGLU).
+Where the port's route kernels refuse the block (their `tl.arange(0, TOPK)`
+needs a power-of-two top_k: Raon 6, Flash-Next 10), the strix column is the
+experts and combine on the port's layout built on the host from the routing
+(`_host_layout`), without a route, and `route_us` a torch router; the note
+says so.
 
 Decode-sized batches cycle over several routings per timed launch; when all
 E experts together fit the cache, over several weight sets as well.
@@ -51,6 +58,7 @@ from .linear import err, fp8_fill, free_bytes
 from .schema import (
     BF16,
     DECODE_MAX_ROWS,
+    DECODE_SEQS,
     FP8_BLOCK,
     FP8_CHANNEL,
     HIP,
@@ -780,9 +788,145 @@ def _strix_path(s: _Spec, nsets: int) -> _Path:
         return _strix_fp8(s, nsets)
     if s.fmt == INT8:
         return _strix_int8(s, nsets)
+    if s.fmt == MXFP8 and any("Raon1Mini" in a for a in s.archs):
+        return _strix_raon(s, nsets)
     if s.fmt in (NVFP4, MXFP8):
         return _strix_inkling(s, nsets)
     raise _NotTaken(f"no strix op for moe/{s.fmt}")
+
+
+def _raon_module(s: _Spec):
+    """A stand-in Raon1MiniMoE: the fork's gate and experts classes
+    (vllm/models/raon1_mini/amd/moe.py) with synthetic MXFP8 weights, its
+    `route`, no shared expert or steering. The router is one-hot (expert e
+    scores x[:, e]), so a token's chosen experts are the columns set in its
+    row of x, as for the Inkling stand-in."""
+    import types
+
+    from vllm.models.raon1_mini.amd.moe import (
+        Raon1MiniExperts,
+        Raon1MiniGate,
+        Raon1MiniMoE,
+    )
+
+    if s.hidden < s.e:
+        raise _NotTaken(f"one-hot router needs hidden >= experts ({s.hidden} < {s.e})")
+    cfg = types.SimpleNamespace(
+        num_experts=s.e, hidden_size=s.hidden, num_experts_per_token=s.top_k, moe_renormalize=True,
+        routed_scaling_factor=s.route_scale, moe_router_activation_func="sigmoid",
+        activation_situ_beta=s.gate_cap, activation_situ_linear_beta=s.up_cap,
+        moe_intermediate_size=s.inter,
+    )
+    with torch.device("cuda"):
+        gate, ex = Raon1MiniGate(cfg), Raon1MiniExperts(cfg)
+    gate.weight.data.zero_()
+    gate.weight.data[torch.arange(s.e), torch.arange(s.e)] = 1.0
+    gate.e_score_correction_bias.data.zero_()
+    gate.process_weights_after_loading()
+    for name, (n, k) in (("w13", (2 * s.inter, s.hidden)), ("w2", (s.hidden, s.inter))):
+        getattr(ex, f"{name}_weight").data.copy_(_fp8_experts(s.e, n, k))
+        # e8m0 bytes inside 105..134, where the plugin's MXFP8 kernels take the layer
+        getattr(ex, f"{name}_weight_scale").data.copy_(
+            torch.randint(115, 125, (s.e, n, k // 32), dtype=torch.uint8, device="cuda"))
+    mod = types.SimpleNamespace(gate=gate, experts=ex, shared_experts=None, reasoning_effort_steering=None)
+    mod.route = types.MethodType(Raon1MiniMoE.route, mod)
+    return mod
+
+
+def raon_batch_shape(rows: int) -> tuple[int, int] | None:
+    """(requests, tokens per request) the served MoE gates read at `rows`
+    (raon1_mini.decode_shape, from the attention metadata in serving): plain
+    decode for DECODE_SEQS, one sequence's verify window for the other rows
+    up to DECODE_MAX_ROWS, none (a prefill) above."""
+    if rows in DECODE_SEQS:
+        return rows, 1
+    if rows <= DECODE_MAX_ROWS:
+        return 1, rows
+    return None
+
+
+def _with_shape(p, shape, fn):
+    """fn with raon1_mini.decode_shape answering `shape` while it runs (the
+    gates look it up at call time, so a CUDA-graph capture of fn bakes in the
+    path serving takes for that batch)."""
+
+    def run(*args):
+        saved = p.__dict__.get("decode_shape")
+        p.decode_shape = lambda: shape
+        try:
+            return fn(*args)
+        finally:
+            if saved is None:
+                del p.decode_shape
+            else:
+                p.decode_shape = saved
+
+    return run
+
+
+def _strix_raon(s: _Spec, nsets: int) -> _Path:
+    """strix_vllm.raon1_mini.moe_forward (the routed experts as serving runs
+    them: strix route + raon_moe_mxfp8_decode or the Triton GEMVs at decode
+    sizes, the fork's routing + raon_moe_mxfp8_wmma
+    above) on a stand-in Raon1MiniMoE. The kernel column is the path
+    moe_forward logs, so it follows the plugin's own gates, with the batch
+    shape serving would show them (raon_batch_shape: plain decode at 1, 4
+    and 16 rows, one sequence's verify window at the other rows <= 16)."""
+    from strix_vllm import disabled
+
+    if disabled("raon1_moe"):
+        raise _NotTaken("STRIX_DISABLE=raon1_moe: the fork's routed experts")
+    from strix_vllm import raon1_mini as p
+    from strix_vllm import raon1_prefill as pp
+
+    # raon1_prefill.register()'s expert swap only (its MLA / KDA wraps would
+    # change the stock rows of bench/arch/raon.py).
+    if (not disabled("raon1_moe_prefill") and pp._has_op("raon_moe_mxfp8_wmma")
+            and "routed_layout" not in pp._FORK):
+        pp._FORK["routed_layout"] = p._routed_layout
+        p._routed_layout = pp.routed_layout
+    if nsets == 0:
+        return _Path(lambda rows, routes: [])
+    mods = [_raon_module(s) for _ in range(nsets)]
+
+    def label(x, forward) -> str:
+        """The path moe_forward takes for x (its _log_once messages)."""
+        seen: list[str] = []
+        saved = (p._log_once, pp._log_once)
+
+        def log(msg, *args):
+            seen.append(msg % args if args else msg)
+
+        p._log_once = pp._log_once = log
+        try:
+            forward(mods[0], x)
+            torch.cuda.synchronize()
+        finally:
+            p._log_once, pp._log_once = saved
+        return " + ".join(m.removeprefix("libstrix: Raon1MiniMoE ") for m in seen) or "moe_forward"
+
+    def plan(rows: int, routes: list) -> list[_Run]:
+        xs = []
+        for ids, _ in routes:
+            x = torch.zeros(rows, s.hidden, dtype=torch.bfloat16, device="cuda")
+            vals = torch.linspace(2.0, 1.0, s.top_k, device="cuda").to(torch.bfloat16).expand(rows, -1)
+            x.scatter_(1, ids.long(), vals.contiguous())
+            xs.append(x)
+        shape = raon_batch_shape(rows)
+        forward = _with_shape(p, shape, p.moe_forward)
+        kernel = label(xs[0], forward)
+        backend = HIP if ("HIP" in kernel or "raon_moe_mxfp8" in kernel) else TRITON
+        calls = [lambda m=m, x=x: forward(m, x) for x in xs for m in mods]
+        pl = mods[0].experts.plan(rows)
+        extra = {"raon_plan_tile": pl.tile, "batch_shape": list(shape) if shape else None}
+        runs = [(None, kernel, backend, extra, calls)]
+        if "fork routing" in kernel:
+            m0, x0 = mods[0], xs[0]
+            runs.append(("route_us", "fork routing + layout (select_experts, expert_layout)", TRITON, {},
+                         [lambda: m0.route(x0, pl.tile, pl.max_ctas)]))
+        return runs
+
+    return _Path(plan)
 
 
 def _inkling_experts(s: _Spec):
@@ -796,7 +940,7 @@ def _inkling_experts(s: _Spec):
     nv = s.fmt == NVFP4
     ex = types.SimpleNamespace(
         nvfp4=nv, topk=s.top_k, num_experts=s.e, ep_size=1,
-        gate_cap=s.gate_cap or None, up_cap=s.up_cap or None,
+        gate_cap=s.gate_cap, up_cap=s.up_cap,  # 0.0: no softcap (plain SwiGLU)
         hidden_size=s.hidden, intermediate_size=s.inter,
         expert_bounds=torch.tensor([0, s.e], dtype=torch.int32, device="cuda"),
         counts=torch.zeros(s.e, dtype=torch.int32, device="cuda"),
@@ -840,21 +984,27 @@ def _inkling_label(s: _Spec, ex, rows: int) -> tuple[str, str]:
     from strix_vllm import inkling2_moe as p
 
     plan = ex.plan(rows)
-    if s.fmt == NVFP4:
-        if p._wmma_ok(ex.w13_weight, plan):
-            k, b = "nvfp4_moe_wmma", HIP
-        elif p._hip_gemv_ok(plan):
-            k, b = "nvfp4_moe_gemv", HIP
-        elif plan.tile == 16 and plan.max_ctas <= p.NVFP4_TILE_GEMV_MAX_CTAS:
-            k, b = "Triton _nvfp4_gemv_tile_kernel", TRITON
-        else:
-            k, b = "Triton _nvfp4_bmm_bf16_kernel", TRITON
-    elif plan.tile >= 64 and p._mxfp8_scales_ok(ex.w13_weight_scale):
-        k, b = "mxfp8_moe_wmma", HIP
-    elif p._gemv_launch(plan, s.hidden):
-        k, b = "Triton _mxfp8_gemv_kernel", TRITON
-    else:
-        k, b = "Triton _mxfp8_bmm_bf16_kernel", TRITON
+
+    def one(name: str, k_dim: int) -> tuple[str, str]:
+        w = getattr(ex, f"{name}_weight")
+        if s.fmt == NVFP4:
+            if p._wmma_ok(w, plan):
+                return "nvfp4_moe_wmma", HIP
+            if p._hip_gemv_ok(plan):
+                return "nvfp4_moe_gemv", HIP
+            if plan.tile == 16 and plan.max_ctas <= p.NVFP4_TILE_GEMV_MAX_CTAS and k_dim % 128 == 0:
+                return "Triton _nvfp4_gemv_tile_kernel", TRITON
+            return "Triton _nvfp4_bmm_bf16_kernel", TRITON
+        n = w.shape[1]
+        if plan.tile >= 64 and n % 128 == 0 and k_dim % 64 == 0 and p._mxfp8_scales_ok(getattr(ex, f"{name}_weight_scale")):
+            return "mxfp8_moe_wmma", HIP
+        if p._gemv_launch(plan, k_dim):
+            return "Triton _mxfp8_gemv_kernel", TRITON
+        return "Triton _mxfp8_bmm_bf16_kernel", TRITON
+
+    (k13, b13), (k2, b2) = one("w13", s.hidden), one("w2", s.inter)
+    k = k13 if k13 == k2 else f"{k13} (w13) / {k2} (w2)"
+    b = HIP if HIP in (b13, b2) and b13 == b2 else (TRITON if TRITON in (b13, b2) and HIP not in (b13, b2) else b13)
     fused = p.FUSED_SWIGLU and p._swiglu_wmma_ok(ex, plan)
     return f"route_bf16 + {k}{' (SwiGLU fused)' if fused else ' + swiglu_bf16'} + combine (tile {plan.tile})", b
 
@@ -882,10 +1032,82 @@ def _strix_inkling(s: _Spec, nsets: int) -> _Path:
             vals = torch.linspace(2.0, 1.0, s.top_k, device="cuda").to(torch.bfloat16).expand(rows, -1)
             x.scatter_(1, ids.long(), vals.contiguous())
             xs.append(x)
+        try:
+            p.moe_forward(mods[0], xs[0])
+            torch.cuda.synchronize()
+        except Exception as e:  # noqa: BLE001 - the port's route kernels refuse this block
+            torch.cuda.synchronize()
+            why = err("route_bf16", e)
+            if s.top_k & (s.top_k - 1):
+                why = (f"route_bf16: the port's route kernels need a power-of-two top_k (tl.arange(0, TOPK)), "
+                       f"top_k is {s.top_k}")
+            return _host_routed(rows, routes, why)
         calls = [lambda m=m, x=x: p.moe_forward(m, x) for x in xs for m in mods]
         kernel, backend = _inkling_label(s, mods[0].experts, rows)
         runs = [(None, kernel, backend, {"inkling2_plan_tile": mods[0].experts.plan(rows).tile}, calls)]
         return runs + _inkling_parts(mods[0], xs[0])
+
+    def _host_routed(rows: int, routes: list, why: str) -> list[_Run]:
+        """The experts and combine on the port's layout built on the host
+        (no route); a torch router (sigmoid, top-k, renormalize) timed on
+        the side as route_us."""
+        from vllm.models.inkling2.amd.ops.moe import combine
+
+        ex0 = mods[0].experts
+        pl = ex0.plan(rows)
+        fused = p.FUSED_SWIGLU and p._swiglu_wmma_ok(ex0, pl)
+        x = torch.randn(rows, s.hidden, device="cuda").mul_(0.5).to(torch.bfloat16)
+        lays = [_host_layout(s, ids, tw, pl) for ids, tw in routes]
+        router_w = torch.randn(s.e, s.hidden, device="cuda").mul_(0.02).to(torch.bfloat16)
+        router_b = torch.zeros(s.e, dtype=torch.float32, device="cuda")
+
+        def route_ref():
+            scores = torch.sigmoid(torch.nn.functional.linear(x, router_w).float())
+            top = torch.topk(scores + router_b, s.top_k, dim=-1).indices
+            w = scores.gather(1, top)
+            return top, w / w.sum(-1, keepdim=True)
+
+        def experts(ex, lay):
+            src2dst, gammas, routed, tiles, row_token = lay
+            if ex.nvfp4:
+                p._pretile_experts(ex)
+            if fused:
+                act = p.gemm_nvfp4_swiglu(x, ex, tiles, pl, gammas, row_token)
+            else:
+                gate_up = p._expert_gemm(ex, x.index_select(0, row_token), "w13", tiles, pl)
+                act = p.swiglu_bf16(gate_up, gammas, ex.gate_cap, ex.up_cap,
+                                    (routed, tiles[2 * pl.max_ctas + 2 :]), pl.tile)
+            down = p._expert_gemm(ex, act, "w2", tiles, pl)
+            return combine(down, src2dst, s.top_k, x.dtype)
+
+        calls = [lambda m=m, lay=lay: experts(m.experts, lay) for lay in lays for m in mods]
+        kernel, backend = _inkling_label(s, ex0, rows)
+        kernel = "(host layout) " + kernel.removeprefix("route_bf16 + ")
+        extra = {"inkling2_plan_tile": pl.tile, "route": "host layout",
+                 "note": f"{why}: the strix column is the experts and combine on the port's layout built on the "
+                         "host, no route (like the other formats' rows, whose routing comes precomputed); "
+                         "route_us is a torch router (sigmoid, top-k, renormalize) for scale"}
+        src2dst, gammas, routed, tiles, row_token = lays[0]
+        experts(ex0, lays[0])
+        torch.cuda.synchronize()
+
+        def w13():
+            if fused:
+                return p.gemm_nvfp4_swiglu(x, ex0, tiles, pl, gammas, row_token)
+            gate_up = p._expert_gemm(ex0, x.index_select(0, row_token), "w13", tiles, pl)
+            return p.swiglu_bf16(gate_up, gammas, ex0.gate_cap, ex0.up_cap,
+                                 (routed, tiles[2 * pl.max_ctas + 2 :]), pl.tile)
+
+        activated = w13()
+        down = p._expert_gemm(ex0, activated, "w2", tiles, pl)
+        torch.cuda.synchronize()
+        return [
+            (None, kernel, backend, extra, calls),
+            ("route_us", "torch router (sigmoid + top-k + renormalize), stand-in", TRITON, {}, [route_ref]),
+            ("w13_us", "w13" + (" + SwiGLU (fused)" if fused else " + swiglu_bf16"), backend_of(ex0, pl), {}, [w13]),
+            ("w2_us", "w2", backend_of(ex0, pl), {}, [lambda: p._expert_gemm(ex0, activated, "w2", tiles, pl)]),
+            ("combine_us", "combine", TRITON, {}, [lambda: combine(down, src2dst, s.top_k, x.dtype)]),
+        ]
 
     def _inkling_parts(m, x) -> list[_Run]:
         """moe_forward's steps on one routing, each timed alone: routing and
@@ -927,7 +1149,49 @@ def _strix_inkling(s: _Spec, nsets: int) -> _Path:
             return HIP if p._wmma_ok(ex.w13_weight, pl) or p._hip_gemv_ok(pl) else TRITON
         return HIP if pl.tile >= 64 and p._mxfp8_scales_ok(ex.w13_weight_scale) else TRITON
 
-    return _Path(plan)
+    note = None
+    if not any("Inkling2" in a for a in s.archs):
+        note = ("kernels of the Inkling 2 port and plugin (inkling2_moe.moe_forward); this model's port must "
+                "route its MoE through them (stacked w13 with interleaved gate / up rows)")
+    return _Path(plan, note)
+
+
+def _host_layout(s: _Spec, ids: torch.Tensor, tw: torch.Tensor, pl):
+    """The port's routing layout for a routing (ids, weights [T, top_k]), as
+    `_place_experts` / `_place_rows` lay it out (vllm/models/inkling2/amd/
+    ops/moe.py): each expert's rows from the start of its first TILE-row
+    tile, the tiles of an expert consecutive; `tiles` = [expert of each tile,
+    row end of each tile, tile count, tile rows, routed rows]. Returns
+    (src2dst, gammas, routed rows in expert order, tiles, the token of each
+    layout row)."""
+    dev = ids.device
+    flat = ids.reshape(-1).long()
+    n = flat.numel()
+    counts = torch.bincount(flat, minlength=s.e)
+    ntiles = (counts + pl.tile - 1) // pl.tile
+    tile_end = torch.cumsum(ntiles, 0)
+    starts = (tile_end - ntiles) * pl.tile
+    order = torch.argsort(flat, stable=True)
+    first = torch.cumsum(counts, 0) - counts
+    rank = torch.empty_like(flat)
+    rank[order] = torch.arange(n, device=dev) - first[flat[order]]
+    dst = starts[flat] + rank
+    num_tiles = int(tile_end[-1])
+    if num_tiles > pl.max_ctas:
+        raise RuntimeError(f"{num_tiles} tiles over the plan's {pl.max_ctas}")
+    gammas = torch.zeros(pl.rows, dtype=torch.float32, device=dev)
+    gammas[dst] = tw.reshape(-1).float()
+    row_token = torch.zeros(pl.rows, dtype=torch.int32, device=dev)
+    row_token[dst] = (torch.arange(n, device=dev) // s.top_k).int()
+    tiles = torch.zeros(2 * pl.max_ctas + 3, dtype=torch.int32, device=dev)
+    t = torch.arange(num_tiles, device=dev)
+    expert = torch.searchsorted(tile_end, t, right=True)
+    tiles[:num_tiles] = expert.int()
+    tiles[pl.max_ctas : pl.max_ctas + num_tiles] = torch.minimum((t + 1) * pl.tile, (starts + counts)[expert]).int()
+    tiles[2 * pl.max_ctas] = num_tiles
+    tiles[2 * pl.max_ctas + 1] = num_tiles * pl.tile
+    tiles[2 * pl.max_ctas + 2] = n
+    return dst.int().contiguous(), gammas, dst[order].int().contiguous(), tiles, row_token
 
 
 # ---------------------------------------------------------------- stock path
@@ -937,8 +1201,8 @@ def _stock_path(s: _Spec, nsets: int) -> _Path:
     """fused_experts_impl on unpadded weights in vLLM's layouts."""
     if s.fmt in (NVFP4, MXFP8):
         raise _NoStock(
-            "not driven here (Inkling 2's NVFP4 experts have no kernel outside the "
-            "plugin, docs/kernels.md)"
+            "not driven here (no NVFP4 / MXFP8 expert kernel outside the plugin runs on gfx1151: "
+            "vLLM's are CUDA-only, docs/kernels.md)"
         )
     if s.fmt not in (BF16, FP8_BLOCK, FP8_CHANNEL, INT4, INT8):
         raise _NoStock(f"no stock kernel driven for moe/{s.fmt}")
@@ -1100,6 +1364,9 @@ def _fill(t: Timing, entries: list[_Entry], column: str, notes: list[str | None]
         if meta is None:
             continue
         key, kernel, backend, extra, calls = meta
+        extra = dict(extra)
+        if extra.get("note"):
+            notes.append(extra.pop("note"))
         if key is None:
             if column == "strix":
                 t.strix_us, t.strix_kernel, t.backend = us, kernel, backend

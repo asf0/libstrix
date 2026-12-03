@@ -32,7 +32,10 @@ from arch.schema import (  # noqa: E402
     DRAFT,
     GDN,
     INKLING,
+    KDA,
     LINEAR,
+    MHC,
+    MLA,
     MOE,
     QSA,
     TEXT,
@@ -48,6 +51,9 @@ FAMILY_MODULES = {
     QSA: "mixers",
     INKLING: "mixers",
     CONV: "mixers",
+    MLA: "raon",
+    KDA: "raon",
+    MHC: "raon",
 }
 DEFAULT_FAMILIES = ",".join(FAMILY_MODULES)
 
@@ -343,7 +349,7 @@ def main(argv: list[str] | None = None) -> int:
                        formatter_class=fmt)
     s.add_argument("paths", nargs="+", help="checkpoint folders")
     s.add_argument("--json", metavar="FILE", help="write the Inventory and Verdicts of every checkpoint")
-    s.add_argument("--families", help="comma list of families to print (linear,moe,attn,gdn,qsa,inkling,conv,norm,embed)")
+    s.add_argument("--families", help="comma list of families to print (linear,moe,attn,mla,gdn,kda,qsa,inkling,mhc,conv,norm,embed)")
     s.add_argument("--summary", action="store_true",
                    help="one line per checkpoint: families, formats, layers without a HIP kernel, unclassified")
     s.add_argument("-v", "--verbose", action="store_true", help="full reasons and notes, not cut")

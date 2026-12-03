@@ -46,7 +46,10 @@ from .schema import (
     INKLING,
     INT4,
     INT8,
+    KDA,
     LINEAR,
+    MHC,
+    MLA,
     MOE,
     MXFP4,
     MXFP8,
@@ -485,6 +488,8 @@ def _moe(layer: Layer, env: _Env) -> list[Verdict]:
     stock = "vLLM's Triton fused_moe"
     if g.get("bias"):
         return [_v(layer, "any", None, None, VLLM, f"expert bias: {stock}")]
+    if fmt == MXFP8 and any("Raon1Mini" in a for a in env.archs):
+        return _raon_moe(layer, env)
     if fmt in (NVFP4, MXFP8):
         return _inkling_moe(layer, env, n13, k13, n2, k2)
     if act is None:
@@ -570,6 +575,28 @@ def _moe(layer: Layer, env: _Env) -> list[Verdict]:
     return [dec, _v(layer, "prefill", op if pre_kern == kern else "moe_w4a8", pre_kern, HIP, pre_why)]
 
 
+def _raon_moe(layer: Layer, env: _Env) -> list[Verdict]:
+    """Raon-1-mini's routed experts: raon1_mini.moe_forward (the raon1_moe
+    swap of Raon1MiniMoE.forward)."""
+    if env.disabled("raon1_moe"):
+        return [_off(layer, "raon1_moe", VLLM, "the fork's W8A16 grouped GEMM (Triton)")]
+    if env.disabled("raon1_route"):
+        dec = _v(layer, "decode", "raon1_moe", None, TRITON,
+                 "raon1_route off: the fork's routing and layout on the Inkling 2 kernels")
+    else:
+        dec = _v(layer, "decode", "raon1_moe_hip", "raon_moe_mxfp8_decode", HIP,
+                 "raon1_route + raon_moe_mxfp8_decode up to 64 tokens (the Triton GEMVs for decode-only "
+                 "batches the plugin measured faster on them, raon1_mini.moe_prefer_gemv)")
+    if env.disabled("raon1_moe_prefill"):
+        pre = _v(layer, "prefill", "raon1_moe", None, TRITON,
+                 "raon1_moe_prefill off: the fork's routing on the Inkling 2 mxfp8_moe_wmma")
+    else:
+        pre = _v(layer, "prefill", "raon1_moe_prefill", "raon_moe_mxfp8_wmma", HIP,
+                 "the fork's routing and layout, then raon_moe_mxfp8_wmma (w13 + SiTU into fp16, w2); "
+                 "exact while every e8m0 scale byte is in 105..134 (checked at run time)")
+    return [dec, pre]
+
+
 def _inkling_moe(layer: Layer, env: _Env, n13: int, k13: int, n2: int, k2: int) -> list[Verdict]:
     op = "inkling2_moe"
     if env.disabled(op):
@@ -587,11 +614,26 @@ def _inkling_moe(layer: Layer, env: _Env, n13: int, k13: int, n2: int, k2: int) 
         hip_gemv = os.environ.get("STRIX_INKLING2_HIP_GEMV", "1") == "1"  # inkling2_moe.py:42
         dk, dw = env.explain(op, tile_rows=16, **geo)
         if dk and hip_gemv:
-            dec = _v(layer, "decode", op, dk, HIP, "tiles of <= 16 rows (inkling2_moe._hip_gemv_ok)")
+            # inkling2_moe.NVFP4_TILE_GEMV_MAX_CTAS: the HIP GEMV takes up to
+            # 152 expert tiles; one tile per routed row while rows <= experts
+            top_k, e = layer.geometry.get("top_k") or 1, layer.geometry.get("experts") or 0
+            most = 152 // top_k if top_k * (152 // top_k) <= e else None
+            dec = _v(layer, "decode", op, dk, HIP, "tiles of <= 16 rows (inkling2_moe._hip_gemv_ok)"
+                     + (f", up to 152 expert tiles: {most} tokens at top_k {top_k}, the Triton bmm above"
+                        if most is not None and most < 16 else ""))
         else:
             dec = _v(layer, "decode", op, None, TRITON, dw or "STRIX_INKLING2_HIP_GEMV=0: the plugin's Triton NVFP4 GEMV")
     else:
-        dec = _v(layer, "decode", op, None, TRITON, "decode tiles: the plugin's Triton MXFP8 GEMV (inkling2_moe.gemm_mxfp8)")
+        # inkling2_moe._gemv_launch: the Triton GEMV needs K % 128 (w13 K =
+        # hidden, w2 K = intermediate); otherwise the Triton grouped bmm.
+        slow = [f"{name} K={k}" for name, k in (("w13", k13), ("w2", k2)) if k % 128]
+        dec = _v(layer, "decode", op, None, TRITON,
+                 "decode tiles: the plugin's Triton MXFP8 GEMV (inkling2_moe.gemm_mxfp8)"
+                 + (f"; {', '.join(slow)} not % 128: Triton _mxfp8_bmm_bf16_kernel instead" if slow else ""))
+    if not any("Inkling2" in a for a in env.archs):
+        hook = (f"the kernels fit, but the plugin installs inkling2_moe only over Inkling2MoE.forward: "
+                f"a {env.arch} port must call strix_vllm.inkling2_moe.moe_forward (stacked, interleaved w13)")
+        dec.reason, pre.reason = _cat(dec.reason, hook), _cat(pre.reason, hook)
     return [dec, pre]
 
 
@@ -751,6 +793,105 @@ def _gdn(layer: Layer, env: _Env) -> list[Verdict]:
     return [dec, pre]
 
 
+# ------------------------------------------------- KDA, MLA, mHC (Raon-1-mini)
+
+
+def _kda(layer: Layer, env: _Env) -> list[Verdict]:
+    """Kimi delta attention: the GDN kernels that fit as they are (conv, the
+    gated norm) and the ones that need a per-key-channel decay variant
+    (post-conv, decode, chunk, verify)."""
+    g = layer.geometry
+    dv, width = g.get("head_v_dim"), g.get("conv_width")
+    conv, why_cv = env.explain("gdn_conv", dtype="bf16", width=width, activation="silu", pad_slot_id=-1, null_block_id=0)
+    norm, why_n = env.explain("rms_norm_gated", hidden=dv, dtype="bf16", weight_dtype="bf16", group_size=None,
+                              norm_before_gate=True, activation="sigmoid")
+    conv_s = f"q / k / v conv on {conv} (as is, one launch over the three bands)" if conv else f"conv: {why_cv}"
+    norm_s = (f"gated norm on {norm} (sigmoid gate; reached only through RMSNormGated, not Kimi's FusedRMSNormGated)"
+              if norm and not env.disabled("rms_norm_gated") else f"gated norm: {why_n or 'rms_norm_gated off'}")
+    decay = "per-key-channel decay: gdn_post_conv / gdn_chunk / gdn_decode_mtp / gdn_recoverssm take a scalar g per head"
+    dk = g.get("head_dim")
+    vscale = not env.disabled("raon1_rda_vscale")
+    wg = ""
+    if g.get("write_gate"):
+        wg = ("; RDA write gate: the scale by rda_value_scale (Triton, raon1_rda_vscale), folded into the "
+              "recurrence's v" if vscale else "; RDA write gate: the fork's torch ops (raon1_rda_vscale off)")
+    kd, why_kd = env.explain("raon1_kda_decode", head_dim=dk, dtype="bf16", state_dtype="fp32",
+                             tokens_per_request=1)
+    if kd and not env.disabled("raon1_kda_decode") and g.get("gate_lower_bound") is not None:
+        dec = _v(layer, "decode", "raon1_kda_decode", kd, HIP,
+                 f"decode and verify: vLLM's causal_conv1d_update, then {kd} (per-key-channel decay, the v scale "
+                 f"folded in, up to 8 positions per request){wg}; {norm_s}")
+    else:
+        why = (why_kd or ("raon1_kda_decode off" if env.disabled("raon1_kda_decode") else "no lower bound"))
+        dec = _v(layer, "decode", None, None, TRITON,
+                 f"decode: Kimi's Triton causal_conv1d_update + fused_recurrent_kda_packed_decode ({why}; "
+                 f"{decay}){wg}; {norm_s}")
+    chunk, why_ch = env.explain("kda_chunk", head_k=dk, head_v=dv or dk, chunk=64, dtype="bf16",
+                                l2norm_in_kernel=True, lower_bound=g.get("gate_lower_bound") is not None,
+                                state_dtype="fp32")  # fmt: skip
+    if chunk and not env.disabled("kda_chunk"):
+        pre = _v(layer, "prefill", "kda_chunk", chunk, HIP,
+                 f"chunk KDA with the gate, l2 norm and checkpoint fused (strix_vllm/raon1_prefill.py){wg}; "
+                 f"{conv_s}; {norm_s}")  # fmt: skip
+        return [dec, pre]
+    why = "kda_chunk off" if chunk else why_ch
+    pre = _v(layer, "prefill", None, None, TRITON,
+             f"prefill: Kimi's Triton chunk_kda ({why}; the fused HIP chunk is gfx942/950 only){wg}; {conv_s}; {norm_s}")
+    return [dec, pre]
+
+
+def _mla(layer: Layer, env: _Env) -> list[Verdict]:
+    """MLA: absorbed MQA decode over the latent cache, per-head prefill."""
+    g = layer.geometry
+    heads, latent, kvr = g.get("num_heads"), g.get("latent_dim"), g.get("kv_lora_rank")
+    qk = (g.get("qk_nope_head_dim") or 0) + (g.get("qk_rope_head_dim") or 0)
+    vd = g.get("v_head_dim")
+    mla_k, mla_why = env.explain("mla_decode", latent_dim=kvr, rope_dim=g.get("qk_rope_head_dim"), dtype="bf16",
+                                 kv_dtype="bf16", query_len=1)
+    if mla_k and env.disabled("mla_decode"):
+        mla_k, mla_why = None, "mla_decode off"
+    if mla_k:
+        dec = _v(layer, "decode", "mla_decode", mla_k, HIP,
+                 f"absorbed MQA (K {latent}, V = its first {kvr} channels, {heads} heads on one latent head) for "
+                 "decode and causal verify rows: TritonMLAImpl.forward_mqa of the Raon1MiniMLA impls on "
+                 f"{mla_k} (strix_vllm/raon1_decode.py); W_UK absorption and W_UV up-projection stay vLLM's")
+    else:
+        dec_k, dec_why = env.explain("attn_decode", head_dim=latent, gqa=heads, queries=1, dtype="bf16",
+                                     kv_dtype="bf16", window=False, sinks=False)
+        dec = _v(layer, "decode", "attn_decode", dec_k, HIP if dec_k else VLLM,
+                 None if dec_k else
+                 f"absorbed MQA (K {latent}, V = its first {kvr} channels, {heads} heads on one latent head): "
+                 f"mla_decode: {mla_why}; {dec_why}; vLLM's TRITON_MLA decode_attention_fwd. Nearest strix "
+                 "kernel: attn_decode head 512 GQA 8")
+    pre_k, pre_why = env.explain("mla_prefill", qk_head_dim=qk, v_head_dim=vd, gqa=1, dtype="bf16", causal=True,
+                                 paged=False)  # fmt: skip
+    if pre_k and env.disabled("mla_prefill"):
+        pre_k, pre_why = None, "mla_prefill off"
+    pre = _v(layer, "prefill", "mla_prefill", pre_k, HIP if pre_k else VLLM,
+             "the fork's Triton MLA prefill backend's kernel (new tokens and context chunks); the context gather, "
+             "kv_b_proj and the merge stay vLLM's" if pre_k else
+             f"per-head MHA (K {qk}, V {vd}, {heads} heads): {pre_why}; the fork's Triton MLA prefill backend")
+    return [dec, pre]
+
+
+def _mhc(layer: Layer, env: _Env) -> list[Verdict]:
+    g = layer.geometry
+    n, c = g.get("streams"), g.get("hidden") or 0
+    if env.disabled("mhc"):
+        return [_off(layer, "mhc", VLLM, "the fork's torch RaonMHC (~10 ops per site)")]
+    if not any("Raon1Mini" in a for a in env.archs):
+        return [_v(layer, "any", "mhc", None, VLLM,
+                   f"the plugin installs mhc only over Raon1MiniModel.forward; a {env.arch} port runs its own")]
+    if n != 4 or c % 256 or c > 4096:
+        return [_v(layer, "any", "mhc", None, VLLM, f"{n} streams x {c}: mhc_*_bf16 take 4 streams, C % 256, C <= 4096")]
+    return [
+        _v(layer, "decode", "mhc", "mhc_post_pre_bf16", HIP,
+           "one launch per site boundary (mix + the next site's route, aggregate, RMSNorm) up to 64 tokens"),
+        _v(layer, "prefill", "mhc", "mhc_post_pre_bf16", HIP,
+           "the one-pass token kernel (streams read and written once) above 64 tokens"),
+    ]
+
+
 # ----------------------------------------------------------------- Inkling
 
 
@@ -818,7 +959,8 @@ def _cat(*parts: str | None) -> str | None:
     return s or None
 
 
-_FAMILY = {LINEAR: _linear, MOE: _moe, ATTN: _attn, QSA: _qsa, GDN: _gdn, INKLING: _inkling, NORM: _norm}
+_FAMILY = {LINEAR: _linear, MOE: _moe, ATTN: _attn, QSA: _qsa, GDN: _gdn, INKLING: _inkling, NORM: _norm,
+           KDA: _kda, MLA: _mla, MHC: _mhc}
 
 
 def verdicts(inv: Inventory) -> list[Verdict]:

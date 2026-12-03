@@ -3,11 +3,11 @@
 
     inventory.py   checkpoint folder      -> Inventory (Layer rows)
     coverage.py    Inventory              -> Verdict rows (CPU)
-    linear.py, moe.py, attn.py, mixers.py
+    linear.py, moe.py, attn.py, mixers.py, raon.py
                    Layer rows + Options   -> Timing rows (GPU)
     report.py      all of the above       -> tables, results DB
 
-A family module (linear, moe, attn, mixers) exposes
+A family module (linear, moe, attn, mixers, raon) exposes
 
     FAMILIES: tuple[str, ...]            the Layer.family values it times
     def cases(layers: list[Layer], opts: Options) -> Iterator[Timing]
@@ -29,22 +29,26 @@ ATTN = "attn"  # one attention layer type (softmax attention over a KV cache)
 GDN = "gdn"  # Qwen gated-delta-net mixer (linear_attn.*)
 QSA = "qsa"  # Qwen4Exp sparse attention + indexer
 INKLING = "inkling"  # Inkling 2 relative attention, loop controllers, KV conv
+KDA = "kda"  # Kimi delta attention (per-channel decay; Raon's RDA adds a write gate)
+MLA = "mla"  # multi-head latent attention (DeepSeek / Kimi / Raon latent KV cache)
+MHC = "mhc"  # one multi-stream hyper-connection site (Raon_mHC selector + mix)
 CONV = "conv"  # a short convolution outside the families above (LFM2.5)
 NORM = "norm"
 EMBED = "embed"
 UNCLASSIFIED = "unclassified"  # no pattern matched: what is new in a model
-FAMILY_ORDER = (LINEAR, MOE, ATTN, GDN, QSA, INKLING, CONV, NORM, EMBED, UNCLASSIFIED)
+FAMILY_ORDER = (LINEAR, MOE, ATTN, MLA, GDN, KDA, QSA, INKLING, MHC, CONV, NORM, EMBED, UNCLASSIFIED)
 
 # Layer.fmt
 BF16 = "bf16"
 FP32 = "fp32"
 FP8_BLOCK = "fp8_block"  # e4m3 weights, 128x128 block scales
 FP8_CHANNEL = "fp8_channel"  # e4m3 weights, one scale per output row
+FP8_TENSOR = "fp8_tensor"  # e4m3 weights, one scale for the whole tensor
 INT8 = "int8"  # compressed-tensors 8-bit weights
 INT4 = "int4"  # compressed-tensors / AWQ 4-bit packed weights
 MXFP4 = "mxfp4"  # Quark fp4 (e2m1) + e8m0 scales, group 32
 NVFP4 = "nvfp4"  # e2m1 + e4m3 block scales
-MXFP8 = "mxfp8"
+MXFP8 = "mxfp8"  # e4m3 + e8m0 scales, group 32 along K
 UNKNOWN_FMT = "unknown"  # a companion-tensor layout no rule knows
 
 # Layer.component
@@ -98,6 +102,15 @@ class Layer:
     #           full), sinks (bool), qk_norm (bool), layers (how many use it),
     #           causal (False on draft blocks), hybrid_gdn (model has GDN layers)
     #   gdn     hidden, head_dim, head_v_dim, num_k_heads, num_v_heads, conv_width
+    #   kda     hidden, num_heads, head_dim, head_v_dim, conv_width, decay_rank,
+    #           gate_lower_bound (None = softplus gate), full_rank_gate,
+    #           write_gate (Raon RDA's rda_w_proj value scale)
+    #   mla     num_heads, q_lora_rank, kv_lora_rank, qk_nope_head_dim,
+    #           qk_rope_head_dim, v_head_dim, latent_dim (kv_lora + rope:
+    #           the cached width), nope (rope channels never rotated),
+    #           output_gate, layers
+    #   mhc     streams, hidden, selector_rows (2 streams + (streams - 1)^2),
+    #           post_factor
     #   conv    channels, width
     geometry: dict[str, Any] = field(default_factory=dict)
     component: str = TEXT

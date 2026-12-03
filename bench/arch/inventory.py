@@ -48,12 +48,16 @@ from .schema import (
     FAMILY_ORDER,
     FP8_BLOCK,
     FP8_CHANNEL,
+    FP8_TENSOR,
     FP32,
     GDN,
     INKLING,
     INT4,
     INT8,
+    KDA,
     LINEAR,
+    MHC,
+    MLA,
     MOE,
     MXFP4,
     MXFP8,
@@ -129,10 +133,20 @@ RULES: list[tuple[str, str, str]] = [
         "experts",
     ),
     # router linears and routing parameters (attached to the layer's MoE row)
-    (rf"(?P<unit>.+\.(?:mlp|feed_forward|block_sparse_moe)\.gate)\.{_P}$", "linear", "router"),
+    (rf"(?P<unit>.+\.(?:mlp|feed_forward|block_sparse_moe|moe)\.gate)\.{_P}$", "linear", "router"),
     (rf"(?P<unit>.+\.router\.proj)\.{_P}$", "linear", "router"),
     (r".+\.(?:expert_bias|e_score_correction_bias|router\.scale|router\.per_expert_scale)$", "moe_part", "routing"),
     (rf"(?P<unit>.+\.shared_expert_gate)\.{_P}$", "linear", "shared_expert_gate"),
+    # Raon: reasoning-effort steering vector added to the MoE output (fp32 [hidden])
+    (r".+\.(?:moe|mlp)\.reasoning_effort_steering$", "moe_part", "steering"),
+    # ---- multi-stream hyper-connection sites (Raon_mHC): one site per
+    # attention / MLP branch, selector rows phi_pre | phi_post | res.phi_z
+    (
+        r"(?P<unit>.+\.(?P<site>[A-Za-z0-9_]+?)_(?:raon_)?mhc)\.(?P<param>phi_pre|phi_post|alpha_pre|alpha_post|"
+        r"b_pre|b_post|res\.phi_z|res\.alpha_z|res\.b_z|res\.eta)$",
+        "mhc",
+        "{site}",
+    ),
     # ---- QSA indexer (Qwen4Exp)
     (rf"(?P<unit>.+\.indexer\.(?P<proj>index_qk_proj|wq_b|wk|weights_proj))\.{_P}$", "linear", "indexer.{proj}"),
     (r".+\.indexer\.(?:k_layernorm|q_layernorm|k_norm|q_norm)\.(?:weight|bias)$", "qsa_part", "indexer_norm"),
@@ -149,11 +163,15 @@ RULES: list[tuple[str, str, str]] = [
     (r"(?:^|.+\.)attn_res\.(?:attn_queries\.N|mlp_queries\.N|output_query)$", "inkling_param", "attn_res"),
     (r"(?:^|.+\.)middle_cycle_cross_pass_(?:kv_)?queries$", "inkling_param", "cross_pass_queries"),
     (r"(?P<unit>.+\.(?P<which>attn_sconv|mlp_sconv))\.(?P<param>weight|bias)$", "conv", "{which}"),
+    # ---- Kimi delta attention (KDA; Raon RDA) parameters: q/k/v short convs,
+    # per-head A_log, per-channel dt_bias (the projections are linear rows)
+    (r".+\.(?:self_attn|attn|attention)\.(?P<which>q_conv1d|k_conv1d|v_conv1d)\.(?:weight|bias)$", "kda_part", "kda.{which}"),
+    (r".+\.(?:self_attn|attn|attention)\.(?P<which>A_log|dt_bias)$", "kda_part", "kda.{which}"),
     # ---- attention projections (linear rows; the attention row reads them)
     (
         rf"(?P<unit>.+\.(?:self_attn|attn|attention)\.(?P<proj>q_proj|k_proj|v_proj|o_proj|out_proj|"
         rf"qkv_proj|qkv|proj|gate_proj|k_proj_ctx|v_proj_ctx|wq_du|wk_dv|wv_dv|wo_ud|wr_du|gate_attn|"
-        rf"attn_sink_proj|query_key_value|dense)(?:\.linear)?)\.{_P}$",
+        rf"attn_sink_proj|query_key_value|dense|q_a_proj|q_b_proj|kv_a_proj_with_mqa|kv_b_proj)(?:\.linear)?)\.{_P}$",
         "linear",
         "{proj}",
     ),
@@ -177,7 +195,11 @@ RULES: list[tuple[str, str, str]] = [
     # ---- Qwen4Exp per-layer embedding (PLE) and hyper-connections
     (rf"(?P<unit>.+\.ple\.(?P<proj>key_proj|value_proj|query_proj))\.{_P}$", "linear", "ple.{proj}"),
     (r"(?P<unit>.+\.ple\.conv1d)\.(?P<param>weight|bias)$", "conv", "ple.conv1d"),
-    (r".+\.ple\.ple_embedding\.ngram_embedding\.shard_N\.weight$", "embed", "ple.ngram_embedding"),
+    (
+        r"(?P<unit>.+\.ple\.ple_embedding\.ngram_embedding)\.(?:shard_N\.)?(?P<param>weight|weight_scale|input_scale)$",
+        "qembed",
+        "ple.ngram_embedding",
+    ),
     (r".+\.ple\.ple_embedding\.(?:layer_multipliers|ngram_heads_offsets|ngram_heads_vocab_sizes)$", "embed", "ple.ngram_index"),
     (
         rf"(?P<unit>.+\.(?P<mod>hyper_connection_mixer|attn_hyper_connection|mlp_hyper_connection)\."
@@ -398,10 +420,41 @@ def _reduce_quant(qc: dict[str, Any] | None) -> dict[str, Any]:
         ]
     if gq.get("input_tensors"):
         out["input_activations"] = {k: gq["input_tensors"].get(k) for k in ("dtype", "group_size", "is_dynamic")}
-    for k in ("ignore", "exclude", "modules_to_not_convert"):
+    for k in ("ignore", "exclude", "modules_to_not_convert", "ignored_layers"):
         if qc.get(k):
             out["unquantized_modules"] = len(qc[k])
+    layers = qc.get("quantized_layers")
+    if isinstance(layers, dict) and layers:
+        # modelopt MIXED_PRECISION: the algorithm per module
+        algos: dict[str, int] = defaultdict(int)
+        for v in layers.values():
+            algos[str((v or {}).get("quant_algo"))] += 1
+        out["quantized_layers"] = dict(algos)
     return out
+
+
+# modelopt quant_algo -> the format its tensors decode to
+MODELOPT_ALGOS = {
+    "NVFP4": NVFP4,
+    "FP8": FP8_TENSOR,
+    "FP8_BLOCK_SCALES": FP8_BLOCK,
+    "FP8_PB_WO": FP8_BLOCK,
+    "MXFP8": MXFP8,
+}
+
+
+def _modelopt_fmt(module: str, qc: dict[str, Any]) -> tuple[bool, str | None]:
+    """(listed, format) of `module` in a modelopt MIXED_PRECISION
+    `quantized_layers` table: listed False when the table does not cover
+    the checkpoint (no table), format None for a module it leaves out."""
+    layers = qc.get("quantized_layers")
+    if not isinstance(layers, dict) or not layers:
+        return False, None
+    for key, v in layers.items():
+        if module == key or module.startswith(key + "."):
+            algo = str((v or {}).get("quant_algo"))
+            return True, MODELOPT_ALGOS.get(algo, algo.lower())
+    return True, None
 
 
 def _expected_fmt(qc: dict[str, Any], family: str) -> str | None:
@@ -421,8 +474,12 @@ def _expected_fmt(qc: dict[str, Any], family: str) -> str | None:
         return {"fp4": MXFP4, "int4": INT4, "int8": INT8}.get(dt)
     elif method == "modelopt":
         # modelopt NVFP4 checkpoints quantize the experts; which linears it
-        # covers is in hf_quant_config.json, not here.
+        # covers is in hf_quant_config.json, not here. MIXED_PRECISION lists
+        # its modules in quantized_layers (_modelopt_fmt).
         return NVFP4 if family == MOE and qc.get("quant_algo") == "NVFP4" else None
+    elif method == "mxfp8":
+        # Raon: e4m3 + e8m0 [1, 32] blocks; ignored_layers lists the bf16 modules
+        return MXFP8
     elif method == "dgpp_mixed":
         return FP8_BLOCK if family == MOE and qc.get("recipe") == "fp8" else None
     return None
@@ -430,7 +487,7 @@ def _expected_fmt(qc: dict[str, Any], family: str) -> str | None:
 
 def _ignored(module: str, qc: dict[str, Any]) -> bool:
     """Whether quantization_config leaves `module` unquantized."""
-    for entry in qc.get("ignore") or qc.get("exclude") or []:
+    for entry in qc.get("ignore") or qc.get("exclude") or qc.get("ignored_layers") or []:
         if entry.startswith("re:"):
             if re.match(entry[3:], module):
                 return True
@@ -573,6 +630,9 @@ def decode_weight(params: dict[str, _T], qc: dict[str, Any], model_dtype: str) -
         out.update(n=n, k=k)
         if s is None:
             out["note"] = f"fp8 weight without a scale tensor ({layout})"
+        elif s.dtype in ("U8", "F8_E8M0") and k % 32 == 0 and s.shape == (n, k // 32):
+            # MXFP8: one e8m0 exponent per 32 weights along K (weight_block_size [1, 32])
+            out.update(fmt=MXFP8, group_size=32, scale_dtype="e8m0")
         elif s.shape == (-(-n // 128), -(-k // 128)) and s.shape != (n, 1):
             out.update(fmt=FP8_BLOCK, group_size=128)
         elif _numel(s) == n and (len(s.shape) == 1 or s.shape[-1] == 1):
@@ -634,6 +694,13 @@ def decode_weight(params: dict[str, _T], qc: dict[str, Any], model_dtype: str) -
 
 def _cross_check(fmt: str, family: str, module: str, qc: dict[str, Any]) -> str | None:
     if not qc or fmt == UNKNOWN_FMT:
+        return None
+    listed, want = _modelopt_fmt(module, qc)
+    if listed:
+        if want is None and fmt not in (BF16, FP16, FP32):
+            return f"quantized ({fmt}) but not in quantization_config quantized_layers"
+        if want is not None and want != fmt:
+            return f"quantization_config quantized_layers says {want}"
         return None
     want = _expected_fmt(qc, family)
     ignored = _ignored(module, qc)
@@ -1077,10 +1144,30 @@ class _Builder:
         if fmt == INT8:
             geo["scheme"] = _int8_scheme(self.qc)
         if fmt in (NVFP4, MXFP8):
-            # Inkling 2: the softcapped SwiGLU's caps and the router scale
-            geo["gate_cap"] = src.get("mlp_gate_softcap")
-            geo["up_cap"] = src.get("mlp_up_softcap")
-            geo["route_scale"] = src.get("route_scale")
+            # Inkling 2: the softcapped SwiGLU's caps and the router scale.
+            # Raon's SiTU-GLU is the same formula, 4 tanh(g / 4) sigmoid(g) x
+            # 25 tanh(u / 25): its betas are the caps.
+            situ = str(act).lower() == "situ"
+            geo["gate_cap"] = src.get("mlp_gate_softcap") or (src.get("activation_situ_beta") if situ else None)
+            geo["up_cap"] = src.get("mlp_up_softcap") or (src.get("activation_situ_linear_beta") if situ else None)
+            geo["route_scale"] = src.get("route_scale") or src.get("routed_scaling_factor")
+            geo["router"] = src.get("moe_router_activation_func") or src.get("scoring_func")
+            if b["layout"] == "per_expert":
+                notes.append(
+                    "per-expert gate / up / down: the Inkling 2 MoE kernels read stacked w13 [E, 2I, K] "
+                    "with interleaved (gate, up) rows, so the port stacks and interleaves them at load"
+                )
+                params = {p for xs in proj.values() for ps in xs.values() for p in ps}
+                if fmt == NVFP4 and "weight_scale_2" in params:
+                    geo["global_scale"] = "per_projection"
+                    notes.append(
+                        "modelopt NVFP4: an fp32 weight_scale_2 per expert projection; the Inkling 2 kernels "
+                        "take one amax per expert and matrix (amax / denominator), so gate and up share one "
+                        "global scale after the repack"
+                    )
+                if fmt == NVFP4 and "input_scale" in params:
+                    geo["act_quant"] = "nvfp4"
+                    notes.append("input_scale stored (W4A4); the Inkling 2 kernels keep bf16 activations (W4A16)")
         return {
             "fmt": fmt,
             "shape": (e, inter, hidden) if e is not None else tuple(),
@@ -1119,12 +1206,16 @@ class _Builder:
                 left.extend((t, None, role) for t, role in prt)
                 continue
             names = {role for _, role in prt}
-            if any(k.startswith("in_proj") for k in lin) or names & {"conv1d.weight", "A_log", "dt_bias", "norm.weight"}:
+            if names & {"kda.q_conv1d", "kda.k_conv1d", "kda.v_conv1d", "kda.A_log"}:
+                fam, geo, note = KDA, *self._kda(inst, lin, prt)
+            elif any(k.startswith("in_proj") for k in lin) or names & {"conv1d.weight", "A_log", "dt_bias", "norm.weight"}:
                 fam, geo, note = GDN, *self._gdn(inst, lin, prt)
             elif "wq_du" in lin:
                 fam, geo, note = INKLING, *self._inkling_attn(inst, lin, prt)
             elif "indexer.index_qk_proj" in lin or "indexer_norm" in names:
                 fam, geo, note = QSA, *self._attn(inst, lin, prt, qsa=True)
+            elif "kv_a_proj_with_mqa" in lin or "kv_b_proj" in lin:
+                fam, geo, note = MLA, *self._mla(inst, lin, prt)
             elif any(k in lin for k in ("q_proj", "qkv_proj", "qkv", "query_key_value")):
                 fam, geo, note = ATTN, *self._attn(inst, lin, prt)
             else:
@@ -1145,7 +1236,17 @@ class _Builder:
             if fam == GDN:
                 conv = next((t for t, role in first["parts"] if role == "conv1d.weight"), None)
                 shape = conv.shape if conv is not None else shape
-            base = {GDN: "linear_attn", INKLING: "rel_attn", QSA: "qsa", ATTN: "attn"}[fam]
+            elif fam == KDA:
+                # the q | k | v conv channels and the conv width
+                g0 = dict(geo)
+                if g0.get("num_heads") and g0.get("head_dim") and g0.get("head_v_dim") and g0.get("conv_width"):
+                    shape = (g0["num_heads"] * (2 * g0["head_dim"] + g0["head_v_dim"]), g0["conv_width"])
+            elif fam == MLA:
+                # the latent projection: what the KV cache holds per token
+                kva = first["lin"].get("kv_a_proj_with_mqa")
+                if kva is not None and kva.extra.get("n"):
+                    shape = (kva.extra["n"], kva.extra["k"])
+            base = {GDN: "linear_attn", INKLING: "rel_attn", QSA: "qsa", ATTN: "attn", KDA: "kda", MLA: "mla"}[fam]
             g = dict(geo)
             g["layers"] = len(members)
             names = [t.name for t, _ in first["parts"]][:2]
@@ -1153,7 +1254,7 @@ class _Builder:
                 Layer(
                     key=collapsed,
                     family=fam,
-                    role=_role(label, base) if fam != GDN else base,
+                    role=_role(label, base) if fam not in (GDN, KDA) else base,
                     count=len(members),
                     calls_per_step=self.calls(insts),
                     shape=tuple(shape),
@@ -1382,6 +1483,97 @@ class _Builder:
             "conv_width": width,
         }, _join(*notes)
 
+    def _kda(self, inst, lin, prt) -> tuple[dict[str, Any], str | None]:
+        """Kimi delta attention (Kimi-Linear / K3 `KimiDeltaAttention`,
+        Raon `Raon1MiniRDA`): q / k / v projections and short convs, a
+        per-key-channel decay from a low-rank f_a / f_b pair plus dt_bias, a
+        per-head beta, a per-head RMSNorm and a sigmoid output gate."""
+        notes: list[str] = []
+        src = self.src_cfg(inst)
+        cfg = src.get("rda_config") or src.get("linear_attn_config") or {}
+        get = {r: t for t, r in prt}
+        a_log, conv = get.get("kda.A_log"), get.get("kda.q_conv1d")
+        heads = a_log.shape[0] if a_log is not None and a_log.shape else cfg.get("num_heads")
+        q, v = lin.get("q_proj"), lin.get("v_proj")
+        g = lin.get("g_proj") or lin.get("g_b_proj")
+        fa = lin.get("f_a_proj")
+
+        def per_head(u):
+            return u.extra["n"] // heads if u is not None and heads and u.extra.get("n") else None
+
+        dk = per_head(q) or cfg.get("head_dim")
+        dv = per_head(v) or cfg.get("head_dim")
+        if cfg.get("head_dim") and dk != cfg.get("head_dim"):
+            notes.append(f"q_proj gives head_dim {dk}, config says {cfg.get('head_dim')}")
+        width = (conv.shape[-1] if conv is not None and conv.shape else None) or cfg.get("conv_kernel_size") or cfg.get(
+            "short_conv_kernel_size")
+        lb = cfg.get("gate_lower_bound", src.get("gate_lower_bound"))
+        write_gate = "rda_w_proj" in lin
+        full_rank = g is not None and heads and dv and g.extra.get("n") == heads * dv
+        notes.append(
+            "per-key-channel decay (f_b(f_a(x)) + dt_bias"
+            + (f", log decay = {lb} sigmoid(exp(A_log) x)" if lb is not None else ", -exp(A_log) softplus")
+            + "), short conv + SiLU on q / k / v, l2-normalized q / k, fp32 state [H, V, K]"
+        )
+        if write_gate:
+            notes.append("RDA write gate: v scaled by exp(logsigmoid(b + w) - logsigmoid(b)) (rda_w_proj)")
+        if g is not None:
+            notes.append("per-head RMSNorm then a sigmoid output gate" + (" (full rank g_proj)" if full_rank else ""))
+        hidden = q.extra["k"] if q is not None and q.extra.get("k") else src.get("hidden_size")
+        return {
+            "hidden": hidden,
+            "num_heads": heads,
+            "head_dim": dk,
+            "head_v_dim": dv,
+            "conv_width": width,
+            "decay_rank": fa.extra["n"] if fa is not None else None,
+            "gate_lower_bound": lb,
+            "full_rank_gate": bool(full_rank),
+            "write_gate": write_gate,
+        }, _join(*notes)
+
+    def _mla(self, inst, lin, prt) -> tuple[dict[str, Any], str | None]:
+        """Multi-head latent attention: q through a low-rank q_a / q_b pair
+        (or q_proj), one latent per token (kv_lora_rank + qk_rope_head_dim)
+        cached, expanded per head by kv_b_proj."""
+        notes: list[str] = []
+        src = self.src_cfg(inst)
+        heads = src.get("num_attention_heads")
+        nope, rope, vd = src.get("qk_nope_head_dim"), src.get("qk_rope_head_dim"), src.get("v_head_dim")
+        qa, qb, kva, kvb = (lin.get(k) for k in ("q_a_proj", "q_b_proj", "kv_a_proj_with_mqa", "kv_b_proj"))
+        kv_lora = src.get("kv_lora_rank")
+        if kv_lora is None and kva is not None and kva.extra.get("n") and rope is not None:
+            kv_lora = kva.extra["n"] - rope
+        latent = kv_lora + rope if kv_lora is not None and rope is not None else None
+        if kva is not None and latent and kva.extra.get("n") != latent:
+            notes.append(f"kv_a_proj_with_mqa N={kva.extra.get('n')}, config gives latent {latent}")
+        if kvb is not None and heads and nope and vd and kvb.extra.get("n") != heads * (nope + vd):
+            notes.append(f"kv_b_proj N={kvb.extra.get('n')} is not heads x (qk_nope + v)")
+        if qb is not None and heads and nope is not None and rope is not None and qb.extra.get("n") != heads * (nope + rope):
+            notes.append(f"q_b_proj N={qb.extra.get('n')} is not heads x (qk_nope + qk_rope)")
+        nope_flag = bool(src.get("mla_use_nope"))
+        gate = "g_proj" in lin or bool(src.get("mla_use_output_gate"))
+        notes.append(
+            f"latent KV cache {latent} wide per token (one head); decode absorbs kv_b_proj (MQA, K {latent}, V the "
+            f"first {kv_lora} channels), prefill expands per head (K {(nope or 0) + (rope or 0)}, V {vd})"
+        )
+        if nope_flag:
+            notes.append("NoPE: the rope channels are never rotated")
+        if gate:
+            notes.append("sigmoid output gate (g_proj)")
+        return {
+            "num_heads": heads,
+            "q_lora_rank": qa.extra["n"] if qa is not None else src.get("q_lora_rank"),
+            "kv_lora_rank": kv_lora,
+            "qk_nope_head_dim": nope,
+            "qk_rope_head_dim": rope,
+            "v_head_dim": vd,
+            "latent_dim": latent,
+            "nope": nope_flag,
+            "output_gate": gate,
+            "causal": self._causal(inst, notes),
+        }, _join(*notes)
+
     def _inkling_attn(self, inst, lin, prt) -> tuple[dict[str, Any], str | None]:
         notes: list[str] = []
         src = self.src_cfg(inst)
@@ -1498,6 +1690,106 @@ class _Builder:
                 insts,
             )
 
+    # ---- multi-stream hyper-connection sites (Raon_mHC)
+    def mhc_rows(self, items) -> None:
+        units = self.units(items)
+        groups: dict[tuple, list[_Unit]] = defaultdict(list)
+        want = {"phi_pre", "phi_post", "alpha_pre", "alpha_post", "b_pre", "b_post",
+                "res.phi_z", "res.alpha_z", "res.b_z", "res.eta"}
+        for u in units.values():
+            src = self.src_cfg(u.inst)
+            pre = u.params.get("phi_pre")
+            mats = [u.params.get(p) for p in ("phi_pre", "phi_post", "res.phi_z")]
+            n = pre.shape[0] if pre is not None and len(pre.shape) == 2 else src.get("raon_mhc_streams")
+            width = pre.shape[1] if pre is not None and len(pre.shape) == 2 else None
+            rows = sum(t.shape[0] for t in mats if t is not None and len(t.shape) == 2)
+            missing = sorted(want - set(u.params))
+            note = f"missing {missing}" if missing else None
+            if n and rows != 2 * n + (n - 1) ** 2:
+                note = _join(note, f"{rows} selector rows, the Raon_mHC chart needs {2 * n + (n - 1) ** 2}")
+            geo = (
+                ("streams", n),
+                ("hidden", width // n if width and n else None),
+                ("selector_rows", rows),
+                ("post_factor", src.get("raon_mhc_post_factor") or 2.0),
+                ("eps", src.get("raon_mhc_selector_eps") or 1e-5),
+            )
+            dtype = pre.dtype if pre is not None else "BF16"
+            groups[(u.collapsed, u.role, u.inst[0], dtype, geo, note)].append(u)
+        for (collapsed, role, comp, dtype, geo, note), us in groups.items():
+            insts = [u.inst for u in us]
+            g = dict(geo)
+            self.add(
+                Layer(
+                    key=collapsed,
+                    family=MHC,
+                    role=f"{role}_mhc",
+                    count=len(us),
+                    calls_per_step=self.calls(insts),
+                    shape=(g["selector_rows"], (g["streams"] or 0) * (g["hidden"] or 0)),
+                    fmt=_FLOAT.get(dtype, dtype.lower()),
+                    geometry=g,
+                    component=comp,
+                    nbytes=sum(t.nbytes for u in us for t in u.tensors),
+                    in_budget=self.budget(comp),
+                    tensors=[u.full + ".phi_pre" for u in us[:3]],
+                    note=_join(
+                        note,
+                        f"one site of the {g['streams']}-stream residual: selector GEMV over the streams "
+                        f"({g['streams']} x {g['hidden']}) to {g['selector_rows']} values, RMS, sigmoid, Helmert "
+                        "chart to h_res; streams aggregated into the branch input; mix h_res @ streams + h_post x "
+                        "branch output",
+                    ),
+                ),
+                insts,
+            )
+
+    # ---- quantized embedding tables split into shards (Qwen4Exp PLE n-gram table)
+    def qembed_rows(self, items) -> None:
+        mods: dict[str, dict[str, Any]] = {}
+        for t, m, role in items:
+            full = _unit_full(t.name, m.group("unit"))
+            d = mods.setdefault(full, {"collapsed": m.group("unit"), "role": role, "comp": t.component,
+                                       "weights": [], "scales": [], "inst": (t.component, t.stack, t.idx)})
+            (d["weights"] if m.group("param") == "weight" else d["scales"]).append(t)
+        for full, d in mods.items():
+            ws, ss = d["weights"], d["scales"]
+            dtypes = {w.dtype for w in ws}
+            dims = {w.shape[1:] for w in ws}
+            rows = sum(w.shape[0] for w in ws if w.shape)
+            dim = next(iter(dims))[0] if len(dims) == 1 and next(iter(dims)) else None
+            note = f"{len(ws)} shards" if len(ws) > 1 else None
+            fmt = _FLOAT.get(next(iter(dtypes)), UNKNOWN_FMT) if len(dtypes) == 1 else UNKNOWN_FMT
+            if dtypes == {"F8_E4M3"}:
+                scale_elems = sum(_numel(x) for x in ss)
+                if scale_elems == 1:
+                    fmt = FP8_TENSOR
+                elif scale_elems == rows:
+                    fmt = FP8_CHANNEL
+                else:
+                    note = _join(note, f"fp8 table with {scale_elems} scale values")
+            if len(dims) > 1:
+                note = _join(note, f"shards differ in width: {sorted(dims)}")
+            note = _join(note, "gathered per token (a few rows), not a GEMM")
+            note = _join(note, _cross_check(fmt, EMBED, full, self.qc) if fmt not in (BF16, FP16, FP32) else None)
+            self.add(
+                Layer(
+                    key=d["collapsed"],
+                    family=EMBED,
+                    role=d["role"],
+                    count=1,
+                    calls_per_step=1,
+                    shape=(rows, dim) if dim else (rows,),
+                    fmt=fmt,
+                    component=d["comp"],
+                    nbytes=sum(t.nbytes for t in ws + ss),
+                    in_budget=False,
+                    tensors=[t.name for t in (ws[:2] + ss[:1])],
+                    note=note,
+                ),
+                [],
+            )
+
     # ---- short convolutions
     def conv_rows(self, items) -> None:
         units = self.units(items)
@@ -1546,12 +1838,19 @@ class _Builder:
     # ---- routing parameters onto the layer's MoE row
     def attach(self, items, family: str) -> list:
         left = []
+        steering: dict[int, tuple[Layer, int]] = {}
         for t, m, role in items:
             row = self.inst_rows.get((t.component, t.stack, t.idx), {}).get(family)
             if row is None:
                 left.append((t, f"{role} parameter in a layer without a {family} row", role))
                 continue
             row.nbytes += t.nbytes
+            if role == "steering":
+                steering[id(row)] = (row, steering.get(id(row), (row, 0))[1] + 1)
+        for row, n in steering.values():
+            row.geometry["steering_layers"] = n
+            row.note = _join(row.note, f"reasoning-effort steering vector added to the output in {n} of {row.count} "
+                                       "layers (fp32 [hidden] x a per-request alpha)")
         return left
 
     # ---- keys that repeat get the layer type, format or shape appended
@@ -1562,6 +1861,7 @@ class _Builder:
         tags = (
             lambda r: self.label_of.get(id(r)),
             lambda r: r.fmt,
+            lambda r: r.family,
             lambda r: "x".join(str(x) for x in r.shape),
             lambda r: r.role,
         )
@@ -1586,17 +1886,20 @@ class _Builder:
         lin = self.linear_rows(kinds.get("linear", []))
         self.tied_head(kinds.get("embed", []))
         self.moe_rows(kinds.get("moe", []))
-        parts = kinds.get("attn_part", []) + kinds.get("gdn_part", []) + kinds.get("qsa_part", []) + kinds.get("inkling_part", [])
+        parts = (kinds.get("attn_part", []) + kinds.get("gdn_part", []) + kinds.get("qsa_part", [])
+                 + kinds.get("inkling_part", []) + kinds.get("kda_part", []))
         left = self.mixer_rows(lin, parts)
         self._inkling_linears()
-        if any(r.family == GDN for r in self.rows):
-            # the KV cache page is enlarged to the GDN state page on hybrids
+        if any(r.family in (GDN, KDA) for r in self.rows):
+            # the KV cache page is enlarged to the GDN / KDA state page on hybrids
             for r in self.rows:
-                if r.family in (ATTN, QSA):
+                if r.family in (ATTN, QSA, MLA):
                     r.geometry["hybrid_gdn"] = True
         self.inkling_kvconv_rows(kinds.get("inkling_kvconv", []))
         self.inkling_ctrl_rows(kinds.get("inkling_ctrl", []))
         self.conv_rows(kinds.get("conv", []))
+        self.mhc_rows(kinds.get("mhc", []))
+        self.qembed_rows(kinds.get("qembed", []))
         if self.merged_parts:
             # Inkling2ShortConv: the port's Triton short_conv on one stream of
             # the layer's shared conv state (K, V, attn-out, mlp-out per head)
