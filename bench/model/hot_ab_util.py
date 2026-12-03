@@ -2,7 +2,8 @@
 """Pure-Python helpers of the in-process kernel A/B tool (hot_ab.py).
 
 No torch or vllm: recipe to `vllm.LLM` arguments, paired statistics over
-interleaved rounds, the results file, and a cross-session comparison.
+interleaved rounds, the results file, a cross-session comparison, and the
+job schema and spool of `hot_ab.py --serve` / `--submit`.
 
     python3 bench/model/hot_ab_util.py sessions A1.json B1.json C1.json \
         [--in-process aa.json] [--json out.json]
@@ -15,6 +16,7 @@ apart, next to the interval of the in-process A/A comparison of one start.
 from __future__ import annotations
 
 import argparse
+import dataclasses
 import functools
 import itertools
 import json
@@ -24,6 +26,7 @@ import random
 import shlex
 import statistics
 import sys
+import time
 from pathlib import Path
 
 import yaml
@@ -644,6 +647,353 @@ def write_results(
     p = Path(path)
     p.parent.mkdir(parents=True, exist_ok=True)
     p.write_text(json.dumps(data, indent=1))
+
+
+# -- jobs and the spool (hot_ab.py --serve / --submit) ----------------------
+
+# Family alpha of the sequential decisions (split over the planned looks).
+SEQ_ALPHA = 0.05
+# Decode steps of slack for requests that must outlive the timed one
+# (profile_model.py).
+HOLD_MARGIN_STEPS = 16
+# The server rewrites server.json this often; older than STALE_S = dead.
+HEARTBEAT_S = 5.0
+STALE_S = 60.0
+FINAL_STATES = ("done", "failed")
+
+
+def hold_tokens(lens: list[int], steps: int, budget: int, per_step: int) -> int:
+    """max_tokens keeping a batch member decoding through the timed window
+    (profile_model.py's hold_tokens)."""
+    chunk = budget - len(lens) * per_step
+    if chunk <= 0:
+        raise ValueError(f"max_num_batched_tokens {budget} leaves no prefill chunk")
+    prefill_steps = sum(-(-n // chunk) for n in lens)
+    return 1 + per_step * (steps + prefill_steps + HOLD_MARGIN_STEPS)
+
+
+@dataclasses.dataclass
+class Job:
+    """One A/B run: hot_ab.py's per-run options (the engine ones belong to
+    the server). `arms`, `sweeps` are --arm / --sweep specs as written."""
+
+    out: str = ""
+    arms: list = dataclasses.field(default_factory=list)
+    sweeps: list = dataclasses.field(default_factory=list)
+    max_arms: int = 24
+    rounds: int = 10
+    depths: list = dataclasses.field(default_factory=lambda: [2048, 8192])
+    batches: list = dataclasses.field(default_factory=lambda: [1, 4])
+    decode_steps: int = 128
+    eliminate: bool = False
+    stop_when_decided: bool = False
+    min_rounds: int = 3
+    primary: str | None = None
+    resolution: float = 0.005
+    allow_divergence: bool = False
+    no_recapture: list = dataclasses.field(default_factory=list)
+    recompile: bool = False
+    check_depth: int = 2048
+    check_prompts: int = 2
+    check_tokens: int = 48
+    seed: int = 0
+    text_file: str | None = None
+
+    def to_dict(self) -> dict:
+        return dataclasses.asdict(self)
+
+    @classmethod
+    def from_dict(cls, d: dict) -> Job:
+        """A validated job; ValueError on unknown fields or bad values."""
+        if not isinstance(d, dict):
+            raise ValueError(f"job: expected an object, got {type(d).__name__}")
+        names = {f.name for f in dataclasses.fields(cls)}
+        unknown = sorted(set(d) - names)
+        if unknown:
+            raise ValueError(f"job: unknown field {', '.join(unknown)}")
+        job = cls(**d)
+        job.validate()
+        return job
+
+    def validate(self) -> None:
+        """Types and ranges (the arms themselves: plan_job)."""
+        for name, kind in _JOB_KINDS.items():
+            v = getattr(self, name)
+            ok = {
+                "int": isinstance(v, int) and not isinstance(v, bool),
+                "pos": isinstance(v, int) and not isinstance(v, bool) and v >= 1,
+                "float": isinstance(v, (int, float)) and not isinstance(v, bool),
+                "bool": isinstance(v, bool),
+                "str": isinstance(v, str) and v != "",
+                "optstr": v is None or (isinstance(v, str) and v != ""),
+                "strs": isinstance(v, list) and all(isinstance(x, str) for x in v),
+                "posints": isinstance(v, list) and len(v) > 0 and all(
+                    isinstance(x, int) and not isinstance(x, bool) and x >= 1 for x in v),
+            }[kind]
+            if not ok:
+                raise ValueError(f"job: {name}={v!r} is not {_KIND_TEXT[kind]}")
+
+    def with_paths(self, fn) -> Job:
+        """A copy with `fn` applied to the candidate paths of the arm and
+        sweep specs, `out` and `text_file` (parameters such as lib= stay)."""
+        return dataclasses.replace(
+            self,
+            arms=[map_spec_path(s, fn) for s in self.arms],
+            sweeps=[map_spec_path(s, fn, sweep=True) for s in self.sweeps],
+            out=fn(self.out) if self.out else self.out,
+            text_file=fn(self.text_file) if self.text_file else self.text_file,
+        )
+
+
+_JOB_KINDS = {
+    "out": "str", "arms": "strs", "sweeps": "strs", "max_arms": "pos", "rounds": "pos",
+    "depths": "posints", "batches": "posints", "decode_steps": "pos", "eliminate": "bool",
+    "stop_when_decided": "bool", "min_rounds": "int", "primary": "optstr",
+    "resolution": "float", "allow_divergence": "bool", "no_recapture": "strs",
+    "recompile": "bool", "check_depth": "pos", "check_prompts": "pos", "check_tokens": "pos",
+    "seed": "int", "text_file": "optstr",
+}
+_KIND_TEXT = {
+    "int": "an integer", "pos": "an integer >= 1", "float": "a number", "bool": "true/false",
+    "str": "a non-empty string", "optstr": "a non-empty string or null",
+    "strs": "a list of strings", "posints": "a non-empty list of integers >= 1",
+}
+
+
+def map_spec_path(spec: str, fn, sweep: bool = False) -> str:
+    """An --arm (`baseline`, `NAME=path[:params]`) or --sweep
+    (`path:params`) spec with its path replaced by fn(path)."""
+    if sweep:
+        path, sep, rest = spec.partition(":")
+        return fn(path) + sep + rest
+    name, sep, rest = spec.partition("=")
+    if not sep:
+        return spec
+    path, sep2, params = rest.partition(":")
+    return f"{name}={fn(path)}{sep2}{params}"
+
+
+def repo_path(path: str, root) -> str:
+    """`path`, resolved against `root` when relative."""
+    p = Path(path)
+    return str(p if p.is_absolute() else Path(root) / p)
+
+
+def repo_relative(path: str, root) -> str:
+    """`path` (relative = against `root`) relative to `root` when it lies
+    inside it, else absolute."""
+    p = Path(repo_path(path, root)).resolve()
+    try:
+        return p.relative_to(Path(root).resolve()).as_posix()
+    except ValueError:
+        return str(p)
+
+
+def plan_job(job: Job) -> dict:
+    """Arms, their params and the sequential settings of a job; ValueError
+    with hot_ab.py's messages when the arms or the design are invalid.
+    Candidate paths resolve against the working directory."""
+    arms, arm_params = build_arms(job.arms or ["baseline"], job.sweeps, job.max_arms)
+    for name in job.no_recapture:
+        if name not in arms or name == "baseline":
+            raise ValueError(f"--no-recapture {name}: not a candidate arm")
+    sequential = None
+    if job.eliminate or job.stop_when_decided:
+        primary = job.primary or default_primary(job.depths, job.batches)
+        try:
+            metric_direction(primary)
+            alpha_look = look_alpha(SEQ_ALPHA, job.rounds, job.min_rounds)
+        except ValueError as e:
+            raise ValueError(f"--primary/--min-rounds: {e}") from None
+        if job.min_rounds < 2:
+            raise ValueError("--min-rounds must be >= 2 (no interval from one round)")
+        sequential = {
+            "primary": primary,
+            "direction": metric_direction(primary),
+            "eliminate": job.eliminate,
+            "stop_when_decided": job.stop_when_decided,
+            "min_rounds": job.min_rounds,
+            "max_rounds": job.rounds,
+            "planned_looks": job.rounds - job.min_rounds + 1,
+            "alpha": SEQ_ALPHA,
+            "alpha_look": alpha_look,
+            "resolution": job.resolution,
+        }
+    return {"arms": arms, "arm_params": arm_params, "sequential": sequential}
+
+
+def limit_errors(job: Job, plan: dict, limits: dict) -> list[str]:
+    """What in `job` exceeds a server's engine `limits` (hot_ab.py
+    Session.limits: max_model_len, max_num_seqs, max_num_batched_tokens,
+    spec_tokens, draft); empty when it fits. Missing limits are not checked."""
+    errs = []
+    max_len = limits.get("max_model_len")
+    seqs = limits.get("max_num_seqs")
+    if seqs is not None and max(job.batches) > seqs:
+        errs.append(f"batch {max(job.batches)} > the server's max_num_seqs {seqs}")
+    if max_len is not None:
+        d = max(job.depths)
+        if d + 1 + job.decode_steps > max_len:
+            errs.append(f"depth {d} + 1 + {job.decode_steps} decode steps > the server's "
+                        f"max_model_len {max_len}")
+        if job.check_depth + job.check_tokens > max_len:
+            errs.append(f"check depth {job.check_depth} + {job.check_tokens} tokens > the "
+                        f"server's max_model_len {max_len}")
+        budget = limits.get("max_num_batched_tokens")
+        if budget is not None:
+            per_step = 1 + (limits.get("spec_tokens") or 0)
+            for bs in job.batches:
+                for d in job.depths:
+                    if bs == 1:
+                        continue
+                    try:
+                        need = d + hold_tokens([d] * bs, job.decode_steps, budget, per_step)
+                    except ValueError as e:
+                        errs.append(f"batch {bs} at {d}: {e}")
+                        continue
+                    if need > max_len:
+                        errs.append(f"batch {bs} at {d}: {need} tokens > the server's "
+                                    f"max_model_len {max_len}")
+    seq = plan.get("sequential")
+    if seq and limits.get("draft") is not None:
+        names = metric_names(job.depths, job.batches, bool(limits["draft"]))
+        if seq["primary"] not in names:
+            errs.append(f"--primary {seq['primary']}: not a metric of this workload "
+                        f"({', '.join(names)})")
+    return errs
+
+
+def new_job_id(t: float | None = None) -> str:
+    """Sortable job id: UTC time to the microsecond, then the pid (host and
+    container share the clock, not the time zone)."""
+    t = time.time() if t is None else t
+    return (time.strftime("%Y%m%d-%H%M%S", time.gmtime(t))
+            + f"-{int(t * 1e6) % 1000000:06d}-{os.getpid()}")
+
+
+def format_status(state: str, code: int | None = None, reason: str | None = None) -> str:
+    """`running`, `done <code>` or `failed <code>: <reason>` (one line)."""
+    out = state if code is None else f"{state} {code}"
+    if reason:
+        out += ": " + " | ".join(str(reason).splitlines())
+    return out + "\n"
+
+
+def parse_status(text: str) -> dict:
+    """{"state", "code", "reason"} of a status file (format_status)."""
+    head, _, reason = text.strip().partition(": ")
+    state, _, code = head.partition(" ")
+    return {"state": state, "code": int(code) if code.lstrip("-").isdigit() else None,
+            "reason": reason or None}
+
+
+class Spool:
+    """hot_ab.py's job spool directory:
+
+    - queue/<id>.json: submitted jobs, run in name order; queue/stop asks
+      the server to end after its current job
+    - jobs/<id>/job.json (the claimed job), log (its output), status
+    - server.json: pid, recipe, limits, state and heartbeat of the server
+    """
+
+    def __init__(self, root):
+        self.root = Path(root)
+        self.queue = self.root / "queue"
+        self.jobs = self.root / "jobs"
+        self.server_file = self.root / "server.json"
+        self.stop_file = self.queue / "stop"
+        self.owner: tuple[int, int] | None = None
+
+    def create(self) -> None:
+        """Make the directories (server side). Run as root (the container),
+        everything the server makes is given to the owner of the nearest
+        existing parent, so a host user can still submit and clean up."""
+        if hasattr(os, "geteuid") and os.geteuid() == 0:
+            parent = self.root
+            while not parent.exists():
+                parent = parent.parent
+            st = parent.stat()
+            if st.st_uid != 0:
+                self.owner = (st.st_uid, st.st_gid)
+        for d in (self.root, self.queue, self.jobs):
+            d.mkdir(parents=True, exist_ok=True)
+            self.own(d)
+
+    def own(self, path) -> None:
+        if self.owner is not None:
+            os.chown(path, *self.owner)
+
+    def write(self, path, text: str) -> None:
+        """Atomic: write <path>.tmp, then rename it over path."""
+        path = Path(path)
+        tmp = path.with_name(path.name + ".tmp")
+        tmp.write_text(text)
+        self.own(tmp)
+        os.replace(tmp, path)
+
+    def job_dir(self, jid: str) -> Path:
+        return self.jobs / jid
+
+    def submit(self, job: Job, **meta) -> str:
+        """Queue `job`; returns its id."""
+        jid = new_job_id()
+        rec = {"id": jid, "submitted": time.time(), **meta, "job": job.to_dict()}
+        self.write(self.queue / f"{jid}.json", json.dumps(rec, indent=1))
+        return jid
+
+    def pending(self) -> list[Path]:
+        """Queued jobs in run order."""
+        return sorted(self.queue.glob("*.json"))
+
+    def claim(self, path: Path) -> tuple[str, Path]:
+        """Move a queued job to jobs/<id>/job.json; (id, its directory)."""
+        jid = path.stem
+        d = self.job_dir(jid)
+        d.mkdir(parents=True, exist_ok=True)
+        self.own(d)
+        os.replace(path, d / "job.json")
+        return jid, d
+
+    def write_status(self, jid: str, state: str, code: int | None = None,
+                     reason: str | None = None) -> None:
+        self.write(self.job_dir(jid) / "status", format_status(state, code, reason))
+
+    def read_status(self, jid: str) -> dict | None:
+        try:
+            return parse_status((self.job_dir(jid) / "status").read_text())
+        except FileNotFoundError:
+            return None
+
+    def orphaned(self) -> list[str]:
+        """Jobs still `running`: left by a server that died (call it only
+        when no server is alive)."""
+        return [d.name for d in sorted(self.jobs.glob("*")) if d.is_dir()
+                and (self.read_status(d.name) or {}).get("state") == "running"]
+
+    def write_server(self, info: dict) -> None:
+        self.write(self.server_file, json.dumps(info, indent=1))
+
+    def server(self) -> dict | None:
+        try:
+            return json.loads(self.server_file.read_text())
+        except (FileNotFoundError, json.JSONDecodeError):
+            return None
+
+    def alive(self, now: float | None = None, stale: float = STALE_S) -> tuple[bool, str]:
+        """(whether a server is running on this spool, why not)."""
+        info = self.server()
+        if info is None:
+            return False, (f"no server: {self.server_file} is missing "
+                           f"(start one with hot_ab.py --serve {self.root})")
+        if info.get("state") == "stopped":
+            return False, (f"no server: the server on {self.root} stopped"
+                           + (f" ({info['reason']})" if info.get("reason") else ""))
+        age = (time.time() if now is None else now) - float(info.get("heartbeat", 0))
+        if age > stale:
+            return False, (f"no server: the heartbeat in {self.server_file} is {age:.0f} s old "
+                           f"(pid {info.get('pid')} on {info.get('host')} died); start one "
+                           f"with hot_ab.py --serve {self.root}")
+        return True, ""
 
 
 def _session_medians(data: dict) -> dict[str, float]:

@@ -727,3 +727,359 @@ def test_w8s_v2_candidate_params():
     for kw in ({"lib": None}, {"lib": "/x.so", "yt": 3}, {"lib": "/x.so", "occ": 8}):
         with pytest.raises(ValueError):
             mod.patch(**kw)
+
+
+# -- persistent engine: job schema, spool, serve loop, helper purge ----------
+
+
+def _hot_ab():
+    import hot_ab
+
+    return hot_ab
+
+
+def test_job_round_trip_and_validation():
+    job = util.Job(out="profiles/x.json", arms=["baseline", f"a={LAUNCH_PARAMS}:block_n=64"],
+                   depths=[2048], batches=[1, 4], primary="decode_tok_s_b1_ctx2048")
+    d = json.loads(json.dumps(job.to_dict()))
+    assert util.Job.from_dict(d) == job
+    with pytest.raises(ValueError, match="unknown field bogus"):
+        util.Job.from_dict({**d, "bogus": 1})
+    for field, bad in (("rounds", 0), ("rounds", True), ("depths", []), ("batches", [1, 0]),
+                       ("out", ""), ("arms", "baseline"), ("resolution", "x"),
+                       ("eliminate", 1), ("text_file", "")):
+        with pytest.raises(ValueError, match=f"job: {field}="):
+            util.Job.from_dict({**d, field: bad})
+
+
+def test_job_defaults_match_the_parser():
+    """A job built from the one-shot defaults is the Job() default."""
+    hot_ab = _hot_ab()
+    args = hot_ab.build_parser().parse_args(["--out", "x.json"])
+    assert hot_ab.job_from_args(args) == util.Job(out="x.json")
+    assert set(hot_ab.JOB_DESTS) | set(hot_ab.ENGINE_FLAGS) | {
+        "serve", "submit", "stop", "idle_exit", "help"
+    } == {a.dest for a in hot_ab.build_parser()._actions}
+
+
+def test_plan_job_messages():
+    """plan_job raises the one-shot messages (hot_ab.py exits with them)."""
+    with pytest.raises(ValueError, match="--no-recapture x: not a candidate arm"):
+        util.plan_job(util.Job(out="o", no_recapture=["x"]))
+    with pytest.raises(ValueError, match="--min-rounds must be >= 2"):
+        util.plan_job(util.Job(out="o", eliminate=True, rounds=3, min_rounds=1))
+    with pytest.raises(ValueError, match="--primary/--min-rounds"):
+        util.plan_job(util.Job(out="o", eliminate=True, primary="bogus"))
+    plan = util.plan_job(util.Job(out="o", arms=[f"a={LAUNCH_PARAMS}:block_n=64"],
+                                  stop_when_decided=True))
+    assert plan["arms"] == {"baseline": None, "a": LAUNCH_PARAMS}
+    assert plan["arm_params"] == {"a": {"block_n": 64}}
+    assert plan["sequential"]["primary"] == "decode_tok_s_b1_ctx2048"
+
+
+def test_job_paths_resolve_against_the_checkout(tmp_path):
+    root = tmp_path / "repo"
+    rel = "bench/model/hot_candidates/hip_op.py"
+    job = util.Job(out="profiles/x.json", arms=["baseline", f"m={rel}:lib=/work/a.so"],
+                   sweeps=[f"{rel}:lib=a.so|b.so"], text_file="/wikitext/wiki.test.raw")
+    host = job.with_paths(lambda p: util.repo_path(p, root))
+    assert host.arms == ["baseline", f"m={root / rel}:lib=/work/a.so"]
+    assert host.sweeps == [f"{root / rel}:lib=a.so|b.so"]  # lib= stays as given
+    assert host.out == str(root / "profiles/x.json")
+    back = host.with_paths(lambda p: util.repo_relative(p, root))
+    assert back == job
+    assert util.repo_relative("/elsewhere/x.json", root) == "/elsewhere/x.json"
+    server = back.with_paths(lambda p: util.repo_path(p, "/work"))
+    assert server.out == "/work/profiles/x.json"
+    assert server.arms[1] == f"m=/work/{rel}:lib=/work/a.so"
+
+
+def test_submit_refuses_engine_flags_and_serve_refuses_job_flags(tmp_path, capsys):
+    hot_ab = _hot_ab()
+    with pytest.raises(SystemExit) as e:
+        hot_ab.main(["--submit", str(tmp_path), "--recipe", "raon-1-mini",
+                     "--gpu-util", "0.6", "--out", "x.json"])
+    assert e.value.code == 2
+    err = capsys.readouterr().err
+    assert "--recipe, --gpu-util: engine settings" in err and "--serve" in err
+    with pytest.raises(SystemExit) as e:
+        hot_ab.main(["--serve", str(tmp_path), "--recipe", "raon-1-mini", "--rounds", "3"])
+    assert e.value.code == 2
+    assert "--rounds: per-run settings; give them to --submit" in capsys.readouterr().err
+    assert not (tmp_path / "queue").exists()
+
+
+def test_limit_errors():
+    limits = {"max_model_len": 16384, "max_num_seqs": 8, "max_num_batched_tokens": 8192,
+              "spec_tokens": 3, "draft": True}
+    plan = {"sequential": None}
+    assert util.limit_errors(util.Job(out="o"), plan, limits) == []
+    errs = util.limit_errors(util.Job(out="o", depths=[16384], batches=[1, 16]), plan, limits)
+    assert any("batch 16 > the server's max_num_seqs 8" in e for e in errs)
+    assert any("depth 16384 + 1 + 128 decode steps > the server's max_model_len 16384" in e
+               for e in errs)
+    # 8192 + 1 + 128 fits 8800, the batch's hold of 641 tokens does not.
+    errs = util.limit_errors(util.Job(out="o", depths=[8192], batches=[8]), plan,
+                             {**limits, "max_model_len": 8800})
+    assert errs == ["batch 8 at 8192: 8833 tokens > the server's max_model_len 8800"]
+    seq = {"sequential": {"primary": "accept_b1_ctx2048"}}
+    assert util.limit_errors(util.Job(out="o", depths=[2048], batches=[1]), seq, limits) == []
+    errs = util.limit_errors(util.Job(out="o", depths=[2048], batches=[1]), seq,
+                             {**limits, "draft": False})
+    assert "not a metric of this workload" in errs[0]
+    assert util.limit_errors(util.Job(out="o", depths=[10**6]), plan, {}) == []
+
+
+def test_status_format():
+    for state, code, reason in (("running", None, None), ("done", 0, None),
+                                ("failed", 1, "batch 16 > the server's max_num_seqs 8")):
+        text = util.format_status(state, code, reason)
+        assert text.count("\n") == 1
+        assert util.parse_status(text) == {"state": state, "code": code, "reason": reason}
+    assert util.parse_status(util.format_status("failed", 1, "a\nb"))["reason"] == "a | b"
+
+
+def test_spool_queue_order_and_atomic_write(tmp_path, monkeypatch):
+    spool = util.Spool(tmp_path / "spool")
+    spool.create()
+    times = iter([1000.000002] * 2 + [1000.000001] * 2 + [999.5] * 2)  # id, submitted
+    monkeypatch.setattr(util.time, "time", lambda: next(times))
+    ids = [spool.submit(util.Job(out=f"{i}.json")) for i in range(3)]
+    assert [p.stem for p in spool.pending()] == [ids[2], ids[1], ids[0]]
+    # A half-written job (the .tmp of an atomic write) is not picked up.
+    (spool.queue / "zzz.json.tmp").write_text("{")
+    spool.write(spool.stop_file, "")
+    assert [p.stem for p in spool.pending()] == [ids[2], ids[1], ids[0]]
+    assert not list(spool.queue.glob("*.json.tmp"))[1:]  # only the planted one
+    assert not (spool.queue / "stop.tmp").exists()
+    rec = json.loads(spool.pending()[0].read_text())
+    assert rec["id"] == ids[2] and util.Job.from_dict(rec["job"]).out == "2.json"
+    jid, d = spool.claim(spool.pending()[0])
+    assert jid == ids[2] and (d / "job.json").exists() and len(spool.pending()) == 2
+
+
+def test_spool_alive(tmp_path):
+    spool = util.Spool(tmp_path)
+    ok, why = spool.alive()
+    assert not ok and why.startswith("no server") and "server.json is missing" in why
+    now = 10_000.0
+    spool.write_server({"pid": 7, "host": "h", "heartbeat": now - 5, "state": "idle"})
+    assert spool.alive(now=now) == (True, "")
+    ok, why = spool.alive(now=now + util.STALE_S + 10)
+    assert not ok and "heartbeat" in why and "died" in why
+    spool.write_server({"heartbeat": now, "state": "stopped", "reason": "idle 900 s"})
+    ok, why = spool.alive(now=now)
+    assert not ok and "stopped (idle 900 s)" in why
+
+
+def test_submit_without_server_fails_fast(tmp_path, capsys):
+    hot_ab = _hot_ab()
+    assert hot_ab.main(["--submit", str(tmp_path), "--arm", "baseline", "--out", "x.json"]) \
+        == hot_ab.NO_SERVER
+    assert "no server" in capsys.readouterr().err
+    assert hot_ab.main(["--submit", str(tmp_path), "--stop"]) == hot_ab.NO_SERVER
+
+
+def test_follow_prints_log_and_returns_code(tmp_path, capsys, monkeypatch):
+    hot_ab = _hot_ab()
+    monkeypatch.setattr(hot_ab, "POLL_S", 0.0)
+    spool = util.Spool(tmp_path)
+    spool.create()
+    spool.write_server({"heartbeat": 1e18, "state": "running"})
+    spool.job_dir("j1").mkdir()
+    (spool.job_dir("j1") / "log").write_text("HOTAB settings {}\nHOTAB results x.json\n")
+    spool.write_status("j1", "done", 1)
+    assert hot_ab.follow(spool, "j1") == 1
+    assert "HOTAB results x.json" in capsys.readouterr().out
+    # The server is gone while the job is still queued: withdrawn, NO_SERVER.
+    (spool.queue / "j2.json").write_text("{}")
+    spool.write_server({"heartbeat": 0, "state": "idle"})
+    assert hot_ab.follow(spool, "j2") == hot_ab.NO_SERVER
+    assert not (spool.queue / "j2.json").exists()
+    assert "withdrawn" in capsys.readouterr().err
+
+
+class _FakeSession:
+    """What run_spooled needs of a Session, without an engine."""
+
+    recipe, kwargs, env, ignored = "fake", {"model": "/models/x"}, {}, []
+    max_seqs, check_bs = None, 4
+
+    def __init__(self):
+        self.resets = []
+
+    def limits(self):
+        return {"max_model_len": 16384, "max_num_seqs": 8, "max_num_batched_tokens": 8192,
+                "spec_tokens": 0, "draft": False}
+
+    def reset(self, recompile=False):
+        self.resets.append(recompile)
+        return {"swap_s": 0.1, "graphs_of": "baseline", "purged": ["_hip"]}
+
+
+class _FakeServer:
+    def __init__(self):
+        self.stop, self.info, self.states = None, {"jobs_run": 0}, []
+
+    def update(self, **kw):
+        self.info.update(kw)
+        self.states.append(kw.get("state"))
+
+
+def test_serve_loop_survives_failing_jobs(tmp_path, monkeypatch, capsys):
+    """A job that raises, one refused for the session's limits and one that
+    exits 1 are marked failed / done in turn; every one ends with a restore
+    and the loop goes on until --idle-exit."""
+    hot_ab = _hot_ab()
+    monkeypatch.setattr(hot_ab, "POLL_S", 0.001)
+    spool = util.Spool(tmp_path / "spool")
+    spool.create()
+    ran = []
+
+    def fake_run_job(session, job, plan, settings, t_start=None, serve=None):
+        ran.append(job.out)
+        hot_ab.hotab(f"results {job.out}")
+        if job.out.endswith("boom.json"):
+            raise RuntimeError("kaput")
+        assert settings["serve"]["job"] == serve["job"]
+        return 1 if job.out.endswith("excluded.json") else 0
+
+    monkeypatch.setattr(hot_ab, "run_job", fake_run_job)
+    ids = [spool.submit(util.Job(out=o, depths=d))
+           for o, d in (("boom.json", [2048]), ("big.json", [16384]),
+                        ("excluded.json", [2048]), ("ok.json", [2048]))]
+    session, server = _FakeSession(), _FakeServer()
+    reason, code = hot_ab.serve_loop(session, spool, server, idle_exit=0.05)
+    assert "idle-exit" in reason and code == 0
+    st = {jid: spool.read_status(jid) for jid in ids}
+    assert st[ids[0]]["state"] == "failed" and "RuntimeError: kaput" in st[ids[0]]["reason"]
+    assert st[ids[1]]["state"] == "failed" and st[ids[1]]["code"] == 1
+    assert "max_model_len 16384" in st[ids[1]]["reason"]
+    assert st[ids[2]] == {"state": "done", "code": 1, "reason": None}
+    assert st[ids[3]] == {"state": "done", "code": 0, "reason": None}
+    assert [Path(o).name for o in ran] == ["boom.json", "excluded.json", "ok.json"]
+    assert ran[0] == str(ROOT / "boom.json")  # relative --out: against the checkout
+    assert session.resets == [False] * 4
+    log = (spool.job_dir(ids[0]) / "log").read_text()
+    assert "Traceback" in log and f"job {ids[0]} restore" in log
+    assert "HOTAB settings" in (spool.job_dir(ids[1]) / "log").read_text()
+    assert server.info["jobs_run"] == 4 and not spool.pending()
+
+
+def test_serve_loop_stop_and_broken_engine(tmp_path, monkeypatch):
+    hot_ab = _hot_ab()
+    monkeypatch.setattr(hot_ab, "POLL_S", 0.001)
+    monkeypatch.setattr(hot_ab, "run_job", lambda *a, **k: 0)
+    spool = util.Spool(tmp_path)
+    spool.create()
+    spool.write(spool.stop_file, "")
+    spool.submit(util.Job(out="a.json"))
+    reason, code = hot_ab.serve_loop(_FakeSession(), spool, _FakeServer(), idle_exit=0)
+    assert "stop requested" in reason and code == 0 and len(spool.pending()) == 1
+    assert not spool.stop_file.exists()
+
+    class Broken(_FakeSession):
+        def reset(self, recompile=False):
+            raise RuntimeError("recapture failed")
+
+    reason, code = hot_ab.serve_loop(Broken(), spool, _FakeServer(), idle_exit=0)
+    assert code == 1 and "unusable" in reason
+    jid = next(spool.jobs.iterdir()).name
+    assert spool.read_status(jid)["state"] == "done"  # the results were written
+
+
+def test_server_heartbeat(tmp_path, monkeypatch):
+    hot_ab = _hot_ab()
+    monkeypatch.setattr(util, "HEARTBEAT_S", 0.01)
+    spool = util.Spool(tmp_path)
+    spool.create()
+    server = hot_ab.Server(spool, "raon-1-mini", 900)
+    first = spool.server()["heartbeat"]
+    assert spool.alive()[0] and spool.server()["state"] == "starting"
+    import time
+
+    deadline = time.time() + 5
+    while spool.server()["heartbeat"] == first and time.time() < deadline:
+        time.sleep(0.01)
+    assert spool.server()["heartbeat"] > first
+    server.close("test")
+    info = spool.server()
+    assert info["state"] == "stopped" and info["reason"] == "test"
+    assert not spool.alive()[0]
+    assert spool.orphaned() == []
+
+
+def test_purge_helpers(monkeypatch, tmp_path):
+    """strix_restore(purge_helpers=True) drops the modules of the candidate
+    directory and the names _checkout registered, keeps hot_swap_ext and
+    modules elsewhere; an edited helper is read again by the next import."""
+    ext = _real_ext(monkeypatch)
+    cdir = tmp_path / "cands"
+    cdir.mkdir()
+    (cdir / "_helper.py").write_text("VALUE = 1\n")
+    (cdir / "_reg.py").write_text("HOT_MODULES = {'strix_hot_plugin_x'}\n")
+    (cdir / "cand.py").write_text(
+        '"""test candidate"""\n'
+        "import sys\n"
+        f"sys.path.insert(0, {str(cdir)!r})\n"
+        "import _helper, _reg\n"
+        "from hot_swap_ext import counted\n"
+        "SEEN = _helper.VALUE\n"
+        "def patch():\n"
+        "    counted(lambda: None)\n"
+        "    return lambda: None\n"
+    )
+    import types
+
+    plugin = types.ModuleType("strix_hot_plugin_x")
+    plugin.__file__ = str(tmp_path / "elsewhere" / "plugin.py")
+    for name in ("_helper", "_reg", "strix_hot_plugin_x"):
+        monkeypatch.delitem(sys.modules, name, raising=False)
+    monkeypatch.setitem(sys.modules, "strix_hot_plugin_x", plugin)
+    monkeypatch.syspath_prepend(str(cdir))
+    w = ext.StrixHotSwap()
+    w._strix_patch(str(cdir / "cand.py"))
+    st = w._strix_st()
+    assert st["modules"][-1].SEEN == 1 and st["dirs"] == {str(cdir)}
+    w._strix_undo()
+    (cdir / "_helper.py").write_text("VALUE = 22\n")
+    purged = ext._purge_helpers(st["dirs"])
+    assert {"_helper", "_reg", "strix_hot_plugin_x"} <= set(purged)
+    assert not any(n.startswith("strix_hot_") and n.endswith("_cand") for n in sys.modules)
+    assert "hot_swap_ext" in sys.modules and "hot_ab_util" in sys.modules
+    assert "_helper" not in sys.modules and "strix_hot_plugin_x" not in sys.modules
+    w._strix_patch(str(cdir / "cand.py"))
+    assert st["modules"][-1].SEEN == 22
+    assert st["modules"][0].SEEN == 1  # the earlier candidate keeps its module
+    w._strix_undo()
+
+
+def test_purge_keeps_this_module_and_main(monkeypatch):
+    """A candidate next to hot_swap_ext.py (bench/model) must not drop the
+    extension, whose counters the candidates report into, nor __main__."""
+    ext = _real_ext(monkeypatch)
+    main = sys.modules["__main__"]
+    monkeypatch.setattr(main, "__file__", str(ROOT / "bench" / "model" / "hot_ab.py"),
+                        raising=False)
+    saved = dict(sys.modules)
+    try:
+        purged = ext._purge_helpers([ROOT / "bench" / "model"])
+        assert "hot_ab_util" in purged
+        assert "hot_swap_ext" not in purged and "__main__" not in purged
+        assert sys.modules["hot_swap_ext"] is ext and sys.modules["__main__"] is main
+    finally:
+        sys.modules.update(saved)
+
+
+def test_checkout_registers_loaded_names(monkeypatch, tmp_path):
+    import importlib.util
+
+    spec = importlib.util.spec_from_file_location("_checkout_t", CAND / "_checkout.py")
+    co = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(co)
+    monkeypatch.setattr(co, "ROOT", tmp_path)
+    (tmp_path / "m.py").write_text("X = 3\n")
+    monkeypatch.delitem(sys.modules, "strix_hot_m_t", raising=False)
+    mod = co.load_module("m.py", "strix_hot_m_t")
+    assert mod.X == 3 and co.HOT_MODULES == {"strix_hot_m_t"}
+    sys.modules.pop("strix_hot_m_t")

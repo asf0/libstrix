@@ -9,9 +9,12 @@ directory on sys.path), driven by hot_ab.py through `collective_rpc`:
   undo`), call `patch(**params)`, then release every CUDA graph and capture
   them again into a fresh graph pool, so kernels baked into decode graphs
   change too.
-- `strix_restore(recapture=True, recompile=False)`: back to no patch,
-  same recapture. Every recapture runs on the stream of the startup
-  capture (see _strix_one_capture_stream).
+- `strix_restore(recapture=True, recompile=False, purge_helpers=False)`:
+  back to no patch, same recapture. Every recapture runs on the stream of
+  the startup capture (see _strix_one_capture_stream). `purge_helpers`
+  also drops the candidates' helper modules from sys.modules (see
+  _purge_helpers): hot_ab.py --serve does it after each job, so a later job
+  imports edited helpers again.
 - `strix_state()`: current candidate, compile and graph modes, counters.
 
 A candidate replaces module attributes (an op, or launch constants read as
@@ -139,6 +142,35 @@ def _call_patch(mod, p: Path, params: dict | None):
             f"strix_swap: {p.name}: patch{sig} does not accept params {params} ({e})"
         ) from None
     return mod.patch(**params)
+
+
+def _purge_helpers(dirs) -> list[str]:
+    """Drop from sys.modules every module loaded from one of `dirs` (the
+    candidate directories, not their subdirectories) and the names listed in
+    those modules' `HOT_MODULES` (what _checkout.load_module registered), so
+    the next candidate import reads edited helpers again. Never this module
+    or __main__. Dropped modules stay alive while something refers to them
+    (an earlier candidate's functions keep their globals)."""
+    dirs = {Path(d).resolve() for d in dirs}
+    me = sys.modules.get(__name__)
+    keep = {"__main__", "__mp_main__", __name__, "hot_swap_ext"}
+    names: set[str] = set()
+    for name, mod in list(sys.modules.items()):
+        f = getattr(mod, "__file__", None)
+        if not f or name in keep or mod is me:
+            continue
+        try:
+            parent = Path(f).resolve().parent
+        except (OSError, ValueError):
+            continue
+        if parent in dirs:
+            names.add(name)
+            names.update(str(n) for n in getattr(mod, "HOT_MODULES", ()))
+    for name in names - keep:
+        if sys.modules.get(name) is not me:
+            sys.modules.pop(name, None)
+    importlib.invalidate_caches()
+    return sorted(names - keep)
 
 
 def _gpu_mem() -> dict:
@@ -394,6 +426,7 @@ class StrixHotSwap:
             raise RuntimeError(f"strix_swap: cannot import {p}")
         mod = importlib.util.module_from_spec(spec)
         sys.modules[name] = mod
+        st.setdefault("dirs", set()).add(str(p.parent))
         spec.loader.exec_module(mod)
         if not callable(getattr(mod, "patch", None)):
             raise RuntimeError(f"strix_swap: {p} has no patch() function")
@@ -526,7 +559,7 @@ class StrixHotSwap:
         return self._strix_result(mode, t0, mem0, timing, cap)
 
     def strix_restore(self, recapture: bool = True, recompile: bool = False,
-                      new_capture_stream: bool = False) -> dict:
+                      new_capture_stream: bool = False, purge_helpers: bool = False) -> dict:
         # new_capture_stream: capture on a new pool stream as vLLM does by
         # default (_strix_one_capture_stream), to measure the memory it costs.
         self._strix_st()["new_capture_stream"] = new_capture_stream
@@ -538,12 +571,17 @@ class StrixHotSwap:
         mem0 = _gpu_mem()
         self._strix_undo()
         _COUNTERS.clear()
+        # After the undo: nothing patched refers to the helpers any more.
+        purged = _purge_helpers(st.get("dirs", ())) if purge_helpers else None
         timing = None
         if recapture:
             timing = self._strix_recapture(recompile)
             st["graphs_of"] = "baseline"
         mode = "recompile" if recompile else "recapture" if recapture else "no-recapture"
-        return self._strix_result(mode, t0, mem0, timing, None)
+        out = self._strix_result(mode, t0, mem0, timing, None)
+        if purged is not None:
+            out["purged"] = purged
+        return out
 
     def strix_state(self) -> dict:
         st = self._strix_st()
