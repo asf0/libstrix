@@ -638,18 +638,25 @@ def run_job(session: Session, job: util.Job, plan: dict, settings: dict,
 
     swaps: list[dict] = []
 
-    def switch(name: str, rnd) -> dict:
+    def switch(name: str, rnd, force_recompile: bool = False) -> dict:
         if arms[name] is None:
-            res = rpc("strix_restore", recapture=True, recompile=job.recompile)
+            # On a compiled model the extension recompiles a restore only when
+            # the compiled code holds a candidate's trace; force_recompile
+            # re-traces the baseline anyway (the second reference).
+            kw = {"force_recompile": True} if force_recompile else {}
+            res = rpc("strix_restore", recapture=True, recompile=job.recompile, **kw)
         else:
             kw = {"params": arm_params[name]} if name in arm_params else {}
             res = rpc("strix_swap", arms[name], recompile=job.recompile,
                       recapture=name not in job.no_recapture, **kw)
         res = {"round": rnd, "arm": name, **res}
         swaps.append(res)
+        compiled = (f" traced_calls={res.get('traced_calls')} compiled_of={res.get('compiled_of')}"
+                    if res.get("compiled") else "")
         hotab(f"swap round={rnd} arm={name} mode={res['mode']} swap_s={res['swap_s']:.2f}",
               f"release_s={res['release_s']:.2f} capture_s={res['capture_s']:.2f}",
-              f"graph_MiB={res['graph_bytes'] / 2**20:.0f} capture_calls={res['capture_calls']}",
+              f"graph_MiB={res['graph_bytes'] / 2**20:.0f} capture_calls={res['capture_calls']}"
+              + compiled,
               f"descs={res['num_capture_descs']} graphs_of={res['graphs_of']}",
               f"free_GiB={res['gpu_mem_after']['free'] / 2**30:.2f}")
         return res
@@ -672,7 +679,10 @@ def run_job(session: Session, job: util.Job, plan: dict, settings: dict,
     if cached is None:
         switch("baseline", "ref")
         ref = check(True)
-        switch("baseline", "ref2")
+        # With --recompile the second reference is taken on a fresh trace of
+        # the baseline: baseline_vs_baseline then also shows that a recompile
+        # gives the baseline back bit-identically.
+        switch("baseline", "ref2", force_recompile=job.recompile)
         bb = compare(ref, check(True))
         hotab("baseline_vs_baseline", describe(bb))
         if bb["status"] == "identical":
@@ -863,6 +873,8 @@ def run_job(session: Session, job: util.Job, plan: dict, settings: dict,
                 "versions": vinfo,
                 "engine_build_s": build_s,
                 "time_to_first_result_s": first_result,
+                # Up to this write (the last one: the whole run).
+                "total_s": time.perf_counter() - t_start,
                 "baseline_vs_baseline": bb,
                 "swaps": swaps,
                 "startup_state": st0,
@@ -1239,7 +1251,9 @@ def submit_stop(spool: util.Spool) -> int:
             time.sleep(POLL_S)
     except KeyboardInterrupt:
         return 130
-    print("server stopped", flush=True)
+    # server.json says "stopped" once the job loop has ended; the engine then
+    # shuts down, and the process (its container) exits a few seconds later.
+    print("server stopped: no more jobs; the engine is shutting down", flush=True)
     return 0
 
 

@@ -37,6 +37,8 @@ import recipe_spec  # noqa: E402
 
 # Harness-only target overrides: not passed to the engine environment.
 HARNESS_KEYS = ("KV", "NO_SPEC")
+# KV=<short name> -> vLLM's kv_cache_dtype (CacheDType has no "bf16").
+KV_ALIASES = {"bf16": "bfloat16", "fp16": "float16"}
 # --flag -> (vllm.LLM keyword, converter)
 FLAGS = {
     "--kv-cache-dtype": ("kv_cache_dtype", str),
@@ -140,8 +142,9 @@ def recipe_llm_kwargs(target: str, base_env: dict | None = None) -> tuple[dict, 
       `MTP=0` keeps the recipe's.
 
     Two overrides exist for the harness only and do not reach `env`:
-    `KV=<dtype>` sets kv_cache_dtype (`auto` removes the keyword) and
-    `NO_SPEC=1` drops speculative_config.
+    `KV=<dtype>` sets kv_cache_dtype (`auto` removes the keyword; `bf16`
+    and `fp16` stand for vLLM's `bfloat16` and `float16`) and `NO_SPEC=1`
+    drops speculative_config.
     """
     path, svc, overrides = _load(target)
     lookup = _lookup_env(overrides, base_env)
@@ -164,7 +167,8 @@ def recipe_llm_kwargs(target: str, base_env: dict | None = None) -> tuple[dict, 
         if overrides["KV"] == "auto":
             kwargs.pop("kv_cache_dtype", None)
         else:
-            kwargs["kv_cache_dtype"] = overrides["KV"]
+            kv = overrides["KV"]
+            kwargs["kv_cache_dtype"] = KV_ALIASES.get(kv, kv)
     return kwargs, env
 
 
@@ -687,12 +691,42 @@ def write_results(
     summary: dict,
     extra: dict | None = None,
 ) -> None:
-    """Write the results JSON (indent 1, as the other bench outputs)."""
+    """Write the results JSON (indent 1, as the other bench outputs). Run as
+    root (the container), the file and the directories made for it go to
+    the owner of the nearest existing parent, as the spool's files do."""
     data = {"settings": settings, "image": image, "arms": arms, "rounds": rounds,
             "summary": summary, **(extra or {})}
+    write_owned(path, json.dumps(data, indent=1))
+
+
+def host_owner(path) -> tuple[int, int] | None:
+    """(uid, gid) of the nearest existing parent of `path` (itself included)
+    when this process runs as root and that parent is not root's: whom files
+    made by the container are given to. None otherwise."""
+    if not (hasattr(os, "geteuid") and os.geteuid() == 0):
+        return None
+    parent = Path(path)
+    while not parent.exists() and parent != parent.parent:
+        parent = parent.parent
+    st = parent.stat()
+    return None if st.st_uid == 0 else (st.st_uid, st.st_gid)
+
+
+def write_owned(path, text: str) -> None:
+    """Write `text` to `path`, making its parent directories; as root, the
+    file and the directories made here go to host_owner(path)."""
     p = Path(path)
+    owner = host_owner(p)
+    made = []
+    d = p.parent
+    while not d.exists() and d != d.parent:
+        made.append(d)
+        d = d.parent
     p.parent.mkdir(parents=True, exist_ok=True)
-    p.write_text(json.dumps(data, indent=1))
+    p.write_text(text)
+    if owner is not None:
+        for x in [*made, p]:
+            os.chown(x, *owner)
 
 
 # -- jobs and the spool (hot_ab.py --serve / --submit) ----------------------
@@ -1249,13 +1283,7 @@ class Spool:
         """Make the directories (server side). Run as root (the container),
         everything the server makes is given to the owner of the nearest
         existing parent, so a host user can still submit and clean up."""
-        if hasattr(os, "geteuid") and os.geteuid() == 0:
-            parent = self.root
-            while not parent.exists():
-                parent = parent.parent
-            st = parent.stat()
-            if st.st_uid != 0:
-                self.owner = (st.st_uid, st.st_gid)
+        self.owner = host_owner(self.root)
         for d in (self.root, self.queue, self.jobs):
             d.mkdir(parents=True, exist_ok=True)
             self.own(d)

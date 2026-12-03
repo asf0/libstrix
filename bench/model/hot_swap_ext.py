@@ -26,21 +26,37 @@ is a plain dict of JSON scalars, refused unless `patch` accepts every key
 
 A candidate wraps the function it expects to run in `counted(fn)` (imported
 from this module): after a recapture the swap fails unless a counted
-function ran during graph capture, so a candidate whose target is owned by
-another implementation (or never captured) is refused, not benchmarked. A
-candidate for an eager-only path (prefill kernels outside the decode graphs)
-sets `EAGER_ONLY = True`: the capture check is skipped, the swap result says
+function ran during graph capture (or, with a recompile, was traced by
+torch.compile), so a candidate whose target is owned by another
+implementation (or never captured) is refused, not benchmarked. A candidate
+for an eager-only path (prefill kernels outside the decode graphs) sets
+`EAGER_ONLY = True`: the capture check is skipped, the swap result says
 `eager_only`, and hot_ab.py refuses the arm instead if no counted function
 ran in its correctness pass.
 
-Compiled models (torch.compile, compiled submodules) are refused unless
-`recompile=True`: a swapped function may be traced into the compiled graph,
-which a recapture alone replays unchanged.
+Compiled models (vLLM's @support_torch_compile modules): Dynamo traces the
+model's Python into a graph once; afterwards the compiled code runs and the
+traced Python never does, so a recapture alone replays an old trace. A swap
+is therefore refused unless `recompile=True`, which resets every compiled
+submodule (`reset_compile_wrapper` on each, after `torch.compiler.reset()`)
+and runs the profiling run and compile_or_warm_up_model again: Dynamo traces
+the patched code, Inductor compiles it, the graphs are captured again.
+During that recompile vLLM's own compile caches (the AOT model artifact and
+vllm_compile_cache.py, keyed by config and source files, which a runtime
+patch does not change) are bypassed, see _strix_compile_env; Inductor's
+content-keyed caches stay on. A candidate whose patched code only runs
+outside the traced region (inside an opaque custom op such as
+`vllm.moe_forward`, or outside the compiled module) sets
+`RECAPTURE_ONLY = True`: it is swapped with a recapture and no recompile,
+and refused if one of its counted functions was traced by any compile of
+this engine or did not run during capture.
 
 In a served container, `STRIX_HOT_CANDIDATE=/path/to/candidate.py` applies a
 candidate at startup (`--worker-extension-cls hot_swap_ext.StrixHotSwap`,
 this directory on PYTHONPATH): right before the first warmup and graph
-capture, after the libstrix plugin and model loading.
+capture, after the libstrix plugin and model loading. A compiled model is
+already traced by then (the memory profiling run compiles it), so there
+only RECAPTURE_ONLY candidates are accepted.
 """
 
 from __future__ import annotations
@@ -66,13 +82,14 @@ class _Counter:
     """Calls of one counted function: all, during CUDA graph capture, while
     torch.compile traces."""
 
-    __slots__ = ("name", "total", "capture", "compiling")
+    __slots__ = ("name", "total", "capture", "compiling", "code")
 
-    def __init__(self, name: str):
+    def __init__(self, name: str, code=None):
         self.name = name
         self.total = 0
         self.capture = 0
         self.compiling = 0
+        self.code = code  # code object of the wrapped function (traced check)
 
     def as_dict(self) -> dict:
         return {
@@ -87,30 +104,92 @@ class _Counter:
 _COUNTERS: list[_Counter] = []
 
 
+def _comptime():
+    """torch._dynamo.comptime: `comptime(fn, fallback)` runs fn(ctx) while
+    Dynamo traces the call and emits nothing into the graph; outside Dynamo
+    it calls fallback(). Dynamo recognises it by identity, so this must be
+    the real object (a stand-in without torch._dynamo, e.g. the CPU tests)."""
+    try:
+        from torch._dynamo.comptime import comptime
+    except ImportError:
+        def comptime(fn, fallback_fn=lambda: None):
+            fallback_fn()
+    return comptime
+
+
+def _code_of(fn):
+    try:
+        return getattr(inspect.unwrap(fn), "__code__", None)
+    except ValueError:  # an unwrap cycle
+        return None
+
+
 def counted(fn: Callable, name: str | None = None) -> Callable:
     """`fn` wrapped in a call counter (same signature, via __wrapped__).
 
-    Counts every call, the calls made while the current stream captures a
-    CUDA graph, and those made while torch.compile traces. Inside a captured
-    graph the wrapper only runs at capture time; on eager paths it costs two
-    flag checks per call.
+    Counts every call (`total`), the calls made while the current stream
+    captures a CUDA graph (`capture`), and the times torch.compile's Dynamo
+    traced the wrapper (`compiling`, also in `total`). The trace count runs
+    at trace time through torch._dynamo.comptime, which leaves nothing in
+    the compiled graph: no op, guard or graph break, so a traced no-op
+    compiles to the graph the original compiles to. Inside a captured graph
+    the wrapper only runs at capture time; on eager paths it costs one call
+    and a flag check per call.
     """
-    c = _Counter(name or getattr(fn, "__qualname__", None) or repr(fn))
+    c = _Counter(name or getattr(fn, "__qualname__", None) or repr(fn), _code_of(fn))
     capturing = torch.cuda.is_current_stream_capturing
-    compiling = torch.compiler.is_compiling
+    comptime = _comptime()
 
-    @functools.wraps(fn)
-    def wrapper(*args, **kwargs):
+    def traced(ctx) -> None:  # Dynamo, at trace time
+        c.total += 1
+        c.compiling += 1
+
+    def ran() -> None:  # every call outside Dynamo
         c.total += 1
         if capturing():
             c.capture += 1
-        if compiling():
-            c.compiling += 1
+
+    @functools.wraps(fn)
+    def wrapper(*args, **kwargs):
+        comptime(traced, ran)
         return fn(*args, **kwargs)
 
     wrapper.strix_counter = c  # type: ignore[attr-defined]
     _COUNTERS.append(c)
     return wrapper
+
+
+# Code objects Dynamo inlined in any compile of this process (the startup
+# compile and every recompile), recorded by _install_trace_log.
+_TRACED_CODES: set = set()
+_TRACE_LOG_INSTALLED = False
+
+
+def _install_trace_log() -> bool:
+    """Record every function Dynamo inlines while it traces (the hook vLLM's
+    support_torch_compile uses to collect traced files: it saves
+    InliningInstructionTranslator.inline_call_ when a compile starts and
+    calls it, so this sits under vLLM's own patch). Costs one set.add per
+    inlined call at trace time, nothing at run time. False when this torch
+    has no such hook."""
+    global _TRACE_LOG_INSTALLED
+    if _TRACE_LOG_INSTALLED:
+        return True
+    try:
+        from torch._dynamo.symbolic_convert import InliningInstructionTranslator
+    except ImportError:
+        return False
+    orig = InliningInstructionTranslator.inline_call_
+
+    def inline_call_(self_, *a, **kw):
+        code = getattr(self_, "f_code", None)
+        if code is not None:
+            _TRACED_CODES.add(code)
+        return orig(self_, *a, **kw)
+
+    InliningInstructionTranslator.inline_call_ = inline_call_
+    _TRACE_LOG_INSTALLED = True
+    return True
 
 
 def _counters() -> list[dict]:
@@ -200,6 +279,10 @@ class StrixHotSwap:
                 "modules": [],  # strong refs to every imported candidate
                 "n": 0,
                 "graphs_of": "baseline",  # what the live graphs were captured with
+                # What the live compiled code (compiled models) was traced
+                # with: "baseline", or the candidate patched at the last
+                # recompile (RECAPTURE_ONLY candidates leave it "baseline").
+                "compiled_of": "baseline",
                 "pending_env": None,  # STRIX_HOT_CANDIDATE before first capture
             }
             self._strix_hot_state = st
@@ -229,14 +312,36 @@ class StrixHotSwap:
                         out.append(x)
         return out
 
+    def _strix_models(self) -> list:
+        """The target model and the draft model, if any."""
+        runner = self.model_runner
+        models = [runner.get_model()]
+        draft = runner.get_draft_model()
+        if draft is None:
+            draft = getattr(runner.speculator, "model", None)
+        if draft is not None and all(draft is not m for m in models):
+            models.append(draft)
+        return models
+
+    def _strix_compiled_modules(self) -> list:
+        """Every active @support_torch_compile module of the target and the
+        draft (has_compiled_submodule's test), each once."""
+        from vllm.compilation.wrapper import TorchCompileWithNoGuardsWrapper
+
+        out: list = []
+        for m in self._strix_models():
+            for mod in m.modules():
+                if (isinstance(mod, TorchCompileWithNoGuardsWrapper)
+                        and not getattr(mod, "do_not_compile", True)
+                        and not any(mod is o for o in out)):
+                    out.append(mod)
+        return out
+
     def _strix_compile_info(self) -> dict:
         from vllm.v1.worker.gpu.cudagraph_utils import has_compiled_submodule
 
         runner = self.model_runner
-        models = [runner.get_model()]
-        draft = runner.get_draft_model()
-        if draft is not None:
-            models.append(draft)
+        models = self._strix_models()
         compiled_sub = any(has_compiled_submodule(m) for m in models)
         compiled_call = any(
             getattr(mod, "_compiled_call_impl", None) is not None
@@ -282,14 +387,7 @@ class StrixHotSwap:
         CUDAGraphWrapper.clear_all_graphs()
         BreakableCUDAGraphWrapper.clear_all_graphs()
         if recompile:
-            from vllm.compilation.wrapper import reset_compile_wrapper
-
-            torch.compiler.reset()
-            with set_current_vllm_config(self.vllm_config):
-                reset_compile_wrapper(runner.get_model())
-                draft = getattr(runner.speculator, "model", None)
-                if draft is not None:
-                    reset_compile_wrapper(draft)
+            self._strix_reset_compiled()
         gc.collect()
         torch.accelerator.synchronize()
         torch.accelerator.empty_cache()
@@ -304,6 +402,77 @@ class StrixHotSwap:
                 m.pool = pool
         for w in (*CUDAGraphWrapper._all_instances, *BreakableCUDAGraphWrapper._all_instances):
             w.graph_pool = pool
+
+    def _strix_reset_compiled(self) -> int:
+        """Forget every compiled graph, so the next forward traces again.
+
+        Elastic EP's _release_cuda_graphs calls reset_compile_wrapper on
+        runner.get_model() and the draft only; it resets a module only if
+        that module (or its `.model`) is the @support_torch_compile wrapper
+        itself (vllm/compilation/wrapper.py, reset_compile_wrapper). Models
+        whose compiled part sits deeper, such as gemma-4's
+        Gemma4ForConditionalGeneration -> language_model (Gemma4ForCausalLM)
+        -> model (Gemma4Model, compiled), keep their compiled code: the AOT
+        function (`aot_compiled_fn`) or the Dynamo bytecode
+        (`_compiled_bytecode`) the wrapper dispatches to. So every compiled
+        module is reset here: reset_compile_wrapper clears
+        `aot_compiled_fn` and re-runs TorchCompileWithNoGuardsWrapper.__init__,
+        which sets `compiled = False`, drops `_compiled_bytecode` and builds
+        a new torch.compile callable (and a new VllmBackend) on the class's
+        current `forward`. torch.compiler.reset() drops Dynamo's code caches.
+        Returns the number of modules reset."""
+        from vllm.compilation.wrapper import reset_compile_wrapper
+        from vllm.config import set_current_vllm_config
+
+        mods = self._strix_compiled_modules()
+        torch.compiler.reset()
+        with set_current_vllm_config(self.vllm_config):
+            for mod in mods:
+                reset_compile_wrapper(mod)
+        return len(mods)
+
+    @contextmanager
+    def _strix_compile_env(self):
+        """vLLM's compile caches off for the duration of a recompile.
+
+        vLLM looks a compiled model up on disk by keys a runtime patch does
+        not change: the AOT artifact by config and the forward's qualname and
+        line (decorators.py, _model_hash_key / _try_load_aot_compiled_fn,
+        whose _verify_source_unchanged compares source files), and the
+        piecewise graphs in vllm_compile_cache.py under a directory hashed
+        from config and traced source files (backends.py, VllmBackend /
+        CompilerManager.load). With the cache on, a recompile of a patched
+        model gets the unpatched graphs back. VLLM_DISABLE_COMPILE_CACHE
+        turns both off (no load, no save); Inductor's own FX graph and
+        AOTAutograd caches are keyed by graph content and stay on.
+
+        vllm.envs caches every variable once the engine core is up
+        (enable_envs_cache), so setting os.environ now would not be seen;
+        the module's __getattr__ is replaced for the duration instead.
+        VLLM_USE_AOT_COMPILE and VLLM_USE_MEGA_AOT_ARTIFACT default to off
+        when the cache is off: they are pinned to their startup values, so
+        the recompile takes the same compile path as the startup compile.
+        """
+        import vllm.envs as envs
+
+        pinned = {
+            "VLLM_DISABLE_COMPILE_CACHE": True,
+            "VLLM_USE_AOT_COMPILE": envs.VLLM_USE_AOT_COMPILE,
+            "VLLM_USE_MEGA_AOT_ARTIFACT": envs.VLLM_USE_MEGA_AOT_ARTIFACT,
+        }
+        ns = vars(envs)
+        orig = ns["__getattr__"]
+
+        def __getattr__(name: str):
+            if name in pinned:
+                return pinned[name]
+            return orig(name)
+
+        ns["__getattr__"] = __getattr__
+        try:
+            yield pinned
+        finally:
+            ns["__getattr__"] = orig
 
     @contextmanager
     def _strix_one_capture_stream(self):
@@ -353,7 +522,8 @@ class StrixHotSwap:
         suppress = eplb.suppress if eplb is not None else nullcontext
         fixed = (nullcontext() if self._strix_st().get("new_capture_stream")
                  else self._strix_one_capture_stream())
-        with set_current_vllm_config(self.vllm_config), fixed:
+        no_cache = self._strix_compile_env() if recompile else nullcontext()
+        with set_current_vllm_config(self.vllm_config), fixed, no_cache:
             if recompile:
                 from vllm.v1.worker.gpu.eplb_utils import preserve_serving_state
                 from vllm.v1.worker.workspace import lock_workspace, unlock_workspace
@@ -411,10 +581,14 @@ class StrixHotSwap:
         st["undo"] = None
         st["candidate"], st["path"], st["params"] = "baseline", None, None
         st["eager_only"] = False
+        st["recapture_only"] = False
         if undo is not None:
             undo()
 
-    def _strix_patch(self, path: str, params: dict | None = None) -> None:
+    def _strix_patch(self, path: str, params: dict | None = None,
+                     check: Callable | None = None) -> None:
+        """Import the candidate and call its patch(); `check(module)` runs
+        between the two (refusals that depend on the candidate's flags)."""
         st = self._strix_st()
         p = Path(path).resolve()
         if not p.is_file():
@@ -430,6 +604,8 @@ class StrixHotSwap:
         spec.loader.exec_module(mod)
         if not callable(getattr(mod, "patch", None)):
             raise RuntimeError(f"strix_swap: {p} has no patch() function")
+        if check is not None:
+            check(mod)
         _COUNTERS.clear()
         undo = _call_patch(mod, p, params)
         if not callable(undo):
@@ -437,6 +613,7 @@ class StrixHotSwap:
         st["modules"].append(mod)
         st["undo"], st["candidate"], st["path"] = undo, p.stem, str(p)
         st["eager_only"] = bool(getattr(mod, "EAGER_ONLY", False))
+        st["recapture_only"] = bool(getattr(mod, "RECAPTURE_ONLY", False))
         st["params"] = dict(params) if params else None
 
     def _strix_check_idle(self, what: str) -> None:
@@ -447,31 +624,111 @@ class StrixHotSwap:
                 "the engine (no unfinished requests, scheduler idle) first"
             )
 
-    def _strix_took_effect(self, recompile: bool) -> int:
-        """Capture-time calls of the candidate's counted functions; raises
-        when the swap cannot be shown to have reached the captured graphs."""
+    def _strix_need_recompile(self, compiled: bool, requested: bool, traced: bool,
+                              force: bool = False) -> bool:
+        """Whether the next release + capture re-traces the model.
+
+        Not compiled: as requested (the recompile path is then a profiling
+        run and compile_or_warm_up_model before the capture). Compiled:
+        always for a candidate whose code may be traced (`traced`: not
+        RECAPTURE_ONLY; strix_swap refuses it without recompile); otherwise
+        when the live compiled code holds another trace than the baseline's
+        (an earlier candidate's, or a recompile that did not finish), or
+        when forced."""
+        if not compiled:
+            return requested
+        if traced:
+            return True
+        return force or self._strix_st()["compiled_of"] != "baseline"
+
+    def _strix_recapture_as(self, recompile: bool, compiled: bool, compiled_of: str) -> dict:
+        """_strix_recapture, keeping track of what the compiled code holds:
+        `compiled_of` once the recompile finished ("reset" until then, so a
+        failed recompile is redone by the next restore)."""
         st = self._strix_st()
+        if recompile and compiled:
+            st["compiled_of"] = "reset"
+        timing = self._strix_recapture(recompile)
+        if recompile and compiled:
+            st["compiled_of"] = compiled_of
+        return timing
+
+    def _strix_traced_hits(self) -> list[str]:
+        """Counted functions whose code Dynamo traced in a compile of this
+        engine (inlined, or the compiled module's own forward)."""
+        codes = set(_TRACED_CODES)
+        try:
+            codes.update(m.original_code_object() for m in self._strix_compiled_modules())
+        except Exception:  # pragma: no cover - informative only
+            pass
+        return [c.name for c in _COUNTERS if c.code is not None and c.code in codes]
+
+    def _strix_took_effect(self, recompile: bool, compiled: bool = False) -> int:
+        """Capture-time calls of the candidate's counted functions; raises
+        when the swap cannot be shown to have reached the captured graphs.
+
+        Under torch.compile a traced function runs in Python only while
+        Dynamo traces it (`compiling`), never at capture (the compiled code
+        replays without it). So after a recompile of a compiled model the
+        swap is accepted when a counted function ran during capture or was
+        traced during this recompile; otherwise a counted function must have
+        run during capture."""
+        st = self._strix_st()
+        name = st["candidate"]
         if not _COUNTERS:
             raise RuntimeError(
-                f"strix_swap {st['candidate']}: the candidate wrapped nothing in "
+                f"strix_swap {name}: the candidate wrapped nothing in "
                 "hot_swap_ext.counted(), so the swap cannot be verified; wrap "
                 "the function it expects to run"
             )
         cap = sum(c.capture for c in _COUNTERS)
-        if cap == 0 and st.get("eager_only"):
-            return 0  # checked on the eager calls instead (hot_ab.py)
-        if cap == 0:
+        traced = sum(c.compiling for c in _COUNTERS)
+        ro = bool(st.get("recapture_only"))
+        if compiled and ro and traced:
             raise RuntimeError(
-                f"strix_swap {st['candidate']}: patched function never ran during "
-                "graph capture: another implementation owns this path, or "
-                f"nothing was captured (counters {_counters()})"
+                f"strix_swap {name}: RECAPTURE_ONLY, but torch.compile traced a "
+                "counted function into the compiled graph during this recompile: "
+                "its code is inside the traced region, so a recapture alone would "
+                "replay the old trace; drop RECAPTURE_ONLY (and use --recompile) "
+                f"(counters {_counters()})"
             )
-        if not recompile and any(c.compiling for c in _COUNTERS):
+        if cap == 0 and traced == 0 and st.get("eager_only"):
+            return 0  # checked on the eager calls instead (hot_ab.py)
+        if recompile and compiled:
+            if cap == 0 and traced == 0:
+                raise RuntimeError(
+                    f"strix_swap {name}: patched function neither ran during graph "
+                    "capture nor was traced while torch.compile traced the model "
+                    "again: another implementation owns this path, or the patched "
+                    f"name is not the one the code looks up (counters {_counters()})"
+                )
+            return cap
+        if cap == 0:
+            hint = ""
+            if compiled and ro:
+                hint = ("; on a compiled model a function inside the traced region "
+                        "runs only while torch.compile traces, never at capture: drop "
+                        "RECAPTURE_ONLY and use --recompile")
             raise RuntimeError(
-                f"strix_swap {st['candidate']}: patched function ran under "
+                f"strix_swap {name}: patched function never ran during "
+                "graph capture: another implementation owns this path, or "
+                f"nothing was captured{hint} (counters {_counters()})"
+            )
+        if not recompile and traced:
+            raise RuntimeError(
+                f"strix_swap {name}: patched function ran under "
                 "torch.compile tracing; it is baked into a compiled graph, "
                 f"rerun with recompile (counters {_counters()})"
             )
+        if compiled and ro:
+            hits = self._strix_traced_hits()
+            if hits:
+                raise RuntimeError(
+                    f"strix_swap {name}: RECAPTURE_ONLY, but {', '.join(hits)} "
+                    "was traced into the compiled graph when this engine compiled "
+                    "(Dynamo inlined it): a recapture alone replays that trace; "
+                    "drop RECAPTURE_ONLY and use --recompile"
+                )
         return cap
 
     def _strix_result(self, mode: str, t0: float, mem0: dict, timing: dict | None, cap) -> dict:
@@ -489,12 +746,15 @@ class StrixHotSwap:
             "free_after_release": timing.get("free_after_release"),
             "mode": mode,
             "graphs_of": st["graphs_of"],
+            "compiled_of": st["compiled_of"],
             "cudagraph_mode": info["cudagraph_mode"],
             "compilation_mode": info["compilation_mode"],
             "breakable": info["breakable"],
             "compiled": info["compiled"],
             "capture_calls": cap,
+            "traced_calls": sum(c.compiling for c in _COUNTERS),
             "eager_only": bool(st.get("eager_only")),
+            "recapture_only": bool(st.get("recapture_only")),
             "num_capture_descs": info["num_capture_descs"],
             "counters": _counters(),
             "gpu_mem_before": mem0,
@@ -511,17 +771,33 @@ class StrixHotSwap:
         self._strix_check_idle("strix_swap")
         st = self._strix_st()
         info = self._strix_compile_info()
-        if info["compiled"] and not recompile:
-            raise RuntimeError(
-                "strix_swap: the model is torch-compiled (compilation mode "
-                f"{info['compilation_mode']}, compiled submodule "
-                f"{info['has_compiled_submodule']}, _compiled_call_impl "
-                f"{info['compiled_call_impl']}): the swapped function may be "
-                "traced into the compiled graph, and a recapture would replay "
-                "it unchanged; --recompile is required"
-            )
+        compiled = info["compiled"]
         if recompile and not recapture:
             raise ValueError("strix_swap: recompile needs recapture")
+
+        def check(mod) -> None:
+            if not compiled or getattr(mod, "RECAPTURE_ONLY", False):
+                return
+            if not recompile:
+                raise RuntimeError(
+                    "strix_swap: the model is torch-compiled (compilation mode "
+                    f"{info['compilation_mode']}, compiled submodule "
+                    f"{info['has_compiled_submodule']}, _compiled_call_impl "
+                    f"{info['compiled_call_impl']}): the swapped function may be "
+                    "traced into the compiled graph, and a recapture would replay "
+                    "it unchanged; --recompile is required (or RECAPTURE_ONLY = True "
+                    "in a candidate whose patched code only runs outside the traced "
+                    "region: inside an opaque custom op, or outside the compiled "
+                    "module)"
+                )
+            if info["compiled_call_impl"] and not info["has_compiled_submodule"]:
+                raise RuntimeError(
+                    "strix_swap: the model is compiled with stock torch.compile "
+                    "(_compiled_call_impl, no @support_torch_compile module): "
+                    "--recompile resets @support_torch_compile modules only; "
+                    "only RECAPTURE_ONLY candidates can be swapped"
+                )
+
         mem0 = _gpu_mem()
         timing = None
         if not recapture:
@@ -529,22 +805,30 @@ class StrixHotSwap:
             # baseline graphs: recapture the baseline first (always, so this
             # arm goes through the same release + capture as the others).
             self._strix_undo()
-            timing = self._strix_recapture(False)
+            timing = self._strix_recapture_as(
+                self._strix_need_recompile(compiled, False, False), compiled, "baseline")
             st["graphs_of"] = "baseline"
         self._strix_undo()
-        self._strix_patch(path, params)
+        self._strix_patch(path, params, check)
+        ro = bool(st.get("recapture_only"))
         cap = None
+        did_recompile = False
         if recapture:
+            do_recompile = self._strix_need_recompile(compiled, recompile, traced=not ro)
             try:
-                timing = self._strix_recapture(recompile)
+                timing = self._strix_recapture_as(
+                    do_recompile, compiled, "baseline" if ro else st["candidate"])
+                did_recompile = do_recompile
                 st["graphs_of"] = st["candidate"]
                 if info["num_capture_descs"] > 0:
-                    cap = self._strix_took_effect(recompile)
+                    cap = self._strix_took_effect(do_recompile, compiled)
             except BaseException as e:
                 failed = st["candidate"]
                 self._strix_undo()
                 try:
-                    self._strix_recapture(recompile)
+                    self._strix_recapture_as(
+                        self._strix_need_recompile(compiled, recompile, False),
+                        compiled, "baseline")
                     st["graphs_of"] = "baseline"
                 except BaseException as e2:
                     st["graphs_of"] = "broken"
@@ -555,29 +839,37 @@ class StrixHotSwap:
                 raise RuntimeError(
                     f"{e} [strix_swap {failed}: undone, baseline graphs recaptured]"
                 ) from e
-        mode = "recompile" if recompile else "recapture" if recapture else "no-recapture"
+        mode = "recompile" if did_recompile else "recapture" if recapture else "no-recapture"
         return self._strix_result(mode, t0, mem0, timing, cap)
 
     def strix_restore(self, recapture: bool = True, recompile: bool = False,
-                      new_capture_stream: bool = False, purge_helpers: bool = False) -> dict:
+                      new_capture_stream: bool = False, purge_helpers: bool = False,
+                      force_recompile: bool = False) -> dict:
+        """Back to the baseline. On a compiled model the code is traced again
+        only when the live compiled code is not the baseline's (or with
+        force_recompile); otherwise this is a recapture."""
         # new_capture_stream: capture on a new pool stream as vLLM does by
         # default (_strix_one_capture_stream), to measure the memory it costs.
         self._strix_st()["new_capture_stream"] = new_capture_stream
         t0 = time.perf_counter()
         self._strix_check_idle("strix_restore")
         st = self._strix_st()
-        if recompile and not recapture:
+        if (recompile or force_recompile) and not recapture:
             raise ValueError("strix_restore: recompile needs recapture")
+        compiled = self._strix_compile_info()["compiled"]
         mem0 = _gpu_mem()
         self._strix_undo()
         _COUNTERS.clear()
         # After the undo: nothing patched refers to the helpers any more.
         purged = _purge_helpers(st.get("dirs", ())) if purge_helpers else None
         timing = None
+        did_recompile = False
         if recapture:
-            timing = self._strix_recapture(recompile)
+            did_recompile = self._strix_need_recompile(compiled, recompile, False,
+                                                       force_recompile)
+            timing = self._strix_recapture_as(did_recompile, compiled, "baseline")
             st["graphs_of"] = "baseline"
-        mode = "recompile" if recompile else "recapture" if recapture else "no-recapture"
+        mode = "recompile" if did_recompile else "recapture" if recapture else "no-recapture"
         out = self._strix_result(mode, t0, mem0, timing, None)
         if purged is not None:
             out["purged"] = purged
@@ -590,7 +882,9 @@ class StrixHotSwap:
             "path": st["path"],
             "params": st["params"],
             "graphs_of": st["graphs_of"],
+            "compiled_of": st["compiled_of"],
             "eager_only": bool(st.get("eager_only")),
+            "recapture_only": bool(st.get("recapture_only")),
             "num_reqs": self.model_runner.req_states.num_reqs,
             "counters": _counters(),
             **self._strix_compile_info(),
@@ -603,12 +897,19 @@ class StrixHotSwap:
 
         Order in a worker: load_general_plugins() (strix_vllm.register()
         patches vllm.models.inkling2.amd.* there) -> Worker construction ->
-        init_device -> this hook -> load_model -> memory profiling -> KV
+        init_device -> this hook -> load_model -> memory profiling (the
+        first forward: compiled models are traced and compiled here) -> KV
         cache -> compile_or_warm_up_model (warmup, first capture). The
         candidate is applied by wrapping compile_or_warm_up_model, so it sits
         on top of everything the plugin and model loading installed, at the
         same point of the lifecycle where strix_swap applies it in-process.
+        On a compiled model that is after the trace, so only RECAPTURE_ONLY
+        candidates are accepted there.
+
+        Always: the trace log (_install_trace_log) goes in before the first
+        compile, for the RECAPTURE_ONLY check.
         """
+        _install_trace_log()
         path = os.environ.get("STRIX_HOT_CANDIDATE")
         if not path:
             return
@@ -619,7 +920,19 @@ class StrixHotSwap:
         def compile_or_warm_up_model(*args, **kwargs):
             if st["pending_env"] is not None:
                 st["pending_env"] = None
-                self._strix_patch(path)
+                compiled = self._strix_compile_info()["compiled"]
+
+                def check(mod) -> None:
+                    if compiled and not getattr(mod, "RECAPTURE_ONLY", False):
+                        raise RuntimeError(
+                            f"STRIX_HOT_CANDIDATE {path}: the model is torch-compiled "
+                            "and the memory profiling run has traced it already, so "
+                            "patched code inside the traced region would not reach "
+                            "the compiled graph; only RECAPTURE_ONLY candidates apply "
+                            "at startup (hot_ab.py --recompile swaps the others)"
+                        )
+
+                self._strix_patch(path, check=check)
                 logger.warning(
                     "hot_swap_ext: STRIX_HOT_CANDIDATE %s applied before warmup "
                     "and graph capture", path,
@@ -638,6 +951,12 @@ class StrixHotSwap:
                         f"STRIX_HOT_CANDIDATE {path}: patched function never ran "
                         "during graph capture: another implementation owns this "
                         f"path (counters {_counters()})"
+                    )
+                hits = self._strix_traced_hits() if compiled else []
+                if hits:
+                    raise RuntimeError(
+                        f"STRIX_HOT_CANDIDATE {path}: RECAPTURE_ONLY, but "
+                        f"{', '.join(hits)} was traced into the compiled graph"
                     )
                 return out
             return original(*args, **kwargs)

@@ -15,6 +15,7 @@ final check for whatever wins.
 - [Changing a weight layout](#changing-a-weight-layout)
 - [Reading the output](#reading-the-output)
 - [A candidate in a served container](#a-candidate-in-a-served-container)
+- [Compiled models](#compiled-models)
 - [Models checked](#models-checked)
 - [Adding a model](#adding-a-model)
 - [Noise](#noise)
@@ -62,7 +63,7 @@ VLLM_ENABLE_V1_MULTIPROCESSING=0 bench/container/run.sh python bench/model/hot_a
 | `--eliminate`, `--stop-when-decided` | see [Sweeps and early stopping](#sweeps-and-early-stopping) |
 | `--allow-divergence` | benchmark an arm whose greedy token ids differ from the baseline |
 | `--no-recapture NAME` | control: that arm is patched without capturing again |
-| `--recompile` | compiled models: reset torch.compile and warm up again (not run on a model yet) |
+| `--recompile` | compiled models: trace the patched code again, see [Compiled models](#compiled-models) |
 | `--gpu-util`, `--max-model-len`, `--language-model-only` | override the recipe |
 | recipe overrides `KV=<dtype\|auto>`, `NO_SPEC=1` | harness only: KV cache dtype, no draft |
 
@@ -93,9 +94,13 @@ def patch(block_n=None):
   another module (`from .ops import f`) has its own binding there; patch
   that module's attribute.
 - **`counted()` is required.** A swap fails unless a counted function ran
-  during graph capture: "patched function never ran during graph capture"
-  means another implementation owns that path (a plugin HIP op in front of a
-  Triton kernel, for example), or nothing was captured.
+  during graph capture (or, with `--recompile` on a compiled model, was
+  traced): "patched function never ran during graph capture" means another
+  implementation owns that path (a plugin HIP op in front of a Triton
+  kernel, for example), or nothing was captured.
+- **`RECAPTURE_ONLY = True`** on a compiled model, for a candidate whose
+  patched code runs only outside the torch.compile trace; see
+  [Compiled models](#compiled-models).
 - **`EAGER_ONLY = True`** for a candidate whose op only runs outside the
   captured graphs (prefill kernels): the capture check is skipped and the
   arm is refused instead when no counted function ran in its correctness
@@ -207,7 +212,36 @@ python bench/model/hot_hip_build.py --op raon_moe_mxfp8_decode  # prints .../rao
 arguments and `/work/bench/model` on `PYTHONPATH`, applies one candidate
 before the first warmup and graph capture. The log says `applied before
 warmup and graph capture` and prints the counters after capture. Memory
-profiling runs before the candidate is applied.
+profiling runs before the candidate is applied; it also traces a compiled
+model, so there only `RECAPTURE_ONLY` candidates are accepted.
+
+## Compiled models
+
+Under torch.compile (vLLM's `@support_torch_compile` modules, such as
+gemma-4's `Gemma4Model`), Dynamo traces the model's Python once and the
+compiled code then runs without it, so a recapture alone replays the old
+trace. A swap takes one of two routes:
+
+| candidate | route | swap, gemma-4-26B-A4B |
+| --- | --- | --- |
+| `RECAPTURE_ONLY = True`: patched code runs only inside an opaque custom op (`vllm.moe_forward`, the MoE experts) or outside the compiled module | recapture | 2.75 s |
+| any other | `--recompile`: every compiled module reset, profiling run, warmup, capture | 9.1-11.6 s (the first traces of an engine: up to 13.5 s) |
+
+- **Accepted** when a counted function ran during capture or, with
+  `--recompile`, was traced (`traced_calls` in the swap line). `counted()`
+  counts a trace through `torch._dynamo.comptime`, which leaves nothing in
+  the graph: a traced no-op compiles to the baseline's graph.
+- **Compile cache.** vLLM's own cache (the AOT model artifact and
+  `vllm_compile_cache.py`) is off during a recompile: it is keyed by config
+  and source files, which a runtime patch does not change, so it would hand
+  back the unpatched graph. Inductor's content-keyed caches stay on.
+- **Restore** traces again only when the compiled code holds a candidate's
+  trace. With `--recompile` the second baseline reference is a fresh trace,
+  so `baseline_vs_baseline` also shows that a recompile gives the baseline
+  back bit-identically.
+- **`RECAPTURE_ONLY` is refused** when a counted function did not run
+  during capture, or was traced by a compile of this engine (the functions
+  Dynamo inlines are logged from the first compile on).
 
 ## Models checked
 
@@ -216,12 +250,14 @@ profiling runs before the candidate is applied.
 | Inkling 2 Mini, bf16 KV, no draft | `FULL_DECODE_ONLY`, 3 | 1.31 s | bit-identical |
 | Inkling 2 Mini, int8 KV, DSpark draft | `FULL_DECODE_ONLY`, 9 | 1.45 s | bit-identical |
 | Raon-1-mini | `FULL_DECODE_ONLY`, 4 | 1.38 s | bit-identical |
+| gemma-4-26B-A4B, no draft | `FULL_AND_PIECEWISE`, 9, compiled | 2.75 s recapture, 9.1-11.6 s recompile | bit-identical (MoE helpers; `Gemma4Router.forward`, traced) |
 
 Swappable from Python on these:
 
 | model | names |
 | --- | --- |
 | Inkling 2 Mini, Triton decode (`STRIX_DISABLE=inkling2_rel_decode`, bf16 KV) | `vllm.models.inkling2.amd.ops.attention`: `_launch`, `_RDNA_DECODE_BLOCK_N`, `_RDNA_DECODE_WARPS`, `_RDNA_SPLIT_PROGRAMS_PER_CU` |
+| gemma-4-26B-A4B | `strix_vllm.moe`: `strix_moe_ok`, `bf16_blocks` (`RECAPTURE_ONLY`); traced code such as `vllm.model_executor.models.gemma4.Gemma4Router.forward` with `--recompile` |
 | Inkling 2 Mini, HIP decode | `strix_vllm.inkling2._verify_plan`; `inkling_rel_attn_decode` as a side library |
 | Raon-1-mini | `strix_vllm.raon1_mini_kernels`: `route_decode`, `expert_gemv`, `expert_mxfp8`, `expert_tb`, `combine`, `_GEMV_BN`, `_COMBINE_BH`, `_ROUTE_BN`; `strix_vllm.raon1_mini.moe_forward`, `_routed_layout`; the routed experts' weight layout (`raon_moe_ktile.py`); `strix_vllm.raon1_decode`: `set_op`, `VERIFY_BLOCK_ROWS`, `VERIFY_BLOCKS_PER_CU`, `VERIFY_MIN_SEQS` |
 
@@ -235,7 +271,7 @@ Swappable from Python on these:
    | --- | --- |
    | not compiled, full graphs | nothing more (the models above) |
    | `breakable` | same; ops in eager segments also change without a capture |
-   | `compiled` | `--recompile`, not run on a model yet: check it with a no-op first |
+   | `compiled` | `--recompile`, or `RECAPTURE_ONLY` candidates: [Compiled models](#compiled-models) |
    | model state with inner graphs | refused by `strix_swap` |
 
 2. **Find the names.** In `python/strix_vllm/<model>.py`, list what
@@ -273,7 +309,18 @@ Inkling 2 Mini, bf16 KV, no draft; decode tok/s, relative.
 
 ## Limits
 
-- A model under torch.compile is refused without `--recompile`.
+- A model under torch.compile is refused without `--recompile`, except
+  for `RECAPTURE_ONLY` candidates.
+- `RECAPTURE_ONLY` is checked on the counted functions only: an uncounted
+  patch of traced code in the same candidate is not detected and measures
+  the old trace. Count every function such a candidate patches.
+- A served container (`STRIX_HOT_CANDIDATE`) on a compiled model accepts
+  `RECAPTURE_ONLY` candidates only.
+- A model compiled with stock torch.compile (`_compiled_call_impl`, no
+  `@support_torch_compile` module) takes `RECAPTURE_ONLY` candidates only.
+- Each recompile leaves 2.6-2.9 MiB less free device memory (44 MiB over
+  17 recompiles on gemma-4-26B-A4B) and takes 0.04-0.1 s longer than the
+  one before.
 - Decode kernels are captured in graphs; prefill and mixed batches run them
   eagerly, so a patch without a capture changes prefill only.
 - A layer that binds its kernel at construction (`StrixRMSNormGated`) does

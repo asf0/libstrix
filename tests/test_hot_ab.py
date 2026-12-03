@@ -44,6 +44,12 @@ def test_recipe_overrides():
     assert "KV" not in env and "NO_SPEC" not in env
     kwargs, _ = util.recipe_llm_kwargs(TARGET + ":KV=bfloat16", {})
     assert kwargs["kv_cache_dtype"] == "bfloat16"
+    # vLLM has no "bf16" kv_cache_dtype: the short names map to its own
+    for short, full in (("bf16", "bfloat16"), ("fp16", "float16")):
+        kwargs, env = util.recipe_llm_kwargs(f"{TARGET}:KV={short}", {})
+        assert kwargs["kv_cache_dtype"] == full and "KV" not in env
+    kwargs, _ = util.recipe_llm_kwargs(TARGET + ":KV=fp8_e4m3", {})
+    assert kwargs["kv_cache_dtype"] == "fp8_e4m3"
 
 
 def test_recipe_mtp_replaces_speculative_config():
@@ -1395,8 +1401,9 @@ def test_run_job_default_shape(tmp_path, capsys):
     code, data, out, _ = _run_fake(tmp_path, capsys, {"same": (1, 1)}, ["same"], rounds=2)
     assert code == 0
     assert list(data) == ["settings", "image", "arms", "rounds", "summary", "versions",
-                          "engine_build_s", "time_to_first_result_s", "baseline_vs_baseline",
-                          "swaps", "startup_state"]
+                          "engine_build_s", "time_to_first_result_s", "total_s",
+                          "baseline_vs_baseline", "swaps", "startup_state"]
+    assert 0 < data["total_s"]
     assert list(data["settings"]) == [
         "recipe", "llm_kwargs", "recipe_env", "ignored_flags", "arms", "arm_params", "rounds",
         "depths", "batches", "decode_steps", "text_file", "recompile", "no_recapture",
@@ -1655,3 +1662,285 @@ def test_launcher_waits_for_idle(tmp_path):
     r, log = _launch(tmp_path, "python", "x.py", IDLE_S="1")
     assert r.returncode == 0 and "waiting for the running container" in r.stderr
     assert log[-1] == "exit 0"
+
+
+# -- compiled models: recompile, RECAPTURE_ONLY, trace counts ------------------
+
+
+def _reg_module(monkeypatch):
+    """Where the test candidates register their counted functions: name ->
+    (wrapper, "capture" | "traced" | "none")."""
+    import types
+
+    reg = types.ModuleType("hot_test_reg")
+    reg.REG = {}
+
+    def traced_fn():  # a function "Dynamo inlined" (test puts its code in _TRACED_CODES)
+        return None
+
+    reg.traced_fn = traced_fn
+    monkeypatch.setitem(sys.modules, "hot_test_reg", reg)
+    return reg
+
+
+def _reg_cand(tmp_path, name, where, ro=False, fn="lambda: None"):
+    p = tmp_path / f"{name}.py"
+    p.write_text(
+        '"""test candidate"""\n'
+        "import sys\n"
+        + ("RECAPTURE_ONLY = True\n" if ro else "")
+        + "def patch():\n"
+        "    from hot_swap_ext import counted\n"
+        "    reg = sys.modules['hot_test_reg']\n"
+        f"    reg.REG[{name!r}] = (counted({fn}, name={name!r}), {where!r})\n"
+        "    def undo():\n"
+        f"        reg.REG.pop({name!r}, None)\n"
+        "    return undo\n"
+    )
+    return str(p)
+
+
+def _fake_worker(monkeypatch, compiled=True, descs=3):
+    """StrixHotSwap over a stub engine: _strix_recapture records whether it
+    recompiled and runs the registered counted functions as a capture would
+    ("capture": called while capturing) and a recompile's trace would
+    ("traced": the trace count, only when recompiling)."""
+    ext = _real_ext(monkeypatch)
+    reg = _reg_module(monkeypatch)
+    capturing = {"on": False}
+    sys.modules["torch"].cuda.is_current_stream_capturing = lambda: capturing["on"]
+    monkeypatch.setattr(ext, "_gpu_mem", lambda: {"free": 0})
+    w = ext.StrixHotSwap()
+    info = {"compiled": compiled, "compilation_mode": "3", "has_compiled_submodule": compiled,
+            "compiled_call_impl": False, "num_capture_descs": descs,
+            "cudagraph_mode": "FULL_AND_PIECEWISE", "breakable": False}
+    w._strix_compile_info = lambda: dict(info)
+    w._strix_check_idle = lambda what: None
+    calls: list[bool] = []
+
+    def recapture(recompile):
+        calls.append(recompile)
+        for f, where in list(reg.REG.values()):
+            if where == "traced" and recompile:
+                f.strix_counter.total += 1
+                f.strix_counter.compiling += 1
+            elif where == "capture":
+                capturing["on"] = True
+                f()
+                capturing["on"] = False
+        return {"release_s": 0.0, "capture_s": 0.0, "graph_bytes": 0, "free_after_release": 0}
+
+    w._strix_recapture = recapture
+    return ext, reg, w, calls
+
+
+def test_compiled_swap_recompiles_traced_candidates(monkeypatch, tmp_path):
+    ext, reg, w, calls = _fake_worker(monkeypatch)
+    traced = _reg_cand(tmp_path, "tr", "traced")
+    # Without recompile a compiled model refuses the swap before patch() runs.
+    with pytest.raises(RuntimeError, match="--recompile is required"):
+        w.strix_swap(traced)
+    assert reg.REG == {} and calls == []
+    # A function traced during the recompile is accepted (never at capture).
+    res = w.strix_swap(traced, recompile=True)
+    assert calls == [True] and res["mode"] == "recompile"
+    assert res["capture_calls"] == 0 and res["traced_calls"] == 1
+    assert res["compiled_of"] == "tr" and res["graphs_of"] == "tr"
+    # Restores recompile only while the compiled code holds a candidate's trace.
+    res = w.strix_restore(recompile=True)
+    assert calls[-1] is True and res["mode"] == "recompile" and res["compiled_of"] == "baseline"
+    res = w.strix_restore(recompile=True)
+    assert calls[-1] is False and res["mode"] == "recapture"
+    res = w.strix_restore(recompile=True, force_recompile=True)
+    assert calls[-1] is True and res["mode"] == "recompile"
+    # Even unasked: a restore over a candidate's trace recompiles.
+    w.strix_swap(traced, recompile=True)
+    assert w.strix_restore()["mode"] == "recompile"
+
+
+def test_compiled_swap_refusals_name_the_case(monkeypatch, tmp_path):
+    ext, reg, w, calls = _fake_worker(monkeypatch)
+    never = _reg_cand(tmp_path, "never", "none")
+    with pytest.raises(RuntimeError, match="neither ran during graph capture nor was traced"
+                       r".*undone, baseline graphs recaptured"):
+        w.strix_swap(never, recompile=True)
+    # the failed recompile left the candidate's trace: the fallback recompiled
+    assert calls == [True, True] and w._strix_st()["compiled_of"] == "baseline"
+    assert w._strix_st()["candidate"] == "baseline" and reg.REG == {}
+
+
+def test_recapture_only_candidates(monkeypatch, tmp_path):
+    ext, reg, w, calls = _fake_worker(monkeypatch)
+    moe = _reg_cand(tmp_path, "moe", "capture", ro=True)
+    # Outside the trace: a recapture, with or without --recompile.
+    for recompile in (False, True):
+        res = w.strix_swap(moe, recompile=recompile)
+        assert calls[-1] is False and res["mode"] == "recapture"
+        assert res["recapture_only"] and res["capture_calls"] == 1
+        assert res["compiled_of"] == "baseline"
+        assert w.strix_restore(recompile=recompile)["mode"] == "recapture"
+    # After a traced candidate the compiled code is the candidate's: the
+    # RECAPTURE_ONLY swap recompiles once, and leaves the baseline's trace.
+    w.strix_swap(_reg_cand(tmp_path, "tr", "traced"), recompile=True)
+    res = w.strix_swap(moe, recompile=True)
+    assert calls[-1] is True and res["mode"] == "recompile" and res["compiled_of"] == "baseline"
+    assert w.strix_restore(recompile=True)["mode"] == "recapture"
+
+
+def test_recapture_only_refused_when_traced(monkeypatch, tmp_path):
+    ext, reg, w, calls = _fake_worker(monkeypatch)
+    # Only traced, never at capture.
+    with pytest.raises(RuntimeError, match="never ran during graph capture.*drop RECAPTURE_ONLY"):
+        w.strix_swap(_reg_cand(tmp_path, "t1", "traced", ro=True))
+    # Traced by a recompile it took part in.
+    w.strix_swap(_reg_cand(tmp_path, "tr", "traced"), recompile=True)
+    with pytest.raises(RuntimeError, match="RECAPTURE_ONLY, but torch.compile traced"):
+        w.strix_swap(_reg_cand(tmp_path, "t2", "traced", ro=True), recompile=True)
+    # Runs at capture, but its code was inlined by an earlier compile.
+    ext._TRACED_CODES.add(reg.traced_fn.__code__)
+    try:
+        with pytest.raises(RuntimeError, match="t3 was traced into the compiled graph"):
+            w.strix_swap(_reg_cand(tmp_path, "t3", "capture", ro=True,
+                                   fn="sys.modules['hot_test_reg'].traced_fn"))
+    finally:
+        ext._TRACED_CODES.discard(reg.traced_fn.__code__)
+    assert w._strix_st()["candidate"] == "baseline"
+
+
+def test_not_compiled_recompile_flag_unchanged(monkeypatch, tmp_path):
+    """Models that are not compiled: the recompile flag is passed through as
+    before, whatever the candidate declares."""
+    ext, reg, w, calls = _fake_worker(monkeypatch, compiled=False)
+    for ro in (False, True):
+        cand = _reg_cand(tmp_path, f"c{ro}", "capture", ro=ro)
+        assert w.strix_swap(cand)["mode"] == "recapture"
+        assert w.strix_swap(cand, recompile=True)["mode"] == "recompile"
+        assert w.strix_restore(recompile=True)["mode"] == "recompile"
+        assert w.strix_restore(force_recompile=False)["mode"] == "recapture"
+    assert calls == [False, True, True, False] * 2
+    with pytest.raises(RuntimeError, match="never ran during graph capture"):
+        w.strix_swap(_reg_cand(tmp_path, "tr", "traced"))
+
+
+def test_compile_env_pins_aot_and_disables_the_cache(monkeypatch):
+    """_strix_compile_env: vllm.envs answers VLLM_DISABLE_COMPILE_CACHE=1
+    inside (its cache would hide an os.environ change), keeps the AOT
+    switches at their startup values, and is restored afterwards."""
+    import functools
+    import types
+
+    ext = _real_ext(monkeypatch)
+    values = {"VLLM_DISABLE_COMPILE_CACHE": False, "VLLM_USE_AOT_COMPILE": True,
+              "VLLM_USE_MEGA_AOT_ARTIFACT": True, "VLLM_OTHER": 7}
+    envs = types.ModuleType("vllm.envs")
+    envs.__getattr__ = functools.cache(lambda name: values[name])
+    vllm = types.ModuleType("vllm")
+    vllm.envs = envs
+    monkeypatch.setitem(sys.modules, "vllm", vllm)
+    monkeypatch.setitem(sys.modules, "vllm.envs", envs)
+    w = ext.StrixHotSwap()
+    for k in values:  # enable_envs_cache() at engine start
+        getattr(envs, k)
+    values["VLLM_USE_AOT_COMPILE"] = False  # cached at startup: still True
+    with w._strix_compile_env() as pinned:
+        assert envs.VLLM_DISABLE_COMPILE_CACHE is True
+        assert envs.VLLM_USE_AOT_COMPILE is True and envs.VLLM_USE_MEGA_AOT_ARTIFACT is True
+        assert envs.VLLM_OTHER == 7 and pinned["VLLM_DISABLE_COMPILE_CACHE"] is True
+    assert envs.VLLM_DISABLE_COMPILE_CACHE is False
+
+
+def test_counted_under_dynamo():
+    """With real torch: Dynamo traces a counted function into a fullgraph
+    compile without a graph break or an extra op, the trace is counted once
+    (`compiling`), compiled calls are not, eager calls are, and the trace
+    log records the wrapped function's code."""
+    import subprocess
+    import textwrap
+
+    code = textwrap.dedent(f"""
+        import sys
+        try:
+            import torch, torch._dynamo.testing
+        except ImportError as e:
+            print(e); sys.exit(77)
+        sys.path.insert(0, {str(ROOT / "bench" / "model")!r})
+        import hot_swap_ext as ext
+        assert ext._install_trace_log()
+
+        class Router(torch.nn.Module):
+            def forward(self, x):
+                return x * 2
+
+        class M(torch.nn.Module):
+            def __init__(self):
+                super().__init__()
+                self.r = Router()
+
+            def forward(self, x):
+                return self.r(x) + 1
+
+        def ops():
+            torch.compiler.reset()
+            cnt = torch._dynamo.testing.CompileCounterWithBackend("eager")
+            f = torch.compile(M(), fullgraph=True, backend=cnt)
+            x = torch.ones(4)
+            for _ in range(3):
+                assert f(x).tolist() == [3.0] * 4
+            return cnt
+
+        plain = ops()
+        orig = Router.forward
+        Router.forward = ext.counted(orig, "Router.forward")
+        cnt = ops()
+        assert (cnt.frame_count, cnt.op_count) == (plain.frame_count, plain.op_count) == (1, 2)
+        assert ext._counters() == [{{"name": "Router.forward", "total": 1, "capture": 0,
+                                     "compiling": 1}}], ext._counters()
+        assert orig.__code__ in ext._TRACED_CODES
+        M()(torch.ones(4))
+        assert ext._counters()[0]["total"] == 2 and ext._counters()[0]["compiling"] == 1
+    """)
+    r = subprocess.run([sys.executable, "-c", code], capture_output=True, text=True,
+                       timeout=600)
+    if r.returncode == 77:
+        pytest.skip(f"no torch with Dynamo: {r.stdout.strip()}")
+    assert r.returncode == 0, r.stdout[-2000:] + r.stderr[-4000:]
+
+
+def test_write_results_owned_by_the_host_user(monkeypatch, tmp_path):
+    """As root (the container) the results file and the directories made for
+    it go to the owner of the nearest existing parent; otherwise untouched."""
+    import os
+
+    st = tmp_path.stat()
+    seen = []
+    monkeypatch.setattr(os, "chown", lambda p, u, g: seen.append((Path(p), u, g)))
+    out = tmp_path / "a" / "b" / "r.json"
+    util.write_results(str(out), {}, None, {}, [], {})
+    assert out.exists() and (seen == [] or os.geteuid() == 0)
+    seen.clear()
+    monkeypatch.setattr(os, "geteuid", lambda: 0)
+    out2 = tmp_path / "a" / "c" / "r.json"
+    util.write_results(str(out2), {}, None, {}, [], {})
+    if st.st_uid == 0:
+        assert seen == []
+    else:
+        assert seen == [(tmp_path / "a" / "c", st.st_uid, st.st_gid),
+                        (out2, st.st_uid, st.st_gid)]
+        seen.clear()
+        util.write_results(str(out2), {}, None, {}, [], {})  # rewritten: the file again
+        assert seen == [(out2, st.st_uid, st.st_gid)]
+
+
+def test_gemma_candidates_flags():
+    """The gemma MoE controls run inside the opaque vllm.moe_forward op:
+    RECAPTURE_ONLY; the traced probes are not."""
+    def flags(name):
+        tree = ast.parse((CAND / f"{name}.py").read_text())
+        return {t.id: n.value.value for n in tree.body if isinstance(n, ast.Assign)
+                for t in n.targets if isinstance(t, ast.Name)
+                and isinstance(n.value, ast.Constant)}
+
+    assert flags("gemma_noop").get("RECAPTURE_ONLY") is True
+    assert flags("gemma_slow").get("RECAPTURE_ONLY") is True
+    assert "RECAPTURE_ONLY" not in flags("gemma_stale_probe")
+    assert "RECAPTURE_ONLY" not in flags("gemma_traced_noop")
