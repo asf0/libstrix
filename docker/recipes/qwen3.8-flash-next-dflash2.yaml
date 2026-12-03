@@ -32,7 +32,7 @@ services:
       - --kv-cache-memory-bytes=${KV_CACHE_BYTES:-9234179686}
       - --max-model-len=${MAX_MODEL_LEN:-262144}
       - --max-num-batched-tokens=${MAX_BATCHED_TOKENS:-16384}
-      - --max-num-seqs=${MAX_NUM_SEQS:-4}
+      - --max-num-seqs=${MAX_NUM_SEQS:-8}
       # Tool calls and reasoning come back parsed, as chat clients expect.
       - --enable-auto-tool-choice
       - --tool-call-parser=qwen3_coder

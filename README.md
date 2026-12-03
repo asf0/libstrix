@@ -36,17 +36,18 @@ Against stock upstream vLLM on one gfx1151 APU, single stream, int8 KV
   slower than stock, apart from Qwen3.8-Flash-Next's short prompts on its
   disk-backed n-gram table.
 - **Accuracy:** KLD against stock 0.001-0.006 on Qwen3.6 and Qwen3.8-27B (97-99 %
-  top-1), higher on Flash-Next and gemma-4-26B; GSM8K unchanged within noise on
-  every model checked.
-- **Speculative decoding:** DFlash 2 decodes the FP8 27B at 29.6 tok/s (7.7
-  without a draft, 16.4 with MTP 2) and the FP8 35B at 85.1 (45.7 / 63.5);
-  LFM2.5's DSpark draft takes it from 51.7 to 66.7 tok/s.
+  top-1), higher on Flash-Next, gemma-4-26B and Raon-1-mini; GSM8K unchanged
+  within noise on every model checked.
+- **Speculative decoding:** every recipe but the bf16 LFM2.5 ships with a
+  draft model; served, one request, it decodes Qwen3.8-27B FP8 at 21.7 tok/s
+  (8.1 without), Muse-Glimmer-30B FP8 at 32.6 (7.9) and Qwen3.6-35B-A3B FP8
+  at 70.5 (46.5). Outputs match the no-draft run except at near-ties
+  (Sage-A1.5 FP8: one divergence just past the limit).
 - **Inkling 2 Mini** (NVFP4/MXFP8 experts, which gfx1151 has no FP4/FP8 hardware
-  for): prefill 2.6-2.7k tok/s from 2.7k to 21.5k tokens, decode 47 tok/s for
-  one request (62 with its DFlash 2 draft, 163 total for four) and 155 tok/s
-  total for 16 without a draft; recipe `inkling-2-mini-dflash2` (image 0.1.0
-  or later). See
-  [docs/performance.md](docs/performance.md#inkling-2-mini).
+  for): prefill 2.7k tok/s at 2k and 2.3k at 64k, decode 48.9 tok/s for one
+  request; served with its DFlash 2 draft 64.5 tok/s for one request and 108.4
+  for eight; recipe `inkling-2-mini-dflash2`. See
+  [docs/performance.md](docs/performance.md#summary).
 - **NPU prefill** (Flash-Next and the 27B bf16, on by itself where the XDNA2
   NPU is there, kernel 7.4+): libstrix's own NPU runtime and whole-array int8
   GEMM take the layers' input projections; served TTFT 8.0-9.2 % lower on the
@@ -117,7 +118,7 @@ capacity, the settings you can override (`GPU_UTIL`, `MAX_MODEL_LEN`, `MTP`,
 
 The image ships the [strix-vllm](https://github.com/asf0/strix-vllm) fork
 rather than stock vLLM: it streams Qwen3.8-Flash-Next's n-gram table from
-disk, runs Flint on ROCm, supports
+disk, runs Flint and Raon-1-mini on ROCm, supports
 `--use-replayssm` on the Qwen GDN models, hands Flint's and LFM2.5's hidden
 states to their DFlash 2 and DSpark drafts, and gives draft models their own
 KV cache pool. The kernels themselves run on stock vLLM.

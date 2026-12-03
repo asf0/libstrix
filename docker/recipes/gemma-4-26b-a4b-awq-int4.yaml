@@ -15,7 +15,7 @@ services:
       HF_REPO: cyankiwi/gemma-4-26B-A4B-it-AWQ-4bit
     command:
       - /models/gemma-4-26B-A4B-it-AWQ-4bit
-      - '--speculative-config={"method": "dflash", "model": "/models/gemma-4-26B-A4B-it-DFlash", "num_speculative_tokens": ${SPEC_TOKENS:-15}}'
+      - '--speculative-config={"method": "dflash", "model": "/models/gemma-4-26B-A4B-it-DFlash", "num_speculative_tokens": ${SPEC_TOKENS:-7}}'
       - --mm-encoder-attn-backend=TRITON_ATTN
       - --attention-backend=TRITON_ATTN
       - --kv-cache-dtype=int8_per_token_head
