@@ -11,7 +11,7 @@ docs, recipes or results.
 | `docs/docker.md` | the recipe table (weights, KV, tokens, 131k requests, images), overrides, per-recipe notes, memory guard, building the image | speed numbers |
 | `docs/kernels.md` | the `STRIX_DISABLE` kernel table, the kernel registry, what needs the strix-vllm fork, hardware notes, adding a kernel | model results |
 | `docs/performance.md` | setup and method, checkpoint notes, summary, speed, accuracy, per-model tables | recipe settings |
-| `docs/hot-ab.md` | the hot-swap A/B tool: usage, candidates, HIP side libraries, models checked, adding a model, noise, limits | model results |
+| `docs/hot-ab.md` | the hot-swap A/B tool: usage, launcher, persistent engine, screening, candidates, HIP side libraries, compiled models, models checked, adding a model, noise, limits | model results |
 | `NOTES.md`, `docs/handoff.md` | local working notes (gitignored, never published) | |
 
 New material goes into the file that owns its topic. Add a new `docs/*.md`
