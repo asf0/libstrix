@@ -1300,8 +1300,9 @@ class _EngineSession:
             lps = [{1: _LP(-0.1), 2: _LP(-2.0)} for _ in range(n)] if s.get("logprobs") else None
             m = types.SimpleNamespace(scheduled_ts=t, first_token_ts=first,
                                       last_token_ts=first + step * (n - 1), num_preemptions=0)
+            shift = 1 if self.arm.startswith("div") else 0  # "div*" arms diverge
             outs.append(types.SimpleNamespace(
-                outputs=[types.SimpleNamespace(token_ids=[(sum(p[:8]) + i) % 997
+                outputs=[types.SimpleNamespace(token_ids=[(sum(p[:8]) + i + shift) % 997
                                                           for i in range(n)], logprobs=lps)],
                 metrics=m))
         self.clock = first + step * max(s["n"] for s in sps) + 1
@@ -1314,6 +1315,8 @@ class _EngineSession:
         return {"counters": [{"name": "op", "total": 1, "capture": 1, "compiling": 0}]}
 
     def rpc(self, method, *a, **kw):
+        if method == "strix_swap" and Path(a[0]).stem.startswith("rej"):  # "rej*": refused
+            raise RuntimeError("strix_swap: the model is compiled; pass --recompile")
         self.arm = Path(a[0]).stem if method == "strix_swap" else "baseline"
         return {"mode": "recapture", "swap_s": 0.1, "release_s": 0.01, "capture_s": 0.05,
                 "graph_bytes": 2 ** 20, "capture_calls": 1, "num_capture_descs": 3,
@@ -1411,6 +1414,71 @@ def test_run_job_default_shape(tmp_path, capsys):
     assert list(data["rounds"][0]) == ["round", "arm", "metrics", "invalid", "check", "swap_s",
                                        "counters_before", "counters_after", "wall_s"]
     assert "screen" not in out
+
+
+def test_run_job_no_candidate_qualified(tmp_path, capsys):
+    """Candidates given, none qualified: no rounds (no baseline-only rounds),
+    results saved with the rejections, one HOTAB line, exit 1."""
+    code, data, out, _ = _run_fake(tmp_path, capsys, {}, ["rej1", "rej2"], rounds=5)
+    assert code == 1 and data["rounds"] == []
+    assert data["summary"]["rounds_skipped"] == "no candidate arm qualified"
+    assert {a: data["arms"][a]["status"] for a in ("rej1", "rej2")} == {
+        "rej1": "rejected", "rej2": "rejected"}
+    assert "pass --recompile" in data["arms"]["rej1"]["error"]
+    assert (f"HOTAB no candidate arm qualified (2 rejected, 0 excluded of 2): no rounds run; "
+            f"results {tmp_path / 'r.json'}") in out
+    assert "round 0 order" not in out and "round=0" not in out
+    # rejected and excluded (diverged) together; the screen is skipped the same way
+    code, data, out, _ = _run_fake(tmp_path, capsys, {}, ["rej", "div"], rounds=3, screen=3)
+    assert code == 1 and data["rounds"] == [] and "screen" not in data
+    assert data["arms"]["div"]["status"] == "diverged"
+    assert "no candidate arm qualified (1 rejected, 1 excluded of 2)" in out
+    assert "screen" not in out.replace("--screen", "")
+    # one qualified arm: the rounds run (exit 1 for the rejected one)
+    code, data, out, _ = _run_fake(tmp_path, capsys, {}, ["rej", "same"], rounds=2)
+    assert code == 1 and len(data["rounds"]) == 4 and "no candidate arm qualified" not in out
+
+
+def test_run_job_baseline_only_runs_its_rounds(tmp_path, capsys):
+    """--arm baseline alone (across-session comparisons) is not 'no
+    candidate qualified': its rounds run."""
+    code, data, out, _ = _run_fake(tmp_path, capsys, {}, [], rounds=3)
+    assert code == 0 and [r["arm"] for r in data["rounds"]] == ["baseline"] * 3
+    assert "no candidate arm qualified" not in out
+    assert "rounds_skipped" not in data["summary"]
+
+
+def test_primary_checked_without_sequential_options(tmp_path, capsys):
+    """--primary is checked whenever given, not only with --eliminate,
+    --stop-when-decided or --screen."""
+    for job, match in (
+        (util.Job(out="o", workload="prefill", primary="decode_tok_s_b1_ctx2048"),
+         r"--primary decode_tok_s_b1_ctx2048: not a metric of this workload \(prefill_s_2048, "),
+        (util.Job(out="o", workload="decode", primary="prefill_s_2048"),
+         "not a metric of this workload"),
+        (util.Job(out="o", primary="decode_tok_s_b2_ctx2048"), "not a metric of this workload"),
+        (util.Job(out="o", primary="bogus"), "--primary/--min-rounds"),
+    ):
+        with pytest.raises(ValueError, match=match):
+            util.plan_job(job)
+    plan = util.plan_job(util.Job(out="o", primary="accept_b1_ctx2048"))  # draft: run time
+    assert plan["sequential"] is None and plan["screen"] is None
+    util.plan_job(util.Job(out="o", workload="prefill", primary="prefill_s_8192"))
+    # the server's limits know whether there is a draft
+    limits = {"max_model_len": 16384, "draft": False}
+    errs = util.limit_errors(util.Job(out="o", primary="accept_b1_ctx2048"), plan, limits)
+    assert errs and "--primary accept_b1_ctx2048: not a metric of this workload" in errs[0]
+    assert util.limit_errors(util.Job(out="o", primary="accept_b1_ctx2048"), plan,
+                             {**limits, "draft": True}) == []
+    # the one-shot run stops before the engine starts
+    hot_ab = _hot_ab()
+    with pytest.raises(SystemExit) as e:
+        hot_ab.main(["--recipe", "raon-1-mini", "--out", str(tmp_path / "x.json"),
+                     "--workload", "prefill", "--primary", "decode_tok_s_b1_ctx2048"])
+    assert "--primary decode_tok_s_b1_ctx2048: not a metric of this workload" in str(e.value.code)
+    # and at run time, without a draft, accept_* is refused before any round
+    with pytest.raises(SystemExit, match="--primary accept_b1_ctx64: not a metric"):
+        _run_fake(tmp_path, capsys, {}, ["same"], rounds=1, primary="accept_b1_ctx64")
 
 
 def test_run_job_decode_workload(tmp_path, capsys):

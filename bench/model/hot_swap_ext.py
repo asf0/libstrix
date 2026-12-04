@@ -159,6 +159,11 @@ def counted(fn: Callable, name: str | None = None) -> Callable:
     return wrapper
 
 
+# Side libraries of hot_candidates/_hip.py loaded in this process, by torch
+# op namespace: a second library of one namespace would abort the process,
+# and _hip itself is purged after every job, so the record lives here.
+HOT_HIP_LIBS: dict = {}
+
 # Code objects Dynamo inlined in any compile of this process (the startup
 # compile and every recompile), recorded by _install_trace_log.
 _TRACED_CODES: set = set()
