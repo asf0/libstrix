@@ -902,7 +902,8 @@ def plan_job(job: Job) -> dict:
     sequential = screen = None
     seq = job.eliminate or job.stop_when_decided
     primary = job.primary or default_primary(job.depths, job.batches, job.workload)
-    if seq or job.screen:
+    # A given --primary is checked even when nothing sequential uses it.
+    if seq or job.screen or job.primary is not None:
         try:
             metric_direction(primary)
             if seq:
@@ -1229,11 +1230,11 @@ def limit_errors(job: Job, plan: dict, limits: dict) -> list[str]:
                     if need > max_len:
                         errs.append(f"batch {bs} at {d}: {need} tokens > the server's "
                                     f"max_model_len {max_len}")
-    seq = plan.get("sequential") or plan.get("screen")
-    if seq and limits.get("draft") is not None:
+    primary = (plan.get("sequential") or plan.get("screen") or {}).get("primary") or job.primary
+    if primary and limits.get("draft") is not None:
         names = metric_names(job.depths, job.batches, bool(limits["draft"]), job.workload)
-        if seq["primary"] not in names:
-            errs.append(f"--primary {seq['primary']}: not a metric of this workload "
+        if primary not in names:
+            errs.append(f"--primary {primary}: not a metric of this workload "
                         f"({', '.join(names)})")
     return errs
 

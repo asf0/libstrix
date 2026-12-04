@@ -30,7 +30,8 @@ Correctness: greedy 48 tokens with logprobs=2 on a few prompts at
 in-process after a recapture; the baseline is also compared with itself
 after a second restore + recapture (the engine's own run-to-run noise).
 Arms whose token ids diverge are not benchmarked unless
---allow-divergence. Each round re-checks one prompt.
+--allow-divergence; when candidates were given and none qualifies, no round
+runs (results saved, exit 1). Each round re-checks one prompt.
 
 An edited HIP kernel (a strix op's .hip source) comes in as its own small
 library: build it on the host with hot_hip_build.py (one op, ~15-40 s), then
@@ -262,8 +263,9 @@ def build_parser() -> argparse.ArgumentParser:
     ap.add_argument("--stop-when-decided", action="store_true",
                     help="end once every arm is decided on --primary (sequential)")
     ap.add_argument("--min-rounds", type=int, default=3, help="first look of the sequential design")
-    ap.add_argument("--primary", help="metric of the sequential decisions "
-                    "(default: the first decode_tok_s_*)")
+    ap.add_argument("--primary", help="metric of --eliminate, --stop-when-decided and --screen "
+                    "(default: the first decode_tok_s_*; prefill_s_<first depth> with "
+                    "--workload prefill); without them it is only checked against the workload")
     ap.add_argument("--resolution", type=float, default=0.005,
                     help="relative half-width that counts as decided (default 0.5 %%)")
     ap.add_argument("--rounds", type=int, default=10)
@@ -536,7 +538,7 @@ def run_job(session: Session, job: util.Job, plan: dict, settings: dict,
             for d in depths:
                 hold_for(bs, d)
     names = util.metric_names(depths, batches, bool(spec), job.workload)
-    primary = (sequential or screen or {}).get("primary")
+    primary = (sequential or screen or {}).get("primary") or job.primary
     if primary and primary not in names:
         raise SystemExit(f"--primary {primary}: not a metric of this workload "
                          f"({', '.join(names)})")
@@ -743,6 +745,10 @@ def run_job(session: Session, job: util.Job, plan: dict, settings: dict,
             continue
         _, info["verdict"] = util.qualify_verdict(info, job.allow_divergence)
         hotab(f"  {name}: {info['verdict']}")
+    # Candidates asked for and none left: rounds of the baseline alone would
+    # measure nothing (a baseline-only run, no candidate given, still runs).
+    requested = [n for n, p in arms.items() if p is not None]
+    none_qualified = bool(requested) and len(active) < 2
 
     def timed_round(rnd, label: str, name: str, wl: dict | None = None) -> dict:
         """Swap `name` in, re-check one prompt, time the workload: the
@@ -773,46 +779,41 @@ def run_job(session: Session, job: util.Job, plan: dict, settings: dict,
     # The screen: short rounds on the primary's cell, one look, the losers
     # dropped before the main rounds (whose statistics never see these).
     screen_out = None
-    if screen:
-        screen_rounds: list[dict] = []
-        dropped: dict[str, dict] = {}
+    if screen and not none_qualified:
         swl = {k: screen[k] for k in ("workload", "depths", "batches", "decode_steps",
                                        "prefill_reps")}
         t_screen = time.perf_counter()
         screen_active = active[:]
-        dec = None
-        if len(active) < 2:
-            hotab("screen: no candidate arm qualified; skipped")
-        else:
-            cell = (f"prefill at {swl['depths'][0]}" if swl["workload"] == "prefill" else
-                    f"batch {swl['batches'][0]} at {swl['depths'][0]}, "
-                    f"{swl['decode_steps']} decode steps")
-            hotab(f"screen: {screen['rounds']} rounds of {len(active)} arms on "
-                  f"{screen['primary']} ({cell}); one look at alpha {screen['alpha_look']:.4g} "
-                  f"(0.05 / {screen['planned_looks']} planned looks)")
-            srng = random.Random(f"screen-{job.seed}")
-            for r in range(screen["rounds"]):
-                order = active[:]
-                srng.shuffle(order)
-                hotab(f"screen round {r} order {order}")
-                for name in order:
-                    screen_rounds.append(timed_round(f"screen{r}", f"screen round={r} arm={name}",
-                                                     name, swl))
-            dec = util.sequential_decision(screen_rounds, active, screen["primary"],
-                                           screen["alpha_look"], job.resolution, eliminate=True)
-            for a, st_a in dec["arms"].items():
-                ci = st_a["ci"]
-                hotab(f"screen {a}: {st_a['verdict']}",
-                      "" if ci is None else
-                      f"rel {100 * st_a['rel_diff_mean']:+.2f}% "
-                      f"CI({1 - dec['alpha']:.4f}) [{100 * ci[0]:+.2f}, {100 * ci[1]:+.2f}]%"
-                      f" n={st_a['n']}")
-            dropped = util.screen_drop(dec, active, screen["keep"])
-            for a, d in dropped.items():
-                arm_info[a]["status"] = "dropped_in_screen"
-                arm_info[a]["screen"] = d
-                hotab(f"DROPPED {a} in the screen: {d['reason']}")
-            active = [a for a in active if a not in dropped]
+        screen_rounds: list[dict] = []
+        cell = (f"prefill at {swl['depths'][0]}" if swl["workload"] == "prefill" else
+                f"batch {swl['batches'][0]} at {swl['depths'][0]}, "
+                f"{swl['decode_steps']} decode steps")
+        hotab(f"screen: {screen['rounds']} rounds of {len(active)} arms on "
+              f"{screen['primary']} ({cell}); one look at alpha {screen['alpha_look']:.4g} "
+              f"(0.05 / {screen['planned_looks']} planned looks)")
+        srng = random.Random(f"screen-{job.seed}")
+        for r in range(screen["rounds"]):
+            order = active[:]
+            srng.shuffle(order)
+            hotab(f"screen round {r} order {order}")
+            for name in order:
+                screen_rounds.append(timed_round(f"screen{r}", f"screen round={r} arm={name}",
+                                                 name, swl))
+        dec = util.sequential_decision(screen_rounds, active, screen["primary"],
+                                       screen["alpha_look"], job.resolution, eliminate=True)
+        for a, st_a in dec["arms"].items():
+            ci = st_a["ci"]
+            hotab(f"screen {a}: {st_a['verdict']}",
+                  "" if ci is None else
+                  f"rel {100 * st_a['rel_diff_mean']:+.2f}% "
+                  f"CI({1 - dec['alpha']:.4f}) [{100 * ci[0]:+.2f}, {100 * ci[1]:+.2f}]%"
+                  f" n={st_a['n']}")
+        dropped = util.screen_drop(dec, active, screen["keep"])
+        for a, d in dropped.items():
+            arm_info[a]["status"] = "dropped_in_screen"
+            arm_info[a]["screen"] = d
+            hotab(f"DROPPED {a} in the screen: {d['reason']}")
+        active = [a for a in active if a not in dropped]
         wall = time.perf_counter() - t_screen
         screen_out = {
             "rounds": screen_rounds,
@@ -820,16 +821,14 @@ def run_job(session: Session, job: util.Job, plan: dict, settings: dict,
             "dropped": dropped,
             "arms": screen_active,
             "survivors": active,
-            "look": None if dec is None else {k: dec[k] for k in
-                                              ("alpha", "primary", "direction", "best", "arms")},
+            "look": {k: dec[k] for k in ("alpha", "primary", "direction", "best", "arms")},
             "wall_s": wall,
         }
-        if dec is not None:
-            hotab(f"screen: {len(active) - 1} of {len(screen_active) - 1} candidate arms go on "
-                  f"({', '.join(active[1:]) or 'none'}); {len(screen_rounds)} arm-rounds in "
-                  f"{wall:.0f} s")
-            print(f"\nscreen ({screen['rounds']} rounds, kept apart from the main rounds)")
-            print_table(screen_out["summary"], screen_rounds, swaps, screen_active)
+        hotab(f"screen: {len(active) - 1} of {len(screen_active) - 1} candidate arms go on "
+              f"({', '.join(active[1:]) or 'none'}); {len(screen_rounds)} arm-rounds in "
+              f"{wall:.0f} s")
+        print(f"\nscreen ({screen['rounds']} rounds, kept apart from the main rounds)")
+        print_table(screen_out["summary"], screen_rounds, swaps, screen_active)
 
     rounds: list[dict] = []
     first_result: dict[str, float] = {}
@@ -884,6 +883,14 @@ def run_job(session: Session, job: util.Job, plan: dict, settings: dict,
             },
         )
 
+    if none_qualified:
+        summary = full_summary()
+        summary["rounds_skipped"] = "no candidate arm qualified"
+        save(summary)
+        n_rej = sum(arm_info[a]["status"] == "rejected" for a in requested)
+        hotab(f"no candidate arm qualified ({n_rej} rejected, {len(requested) - n_rej} excluded"
+              f" of {len(requested)}): no rounds run; results {job.out}")
+        return 1
     if screen_out is not None:
         save()  # the screen's results, before the main rounds
     main_rounds = job.rounds

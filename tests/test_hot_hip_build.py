@@ -158,6 +158,194 @@ def test_hip_patch_refuses_other_signature(monkeypatch, tmp_path):
     assert getattr(torch.ops.strix, DECODE) is builtin
 
 
+SIG = "(Tensor(a!) out, int q_rows=1) -> ()"
+
+
+def _lib_at(d: Path, data: bytes = b"lib", **meta) -> str:
+    d.mkdir(parents=True, exist_ok=True)
+    lib = d / "x.so"
+    lib.write_bytes(data)
+    rec = {"namespace": "strix_hot_t", "op": DECODE, "schema": DECODE + SIG, "defines": [],
+           "arch": "gfx1151", "pch": "built", **meta}
+    (d / "x.so.json").write_text(json.dumps(rec))
+    return str(lib.resolve())
+
+
+def _reuse_lines(out: str) -> list[dict]:
+    return [json.loads(line.removeprefix("HOTHIP reuse "))
+            for line in out.splitlines() if line.startswith("HOTHIP reuse ")]
+
+
+def test_hip_namespace_registry_survives_the_purge(monkeypatch, tmp_path, capsys):
+    """The record of loaded namespaces lives on hot_swap_ext: a fresh _hip
+    (the purge after a job) reuses the library instead of loading it again."""
+    *_, loaded, _ = _fake_torch(monkeypatch, SIG)
+    _hip = _hip_module(monkeypatch)
+    lib = _lib_at(tmp_path / "a")
+    _hip.make_patch(lib)()()
+    _hip = _hip_module(monkeypatch)  # reloaded: LOADED is empty again
+    assert _hip.LOADED == {}
+    _hip.make_patch(lib)()()
+    assert loaded == [lib]
+    out = capsys.readouterr().out
+    assert out.count("HOTHIP load ") == 1
+    assert _reuse_lines(out) == [{"lib": "x.so", "namespace": "strix_hot_t", "loaded_from": lib,
+                                  "match": "same file"}]
+    reg = sys.modules["hot_swap_ext"].HOT_HIP_LIBS
+    assert list(reg) == ["strix_hot_t"] and reg["strix_hot_t"]["path"] == lib
+
+
+def test_hip_same_namespace_other_file(monkeypatch, tmp_path, capsys):
+    """Another file of a loaded namespace: identical bytes or the same build
+    record (precompiled headers aside) reuse the loaded op; another build
+    record is refused with both paths named, nothing loaded or patched."""
+    torch, builtin, side, loaded, _ = _fake_torch(monkeypatch, SIG)
+    _hip = _hip_module(monkeypatch)
+    a = _lib_at(tmp_path / "a")
+    _hip.make_patch(a)()()
+    copy = _lib_at(tmp_path / "copy")  # same bytes elsewhere
+    nopch = _lib_at(tmp_path / "nopch", b"lib, other cuid", pch="off")
+    for lib in (copy, nopch):
+        undo = _hip.make_patch(lib)()
+        getattr(torch.ops.strix, DECODE)("out")
+        undo()
+    assert loaded == [a] and side.calls == 2
+    assert [r["match"] for r in _reuse_lines(capsys.readouterr().out)] == [
+        "identical bytes", "same build, other bytes (precompiled headers: off here, built loaded)"]
+    other = _lib_at(tmp_path / "other", b"lib, another build", defines=["X=1"])
+    with pytest.raises(_hip.SideLibraryConflict) as e:
+        _hip.make_patch(other)()
+    msg = str(e.value)
+    assert other in msg and a in msg and "differ in defines" in msg and "abort" in msg
+    assert loaded == [a] and getattr(torch.ops.strix, DECODE) is builtin
+    assert other not in _hip.LOADED
+    assert sys.modules["hot_swap_ext"].HOT_HIP_LIBS["strix_hot_t"]["path"] == a
+
+
+def test_hip_namespace_registered_in_torch(monkeypatch, tmp_path, capsys):
+    """A namespace torch already has (a library loaded outside this loader):
+    not loaded again, the registered op is used."""
+    torch, _, _, loaded, _ = _fake_torch(monkeypatch, SIG)
+    asked = []
+
+    def find(name, overload):
+        asked.append(name)
+        if name != f"strix_hot_t::{DECODE}":
+            raise RuntimeError(f"Could not find schema for {name}.")
+
+    torch._C = types.SimpleNamespace(_dispatch_find_schema_or_throw=find)
+    _hip = _hip_module(monkeypatch)
+    _hip.make_patch(_lib_at(tmp_path / "a"))()()
+    assert loaded == [] and asked == [f"strix_hot_t::{DECODE}"]
+    assert _reuse_lines(capsys.readouterr().out)[0]["match"] == (
+        "registered before by a library this loader did not load")
+
+
+# A side library's registration without HIP: one op on the CPU key, built
+# with the host C++ compiler against the test python's torch (~2 s).
+CPU_LIB = r"""
+#include <torch/library.h>
+namespace strix { void myop(const at::Tensor& x, int64_t q_rows) {} }
+TORCH_LIBRARY(strix_hot_cputest01, m) { m.def("myop(Tensor x, int q_rows=1) -> ()"); }
+TORCH_LIBRARY_IMPL(strix_hot_cputest01, CPU, m) { m.impl("myop", &strix::myop); }
+"""
+
+DOUBLE_LOAD = r"""
+import importlib, json, sys
+import torch
+sys.path[:0] = [sys.argv[1], sys.argv[1] + "/hot_candidates"]
+torch.accelerator.synchronize = lambda: None  # no GPU in this test
+torch.cuda.mem_get_info = lambda: (1 << 30, 2 << 30)
+import hot_swap_ext
+import _hip
+libs = json.loads(sys.argv[2])
+_hip.load(libs["a"])
+del sys.modules["_hip"]  # the purge after a job
+import _hip
+for k in ("same", "copy", "nopch"):
+    meta, packet, stats = _hip.load(libs[k])
+    print("OK", k, stats["match"], packet.default._schema, flush=True)
+try:
+    _hip.load(libs["other"])
+except _hip.SideLibraryConflict as e:
+    print("REFUSED", e, flush=True)
+hot_swap_ext.HOT_HIP_LIBS.clear()  # no record: torch knows the namespace
+_hip.LOADED.clear()
+print("OK torch", _hip.load(libs["nopch"])[2]["match"], flush=True)
+print("ALIVE", flush=True)
+"""
+
+
+@pytest.fixture(scope="module")
+def cpu_libs(tmp_path_factory):
+    import importlib.util
+    import shutil
+    import subprocess
+
+    gxx = shutil.which("g++") or shutil.which("c++")
+    spec = importlib.util.find_spec("torch")
+    if gxx is None or spec is None or not spec.submodule_search_locations:
+        pytest.skip("needs a host C++ compiler and torch")
+    td = Path(next(iter(spec.submodule_search_locations)))
+    d = tmp_path_factory.mktemp("cpu_libs")
+    (d / "k.cpp").write_text(CPU_LIB)
+    a = d / "a" / "x.so"
+    a.parent.mkdir()
+    r = subprocess.run([gxx, "-O0", "-std=gnu++20", "-fPIC", "-shared", str(d / "k.cpp"),
+                        f"-I{td / 'include'}", f"-I{td / 'include/torch/csrc/api/include'}",
+                        f"-L{td / 'lib'}", "-lc10", "-ltorch_cpu", f"-Wl,-rpath,{td / 'lib'}",
+                        "-o", str(a)], capture_output=True, text=True, check=False)
+    if r.returncode != 0:
+        pytest.skip(f"cannot build a torch library here: {r.stderr[-300:]}")
+    meta = {"namespace": "strix_hot_cputest01", "op": "myop",
+            "schema": "myop(Tensor x, int q_rows=1) -> ()", "defines": [], "arch": "gfx1151",
+            "pch": "built"}
+    libs = {"a": str(a), "same": str(a)}
+    for name, extra, m in (("copy", b"", {}), ("nopch", b"\0cuid", {"pch": "off"}),
+                           ("other", b"\0other", {"schema": "myop(Tensor x) -> ()"})):
+        lib = d / name / "x.so"
+        lib.parent.mkdir()
+        lib.write_bytes(a.read_bytes() + extra)  # trailing bytes: dlopen ignores them
+        lib.with_suffix(".so.json").write_text(json.dumps({**meta, **m}))
+        libs[name] = str(lib)
+    a.with_suffix(".so.json").write_text(json.dumps(meta))
+    return libs
+
+
+def test_real_double_load_aborts_without_the_loader(cpu_libs):
+    """Why the loader exists: a second library of one namespace kills the
+    process from inside dlopen (no Python exception to catch)."""
+    import subprocess
+
+    code = ("import sys, torch\ntorch.ops.load_library(sys.argv[1])\n"
+            "torch.ops.load_library(sys.argv[2])\nprint('ALIVE')\n")
+    r = subprocess.run([sys.executable, "-c", code, cpu_libs["a"], cpu_libs["nopch"]],
+                       capture_output=True, text=True, timeout=300, check=False)
+    assert r.returncode != 0 and "ALIVE" not in r.stdout
+    assert "Only a single TORCH_LIBRARY can be used to register the namespace" in r.stderr
+
+
+def test_real_double_load_through_the_loader(cpu_libs):
+    """The same libraries through _hip.load in one process: reused or
+    refused, the process lives."""
+    import subprocess
+
+    r = subprocess.run([sys.executable, "-c", DOUBLE_LOAD, str(ROOT / "bench" / "model"),
+                        json.dumps(cpu_libs)], capture_output=True, text=True, timeout=300, check=False)
+    assert r.returncode == 0, r.stderr[-2000:]
+    lines = r.stdout.splitlines()
+    assert lines[-1] == "ALIVE"
+    assert sum(line.startswith("HOTHIP load ") for line in lines) == 1
+    ok = {line.split()[1]: line for line in lines if line.startswith("OK ")}
+    assert "same file" in ok["same"] and "identical bytes" in ok["copy"]
+    assert "same build, other bytes (precompiled headers: off here, built loaded)" in ok["nopch"]
+    assert "strix_hot_cputest01::myop(Tensor x, int q_rows=1) -> ()" in ok["nopch"]
+    assert "registered before by a library this loader did not load" in ok["torch"]
+    refused = next(line for line in lines if line.startswith("REFUSED "))
+    assert cpu_libs["other"] in refused and cpu_libs["a"] in refused
+    assert "differ in schema" in refused
+
+
 # -- plan(), op inference, lookup -----------------------------------------------
 
 
