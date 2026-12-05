@@ -47,6 +47,8 @@ FLAGS = {
     "--max-num-batched-tokens": ("max_num_batched_tokens", int),
     "--max-num-seqs": ("max_num_seqs", int),
     "--speculative-config": ("speculative_config", json.loads),
+    "--tokenizer": ("tokenizer", str),
+    "--engram-config": ("engram_config", json.loads),
 }
 # Student t, two-sided 95 %, df 1..30
 T975 = (
@@ -131,9 +133,9 @@ def recipe_llm_kwargs(target: str, base_env: dict | None = None) -> tuple[dict, 
 
     - kwargs: `model` (first command element) and the flags --kv-cache-dtype,
       --gpu-memory-utilization, --max-model-len, --max-num-batched-tokens,
-      --max-num-seqs and --speculative-config (omitted when absent), as
-      `--flag=value` or `--flag value`. Other flags are listed by
-      `recipe_ignored_flags`.
+      --max-num-seqs, --speculative-config, --tokenizer and --engram-config
+      (omitted when absent), as `--flag=value` or `--flag value`. Other flags
+      are listed by `recipe_ignored_flags`.
     - env: the service's `environment:` over the one of the service it
       extends (common.yaml), interpolated, empty values dropped, then the
       target overrides on top. `MTP=<n>` with n > 0 replaces the speculative
