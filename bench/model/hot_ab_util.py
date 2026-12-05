@@ -40,6 +40,12 @@ HARNESS_KEYS = ("KV", "NO_SPEC")
 # KV=<short name> -> vLLM's kv_cache_dtype (CacheDType has no "bf16").
 KV_ALIASES = {"bf16": "bfloat16", "fp16": "float16"}
 # --flag -> (vllm.LLM keyword, converter)
+def _switch(value: str | None) -> bool:
+    """A flag without a value (`--trust-remote-code`) is on; `=true` /
+    `=false` set it explicitly."""
+    return value is None or value.lower() in ("1", "true", "yes")
+
+
 FLAGS = {
     "--kv-cache-dtype": ("kv_cache_dtype", str),
     "--gpu-memory-utilization": ("gpu_memory_utilization", float),
@@ -48,7 +54,9 @@ FLAGS = {
     "--max-num-seqs": ("max_num_seqs", int),
     "--speculative-config": ("speculative_config", json.loads),
     "--tokenizer": ("tokenizer", str),
+    "--tokenizer-mode": ("tokenizer_mode", str),
     "--engram-config": ("engram_config", json.loads),
+    "--trust-remote-code": ("trust_remote_code", _switch),
 }
 # Student t, two-sided 95 %, df 1..30
 T975 = (
@@ -133,9 +141,10 @@ def recipe_llm_kwargs(target: str, base_env: dict | None = None) -> tuple[dict, 
 
     - kwargs: `model` (first command element) and the flags --kv-cache-dtype,
       --gpu-memory-utilization, --max-model-len, --max-num-batched-tokens,
-      --max-num-seqs, --speculative-config, --tokenizer and --engram-config
-      (omitted when absent), as `--flag=value` or `--flag value`. Other flags
-      are listed by `recipe_ignored_flags`.
+      --max-num-seqs, --speculative-config, --tokenizer, --tokenizer-mode,
+      --engram-config and --trust-remote-code (omitted when absent), as
+      `--flag=value` or `--flag value` (`--trust-remote-code` alone is True).
+      Other flags are listed by `recipe_ignored_flags`.
     - env: the service's `environment:` over the one of the service it
       extends (common.yaml), interpolated, empty values dropped, then the
       target overrides on top. `MTP=<n>` with n > 0 replaces the speculative
@@ -153,7 +162,7 @@ def recipe_llm_kwargs(target: str, base_env: dict | None = None) -> tuple[dict, 
     model, flags = _command(svc, lookup)
     kwargs: dict = {"model": model}
     for flag, value in flags:
-        if flag in FLAGS and value is not None:
+        if flag in FLAGS and (value is not None or FLAGS[flag][1] is _switch):
             key, conv = FLAGS[flag]
             kwargs[key] = conv(value)
     env = _env(path, svc, lookup, overrides)
