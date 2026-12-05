@@ -348,7 +348,8 @@ def _int8_linear(layer: Layer, env: _Env, k: int) -> list[Verdict]:
         if group:
             return [_v(layer, "any", "w8a8", None, VLLM, f"group {group}: strix W8A8 takes per-channel scales (int8.py can_implement)")]
         kern, why = env.explain("w8a16", weight_bits=8, group_size=0, rows=max(PREFILL_ROWS), dtype="bf16")
-        note = "the plugin runs w8a8_wmma_gemm at every row count (int8.py _apply_impl)"
+        note = ("w8a8_wmma_gemm at every row count, or with w8a8_decode (ARCH_GATED: Qwen4) "
+                "w8a16_skinny_gemm / w8a16_stream_gemm up to 8 / 32 rows (int8.py _apply_impl)")
         if kern and k % 128:
             note += f"; K={k} is not a multiple of 128, which the kernel needs and can_implement does not check"
         return [_v(layer, "any", "w8a8", kern, HIP if kern else VLLM, why or note)]
