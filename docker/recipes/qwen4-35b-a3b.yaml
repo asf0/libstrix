@@ -1,0 +1,40 @@
+# Qwen4-35B-A3B bf16, speculating with the checkpoint's own MTP head (MTP=<n>
+# draft tokens per step, MTP=0 for none). The bf16 n-gram (PLE) table, 38 GiB,
+# stays on disk ('"disk_offload": true') and its rows are read per step: that
+# leaves room for KV cache and the MTP head beside 71 GB of weights, at the
+# cost of piecewise CUDA graphs. '"disk_offload": false, "table_dtype": "int8"'
+# instead keeps the table in GPU memory as int8 rows (19.4 GiB, full graphs,
+# little KV left at GPU_UTIL=0.85). The docs/docker.md row (weights, KV cache,
+# KV tokens, 131k requests) comes from this recipe's smoke log at
+# GPU_UTIL=0.85.
+#
+#   docker compose -f qwen4-35b-a3b.yaml up -d
+#
+# Overrides go in .env (see .env.example) or the shell.
+services:
+  qwen4-35b-a3b:
+    extends:
+      file: common.yaml
+      service: strix
+    environment:
+      MTP: ${MTP:-2}
+      HF_REPO: Qwen/Qwen4-35B-A3B
+    command:
+      - /models/Qwen4-35B-A3B
+      # The checkpoint's own tokenizer needs remote code and tiktoken;
+      # tokenizer-compat is the same vocabulary as a plain HF tokenizer with a
+      # Jinja chat template (qwen3_coder-style tool calls, <think> reasoning).
+      - --tokenizer=/models/Qwen4-35B-A3B/tokenizer-compat
+      - --mm-encoder-attn-backend=TRITON_ATTN
+      - '--engram-config={"disk_offload": true}'
+      - --kv-cache-dtype=fp8
+      - --gpu-memory-utilization=${GPU_UTIL:-0.85}
+      - --max-model-len=${MAX_MODEL_LEN:-131072}
+      - --max-num-batched-tokens=${MAX_BATCHED_TOKENS:-16384}
+      - --max-num-seqs=${MAX_NUM_SEQS:-8}
+      # Tool calls and reasoning come back parsed, as chat clients expect.
+      - --enable-auto-tool-choice
+      - --tool-call-parser=qwen3_coder
+      - --reasoning-parser=qwen3
+      # Sampling defaults (Qwen4 model card, thinking mode); a request's own values win.
+      - '--override-generation-config={"temperature": 1.0, "top_p": 0.95, "top_k": 20}'

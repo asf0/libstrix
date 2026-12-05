@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""Qwen3.8-Flash-Next (qwen4_exp) prefill swaps.
+"""Qwen3.8-Flash-Next and Qwen4-35B-A3B (qwen4_exp) prefill swaps.
 
 qsa_rows: QSA sparse attention for prefill. Two strix kernels:
 - qsa_union_attn_bf16 (csrc/attn/qsa_union_bf16.hip) for a single request of
