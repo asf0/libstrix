@@ -46,6 +46,10 @@ int strix_npu_wait_host(const void* rt, std::size_t bank, std::uint32_t seq, std
 int strix_npu_check_error(const void* rt);
 int strix_npu_close(void* rt);
 int strix_npu_take_stats(const void* rt, std::uint64_t* out);
+// ABI version 3.
+std::size_t strix_npu_layer_panels(const void* rt, std::size_t layer, int shape);
+int strix_npu_set_keepalive(void* rt, std::uint64_t ms);
+int strix_npu_counters(const void* rt, std::uint64_t* out, std::size_t n);
 // ABI version 2.
 struct strix_npu_program_info {
   std::uint32_t struct_size, kind, rows, row_granularity, k, panel_n, panels, pitch, c_type, shift, a_scaled, lean;
@@ -446,13 +450,14 @@ struct Fixture {
 
   Fixture() { options.watchdog = std::chrono::seconds(3); }
 
-  // layers: (index, shape) with a few live columns each.
+  // layers: (index, shape) with min(n_live, the shape's pitch) live columns each.
   void open(std::size_t rows_max, std::size_t banks,
-            std::vector<std::pair<std::size_t, Shape>> layers = {{5, Shape::GdnIn}}) {
+            std::vector<std::pair<std::size_t, Shape>> layers = {{5, Shape::GdnIn}}, std::size_t n_live = 3) {
     Builder b(rows_max);
     for (auto& [index, shape] : layers) {
-      const auto w = weight(3);
-      b.add_layer(index, shape, w.data(), 3);
+      const std::size_t n = std::min<std::size_t>(n_live, shape_pitch(shape));
+      const auto w = weight(n);
+      b.add_layer(index, shape, w.data(), n);
     }
     provider->available.insert({0, padded_rows(static_cast<std::uint32_t>(rows_max))});
     provider->available.insert({1, padded_rows(static_cast<std::uint32_t>(rows_max))});
@@ -496,10 +501,11 @@ TEST(runtime_open_arenas_and_teardown) {
   CHECK(f.sys.ctxs[1].num_tiles == 32 && f.sys.ctxs[1].max_opc == 1 && f.sys.ctxs[1].qos.priority == 0);
   CHECK(f.sys.power_modes.empty());
   CHECK_EQ(f.provider->loads, 2);
-  // BOs: heap, PDI, a lean and a full stream per shape, per bank A + 2 C, B
-  // panels 14 + 12 + 14, and per (layer, bank) the panel commands plus the chain.
-  const std::size_t commands = 2 * ((14 + 1) + (12 + 1) + (14 + 1));
-  CHECK_EQ(f.sys.live_bos(), 1u + 1 + 4 + 2 * 3 + 40 + commands);
+  // BOs: heap, PDI, a lean and a full stream per shape, per bank A + 2 C, the
+  // B panels holding live columns (3 columns: one per layer), and per (layer,
+  // bank) the panel commands plus the chain.
+  const std::size_t commands = 2 * ((1 + 1) + (1 + 1) + (1 + 1));
+  CHECK_EQ(f.sys.live_bos(), 1u + 1 + 4 + 2 * 3 + 3 + commands);
   // The userptr BOs are the arenas themselves.
   std::size_t userptrs = 0;
   bool found_a = false;
@@ -518,7 +524,7 @@ TEST(runtime_open_arenas_and_teardown) {
 
 TEST(runtime_kick_wait_retire) {
   Fixture f;
-  f.open(300, 1, {{5, Shape::GdnIn}, {5, Shape::QsaIn}});
+  f.open(300, 1, {{5, Shape::GdnIn}, {5, Shape::QsaIn}}, 16800);  // every panel live
   Runtime& rt = *f.rt;
   f.gpu->take_log();
   CHECK_THROWS(rt.kick(6, Shape::GdnIn, 0, 10, stream(1)), "is not resident");
@@ -565,14 +571,13 @@ TEST(runtime_kick_wait_retire) {
   }
   CHECK_EQ(b_addrs.size(), 14u);
   // Each B address is a resident SHMEM BO the submission holds, holding the packed panel.
-  const auto w3 = weight(3);
-  const auto packed = pack_chain_layer(quantize_weight(w3.data(), 3), 14);
+  const auto wl = weight(16800);
+  const auto packed = pack_chain_layer(quantize_weight(wl.data(), 16800), 14);
   std::size_t matched = 0;
   for (std::uint32_t h : held) {
     const FakeBo& bo = f.sys.bos[h];
     if (bo.type == AMDXDNA_BO_SHMEM && !bo.userptr && b_addrs.count(reinterpret_cast<std::uint64_t>(bo.host)))
-      matched += std::memcmp(bo.host, packed[0].data(), kChainPanelBytes) == 0 ||
-                 std::memcmp(bo.host, packed[1].data(), kChainPanelBytes) == 0;
+      for (std::size_t p = 0; p < 14; ++p) matched += std::memcmp(bo.host, packed[p].data(), kChainPanelBytes) == 0;
   }
   CHECK_EQ(matched, 14u);
 
@@ -611,6 +616,74 @@ TEST(runtime_kick_wait_retire) {
   rt.retire(0, 4, stream(2));
   rt.close();
   CHECK_EQ(f.sys.live_bos(), 0u);
+}
+
+TEST(runtime_panel_trimming) {
+  // A chain runs the panels holding live columns only, and only those are resident.
+  Fixture f;
+  Builder b(64);
+  const std::size_t lives[3] = {3, 1201, 16800};
+  for (std::size_t i = 0; i < 3; ++i) {
+    const auto w = weight(lives[i]);
+    b.add_layer(i, Shape::GdnIn, w.data(), lives[i]);
+  }
+  const auto w = weight(2400);
+  b.add_layer(7, Shape::QsaIn, w.data(), 2400);
+  f.provider->available.insert({0, 64});
+  f.provider->available.insert({1, 64});
+  f.rt = Runtime::open(std::move(b), f.gpu, f.sys, f.provider, 1, f.options);
+  Runtime& rt = *f.rt;
+  CHECK(rt.layer_panels(0, Shape::GdnIn) == 1 && rt.layer_panels(1, Shape::GdnIn) == 2 &&
+        rt.layer_panels(2, Shape::GdnIn) == 14 && rt.layer_panels(7, Shape::QsaIn) == 2);
+  CHECK_THROWS(rt.layer_panels(7, Shape::GdnIn), "is not resident");
+  CHECK_EQ(strix_npu_layer_panels(&rt, 1, 0), 2u);
+  CHECK_EQ(strix_npu_layer_panels(&rt, 9, 0), 0u);
+  // Resident B panels: 1 + 2 + 14 + 2.
+  std::size_t panels = 0;
+  for (auto& [h, bo] : f.sys.bos) panels += bo.type == AMDXDNA_BO_SHMEM && !bo.userptr && bo.size == kChainPanelBytes;
+  CHECK_EQ(panels, 19u);
+  const std::pair<std::size_t, Shape> kicks[4] = {{0, Shape::GdnIn}, {1, Shape::GdnIn}, {2, Shape::GdnIn}, {7, Shape::QsaIn}};
+  const std::uint32_t want[4] = {1, 2, 14, 2};
+  for (std::size_t i = 0; i < 4; ++i) {
+    rt.prepare_bank(0, stream(1));
+    const std::uint32_t seq = rt.kick(kicks[i].first, kicks[i].second, 0, 64, stream(1));
+    rt.wait_host(0, seq);
+    CHECK_EQ(f.sys.submission(i).words[1], want[i]);
+    rt.retire(0, seq, stream(1));
+  }
+  // The scales still cover the whole pitch, zero past the live columns.
+  const std::vector<float>& s1 = rt.layer_scales(1, Shape::GdnIn);
+  CHECK(s1.size() == 16800 && s1[1200] != 0.0f && s1[1201] == 0.0f);
+  rt.close();
+  CHECK_EQ(f.sys.live_bos(), 0u);
+}
+
+TEST(runtime_keepalive) {
+  Fixture f;
+  f.open(64, 1);
+  Runtime& rt = *f.rt;
+  // Off by default: no queries while idle.
+  std::this_thread::sleep_for(std::chrono::milliseconds(60));
+  CHECK_EQ(f.sys.fw_queries.load(), 0);
+  CHECK_EQ(rt.counters().keepalives, 0u);
+  CHECK_EQ(strix_npu_set_keepalive(&rt, 3'600'001), -1);
+  CHECK_EQ(strix_npu_set_keepalive(&rt, 10), 0);
+  CHECK(f.eventually([&] { return rt.counters().keepalives >= 3; }));
+  CHECK(f.sys.fw_queries.load() >= 3);
+  std::uint64_t c[3] = {0, 0, 0};
+  CHECK_EQ(strix_npu_counters(&rt, c, 3), 0);
+  CHECK(c[0] >= 3 && c[1] == 0);
+  // A chain still runs while the keep-alive is on; off again stops the queries.
+  rt.prepare_bank(0, stream(1));
+  const std::uint32_t seq = rt.kick(5, Shape::GdnIn, 0, 64, stream(1));
+  rt.wait_host(0, seq);
+  rt.retire(0, seq, stream(1));
+  rt.set_keepalive(std::chrono::milliseconds(0));
+  std::this_thread::sleep_for(std::chrono::milliseconds(20));
+  const int seen = f.sys.fw_queries.load();
+  std::this_thread::sleep_for(std::chrono::milliseconds(60));
+  CHECK_EQ(f.sys.fw_queries.load(), seen);
+  rt.close();
 }
 
 TEST(runtime_row_variants) {
@@ -898,6 +971,13 @@ TEST(options_from_env) {
   ::unsetenv("STRIX_NPU_QUEUE");
   ::setenv("STRIX_NPU_POWER", "max", 1);
   CHECK_THROWS(Options::from_env(), "STRIX_NPU_POWER: 'max'");
+  ::unsetenv("STRIX_NPU_POWER");
+  CHECK(Options::from_env().keepalive.count() == 0);
+  ::setenv("STRIX_NPU_KEEPALIVE_MS", "2000", 1);
+  CHECK(Options::from_env().keepalive == std::chrono::milliseconds(2000));
+  ::setenv("STRIX_NPU_KEEPALIVE_MS", "2s", 1);
+  CHECK_THROWS(Options::from_env(), "STRIX_NPU_KEEPALIVE_MS: '2s'");
+  ::unsetenv("STRIX_NPU_KEEPALIVE_MS");
   for (const char* v : {"STRIX_NPU_POWER", "STRIX_NPU_PRIORITY", "STRIX_NPU_RELAY", "STRIX_NPU_QUEUE"})
     ::unsetenv(v);
 }
@@ -1175,8 +1255,8 @@ TEST(runtime_chain_programs) {
   Fixture f;
   f.provider->all = true;
   Builder b(200);
-  const auto w = weight(3);
-  b.add_layer(5, Shape::GdnIn, w.data(), 3);
+  const auto w = weight(3), wg = weight(16800);  // the GdnIn layer has every panel live
+  b.add_layer(5, Shape::GdnIn, wg.data(), 16800);
   b.add_layer(5, Shape::QsaIn, w.data(), 3);
   b.set_shift(Shape::QsaIn, 4);
   const std::uint32_t auto_shift = b.shift(Shape::GdnIn);
@@ -1192,7 +1272,7 @@ TEST(runtime_chain_programs) {
   CHECK(info.kind == ProgramKind::Chain && info.rows == 160 && info.shift == 4 && info.pdi.empty() && info.streams.empty());
   CHECK(rt.program_info(Shape::GdnIn, 200).shift == auto_shift);
   const std::vector<float>& sc = rt.layer_scales(5, Shape::GdnIn);
-  CHECK(sc.size() == 16800 && sc[2] > 0 && sc[3] == 0.0f);
+  CHECK(sc.size() == 16800 && sc[2] > 0 && sc[16799] > 0);
   CHECK_THROWS(rt.layer_scales(6, Shape::GdnIn), "is not resident");
   // A chain of 14 lean commands against chain B panels.
   const std::uint32_t seq = rt.kick(5, Shape::GdnIn, 0, 200, stream(1));
@@ -1202,7 +1282,7 @@ TEST(runtime_chain_programs) {
   std::uint32_t cw[17];
   std::memcpy(cw, f.sys.bos[sub.words[7]].host, sizeof(cw));
   CHECK_EQ(cw[6], std::strlen("lean-gdn_in-208"));
-  const auto packed = pack_chain_layer(quantize_weight(w.data(), 3), 14);
+  const auto packed = pack_chain_layer(quantize_weight(wg.data(), 16800), 14);
   const std::uint64_t b0 = cw[9] | (std::uint64_t{cw[10]} << 32);
   CHECK(std::memcmp(reinterpret_cast<const void*>(b0), packed[0].data(), kChainPanelBytes) == 0);
   std::memcpy(cw, f.sys.bos[sub.words[7 + 2 * 13]].host, sizeof(cw));
@@ -1317,7 +1397,7 @@ TEST(builder_rejects_wide_layers) {
 }
 
 TEST(c_api_v2) {
-  CHECK_EQ(strix_npu_abi_version(), 2u);
+  CHECK_EQ(strix_npu_abi_version(), 3u);
   struct strix_npu_program_info info{};
   CHECK_EQ(strix_npu_geometry(1, 0, 8192, 7, &info), -1);
   CHECK(std::string(strix_npu_last_error()).find("struct_size 0") != std::string::npos);

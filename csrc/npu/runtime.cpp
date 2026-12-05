@@ -162,6 +162,14 @@ Options Options::from_env() {
   if (qos != kNone) o.priority = kQos[qos];
   o.relay_block = env_index("STRIX_NPU_RELAY", {"poll", "block"}, 0) == 1;
   o.queue = 1 + env_index("STRIX_NPU_QUEUE", {"1", "2", "3", "4"}, 0);
+  if (const char* v = std::getenv("STRIX_NPU_KEEPALIVE_MS"); v && *v) {
+    char* end = nullptr;
+    errno = 0;
+    const unsigned long long ms = std::strtoull(v, &end, 10);
+    if (errno != 0 || *end != '\0' || ms > 3'600'000)
+      fail(std::string("STRIX_NPU_KEEPALIVE_MS: '") + v + "' is not a number of ms in 0..3600000");
+    o.keepalive = std::chrono::milliseconds(ms);
+  }
   return o;
 }
 
@@ -306,15 +314,42 @@ class Ledger {
     return true;
   }
 
-  // The oldest posted work; with `wait`, blocks until there is some or the
-  // queue is closed (then nothing).
-  std::optional<Work> take(bool wait) {
+  // The oldest posted work; with `wait`, blocks until there is some, the
+  // queue is closed (then nothing, `*closed` true) or `until` passes (nothing).
+  std::optional<Work> take(bool wait, std::optional<Clock::time_point> until = std::nullopt,
+                           bool* closed = nullptr) {
     std::unique_lock g(mu_);
-    if (wait) work_cv_.wait(g, [&] { return queue_closed_ || !queue_.empty(); });
+    const std::uint64_t gen = settings_gen_;  // a set_keepalive call also ends the wait
+    auto ready = [&] { return queue_closed_ || !queue_.empty() || settings_gen_ != gen; };
+    if (wait && until)
+      work_cv_.wait_until(g, *until, ready);
+    else if (wait)
+      work_cv_.wait(g, ready);
+    if (closed) *closed = queue_closed_ && queue_.empty();
     if (queue_.empty()) return std::nullopt;
     Work w = queue_.front();
     queue_.pop_front();
     return w;
+  }
+
+  // The keep-alive interval (0: off); a change wakes the submit thread.
+  void set_keepalive(std::chrono::milliseconds ms) {
+    std::lock_guard g(mu_);
+    keepalive_ = ms;
+    ++settings_gen_;
+    work_cv_.notify_all();
+  }
+  std::chrono::milliseconds keepalive() {
+    std::lock_guard g(mu_);
+    return keepalive_;
+  }
+  void count(std::uint64_t Counters::*which) {
+    std::lock_guard g(mu_);
+    ++(counters_.*which);
+  }
+  Counters counters() {
+    std::lock_guard g(mu_);
+    return counters_;
   }
 
   void close_queue() {
@@ -389,6 +424,9 @@ class Ledger {
   std::size_t submitted_ = 0;  // chains handed to the driver and not yet collected
   bool thread_gone_ = false;
   std::array<ShapeStats, kShapes> stats_{};
+  std::chrono::milliseconds keepalive_{0};
+  std::uint64_t settings_gen_ = 0;
+  Counters counters_{};
 };
 
 // ---- The submit thread ---------------------------------------------------------------
@@ -456,10 +494,17 @@ class Submitter {
   }
 
   void loop() {
+    last_activity_ = Clock::now();
     for (;;) {
       if (!next_ && running_.size() < opt_.queue) {
-        next_ = ledger_.take(running_.empty());
-        if (!next_ && running_.empty()) return;  // queue closed, nothing left on the NPU
+        bool closed = false;
+        const bool idle = running_.empty();
+        next_ = ledger_.take(idle, idle ? keepalive_due() : std::nullopt, &closed);
+        if (!next_ && idle) {
+          if (closed) return;  // queue closed, nothing left on the NPU
+          keep_alive();        // idle for the keep-alive interval (or its setting changed)
+          continue;
+        }
       }
       if (next_ && try_submit()) continue;
       if (!running_.empty()) collect();
@@ -484,6 +529,7 @@ class Submitter {
     std::unique_ptr<Chain> chain;
     std::size_t context = 0;
     bool lean = false;  // its streams assume a clean context
+    bool full = false;  // it runs the program's recovery streams
   };
   struct Running {
     Work work;
@@ -491,6 +537,30 @@ class Submitter {
     std::uint64_t point = 0;
     Clock::time_point submitted;
   };
+
+  // When the next keep-alive query is due, or nothing when it is off.
+  std::optional<Clock::time_point> keepalive_due() {
+    if (keepalive_broken_) return std::nullopt;
+    const std::chrono::milliseconds ms = ledger_.keepalive();
+    if (ms.count() <= 0) return std::nullopt;
+    return last_activity_ + ms;
+  }
+
+  // A firmware query: the driver resumes the device for it and restarts its
+  // autosuspend timer, so an idle NPU stays out of runtime suspend. A refused
+  // query is printed once and turns the keep-alive off.
+  void keep_alive() {
+    const std::optional<Clock::time_point> due = keepalive_due();
+    if (!due || Clock::now() < *due) return;  // woken early (a setting changed)
+    try {
+      (void)dev_.firmware_version();
+      ledger_.count(&Counters::keepalives);
+    } catch (const std::exception& e) {
+      keepalive_broken_ = true;
+      std::fprintf(stderr, "strix-npu: keep-alive query failed, keep-alive off: %s\n", e.what());
+    }
+    last_activity_ = Clock::now();
+  }
 
   void apply_power(PowerMode mode) {
     try {
@@ -564,6 +634,7 @@ class Submitter {
     BuiltChain built;
     built.context = prog.context;
     built.lean = prog.info.streams_lean && !full;
+    built.full = full;
     const std::vector<Bo>& streams = full ? prog.full : prog.normal;
     std::vector<const Command*> order;
     for (std::size_t p = 0; p < layer.panels; ++p) {
@@ -612,6 +683,9 @@ class Submitter {
       // After a failure, or on a context whose PDI leaves no lean state, this
       // chain runs the full streams; the next one is lean again.
       if (c->lean && needs_full_[ctx]) c = &chain(w.slot, w.bank, w.rows, true);
+      if (last_context_ && *last_context_ != ctx) ledger_.count(&Counters::context_switches);
+      last_context_ = ctx;
+      if (!c->lean && c->full) ledger_.count(&Counters::full_chains);
       Running r{w, c, 0, Clock::now()};
       ledger_.count_submitted(1);
       try {
@@ -673,6 +747,7 @@ class Submitter {
       needs_full_[r.chain->context] = true;  // the context may have stopped mid-chain
     }
     previous_end_ = Clock::now();
+    last_activity_ = previous_end_;
     if (v.ok) ledger_.add_stats(r.work.shape, v);
     ledger_.settle(r.work.bank, r.work.ticket, std::move(v));
     ledger_.count_submitted(-1);
@@ -694,6 +769,9 @@ class Submitter {
   std::optional<std::string> broken_;  // a failure this thread saw; later work fails until forgiven
   std::uint64_t broken_amnesty_ = 0;
   Clock::time_point previous_end_{};
+  Clock::time_point last_activity_{};  // the last chain's end or keep-alive query
+  bool keepalive_broken_ = false;
+  std::optional<std::size_t> last_context_;
 
   struct PowerBack {
     Device* dev = nullptr;
@@ -791,6 +869,7 @@ struct Runtime::Impl {
   std::vector<std::unique_ptr<BankBuffers>> banks;
   std::vector<std::pair<std::size_t, Shape>> layers;  // resident (layer, shape), in builder order
   std::vector<std::vector<float>> scales;             // per entry of `layers`
+  std::vector<std::size_t> panels;                    // per entry of `layers`: panels its chains run
   std::shared_ptr<Ledger> ledger;
   std::thread thread;
   bool closed = false;
@@ -860,7 +939,11 @@ void Runtime::Impl::setup(Builder&& builder, std::size_t nbanks) {
     if (l.weight.n_live > p.pitch)
       fail("layer " + std::to_string(l.layer) + " " + shape_name(l.shape) + " has " +
            std::to_string(l.weight.n_live) + " output columns, its program " + std::to_string(p.pitch));
-    resident.push_back({l.shape, pack_chain_layer(l.weight, p.panels)});
+    // Only the panels holding live columns: a chain of fewer commands, and
+    // fewer resident panels.
+    const std::size_t live_panels = (l.weight.n_live + p.panel_n - 1) / p.panel_n;
+    resident.push_back({l.shape, pack_chain_layer(l.weight, live_panels)});
+    panels.push_back(live_panels);
     layers.emplace_back(l.layer, l.shape);
     scales.push_back(column_scales(l.weight, p.pitch));
     std::vector<std::int8_t>().swap(l.weight.codes);  // in the panels now
@@ -893,6 +976,7 @@ void Runtime::Impl::setup(Builder&& builder, std::size_t nbanks) {
   }
   ledger = std::make_shared<Ledger>(nbanks, std::move(flags));
   ledger->set_capacity(nbanks);
+  ledger->set_keepalive(options.keepalive);
   s.sys = sys;
   s.gpu = gpu;
   s.provider = provider;
@@ -962,6 +1046,17 @@ Program Runtime::program_info(Shape shape, std::size_t rows) {
 const std::vector<float>& Runtime::layer_scales(std::size_t layer, Shape shape) const {
   return impl_->scales[impl_->slot(layer, shape)];
 }
+
+std::size_t Runtime::layer_panels(std::size_t layer, Shape shape) const {
+  return impl_->panels[impl_->slot(layer, shape)];
+}
+
+void Runtime::set_keepalive(std::chrono::milliseconds ms) {
+  if (ms.count() < 0 || ms > std::chrono::hours(1)) fail("keep-alive must be 0..3600000 ms");
+  impl_->ledger->set_keepalive(ms);
+}
+
+Counters Runtime::counters() const { return impl_->ledger->counters(); }
 
 void Runtime::check_error() { impl_->ledger->throw_fault(); }
 

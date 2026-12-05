@@ -23,7 +23,7 @@ NPU_PY = Path(__file__).resolve().parents[1] / "python/strix_vllm/npu.py"
 def declared() -> list[str]:
     """Function names of the `sig` table in npu.py (read, not imported: it needs torch)."""
     names = re.findall(r'^\s+"(strix_npu_\w+)": \(\[', NPU_PY.read_text(), flags=re.MULTILINE)
-    assert len(names) == 21, names
+    assert len(names) == 24, names  # 21 of ABI 2, 3 of ABI 3
     return names
 
 
@@ -163,7 +163,7 @@ def test_v2_without_a_device():
     bind_v2(L)
     for name in V2:
         assert hasattr(L, name), name
-    assert L.strix_npu_abi_version() == 2
+    assert L.strix_npu_abi_version() == 3
     assert ctypes.sizeof(ProgramInfo) == 88
 
     info = ProgramInfo()
@@ -213,9 +213,27 @@ def test_v2_without_a_device():
     assert L.strix_npu_clear_error(None) == -1
 
 
+def test_v3_without_a_device():
+    """ABI 3: panel trimming, keep-alive and counters refuse a null runtime."""
+    L = load()
+    bind(L)
+    vp, sz, i, u64 = ctypes.c_void_p, ctypes.c_size_t, ctypes.c_int, ctypes.c_uint64
+    L.strix_npu_abi_version.restype = ctypes.c_uint32
+    assert L.strix_npu_abi_version() >= 3
+    L.strix_npu_layer_panels.argtypes, L.strix_npu_layer_panels.restype = [vp, sz, i], sz
+    L.strix_npu_set_keepalive.argtypes, L.strix_npu_set_keepalive.restype = [vp, u64], i
+    L.strix_npu_counters.argtypes, L.strix_npu_counters.restype = [vp, ctypes.POINTER(u64), sz], i
+    assert L.strix_npu_layer_panels(None, 0, 0) == 0
+    assert b"null runtime" in L.strix_npu_last_error()
+    assert L.strix_npu_set_keepalive(None, 1000) == -1
+    out = (u64 * 3)()
+    assert L.strix_npu_counters(None, out, 3) == -1
+
+
 if __name__ == "__main__":
     test_every_declared_function_is_exported()
     test_python_binds_the_v2_functions_it_needs()
     test_calls_without_a_device()
     test_v2_without_a_device()
+    test_v3_without_a_device()
     print("ok")

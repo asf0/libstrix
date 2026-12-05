@@ -65,6 +65,7 @@ class FakeSys final : public Sys {
   int set_state_errno = 0;              // SET_STATE fails with this
   std::string status = "CapEff:\t0000000000004000\nVmPin:\t       0 kB\n";
   std::uint64_t memlock_soft = ~0ull, memlock_hard = ~0ull;
+  std::atomic<int> fw_queries{0};       // DRM_AMDXDNA_QUERY_FIRMWARE_VERSION calls
 
   // ---- observations (lock `mu` when the relay may be running) ----
   std::mutex mu;
@@ -224,6 +225,7 @@ class FakeSys final : public Sys {
       return 0;
     }
     if (a.param == DRM_AMDXDNA_QUERY_FIRMWARE_VERSION) {
+      ++fw_queries;
       amdxdna_drm_query_firmware_version v{1, 2, 3, 4};
       std::memcpy(out, &v, std::min<std::size_t>(a.buffer_size, sizeof(v)));
       return 0;

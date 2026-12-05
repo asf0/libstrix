@@ -43,6 +43,17 @@
 //   STRIX_NPU_QUEUE=1..4
 //       Chains handed to the driver at once: above 1 the next bank's chain is
 //       submitted behind the running one when it uses the same context.
+//   STRIX_NPU_KEEPALIVE_MS=<ms>
+//       After that long without a chain the submit thread sends the driver a
+//       firmware-version query (and again every <ms> while idle), which keeps
+//       the device out of runtime suspend: the amdxdna driver suspends an NPU
+//       idle for its autosuspend delay (5 s) and the first chain after a
+//       resume takes ~90-130 ms more. 0 or unset: off (set_keepalive also
+//       sets it).
+//
+// A layer's chain runs only the panels that hold its live columns
+// (ceil(n_live / 1200) commands); the C columns of the other panels are not
+// written by its kicks.
 #pragma once
 
 #include <array>
@@ -75,6 +86,7 @@ struct Options {
   std::uint32_t priority = 0;                            // STRIX_NPU_PRIORITY
   bool relay_block = false;                              // STRIX_NPU_RELAY=block
   unsigned queue = 1;                                    // STRIX_NPU_QUEUE
+  std::chrono::milliseconds keepalive{0};                // STRIX_NPU_KEEPALIVE_MS, 0: off
   const char* device_path = Device::kDefaultPath;
   // Reads the STRIX_NPU_* variables above; an unknown value throws Error.
   static Options from_env();
@@ -127,6 +139,13 @@ struct ShapeStats {
   std::uint64_t kick_to_done_ns = 0;
 };
 
+// Running totals since open (diagnostics).
+struct Counters {
+  std::uint64_t keepalives = 0;        // keep-alive queries sent
+  std::uint64_t context_switches = 0;  // chains submitted on another hardware context than the one before
+  std::uint64_t full_chains = 0;       // chains that ran the recovery (full) streams
+};
+
 class Runtime {
  public:
   // Takes the builder's layers. Throws Error on any failure, with everything
@@ -155,6 +174,12 @@ class Runtime {
   // The weight scale of every C column of layer (`layer`, `shape`): pitch
   // floats, zero past the live columns; the consumer multiplies column n by it.
   const std::vector<float>& layer_scales(std::size_t layer, Shape shape) const;
+  // Panels (commands) a chain of layer (`layer`, `shape`) runs and keeps resident.
+  std::size_t layer_panels(std::size_t layer, Shape shape) const;
+  // Idle time after which the submit thread keeps the device awake (see
+  // STRIX_NPU_KEEPALIVE_MS); 0 turns it off. Takes effect at once.
+  void set_keepalive(std::chrono::milliseconds ms);
+  Counters counters() const;
 
   void prepare_bank(std::size_t bank, void* stream);
   // Returns the kick's ticket number.
