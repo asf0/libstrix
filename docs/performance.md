@@ -12,6 +12,7 @@ numbers; the ratios are the point.
 - [NPU prefill](#npu-prefill)
 - [Accuracy](#accuracy)
 - [Checkpoint notes](#checkpoint-notes)
+- [Appendix: Qwen4-35B-A3B](#appendix-qwen4-35b-a3b)
 
 ## Setup and method
 
@@ -38,13 +39,20 @@ numbers; the ratios are the point.
 - **Stock** is vLLM with the plugin off (`STRIX_DISABLE=all`), on its own
   kernels. See [Against stock vLLM](#against-stock-vllm) for the version it
   was measured on.
+- **Qwen4-35B-A3B** is measured with other tools: speed without a draft in
+  one persistent hot-A/B engine, speculation with `spec_equiv.py` at
+  `GPU_UTIL` 0.75-0.80, and prefill with its MTP head as served TTFT; see
+  [its appendix](#appendix-qwen4-35b-a3b) for the method and every number.
 
 ## Summary
 
-int8 KV (`int8_per_token_head`, the recipes' cache; Qwen3.8-Flash-Next fp8,
-Raon-1-mini bf16), tok/s. Prefill and
+int8 KV (`int8_per_token_head`, the recipes' cache; Qwen3.8-Flash-Next and
+Qwen4-35B-A3B fp8, Raon-1-mini bf16), tok/s. Prefill and
 decode are one request without a draft; the draft columns are the served
-recipe.
+recipe. Qwen4-35B-A3B rows come from hot-A/B (2k only) and its served runs
+(see [its appendix](#appendix-qwen4-35b-a3b)); its bf16 row keeps the
+n-gram table in memory as int8 rows for the no-draft columns and streams it
+from disk, as the recipe does, for the draft columns.
 
 | model | prefill 2k / 64k | decode 2k / 64k | with draft, 1 / 8 requests | draft gain, 1 / 8 requests |
 | --- | --- | --- | --- | --- |
@@ -59,6 +67,9 @@ recipe.
 | Qwen3.8-27B AWQ MXFP4 | 656 / 519 | 13.3 / 11.7 | 23.3 / 62.5 | 1.85× / 1.36× |
 | Qwen3.8-27B FP8 | 661 / 539 | 8.3 / 7.7 | 21.7 / 70.9 | 2.68× / 1.70× |
 | Qwen3.8-Flash-Next AWQ | 1,603 / 1,536 | 27.8 / 27.7 | 39.9 / 96.5 | 1.94× / 1.66× |
+| Qwen4-35B-A3B | 2,924 / - | 37.7 / - | 49.6 / 92.8 | 1.45× / 1.14× |
+| Qwen4-35B-A3B W8A8 | 3,333 / - | 51.0 / - | 68.0 / 163.1 | 1.48× / 1.19× |
+| Qwen4-35B-A3B FP8 | 3,358 / - | 51.5 / - | 69.9 / 159.8 | 1.52× / 1.20× |
 | LFM2.5-24B-A2B | 5,389 / 4,231 | 39.7 / 35.1 | no draft | no draft |
 | LFM2.5-24B-A2B FP8 | 5,769 / 4,045 | 55.2 / 46.9 | 68.0 / 231.3 | 1.31× / 1.45× |
 | Muse-Glimmer-30B FP8 | 706 / 654 | 8.3 / 8.2 | 32.6 / 117.6 | 4.13× / 1.95× |
@@ -74,9 +85,9 @@ recipe.
 | Raon-1-mini | 4,163 / 2,491 | 47.9 / 42.4 | 60.8 / 155.9 | 1.38× / 1.17× |
 
 - **Prefill** runs at 3.7-5.8k tok/s at 2k on the Qwen3.6, LFM2.5, Flint,
-  gemma-4-26B and Raon-1-mini MoE models (2.3-4.2k at 64k), 2.7k on Inkling 2
-  Mini, 1.6k on Qwen3.8-Flash-Next and 540-770 on the dense 27B and 31B
-  checkpoints.
+  gemma-4-26B and Raon-1-mini MoE models (2.3-4.2k at 64k), 2.9-3.4k on
+  Qwen4-35B-A3B, 2.7k on Inkling 2 Mini, 1.6k on Qwen3.8-Flash-Next and
+  540-770 on the dense 27B and 31B checkpoints.
 - **Decode** follows the bytes read per token: the quantized checkpoints
   decode 1.2-1.5x faster than bf16 on the MoE models and 1.8-3.2x on the
   dense ones (Qwen3.8-27B 4.5 tok/s, AWQ INT4 14.5; gemma-4-31B 3.8, QAT
@@ -159,6 +170,8 @@ Raon-1-mini has no int8 KV (see [Checkpoint notes](#checkpoint-notes)); at
 - **Qwen3.8-Flash-Next** prefill depends on what the page cache holds of its
   n-gram table (see [Checkpoint notes](#checkpoint-notes)) and varies from
   run to run: its 64k fp8 run (1,455) is below the bf16 one (1,683).
+- **Qwen4-35B-A3B** was measured with hot-A/B to 32k, not with this script:
+  see [its appendix](#appendix-qwen4-35b-a3b).
 
 With the recipe's draft, decode tok/s and tokens accepted per step:
 
@@ -220,6 +233,9 @@ logprob gap of the baseline at a token where the drafted output differs.
 | Qwen3.8-27B AWQ MXFP4 | 12.6 / 30.0 / 46.1 | 23.3 / 49.9 / 62.5 | 1.85× / 1.36× | 3.82 | 0.125 |
 | Qwen3.8-27B FP8 | 8.1 / 27.7 / 41.7 | 21.7 / 52.5 / 70.9 | 2.68× / 1.70× | 3.74 | 0.125 |
 | Qwen3.8-Flash-Next AWQ | 20.6 / 49.4 / 58.3 | 39.9 / 72.9 / 96.5 | 1.94× / 1.66× | 3.11 | 0.625 |
+| Qwen4-35B-A3B | 34.3 / - / 81.7 | 49.6 / - / 92.8 | 1.45× / 1.14× | 2.41 | 0.625 |
+| Qwen4-35B-A3B W8A8 | 45.9 / - / 136.9 | 68.0 / - / 163.1 | 1.48× / 1.19× | 2.35 | 0.75 |
+| Qwen4-35B-A3B FP8 | 46.1 / - / 133.2 | 69.9 / - / 159.8 | 1.52× / 1.20× | 2.42 | 0.625 |
 | LFM2.5-24B-A2B FP8 | 51.9 / 111.2 / 159.6 | 68.0 / 134.1 / 231.3 | 1.31× / 1.45× | 3.06 | 0.125 |
 | Muse-Glimmer-30B FP8 | 7.9 / 29.7 / 60.3 | 32.6 / 77.7 / 117.6 | 4.13× / 1.95× | 7.08 | 0.062 |
 | Flint FP8 | 60.5 / 135.1 / 170.2 | 72.6 / 146.9 / 194.2 | 1.20× / 1.14× | 2.59 | 0.75 |
@@ -234,9 +250,13 @@ logprob gap of the baseline at a token where the drafted output differs.
 | Raon-1-mini | 44.1 / - / 133.8 | 60.8 / - / 155.9 | 1.38× / 1.17× | 2.63 | 0.125 |
 
 The check passes when every divergence from the no-draft output falls on a
-baseline near-tie (gap at most 1.0; 1.5 for LFM2.5-24B-A2B FP8, see
+baseline near-tie (gap at most 1.0; 1.5 for LFM2.5-24B-A2B FP8; Qwen4-35B-A3B
+is judged by prefill regret instead; see
 [Checkpoint notes](#checkpoint-notes)). Speed figures from a few requests
-swing by up to 20 % between runs.
+swing by up to 20 % between runs. Qwen4-35B-A3B speculates with its MTP head
+(2 tokens), ran at 1 and 8 requests only, at `GPU_UTIL` 0.80 (bf16) and 0.75
+(W8A8, FP8); its KV tokens per configuration, MTP 3 and the DFlash 2 draft
+are in [its appendix](#appendix-qwen4-35b-a3b).
 
 KV cache tokens each recipe leaves (`GPU_UTIL` 0.85, 0.84 for Qwen3.8-27B
 INT8, gemma-4-26B-A4B and gemma-4-31B QAT W4A16; the draft's own caches come
@@ -347,8 +367,10 @@ tokens):
 - **KV under pressure** (`kv_pressure.py`, 12 requests copying back 140
   records on a cache too small for all of them): no record copied right
   alone comes back wrong under pressure. Qwen3.6-35B-A3B FP8 + DFlash 2 (1
-  preemption) and + MTP 2 with ReplaySSM (58), Flint + DFlash 2 (1, at 30 %
-  of the tokens needed), LFM2.5 + DSpark (9), Raon-1-mini + DFlash 2 (6).
+  preemption) and + MTP 2 with ReplaySSM (58), Qwen4-35B-A3B + MTP 2 (bf16
+  6, W8A8 4, FP8 4) and + DFlash 2 (W8A8 9, FP8 6), LFM2.5 + DSpark (9),
+  Flint + DFlash 2 (1, at 30 % of the tokens needed), Raon-1-mini + DFlash 2
+  (6).
 
 ## Against stock vLLM
 
@@ -513,8 +535,9 @@ Reading it:
 ## Accuracy
 
 KLD and GSM8K were measured on the same upstream vLLM as
-[Against stock vLLM](#against-stock-vllm), Raon-1-mini's on the image of
-[Setup and method](#setup-and-method) with stock `STRIX_DISABLE=all`.
+[Against stock vLLM](#against-stock-vllm), Raon-1-mini's and
+Qwen4-35B-A3B's on the image of [Setup and method](#setup-and-method) with
+stock `STRIX_DISABLE=all`.
 
 ### KLD against stock
 
@@ -546,6 +569,8 @@ the same argmax. PPL deltas are only comparable within a row.
 | Qwen3.8-Flash-Next AWQ | 2k | 96.9% | 1.670 → 1.670 | 0.019 | 0.095 |
 | | 32k | 96.8% | 3.056 → 3.074 | 0.0091 | 0.037 |
 | | 128k | 98.1% | 2.442 → 2.443 | 0.0078 | 0.029 |
+| Qwen4-35B-A3B | 2k | 94.6% | 3.717 → 3.767 | 0.0205 | 0.079 |
+| | 32k | 95.1% | 3.478 → 3.473 | 0.0130 | 0.048 |
 | LFM2.5-24B-A2B | 2k | 94.2% | 6.488 → 6.509 | 0.034 | 0.094 |
 | | 32k | 95.5% | 5.711 → 5.798 | 0.023 | 0.082 |
 | LFM2.5-24B-A2B FP8 | 2k | 90.2% | 6.404 → 6.687 | 0.077 | 0.25 |
@@ -608,6 +633,11 @@ Reading it:
   arithmetic, not a bf16 reordering. Perplexity is unchanged at 2k and 128k
   and 0.6% higher at 32k. The reference is near-stock
   (every kernel off but `gdn_conv`; see Checkpoint notes).
+- **Qwen4-35B-A3B** (0.0205 / 0.0130) is near its own floor: two stock runs
+  differ by 0.0174 at 2k and 0.0119 at 32k (table below). KLD scores
+  prefill only; decode also reads the bf16 dense layers from int8 copies
+  (`dense_w8`), a change of arithmetic on purpose, and GSM8K is unchanged
+  (245 / 243, McNemar p = 0.625).
 - **LFM2.5** (0.02-0.03) is a real, small difference owned by attention.
 - **gemma-4-26B** (0.2-0.3) is real but not a kernel defect. The plugin's
   attention is within 2-4 bf16 ulp of an fp32 reference at every context
@@ -653,6 +683,40 @@ the stock bf16 Qwen3.6-35B-A3B reference sequences.
 The plugin is closer to bf16 than stock FP8 at both depths (KLD 17-21% lower).
 The 128k point was not run for this model.
 
+#### Qwen4-35B-A3B
+
+Every run scored against one stock bf16 run (bf16 KV, n-gram table on disk),
+same method; the first row is a second stock run of the same setup. The W8A8
+and FP8 runs use fp8 KV, the recipes' cache. The bf16 checkpoint with its
+table as int8 rows did not start stock at 32k.
+
+| depth | run | top-1 | PPL (bf16 stock → run) | KLD mean | KLD p95 |
+| ---: | --- | ---: | --- | ---: | ---: |
+| 2k | stock again (floor) | 94.9% | 3.717 → 3.758 | 0.0174 | 0.070 |
+| 2k | bf16, table on disk, strix | 94.6% | 3.717 → 3.767 | 0.0205 | 0.079 |
+| 2k | bf16, table int8, stock | 94.5% | 3.717 → 3.779 | 0.0202 | 0.072 |
+| 2k | bf16, table int8, strix | 94.1% | 3.717 → 3.746 | 0.0204 | 0.082 |
+| 2k | W8A8, strix | 93.6% | 3.717 → 3.772 | 0.0266 | 0.111 |
+| 2k | FP8, stock | 93.1% | 3.717 → 3.731 | 0.0290 | 0.123 |
+| 2k | FP8, strix | 93.2% | 3.717 → 3.753 | 0.0240 | 0.091 |
+| 32k | stock again (floor) | 95.7% | 3.478 → 3.485 | 0.0119 | 0.044 |
+| 32k | bf16, table on disk, strix | 95.1% | 3.478 → 3.473 | 0.0130 | 0.048 |
+| 32k | bf16, table int8, strix | 96.0% | 3.478 → 3.476 | 0.0132 | 0.048 |
+| 32k | W8A8, strix | 94.6% | 3.478 → 3.473 | 0.0205 | 0.073 |
+| 32k | FP8, stock | 95.0% | 3.478 → 3.488 | 0.0206 | 0.074 |
+| 32k | FP8, strix | 95.1% | 3.478 → 3.494 | 0.0173 | 0.060 |
+
+- **Stock is not deterministic here:** two stock runs differ by more than
+  the plugin adds to the bf16 checkpoint (0.0174 against 0.0205 at 2k,
+  0.0119 against 0.0130 at 32k).
+- **The int8 n-gram table** scores as the table on disk (0.0204 / 0.0132
+  against 0.0205 / 0.0130), and stock with it 0.0202 at 2k.
+- **FP8:** the plugin is closer to bf16 than stock FP8 at both depths (0.0240
+  against 0.0290 at 2k, 0.0173 against 0.0206 at 32k): stock quantizes
+  activations to FP8, the plugin keeps them in bf16.
+- **W8A8** (0.0266 / 0.0205) is the local data-free conversion, int8 weights
+  and activations; it has no stock run.
+
 ### The compressed-tensors FP8 checkpoints
 
 - **LFM2.5 FP8** (0.08) differs because stock rounds activations to FP8 and the
@@ -682,6 +746,9 @@ Greedy, n = 250 unless noted; "-" is a side not run.
 | Qwen3.8-27B AWQ INT4 | 241 | 238 |
 | Qwen3.8-27B FP8 | - | 238 |
 | Qwen3.8-Flash-Next AWQ, bf16 / int8 KV | - | 242 / 244 |
+| Qwen4-35B-A3B | 245 | 243 |
+| Qwen4-35B-A3B W8A8 | 244 | 241 |
+| Qwen4-35B-A3B FP8 | 244 | 241 |
 | LFM2.5-24B-A2B | 196 | 197 |
 | LFM2.5-24B-A2B FP8 | - | 202 |
 | Muse-Glimmer-30B FP8 | - | 224 |
@@ -693,8 +760,8 @@ Greedy, n = 250 unless noted; "-" is a side not run.
 
 No paired difference is significant (Raon-1-mini against stock: McNemar p =
 0.250 without the draft and 0.375 with it; on all 1319 questions 0.851 and
-1.000). Stock was not run on the FP8
-checkpoints: per-channel FP8 does not load, and the 27B FP8 decodes at 0.57
+1.000; Qwen4-35B-A3B 0.625, W8A8 and FP8 0.375). Stock was not run on the
+other FP8 checkpoints: per-channel FP8 does not load, and the 27B FP8 decodes at 0.57
 tok/s, which would take hours.
 
 ## Checkpoint notes
@@ -711,6 +778,54 @@ tok/s, which would take hours.
   (top-1 96.96 %), about what any numeric change costs at 2k (int8 K alone
   0.0204, V alone 0.0197). Its stock reference keeps the libstrix GDN conv:
   with vLLM's own the engine fails at start-up.
+- **Qwen4-35B-A3B** needs the fork (`qwen4_moe`, served by the Flash-Next
+  code) and runs fp8 KV.
+  - **n-gram table:** the FP8 checkpoint's FP8 table (about 20 GB) and the
+    W8A8 int8 table (about 21 GB) sit in GPU memory. The bf16 table, 38 GiB,
+    is streamed from disk by the recipe (piecewise CUDA graphs only), or
+    stored as int8 rows while loading with `"table_dtype": "int8"` (19.4 GiB,
+    full graphs); the hot-A/B bf16 numbers use the int8 table. Relative L2
+    error of the table rows against bf16: int8 per row 0.0064, FP8 0.0266.
+    KLD against stock bf16 is the same either way (table on disk 0.0205 /
+    0.0130 at 2k / 32k, int8 table 0.0204 / 0.0132; see
+    [the KLD table](#qwen4-35b-a3b)).
+  - **W8A8** is converted locally from the bf16 checkpoint by
+    `bench/model/quant_w8a8.py`, without calibration data: int8 weights with
+    one scale per output channel (the scale chosen data-free per row), int8
+    activations per token at run time (decode-sized batches keep bf16
+    activations, `w8a8_decode` in
+    [kernels.md](kernels.md#turning-kernels-on-and-off)), the n-gram table
+    int8 with one fp16 scale per row.
+  - **W8A8 prefill does not beat FP8** (hot-A/B, 2k / 8k / 32k: 0.6144 /
+    2.3027 / 9.7473 s against 0.6098 / 2.2853 / 9.7864 s): int8 WMMA runs at
+    the bf16 rate on gfx1151, and the experts are bound by weight reads, one
+    byte per weight in both checkpoints.
+  - **Speculative check:** `spec_equiv.py` at its 1.0 margin fails on some
+    settings and passes on their neighbours, stock included: stock with MTP 2
+    diverged where its no-draft baseline's top two were 4.88 apart, while the
+    plugin's MTP 2 runs pass; the plugin fails with MTP 4 (2.0) and with the
+    DFlash 2 draft at 4 and 5 tokens (2.625, 1.5) and passes at 3, 6 and 7
+    tokens. Plain decode without a draft departs from what a prefill
+    of the same text predicts at a few ambiguous positions (by up to 3.5 nats
+    stock, 4.875 with the plugin), so each output is scored instead by its
+    prefill regret: every generated token's logprob gap to the top token when
+    the no-draft model prefills prompt and output (FP8, 8 prompts, 256
+    tokens). With a draft the largest regrets stay within what plain decode
+    reaches (3.5-4.875): stock MTP 2 4.5, MTP 4 2.5, DFlash 2 at 4 tokens 4.375; plugin MTP 4
+    4.625, DFlash 2 at 4 tokens 3.0. Every run, with or without a draft, has
+    6-13 of its 1,830-1,902 tokens above 1.0. The decode kernels give a row
+    the same result whatever the batch (`hc_dec_mix` and `w8a16_skinny_gemm`
+    bitwise over 1-8 rows, `qsa_decode` within 2.4e-4, `moe_decode` within
+    1.9e-6).
+  - **DFlash 2 draft:** slower than MTP 2. FP8 at 1 / 8 requests: MTP 2
+    69.9 / 163.9 tok/s, the draft at its best (3 tokens) 67.7 / 144.4 and
+    below that at 2 and 4-7 tokens; W8A8: MTP 2 68.0 / 158.4, the draft at 2
+    tokens 67.9 / 153.4 ([appendix](#appendix-qwen4-35b-a3b)). The recipes
+    ship MTP 2.
+  - **Settings:** speculation served at `GPU_UTIL` 0.75 (W8A8, FP8) and 0.80
+    (bf16); hot-A/B at 0.60 (W8A8, FP8) and 0.78 (bf16 with the int8 table,
+    4 sequences, 8,192-token chunks). The bf16 GSM8K runs use
+    `--enforce-eager`, `--language-model-only` and a 4,096-token context.
 - **Flint FP8, gemma-4-26B-A4B FP8, gemma-4-31B MXFP4** move far under a
   change of attention kernel alone: switching only the prefill attention to
   vLLM's Triton kernel scores KLD 0.32 against the plugin's own gemma-4-26B-A4B
@@ -752,3 +867,105 @@ tok/s, which would take hours.
     against it (top-1 89.9-90.8 %), and stock against the checkpoint's own
     Hugging Face code in bf16 scores 0.0106 at 2k and 0.102 at 32k, as far
     as the plugin is from stock (0.0090 / 0.10). GSM8K is the arbiter.
+
+## Appendix: Qwen4-35B-A3B
+
+All three checkpoints with the plugin on, fp8 KV (the recipes' cache).
+Stock was not timed on this model; its stock runs are KLD and GSM8K only.
+
+- **No-draft speed:** `bench/model/hot_ab.py` in one persistent engine
+  ([hot-ab.md](hot-ab.md#persistent-engine)), the recipe with `NO_SPEC=1`,
+  wikitext prompts, prefix caching off, a 34,816-token context; medians over
+  4 rounds (prefill) or 3 (decode). Prefill is one request; decode is 1, 4
+  or 8 sequences decoding together after 2k of context, 128 steps (batch 8:
+  64 steps, a second engine on the same decode kernels), total tok/s. W8A8
+  and FP8 at `--gpu-memory-utilization 0.60`, 16,384-token chunks, 8
+  sequences; bf16 with the n-gram table stored as int8 rows at 0.78,
+  8,192-token chunks, 4 sequences (no batch 8).
+- **Speculation:** `bench/container/spec_equiv.py` as in
+  [Setup and method](#setup-and-method), at 1 and 8 requests, the recipe as
+  it ships (bf16: table on disk) at `GPU_UTIL` 0.80 (bf16) and 0.75 (W8A8,
+  FP8), with `MTP=0`, 2 (the default) and 3.
+- **Prefill with the MTP head:** served TTFT of a chat request with
+  `max_tokens=1`, the recipe with `MTP=0` and `MTP=2` at the same
+  `GPU_UTIL`, median of three different prompts per length.
+- **KLD and GSM8K:** as in [Accuracy](#accuracy); the KLD reference is one
+  stock run of the bf16 checkpoint with bf16 KV and the table on disk.
+
+No draft (hot-A/B):
+
+| | Qwen4-35B-A3B (int8 table) | Qwen4-35B-A3B W8A8 | Qwen4-35B-A3B FP8 |
+| --- | ---: | ---: | ---: |
+| decode, 1 / 4 / 8 sequences, tok/s | 37.7 / 84.9 / - | 51.0 / 117.2 / 154.5 | 51.5 / 115.1 / 150.0 |
+| prefill 2k, s (tok/s) | 0.7004 (2,924) | 0.6144 (3,333) | 0.6098 (3,358) |
+| prefill 8k, s (tok/s) | 2.3108 (3,545) | 2.3027 (3,558) | 2.2853 (3,585) |
+| prefill 32k, s (tok/s) | 9.9161 (3,305) | 9.7473 (3,362) | 9.7864 (3,348) |
+
+Served, tok/s at 1 / 8 requests, tokens accepted per step, KV tokens at the
+`GPU_UTIL` of the run, and the largest top-1 / top-2 gap of the baseline at
+a divergence:
+
+| | Qwen4-35B-A3B | Qwen4-35B-A3B W8A8 | Qwen4-35B-A3B FP8 |
+| --- | ---: | ---: | ---: |
+| no draft | 34.3 / 81.7 | 45.9 / 136.9 | 46.1 / 133.2 |
+| MTP 2 (recipe) | 49.6 / 92.8 | 68.0 / 163.1 | 69.9 / 159.8 |
+| MTP 3 | 45.1 / 82.7 | 61.4 / 151.5 | 64.3 / 147.4 |
+| tokens per step, MTP 2 / 3 | 2.41 / 2.61 | 2.35 / 2.53 | 2.42 / 2.60 |
+| KV tokens, no draft | 1,816,803 | 2,677,873 | 2,461,240 |
+| KV tokens, MTP 2 / 3 | 1,130,916 / 1,094,930 | 1,824,925 / 1,758,282 | 1,707,296 / 1,646,392 |
+| largest gap, MTP 2 / 3 | 0.625 / 0.625 | 0.75 / 0.75 | 0.625 / 0.5 |
+
+The Qwen4-35B-A3B DFlash 2 draft against the MTP head, served the same way
+(FP8 rows from two runs: no draft 46.1 / 133.4 tok/s in the one with MTP and
+2-4 draft tokens, 45.5 / 129.9 in the one with 5-7; W8A8 no draft 45.9 /
+136.5):
+
+| checkpoint | configuration | 1 / 8 requests | tokens per step | KV tokens | largest gap | check |
+| --- | --- | ---: | ---: | ---: | ---: | --- |
+| W8A8 | MTP 2 | 68.0 / 158.4 | 2.35 | 1,824,925 | 0.75 | pass |
+| | DFlash 2, 2 tokens | 67.9 / 153.4 | 2.20 | 1,972,321 | 0.75 | pass |
+| | DFlash 2, 3 tokens | 67.8 / 150.6 | 2.46 | 1,905,012 | 0.75 | pass |
+| FP8 | MTP 2 | 69.9 / 163.9 | 2.42 | 1,707,296 | 0.5 | pass |
+| | MTP 3 | 64.3 / 148.8 | 2.60 | 1,646,392 | 0.5 | pass |
+| | DFlash 2, 2 tokens | 66.0 / 140.0 | 2.16 | 1,795,998 | 0.5 | pass |
+| | DFlash 2, 3 tokens | 67.7 / 144.4 | 2.43 | 1,735,214 | 0.5 | pass |
+| | DFlash 2, 4 tokens | 65.3 / 141.6 | 2.62 | 1,555,767 | 2.625 | fail |
+| | DFlash 2, 5 tokens | 58.5 / 124.0 | 2.68 | 1,465,246 | 1.5 | fail |
+| | DFlash 2, 6 tokens | 59.9 / 123.6 | 2.79 | 1,346,466 | 0.5 | pass |
+| | DFlash 2, 7 tokens | 56.4 / 121.5 | 2.85 | 1,313,265 | 0.5 | pass |
+
+With a bf16 KV cache the draft (FP8, 3 tokens) accepts the same 2.43 tokens
+per step (64.5 / 143.0 tok/s, 1,032,951 KV tokens). The failed checks are
+the 1.0-margin failures this model shows with and without the plugin; the
+outputs are judged by prefill regret (see
+[Checkpoint notes](#checkpoint-notes)).
+
+Prefill with the MTP head, served TTFT, `MTP=0` → `MTP=2` (W8A8 not
+measured):
+
+| prompt | Qwen4-35B-A3B (table on disk) | Qwen4-35B-A3B FP8 |
+| ---: | --- | --- |
+| 2,036 tokens | 0.680 → 0.696 s (+2.3 %) | 0.594 → 0.615 s (+3.5 %) |
+| 8,180 tokens | 2.472 → 2.584 s (+4.5 %) | 2.396 → 2.492 s (+4.0 %) |
+| 32,623 tokens | 10.637 → 11.124 s (+4.6 %) | 10.655 → 11.213 s (+5.2 %) |
+
+The extra time is the MTP head's own prefill pass over the prompt. With a
+draft configured, the GDN layers' gated norm of prefill batches runs on the
+strix kernel (`rms_norm_gated` in
+[kernels.md](kernels.md#turning-kernels-on-and-off)); on FLA's kernel the
+same FP8 prefill takes 11.8 ms instead of 1.5 ms per layer call at 8k rows.
+
+Accuracy and memory:
+
+| | Qwen4-35B-A3B | Qwen4-35B-A3B W8A8 | Qwen4-35B-A3B FP8 |
+| --- | ---: | ---: | ---: |
+| KLD against stock bf16, 2k / 32k (floor 0.0174 / 0.0119) | 0.0205 / 0.0130 | 0.0266 / 0.0205 | 0.0240 / 0.0173 |
+| top-1, 2k / 32k | 94.6 / 95.1 % | 93.6 / 94.6 % | 93.2 / 95.1 % |
+| GSM8K, stock → strix (McNemar p) | 245 → 243 (0.625) | 244 → 241 (0.375) | 244 → 241 (0.375) |
+| weights / KV cache, `GPU_UTIL` 0.85, MTP 2 | 75.1 / 22.5 GiB | 58.6 / 38.8 GiB | 60.2 / 37.1 GiB |
+| KV tokens / 131k requests | 1,559,420 / 11.9 | 2,683,615 / 20.5 | 2,565,986 / 19.6 |
+| lowest host `MemAvailable` during startup | 13 GiB | 12 GiB | 14 GiB |
+
+With the bf16 table stored as int8 rows instead of on disk, the bf16
+checkpoint loads 91.05 GiB and leaves 2.09 GiB of KV (153,506 tokens) at
+`GPU_UTIL` 0.78 without the MTP head.

@@ -26,6 +26,9 @@ request in this configuration.
 | `qwen3.8-27b-awq-mxfp4` | amd/Qwen3.8-27B-Quark-AWQ-MXFP4 + incoai/Qwen3.8-27B-DFlash2 (7 draft tokens, not benchmarked) | 20.8 GiB | 81.7 GiB | 2,356,156 | 18.0 | ✓ |
 | `qwen3.8-27b-fp8-dflash2` | Qwen/Qwen3.8-27B-FP8 + incoai/Qwen3.8-27B-DFlash2 (7 draft tokens) | 30.0 GiB | 72.1 GiB | 2,081,454 | 15.9 | ✓ |
 | `qwen3.8-flash-next-dflash2` | wtdcode/Qwen3.8-Flash-Next-AWQ-W4A16 (n-gram table streamed from disk) + incoai/Qwen3.8-Flash-Next-DFlash2 (4 draft tokens, 8 sequences) | 75.5 GiB | 8.6 GiB | 530,529 | 4.0 | ✓ |
+| `qwen4-35b-a3b` | Qwen/Qwen4-35B-A3B (n-gram table streamed from disk) + its MTP head (2 draft tokens) | 75.1 GiB | 22.5 GiB | 1,559,420 | 11.9 | ✓ |
+| `qwen4-35b-a3b-w8a8` | Qwen4-35B-A3B W8A8 (local conversion) + its MTP head (2 draft tokens) | 58.6 GiB | 38.8 GiB | 2,683,615 | 20.5 | ✓ |
+| `qwen4-35b-a3b-fp8` | Qwen/Qwen4-35B-A3B-FP8 + its MTP head (2 draft tokens) | 60.2 GiB | 37.1 GiB | 2,565,986 | 19.6 | ✓ |
 | `lfm2.5-24b-a2b` | LiquidAI/LFM2.5-24B-A2B | 46.2 GiB | 58.1 GiB | 5,709,883 | 43.6 | text model |
 | `lfm2.5-24b-a2b-fp8-dspark` | LiquidAI/LFM2.5-24B-A2B-FP8 + LiquidAI/LFM2.5-24B-A2B-DSpark (4 draft tokens) | 24.1 GiB | 79.5 GiB | 5,198,129 | 39.7 | text model |
 | `muse-glimmer-30b-fp8-dflash2` | RedHatAI/Muse-Glimmer-30B-FP8-block + meta-models/Muse-Glimmer-30B-assistant (15 draft tokens) | 36.2 GiB | 64.8 GiB | 6,231,033 | 47.5 | ✓ |
@@ -47,7 +50,8 @@ no-draft weights/KV numbers; they are re-measured at the next smoke.
 Overrides go in `.env` or the shell: `GPU_UTIL` (default 0.85), `MAX_MODEL_LEN`,
 `MAX_NUM_SEQS`, `MAX_BATCHED_TOKENS`, `MTP` (draft tokens, `0` = off),
 `SPEC_TOKENS` (DFlash and DSpark draft tokens), `REPLAYSSM` (`1` = one GDN state per
-request when speculating; on in the Qwen recipes), `SERVED_MODEL_NAME`, `STRIX_DISABLE`,
+request when speculating; on in the Qwen3.6, Sage-A1.5 and Qwen3.8-27B
+recipes), `SERVED_MODEL_NAME`, `STRIX_DISABLE`,
 `STRIX_ENABLE` (see [kernels.md](kernels.md)), `STRIX_LM_HEAD_W8`
 (`replace128`, `replace64` or `rescore`: an int8 LM head, see
 [kernels.md](kernels.md#int8-lm-head)) with `STRIX_LM_HEAD_RESCORE_K`
@@ -82,6 +86,32 @@ Use the AWQ W4A16 checkpoint; bf16 does not fit.
   KLD 0.0225 against bf16 KV at 2k
   ([checkpoint notes](performance.md#checkpoint-notes)).
 
+The `qwen4-35b-a3b` recipes need the strix-vllm fork: it serves the
+`qwen4_moe` architecture with its Qwen3.8-Flash-Next code (QSA attention, GDN,
+hyper-connections, the n-gram table) and loads the table as int8 or from disk.
+The checkpoint's own tokenizer needs remote code, so the recipes point
+`--tokenizer` at its `tokenizer-compat/` folder (the same vocabulary as a plain
+Hugging Face tokenizer).
+
+- Speculation runs with the checkpoint's MTP head, `MTP=2` by default: at 1
+  and 8 requests it is faster than no draft, than MTP 3 and than the
+  RadixArk/Qwen4-35B-A3B-Dflash2 draft, and it adds the head's own prefill
+  pass to every prompt
+  ([appendix](performance.md#appendix-qwen4-35b-a3b)).
+- n-gram table: FP8 (about 20 GB) and int8 (about 21 GB, W8A8) in GPU memory,
+  with full CUDA graphs. The bf16 table (38 GiB) is streamed from disk, which
+  leaves room for KV and the MTP head but runs piecewise graphs only;
+  `'--engram-config={"disk_offload": false, "cpu_offload": false, "table_dtype": "int8"}'`
+  instead stores it as int8 rows while loading (19.4 GiB): full graphs, but
+  little room for KV (2.09 GiB, 153,506 tokens, at `GPU_UTIL=0.78` without
+  the MTP head)
+  ([checkpoint notes](performance.md#checkpoint-notes)).
+- The W8A8 folder is not on the Hub: build it from Qwen/Qwen4-35B-A3B with
+  `bench/model/quant_w8a8.py --src /models/Qwen4-35B-A3B --dst /models/Qwen4-35B-A3B-W8A8`
+  (no calibration data).
+- At the default `GPU_UTIL=0.85` host `MemAvailable` falls to 12-14 GiB
+  during startup, above the [memory guard](#memory-guard).
+
 `flint-fp8` and `lfm2.5-24b-a2b-fp8-dspark` need the
 strix-vllm fork: it runs Flint on ROCm, and hands Flint's and LFM2.5's hidden
 states to their draft models. Flint writes `<think>` blocks and `<tool_call>`
@@ -106,7 +136,7 @@ request's own values win.
 | family | temperature | top_p | top_k | other |
 | --- | ---: | ---: | ---: | --- |
 | Qwen3.6-35B-A3B (bf16, W8A8, FP8), Sage-A1.5 | 1.0 | 0.95 | 20 | presence_penalty 1.5 |
-| MiniCPM-V-4.7, Qwen3.8-27B (all), Qwen3.8-Flash-Next, Flint | 1.0 | 0.95 | 20 | |
+| MiniCPM-V-4.7, Qwen3.8-27B (all), Qwen3.8-Flash-Next, Qwen4-35B-A3B (all), Flint | 1.0 | 0.95 | 20 | |
 | LFM2.5-24B-A2B (bf16, FP8) | 0.1 | | 50 | repetition_penalty 1.05 |
 | gemma-4 (all) | 1.0 | 0.95 | 64 | |
 | Raon-1-mini | 1.0 | 0.95 | 20 | presence_penalty 1.5 |

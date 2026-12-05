@@ -1,7 +1,7 @@
 # libstrix
 
 **Fast vLLM on AMD Strix Halo** (Ryzen AI Max, Radeon 8060S, gfx1151).
-One `docker compose` command serves Qwen3.6, Qwen3.8, gemma-4, LFM2.5,
+One `docker compose` command serves Qwen3.6, Qwen3.8, Qwen4, gemma-4, LFM2.5,
 MiniCPM-V, Muse-Glimmer, Flint and Inkling 2 Mini behind an OpenAI-compatible API, with
 prefill 11-31x faster than stock vLLM at 64k context and decode up to 2.4x
 faster (more on gemma-4 and the FP8 27B).
@@ -38,8 +38,9 @@ Against stock upstream vLLM on one gfx1151 APU, single stream, int8 KV
 - **Accuracy:** KLD against stock 0.001-0.006 on Qwen3.6 and Qwen3.8-27B (97-99 %
   top-1), higher on Flash-Next, gemma-4-26B and Raon-1-mini; GSM8K unchanged
   within noise on every model checked.
-- **Speculative decoding:** every recipe but the bf16 LFM2.5 ships with a
-  draft model; served, one request, it decodes Qwen3.8-27B FP8 at 21.7 tok/s
+- **Speculative decoding:** every recipe but the bf16 LFM2.5 speculates, with
+  a draft model or (Qwen4-35B-A3B) the checkpoint's MTP head; served, one
+  request, it decodes Qwen3.8-27B FP8 at 21.7 tok/s
   (8.1 without), Muse-Glimmer-30B FP8 at 32.6 (7.9) and Qwen3.6-35B-A3B FP8
   at 70.5 (46.5). Outputs match the no-draft run except at near-ties
   (Sage-A1.5 FP8: one divergence just past the limit).
