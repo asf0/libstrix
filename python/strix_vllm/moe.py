@@ -1442,6 +1442,15 @@ def _make_fp8_experts_cls(raw: bool = True, decode: bool = True):
         def expects_unquantized_inputs(self) -> bool:
             return True
 
+        @staticmethod
+        def prepare_fp8_weights(
+            layer, w13, w2, w13_scale, w2_scale, w13_input_scale, w2_input_scale
+        ):
+            # convert_to_fp8_moe_kernel_format calls this once, as the weights
+            # are converted to the runtime format (forks without the hook:
+            # register() wraps the function instead).
+            return _pad_fp8_rows(w13), _pad_fp8_rows(w2), w13_scale, w2_scale
+
         def _scales(self, w, s, name):
             """fp32 block scales [E, N/128, K/128] or per-channel [E, N], or
             None when the layout is one the kernel does not take."""
@@ -1681,26 +1690,36 @@ def register() -> None:
         fp8_oracle.backend_to_kernel_cls = _fp8_backend_to_kernel_cls
         assert fp8_oracle.backend_to_kernel_cls is _fp8_backend_to_kernel_cls
 
-        # Pad the expert rows once, as the weights are converted to the
-        # backend's runtime format. Callers import the function by name, so the
+        # The expert rows are padded once, as the weights are converted to the
+        # runtime format: by StrixFp8Experts.prepare_fp8_weights where
+        # convert_to_fp8_moe_kernel_format takes the experts class (upstream
+        # #70295). Older forks take `fp8_backend` first and have no hook, so
+        # the function is wrapped there. Callers import it by name, so the
         # modules that already hold it are rebound too.
+        import inspect
         import sys
 
         convert_orig = fp8_oracle.convert_to_fp8_moe_kernel_format
+        params = inspect.signature(convert_orig).parameters
+        if next(iter(params), None) == "fp8_backend":
 
-        def _convert(*args, _orig=convert_orig, **kwargs):
-            w13, w2, w13_scale, w2_scale = _orig(*args, **kwargs)
-            backend = kwargs.get("fp8_backend", args[0] if args else None)
-            if backend == fp8_oracle.Fp8MoeBackend.TRITON:
-                w13, w2 = _pad_fp8_rows(w13), _pad_fp8_rows(w2)
-            return w13, w2, w13_scale, w2_scale
+            def _convert(*args, _orig=convert_orig, **kwargs):
+                w13, w2, w13_scale, w2_scale = _orig(*args, **kwargs)
+                backend = kwargs.get("fp8_backend", args[0] if args else None)
+                if backend == fp8_oracle.Fp8MoeBackend.TRITON:
+                    w13, w2 = _pad_fp8_rows(w13), _pad_fp8_rows(w2)
+                return w13, w2, w13_scale, w2_scale
 
-        # __dict__, not getattr: a module-level __getattr__ (torch.utils.mkldnn
-        # builds its ScriptModules there, warning on Python 3.14) must not run.
-        for mod in list(sys.modules.values()):
-            namespace = getattr(mod, "__dict__", None) or {}
-            if namespace.get("convert_to_fp8_moe_kernel_format") is convert_orig:
-                mod.convert_to_fp8_moe_kernel_format = _convert
+            # __dict__, not getattr: a module-level __getattr__
+            # (torch.utils.mkldnn builds its ScriptModules there, warning on
+            # Python 3.14) must not run.
+            for mod in list(sys.modules.values()):
+                namespace = getattr(mod, "__dict__", None) or {}
+                if namespace.get("convert_to_fp8_moe_kernel_format") is convert_orig:
+                    mod.convert_to_fp8_moe_kernel_format = _convert
+        else:
+            # The hook path: fail loudly if upstream stops consulting it.
+            assert "prepare_fp8_weights" in inspect.getsource(convert_orig)
 
     # Decode-sized W8A8 experts (moe_w8a8_decode, <= 16 tokens) and prefill
     # batches (moe_gemm_w8a8 from _W8A8_PREFILL_MIN_TOKENS), on unless
