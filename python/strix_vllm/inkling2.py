@@ -103,7 +103,15 @@ def _rel_attention(
         cache_seqlens.to(torch.int32), block_table, cu, max_tiles,  # tile_offsets: unread
         softmax_scale, window, q_tiles, _REL_BLOCK_N, rel_proj_t,
     )
-    result[nt:].zero_()
+    if torch.cuda.is_current_stream_capturing():
+        # A full CUDA graph replays this on smaller batches: `nt` is the
+        # capture's, and the kernel writes only the requests' rows, so the
+        # rows past cu_seqlens_q[-1] are zeroed from the device count.
+        rows = torch.arange(result.shape[0], device=result.device)
+        pad = (rows >= cu[-1]).view(-1, *[1] * (result.dim() - 1))
+        result.masked_fill_(pad, 0)
+    else:
+        result[nt:].zero_()
 
 
 def _register_attention() -> None:
