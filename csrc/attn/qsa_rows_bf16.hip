@@ -233,7 +233,8 @@ __attribute__((amdgpu_waves_per_eu(4))) void qsa_rows_attn_kernel(
 
 }  // namespace
 
-// out, q: [rows, Hq, 256] bf16 (last dim contiguous), Hq = 12 * Hkv;
+// out, q: [rows, Hq, 256] bf16 (last dim contiguous), Hq = 12 * Hkv (Flash-Next)
+// or 8 * Hkv (Qwen4-35B-A3B);
 // key_cache / value_cache: [num_blocks, block_size, Hkv, 256] bf16 views;
 // indices: [rows, width] int32 request-relative token positions, -1 padded;
 // block_table: [reqs, max_blocks] int32; token_to_req: [rows] int32 (or None
@@ -254,7 +255,8 @@ void qsa_rows_attn_bf16(torch::Tensor& out, const torch::Tensor& q,
                   key_cache.stride(3) == 1 && value_cache.stride(3) == 1,
               "caches must be [blocks, block_size, Hkv, 256]");
   const int64_t rows = q.size(0), hkv = key_cache.size(2);
-  TORCH_CHECK(q.size(1) == 12 * hkv, "GQA 12 only, got ", q.size(1), "/", hkv);
+  TORCH_CHECK(q.size(1) == 12 * hkv || q.size(1) == 8 * hkv, "GQA 12 or 8 only, got ",
+              q.size(1), "/", hkv);
   TORCH_CHECK(indices.dim() == 2 && indices.size(0) == rows && indices.stride(1) == 1,
               "indices must be [rows, width]");
   TORCH_CHECK(block_table.dim() == 2 && block_table.stride(1) == 1,
@@ -269,12 +271,16 @@ void qsa_rows_attn_bf16(torch::Tensor& out, const torch::Tensor& q,
     TORCH_CHECK(block_table.size(0) == 1, "several requests need token_to_req");
   }
   if (rows == 0) return;
-  constexpr int D = 256, G = 12;
+  constexpr int D = 256;
   const float scale_log2 = 1.4426950408889634f / 16.f;  // log2(e) / sqrt(256)
   auto stream = at::hip::getCurrentHIPStream();
   constexpr int RB = 1;
   const int HB = hkv == 2 ? 2 : 1;
-  auto kernel = HB == 2 ? qsa_rows_attn_kernel<D, G, RB, 2> : qsa_rows_attn_kernel<D, G, RB, 1>;
+  // GQA 8 leaves 8 of the 16 WMMA columns empty, as qsa_decode_fp8 does.
+  auto kernel = q.size(1) == 8 * hkv
+                    ? (HB == 2 ? qsa_rows_attn_kernel<D, 8, RB, 2> : qsa_rows_attn_kernel<D, 8, RB, 1>)
+                    : (HB == 2 ? qsa_rows_attn_kernel<D, 12, RB, 2>
+                               : qsa_rows_attn_kernel<D, 12, RB, 1>);
   kernel<<<dim3((rows + RB - 1) / RB, hkv / HB), RB * HB * (D / 128) * kWave, 0, stream>>>(
           reinterpret_cast<uint16_t*>(out.data_ptr()),
           reinterpret_cast<const uint16_t*>(q.data_ptr()),

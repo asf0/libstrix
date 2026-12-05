@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""qsa_rows_attn_bf16: QSA sparse GQA (head_dim 256, GQA 12), one query row
-per wave pair, against a dense torch reference of the same softmax; and the
-plugin hook (fp8 / int8 caches converted per request) against vLLM's kernel."""
+"""qsa_rows_attn_bf16: QSA sparse GQA (head_dim 256, GQA 12 and 8), one query row
+per wave pair, against a dense torch reference of the same softmax; the
+plugin hook (fp8 / int8 caches converted per request) against vLLM's kernel;
+qsa_decode_fp8 at GQA 12 (Flash-Next) and 8 (Qwen4-35B-A3B)."""
 
 import pytest
 import strix
@@ -25,21 +26,21 @@ def reference(q, k_cache, v_cache, indices, block_table, token_to_req):
         slots = bt[sel // block].long() * block + sel % block
         k = k_cache.reshape(-1, hkv, D)[slots].float()
         v = v_cache.reshape(-1, hkv, D)[slots].float()
-        qr = q[r].float().view(hkv, G, D)
+        qr = q[r].float().view(hkv, q.shape[1] // hkv, D)
         s = torch.einsum("hgd,nhd->hgn", qr, k) / D**0.5
         p = torch.softmax(s, dim=-1)
-        out[r] = torch.einsum("hgn,nhd->hgd", p, v).reshape(hkv * G, D)
+        out[r] = torch.einsum("hgn,nhd->hgd", p, v).reshape(q.shape[1], D)
     return out
 
 
-def setup(rows, ctx, width, reqs=1, hkv=2, block=64, seed=0):
+def setup(rows, ctx, width, reqs=1, hkv=2, block=64, seed=0, g=G):
     torch.manual_seed(seed)
     pages = (ctx + block - 1) // block
     k_cache = torch.randn(reqs * pages + 3, block, hkv, D, device="cuda", dtype=torch.bfloat16)
     v_cache = torch.randn_like(k_cache)
     perm = torch.randperm(reqs * pages + 3, device="cuda")[: reqs * pages].int()
     block_table = perm.view(reqs, pages).contiguous()
-    q = torch.randn(rows, hkv * G, D, device="cuda", dtype=torch.bfloat16)
+    q = torch.randn(rows, hkv * g, D, device="cuda", dtype=torch.bfloat16)
     indices = torch.randint(0, ctx, (rows, width), device="cuda", dtype=torch.int32)
     # Neighbouring rows share tokens, padding is -1 (a row ends early, one
     # selects nothing), and a row may hold a token twice.
@@ -51,6 +52,7 @@ def setup(rows, ctx, width, reqs=1, hkv=2, block=64, seed=0):
     return q, k_cache, v_cache, indices, block_table, token_to_req
 
 
+@pytest.mark.parametrize("g", [12, 8])
 @pytest.mark.parametrize(
     "rows,ctx,width,reqs,hkv",
     [
@@ -62,8 +64,8 @@ def setup(rows, ctx, width, reqs=1, hkv=2, block=64, seed=0):
         (33, 4000, 130, 1, 1),  # one KV head per block
     ],
 )
-def test_matches_reference(rows, ctx, width, reqs, hkv):
-    q, k_cache, v_cache, indices, block_table, t2r = setup(rows, ctx, width, reqs, hkv)
+def test_matches_reference(rows, ctx, width, reqs, hkv, g):
+    q, k_cache, v_cache, indices, block_table, t2r = setup(rows, ctx, width, reqs, hkv, g=g)
     out = torch.full_like(q, float("nan"))
     torch.ops.strix.qsa_rows_attn_bf16(
         out, q, k_cache, v_cache, indices, block_table, t2r if reqs > 1 else None
@@ -128,16 +130,17 @@ def test_hook_converts_and_matches_vllm(dtype, reqs, union_max, monkeypatch):
     torch.testing.assert_close(got.float(), want.float(), rtol=3e-2, atol=3e-2)
 
 
+@pytest.mark.parametrize("g", [12, 8])
 @pytest.mark.parametrize("rows,reqs", [(1, 1), (5, 1), (16, 2), (37, 3)])
-def test_decode_fp8_matches_reference(rows, reqs):
+def test_decode_fp8_matches_reference(rows, reqs, g):
     """qsa_decode_fp8 (decode / verify batches on the fp8 cache) against the
-    reference on the same e4m3 values."""
+    reference on the same e4m3 values, GQA 12 and 8."""
     if not hasattr(torch.ops.strix, "qsa_decode_fp8"):
         pytest.skip("no qsa_decode_fp8")
     from vllm.platforms import current_platform
 
     fp8 = current_platform.fp8_dtype()
-    q, k16, v16, indices, block_table, t2r = setup(rows, 4000, 2051, reqs, block=256)
+    q, k16, v16, indices, block_table, t2r = setup(rows, 4000, 2051, reqs, block=256, g=g)
     k = (k16.float() * 0.5).to(fp8)
     v = (v16.float() * 0.5).to(fp8)
     out = torch.full_like(q, float("nan"))
@@ -148,12 +151,13 @@ def test_decode_fp8_matches_reference(rows, reqs):
     torch.testing.assert_close(out.float(), ref, rtol=2e-2, atol=2e-2)
 
 
-def test_hook_takes_decode_kernel_for_small_fp8_batches(monkeypatch):
+@pytest.mark.parametrize("g", [12, 8])
+def test_hook_takes_decode_kernel_for_small_fp8_batches(monkeypatch, g):
     ops = pytest.importorskip("vllm.models.qwen4_exp.amd.ops.qsa")
     from strix_vllm import qwen4_exp
 
     rows = 5
-    q, k16, v16, indices, block_table, t2r = setup(rows, 3000, 257, 1, block=256)
+    q, k16, v16, indices, block_table, t2r = setup(rows, 3000, 257, 1, block=256, g=g)
     fp8 = qwen4_exp._FP8[0]
     k, v = (k16 * 0.25).to(fp8), (v16 * 0.25).to(fp8)
     orig = ops.qsa_sparse_paged_attention

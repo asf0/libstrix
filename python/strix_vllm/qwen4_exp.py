@@ -42,10 +42,31 @@ hook of the older strix-vllm fork gets the same body through that hook.
 hc_combine_norm: the combine of a block's output into the residual streams
 plus their RMSNorm, one program per row from 512 rows (Triton, moved from the
 strix-vllm fork: 9.2 -> 5.2 ms at 16k rows).
+
+hc_dec_mix: GatedResidual.combine_and_mix (80 of Qwen4-35B-A3B's 81 HC sites
+per step) as one custom op, vllm.strix_hc_combine_and_mix. Decode batches
+(1-8 rows) run strix::hc_dec_mix: the combine, norm, down GEMV, silu, up GEMV
+and gate mix in two kernels (three at 7-8 rows) on dense_w8's int8 copies of
+the HC weights, instead of five (hc_combine_norm, two skinny GEMVs, hc_silu,
+hc_gate_mix). Other batches run that chain inside the op as the traced model
+did (strix_hc_combine_norm, the down linear's quant method, hc_silu,
+strix_hc_up_gate_mix). Only modules whose shapes the kernel takes (4 streams
+of a multiple of 512 columns, low rank a multiple of 128, down rows a
+multiple of 16: Qwen4-35B-A3B, not Flash-Next's low rank 320) are routed to
+the op; the rest keep vLLM's method.
+
+hc_prefill_mix: inside that op, batches from _HC_MIN_ROWS rows of a module
+with low rank 256 run strix::hc_prefill_mix_bf16 (csrc/gemm/hc_prefill_mix.hip)
+instead of the chain: the combine, norm and down GEMM split by stream in one
+kernel (the normed [M, 4C] never written), the stream reduce and silu, and the
+up GEMM fused with the gate mix on the normed value rebuilt from the combined
+streams. Under CUDA graphs at 2k rows 1.40 against 1.58 ms per site, at 8k
+5.34 against 5.60; the outputs' error against fp32 equals the chain's.
 """
 
 import math
 import os
+import types
 
 import torch
 
@@ -83,7 +104,7 @@ def _rows_shape_ok(q, k_cache, v_cache, logical_indices, block_table) -> bool:
         and k_cache.dim() == 4
         and k_cache.stride(3) == 1
         and v_cache.stride(3) == 1
-        and q.shape[1] == 12 * k_cache.shape[2]
+        and q.shape[1] in tuple(g * k_cache.shape[2] for g in _GROUPS)
         and logical_indices.dtype == torch.int32
         and logical_indices.stride(1) == 1
     )
@@ -106,6 +127,8 @@ def _bf16_pages(cache, scale, block_table, tokens):
 
 
 _HC_MIN_ROWS = 512
+# hc_prefill_mix's op, set by _register_hc_dec_mix when it is on.
+_HC_PF_OP = None
 
 
 _IDX_MIN_ROWS = 128
