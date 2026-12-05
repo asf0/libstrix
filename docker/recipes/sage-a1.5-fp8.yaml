@@ -12,7 +12,7 @@ services:
       file: common.yaml
       service: strix
     environment:
-      MTP: 0
+      MTP: ${MTP:-0}
       REPLAYSSM: ${REPLAYSSM:-1}
       HF_REPO: InternScience/Sage-A1.5-FP8
     command:
