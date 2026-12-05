@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: MIT
-"""qsa_union_attn_bf16: QSA sparse GQA (head_dim 256, GQA 12) over per-row
+"""qsa_union_attn_bf16: QSA sparse GQA (head_dim 256, GQA 12 and 8) over per-row
 token selections, against a dense torch reference of the same softmax."""
 
 import pytest
@@ -23,22 +23,23 @@ def reference(q, k_cache, v_cache, indices, block_table):
         slots = block_table[sel // block].long() * block + sel % block
         k = k_cache.reshape(-1, HKV, D)[slots].float()  # [n, HKV, D]
         v = v_cache.reshape(-1, HKV, D)[slots].float()
-        qr = q[r].float().view(HKV, G, D)
+        qr = q[r].float().view(HKV, q.shape[1] // HKV, D)
         s = torch.einsum("hgd,nhd->hgn", qr, k) / D**0.5
         p = torch.softmax(s, dim=-1)
-        out[r] = torch.einsum("hgn,nhd->hgd", p, v).reshape(HKV * G, D)
+        out[r] = torch.einsum("hgn,nhd->hgd", p, v).reshape(q.shape[1], D)
     return out
 
 
+@pytest.mark.parametrize("g", [12, 8])
 @pytest.mark.parametrize("rows,ctx", [(37, 300), (100, 2048)])
-def test_matches_reference(rows, ctx):
+def test_matches_reference(rows, ctx, g):
     torch.manual_seed(0)
     block = 64
     pages = (ctx + block - 1) // block
     k_cache = torch.randn(pages + 3, block, HKV, D, device="cuda", dtype=torch.bfloat16)
     v_cache = torch.randn_like(k_cache)
     block_table = torch.randperm(pages + 3, device="cuda")[:pages].int().contiguous()
-    q = torch.randn(rows, HKV * G, D, device="cuda", dtype=torch.bfloat16)
+    q = torch.randn(rows, HKV * g, D, device="cuda", dtype=torch.bfloat16)
     width = 67
     indices = torch.randint(0, ctx, (rows, width), device="cuda", dtype=torch.int32)
     # Neighbouring rows share some tokens, a row may repeat one, padding is -1,
@@ -87,8 +88,9 @@ def packed_cache(blocks, block, int8):
     return kc, vc, ks, vs, kd, vd
 
 
+@pytest.mark.parametrize("g", [12, 8])
 @pytest.mark.parametrize("int8", [False, True], ids=["bf16-compact", "int8"])
-def test_compact_path_on_packed_cache(int8):
+def test_compact_path_on_packed_cache(int8, g):
     """The compact fp16 path (compact_tokens > 0; the plugin passes it for int8)
     on vLLM's packed layout, where a head's K sits 2 * 256 (+ scales) after
     the previous head's: against the reference on the same (dequantized) K/V."""
@@ -96,7 +98,7 @@ def test_compact_path_on_packed_cache(int8):
     pages = ctx // block
     kc, vc, ks, vs, kd, vd = packed_cache(pages + 3, block, int8)
     block_table = torch.randperm(pages + 3, device="cuda")[:pages].int().contiguous()
-    q = torch.randn(rows, HKV * G, D, device="cuda", dtype=torch.bfloat16)
+    q = torch.randn(rows, HKV * g, D, device="cuda", dtype=torch.bfloat16)
     indices = torch.randint(0, ctx, (rows, 67), device="cuda", dtype=torch.int32)
     indices[:, -7:] = -1
     tokens = int(indices.max()) + 1

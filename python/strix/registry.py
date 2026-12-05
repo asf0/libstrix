@@ -1606,8 +1606,8 @@ KERNELS: list[Kernel] = [
         "qsa_rows_attn_bf16",
         "qsa_rows",
         "Qwen4Exp QSA sparse attention for prefill, any batch: one query row "
-        "per wave pair, its 12 query heads as the WMMA columns over its own "
-        "selected tokens (S^T = K Q^T, O^T = V^T P^T, two waves split "
+        "per wave pair, its G query heads (GQA 12 or 8) as the WMMA columns "
+        "over its own selected tokens (S^T = K Q^T, O^T = V^T P^T, two waves split "
         "head_dim; K fragments straight from the cache, V^T through LDS, each "
         "key's index and page loaded a step ahead). 1.5x the gfx1151 Triton "
         "kernel on real selections, 300 to 15k rows, 45k to 205k context; "
@@ -1615,7 +1615,7 @@ KERNELS: list[Kernel] = [
         "requests take qsa_union_attn_bf16)",
         {
             "head_dim": 256,
-            "gqa": 12,
+            "gqa": (12, 8),
             **_BF16,
             "rows_min": 128,
         },
@@ -1628,8 +1628,17 @@ KERNELS: list[Kernel] = [
         "fp8 (e4m3, unit scale) cache: the per-row WMMA form of "
         "qsa_rows_attn_bf16 reading fp8 directly (widened with integer ops), "
         "each row's selection split over blocks, a merge of the partial "
-        "softmaxes. 2.3-4.8x vLLM's Triton kernel on fp8 at 1-16 rows",
-        {"head_dim": 256, "gqa": 12, "kv_heads": 2, "kv_dtype": "fp8_e4m3", "rows_max": 1023},
+        "softmaxes. 2.3-4.8x vLLM's Triton kernel on fp8 at 1-16 rows. GQA 8 "
+        "(Qwen4-35B-A3B) on fp16 WMMA (e4m3 -> fp16 exact with integer ops, "
+        "key pairs staged per 32-bit LDS write), splits for ~96 blocks: "
+        "3.5-13x at 1-16 rows",
+        {
+            "head_dim": 256,
+            "gqa": (12, 8),
+            "kv_heads": 2,
+            "kv_dtype": "fp8_e4m3",
+            "rows_max": 1023,
+        },
         {"block_n": 16, "kv_heads_per_block": 2},
     ),
     Kernel(
@@ -1643,7 +1652,7 @@ KERNELS: list[Kernel] = [
         "kernel on real selections, more as the context grows",
         {
             "head_dim": 256,
-            "gqa": 12,
+            "gqa": (12, 8),
             **_BF16,
             "requests": 1,
             "rows_min": 1024,
