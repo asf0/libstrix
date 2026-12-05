@@ -23,7 +23,7 @@ services:
       file: common.yaml
       service: strix
     environment:
-      MTP: 0
+      MTP: ${MTP:-0}
       HF_REPO: KRAFTON/Raon-1-mini
       RAON_REASONING_EFFORT: ${RAON_REASONING_EFFORT:-}
     command:

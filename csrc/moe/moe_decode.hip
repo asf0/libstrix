@@ -777,6 +777,247 @@ __attribute__((amdgpu_waves_per_eu(w4s_waves_per_eu<TB>()))) void moe_w4_stream_
   }
 }
 
+
+// ------------------------------------------------------ fp8 streaming kernel
+// mode "fp8_raw" with 128x128 block scales at up to 4 tokens, for weight rows
+// of K = 16 KU bytes with KU % 32 == 0 (Qwen4-35B-A3B / Qwen3.6-35B-A3B FP8:
+// w13 K = 2048 with silu, w2 K = 512): the arithmetic of moe_decode_kernel
+// (e4m3 bytes widened to the fp16 holding value / 2^8, fp16 activations, a
+// lane's 16-k v_dot2_f32_f16 chain from 0 fma'd with its block scale x 2^8
+// into an fp32 accumulator, the strix epilogue) on the memory schedule of
+// moe_w4_stream_kernel. A wave owns 16 rows of one expert (silu: 8 gate rows
+// and their 8 up rows); a period is RPP whole rows (PJ = KU / 32 loads of 512
+// contiguous bytes each, so the padded row pitch costs nothing), two periods
+// are in flight from two register buffers and each load is refilled with the
+// same step of the period after next as soon as it is consumed. Activations
+// (converted to fp16 as they are staged, as torch's .to(float16)) and the
+// block scales go to LDS with their global loads issued ahead of the first
+// two periods' weights. The lane partials reduce in a fixed butterfly over
+// the 16 rows, so a token's outputs do not depend on the batch or on TB; they
+// agree with moe_decode_kernel's to fp32 summation order.
+constexpr int kF8sWaves = 4;
+constexpr int kF8sRows = 16;
+
+template <int TB>
+constexpr int f8s_waves_per_eu() {
+  return TB == 1 ? 10 : TB == 2 ? 8 : 5;
+}
+
+template <int KU, int ACT, int TB, bool OUT_F16>
+__global__ __launch_bounds__(kF8sWaves* kWave)
+__attribute__((amdgpu_waves_per_eu(f8s_waves_per_eu<TB>()))) void moe_fp8_stream_kernel(
+    uint16_t* __restrict__ out, int64_t ldo, const uint16_t* act, int64_t lda, int act_cvt,
+    const uint8_t* __restrict__ w, int64_t w_es, int64_t w_ld,
+    const float* __restrict__ w_scale, int64_t s_es, int64_t s_rs,
+    const int32_t* __restrict__ topk_ids, int slots, int a_top_k,
+    const float* __restrict__ topk_w, int half_n, int num_experts) {
+  constexpr bool SILU = ACT != kActNone;
+  constexpr int PJ = KU / 32;                       // loads per row
+  constexpr int KB = KU / 8;                        // 128-k scale blocks per row
+  constexpr int HR = SILU ? kF8sRows / 2 : kF8sRows;  // rows per half
+  // Rows per period: at least 8 loads in a period.
+  constexpr int RPP0 = PJ >= 8 ? 1 : 8 / PJ;
+  constexpr int RPP = RPP0 > HR ? HR : RPP0;
+  constexpr int PL = RPP * PJ;                      // loads per period
+  constexpr int NPH = HR / RPP;
+  constexpr int NP = SILU ? 2 * NPH : NPH;
+  static_assert(KU % 32 == 0 && HR % RPP == 0 && NP % 2 == 0);
+  constexpr int kHalves = SILU ? 2 : 1;
+  constexpr int kBlkRows = kF8sWaves * HR;
+  constexpr int kThreads = kF8sWaves * kWave;
+  constexpr int kActU4 = TB * 2 * KU;  // 16-byte pieces of 8 fp16
+  constexpr int kAL = (kActU4 + kThreads - 1) / kThreads;
+  constexpr int kSc = kHalves * KB;
+  static_assert(kSc <= kThreads);
+
+  __shared__ __attribute__((aligned(16))) uint4 s_act[kActU4];  // [t][piece i][slice]
+  __shared__ float s_sc[kSc];                                    // [half][k block] x 2^8
+
+  const int tid = threadIdx.x, lane = tid % kWave;
+  const int wave = __builtin_amdgcn_readfirstlane(tid / kWave);
+  const int slot0 = blockIdx.y;
+  const int e = topk_ids[slot0];
+  const int c0 = blockIdx.x * kBlkRows;
+
+  if (e < 0 || e >= num_experts) {
+    for (int c = tid; c < kBlkRows; c += kThreads) out[(int64_t)slot0 * ldo + c0 + c] = 0;
+    return;
+  }
+
+  int my_slot = slot0, nrows = 1;
+  if constexpr (TB > 1) {
+    int rank = 0;
+    for (int base = 0; base < slot0; base += kWave) {
+      const int j = base + lane;
+      rank += __builtin_popcount(__builtin_amdgcn_ballot_w32(j < slot0 && topk_ids[j] == e));
+    }
+    if (rank % TB) return;
+    int cnt = 0;
+    for (int base = slot0; base < slots && cnt < TB; base += kWave) {
+      const int j = base + lane;
+      const uint32_t mask = __builtin_amdgcn_ballot_w32(j < slots && topk_ids[j] == e);
+      const int kk = lane - cnt;
+      if (kk >= 0 && kk < TB && kk < __builtin_popcount(mask)) {
+        uint32_t mm = mask;
+        for (int i = 0; i < kk; ++i) mm &= mm - 1u;
+        my_slot = base + __builtin_ctz(mm);
+      }
+      cnt += __builtin_popcount(mask);
+    }
+    nrows = __builtin_amdgcn_readfirstlane(cnt < TB ? cnt : TB);
+  }
+  int slot_t[TB], arow_t[TB];
+#pragma unroll
+  for (int t = 0; t < TB; ++t) {
+    slot_t[t] = __builtin_amdgcn_readlane(my_slot, t < nrows ? t : 0);
+    arow_t[t] = slot_t[t] / a_top_k;
+  }
+
+  typedef uint32_t astage_t __attribute__((ext_vector_type(4 * kAL)));
+  astage_t av;
+#pragma unroll
+  for (int u = 0; u < kAL; ++u) {
+    const int q = min(tid + u * kThreads, kActU4 - 1);
+    const int t = q / (2 * KU), g = q - t * (2 * KU);
+    int row = arow_t[0];
+#pragma unroll
+    for (int tt = 1; tt < TB; ++tt) row = t == tt ? arow_t[tt] : row;
+    const uint4 x = reinterpret_cast<const uint4*>(act + (int64_t)row * lda)[g];
+    av[4 * u] = x.x, av[4 * u + 1] = x.y, av[4 * u + 2] = x.z, av[4 * u + 3] = x.w;
+  }
+  float scv = 0.f;
+  if (tid < kSc) {
+    const int h = tid / KB, kb = tid - h * KB;
+    const int row0 = (h ? half_n : 0) + c0;
+    scv = w_scale[(int64_t)e * s_es + (row0 / kScaleBlock) * s_rs + kb];
+  }
+  const uint8_t* we = w + (int64_t)e * w_es;
+  auto wrow = [&](int p) {  // first row of the wave's period p (uniform)
+    const int h = SILU && p >= NPH;
+    const int pp = h ? p - NPH : p;
+    return (h ? half_n : 0) + c0 + wave * HR + pp * RPP;
+  };
+  auto issue = [&](uint4 (&buf)[PL], int p) {
+    const uint8_t* rp = we + (int64_t)wrow(p) * w_ld;
+#pragma unroll
+    for (int j = 0; j < PL; ++j)
+      buf[j] = reinterpret_cast<const uint4*>(rp + (int64_t)(j / PJ) * w_ld)[(j % PJ) * kWave + lane];
+  };
+  __builtin_amdgcn_sched_barrier(0);
+  uint4 A[PL], B[PL];
+  issue(A, 0);
+  issue(B, 1);
+
+#pragma unroll
+  for (int u = 0; u < kAL; ++u) {
+    const int q = min(tid + u * kThreads, kActU4 - 1);
+    const int t = q / (2 * KU), g = q - t * (2 * KU);
+    uint32_t pv[4] = {av[4 * u], av[4 * u + 1], av[4 * u + 2], av[4 * u + 3]};
+    if (act_cvt) {  // bf16 -> fp16, round to nearest even (torch's .to(float16))
+#pragma unroll
+      for (int i = 0; i < 4; ++i) {
+        const _Float16 lo = static_cast<_Float16>(bf16_lo(pv[i]));
+        const _Float16 hi = static_cast<_Float16>(bf16_hi(pv[i]));
+        pv[i] = uint32_t(__builtin_bit_cast(uint16_t, lo)) |
+                (uint32_t(__builtin_bit_cast(uint16_t, hi)) << 16);
+      }
+    }
+    s_act[t * 2 * KU + (g & 1) * KU + (g >> 1)] = make_uint4(pv[0], pv[1], pv[2], pv[3]);
+  }
+  if (tid < kSc) s_sc[tid] = scv * 256.0f;
+  float tw[TB];
+#pragma unroll
+  for (int t = 0; t < TB; ++t) tw[t] = !SILU && topk_w ? topk_w[slot_t[t]] : 1.f;
+  barrier();
+
+  float acc[kF8sRows][TB];
+#pragma unroll
+  for (int r = 0; r < kF8sRows; ++r)
+#pragma unroll
+    for (int t = 0; t < TB; ++t) acc[r][t] = 0.f;
+
+  auto shift = [&]() {
+#pragma unroll
+    for (int r = 0; r < kF8sRows; ++r)
+#pragma unroll
+      for (int t = 0; t < TB; ++t) acc[r][t] = r + RPP < kF8sRows ? acc[r + RPP][t] : 0.f;
+  };
+
+  auto step = [&]<int J>(const uint4& wv, const float* sc, const uint4* act_lds) {
+    constexpr int R = J / PJ, JJ = J % PJ;
+    const uint32_t q[4] = {wv.x, wv.y, wv.z, wv.w};
+    uint32_t wd[8];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      wd[2 * i] = fp8x2_half_bits(q[i]);
+      wd[2 * i + 1] = fp8x2_half_bits(q[i] >> 16);
+    }
+    const int slice = JJ * kWave + lane;
+    const float s = sc[slice >> 3];
+    const uint4* ap = act_lds + slice;
+#pragma unroll
+    for (int t = 0; t < TB; ++t) {
+      if (t < nrows) {  // uniform
+        const uint4 x0 = ap[(t * 2) * KU], x1 = ap[(t * 2 + 1) * KU];
+        const uint32_t ad[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
+        float d = 0.f;
+#pragma unroll
+        for (int i = 0; i < 8; ++i) d = dot2_f16(wd[i], ad[i], d);
+        float& a = acc[kF8sRows - RPP + R][t];
+        a = __builtin_fmaf(d, s, a);
+        asm volatile("" : "+v"(a));
+      }
+    }
+  };
+  auto period = [&]<bool REFILL>(uint4 (&buf)[PL], int p) {
+    shift();
+    const float* sc = s_sc + (SILU && p >= NPH ? KB : 0);
+    int z = 0;
+    asm volatile("" : "+s"(z));
+    const uint4* ap = s_act + z;
+    const uint8_t* nrp = we + (int64_t)wrow(REFILL ? p + 2 : p) * w_ld;
+    [&]<int... J>(std::integer_sequence<int, J...>) {
+      ((__builtin_amdgcn_sched_barrier(0), step.template operator()<J>(buf[J], sc, ap),
+        REFILL ? (void)(buf[J] = reinterpret_cast<const uint4*>(
+                            nrp + (int64_t)(J / PJ) * w_ld)[(J % PJ) * kWave + lane])
+               : (void)0),
+       ...);
+    }(std::make_integer_sequence<int, PL>{});
+  };
+
+#pragma unroll 1
+  for (int p = 0; p < NP - 2; p += 2) {
+    period.template operator()<true>(A, p);
+    period.template operator()<true>(B, p + 1);
+  }
+  period.template operator()<false>(A, NP - 2);
+  period.template operator()<false>(B, NP - 1);
+
+#pragma unroll
+  for (int t = 0; t < TB; ++t) {
+    if (t < nrows) {  // uniform
+      float v[kF8sRows];
+#pragma unroll
+      for (int r = 0; r < kF8sRows; ++r) v[r] = acc[r][t];
+      reduce_stage_n<8>(v, lane);
+      reduce_stage_n<4>(v, lane);
+      reduce_stage_n<2>(v, lane);
+      reduce_stage_n<1>(v, lane);
+      const float sum = v[0] + xor_shuffle_f32(v[0], 16);  // row lane % 16
+      uint16_t* o = out + (int64_t)slot_t[t] * ldo + c0 + wave * HR;
+      if constexpr (SILU) {
+        const float u = xor_shuffle_f32(sum, 8);
+        if (lane < 8) {
+          const float y = strix_gate<ACT>(sum) * u;
+          o[lane] = OUT_F16 ? f16_out(y) : (uint16_t)(pack_bf16x2(y, 0.f) & 0xFFFFu);
+        }
+      } else {
+        if (lane < 16) o[lane] = (uint16_t)(pack_bf16x2(sum * tw[t], 0.f) & 0xFFFFu);
+      }
+    }
+  }
+}
+
 struct DecodeArgs {
   uint16_t* out;
   int64_t ldo;
@@ -827,6 +1068,44 @@ void launch_tb(const DecodeArgs& a, int tb, int act, bool out_f16, hipStream_t s
     case 8: return launch_act<BLOCK, 8>(a, act, out_f16, stream);
     default: return launch_act<BLOCK, 16>(a, act, out_f16, stream);
   }
+}
+
+
+template <int KU, int ACT, int TB, bool OUT_F16>
+void launch_fp8_stream(const DecodeArgs& a, hipStream_t stream) {
+  constexpr int kBlkRows = kF8sWaves * (ACT != kActNone ? kF8sRows / 2 : kF8sRows);
+  const int cols = ACT != kActNone ? a.n / 2 : a.n;
+  const dim3 grid(cols / kBlkRows, a.slots);
+  hipLaunchKernelGGL((moe_fp8_stream_kernel<KU, ACT, TB, OUT_F16>), grid,
+                     dim3(kF8sWaves * kWave), 0, stream, a.out, a.ldo, a.act, a.lda,
+                     a.act_cvt, a.w, a.w_es, a.w_ld, static_cast<const float*>(a.w_scale),
+                     a.s_es, a.s_rs, a.topk_ids, a.slots, a.a_top_k, a.topk_w, a.n / 2,
+                     a.num_experts);
+}
+
+template <int KU, int ACT, bool OUT_F16>
+void launch_fp8_stream_tb(const DecodeArgs& a, int tb, hipStream_t stream) {
+  if (tb == 1) return launch_fp8_stream<KU, ACT, 1, OUT_F16>(a, stream);
+  if (tb == 2) return launch_fp8_stream<KU, ACT, 2, OUT_F16>(a, stream);
+  return launch_fp8_stream<KU, ACT, 4, OUT_F16>(a, stream);
+}
+
+// The streaming kernel takes this call: block scales, the shapes it is
+// instantiated for, w13 at <= 2 tokens and w2 at <= 4 (Qwen4-35B-A3B FP8
+// experts under a CUDA graph, us per layer, moe_decode_kernel / this: w13
+// 90.3 / 86.1 at 1 token, 165.7 / 159.2 at 2, 298.9 / 301.8 at 4; w2 49.9 /
+// 46.0, 93.1 / 90.0, 166.0 / 159.4). STRIX_MOE_FP8_STREAM=0 keeps the kernel
+// above (read once).
+bool fp8_stream_ok(bool block, int64_t tokens, int ac, int64_t k, int64_t n) {
+  static const bool on = [] {
+    const char* v = std::getenv("STRIX_MOE_FP8_STREAM");
+    return !(v && *v == '0');
+  }();
+  if (!on || !block || tokens > 4) return false;
+  if (ac == kActSilu)
+    return tokens <= 2 && k == 2048 && (n / 2) % (kF8sWaves * kF8sRows / 2) == 0;
+  if (ac == kActNone) return k == 512 && n % (kF8sWaves * kF8sRows) == 0;
+  return false;
 }
 
 bool aligned16(const torch::Tensor& t) {
@@ -1007,6 +1286,18 @@ void moe_decode(torch::Tensor& out, const torch::Tensor& act, const torch::Tenso
                      int(n),
                      int(k),
                      int(e)};
+  if (fp8_stream_ok(block, tokens, ac, k, n)) {
+    const int stb = tokens <= 1 ? 1 : tokens <= 2 ? 2 : 4;
+    if (ac == kActSilu) {
+      if (out_f16)
+        launch_fp8_stream_tb<128, kActSilu, true>(a, stb, stream);
+      else
+        launch_fp8_stream_tb<128, kActSilu, false>(a, stb, stream);
+    } else {
+      launch_fp8_stream_tb<32, kActNone, false>(a, stb, stream);
+    }
+    return;
+  }
   if (block)
     launch_tb<true>(a, tb, ac, out_f16, stream);
   else

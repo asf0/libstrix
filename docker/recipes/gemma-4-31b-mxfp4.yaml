@@ -14,7 +14,7 @@ services:
       file: common.yaml
       service: strix
     environment:
-      MTP: 0
+      MTP: ${MTP:-0}
       HF_REPO: amd/gemma-4-31B-it-MXFP4
     command:
       - /models/gemma-4-31B-it-MXFP4

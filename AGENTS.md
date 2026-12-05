@@ -53,6 +53,9 @@ plain name for bf16.
 | amd/Qwen3.8-27B-Quark-AWQ-MXFP4 | Qwen3.8-27B AWQ MXFP4 | `qwen3.8-27b-awq-mxfp4` |
 | Qwen/Qwen3.8-27B-FP8 | Qwen3.8-27B FP8 | `qwen3.8-27b-fp8-dflash2` |
 | wtdcode/Qwen3.8-Flash-Next-AWQ-W4A16 | Qwen3.8-Flash-Next AWQ | `qwen3.8-flash-next-dflash2` |
+| Qwen/Qwen4-35B-A3B | Qwen4-35B-A3B | `qwen4-35b-a3b` |
+| Qwen4-35B-A3B-W8A8 (local, `bench/model/quant_w8a8.py --rules qwen4`) | Qwen4-35B-A3B W8A8 | `qwen4-35b-a3b-w8a8` |
+| Qwen/Qwen4-35B-A3B-FP8 | Qwen4-35B-A3B FP8 | `qwen4-35b-a3b-fp8` |
 | LiquidAI/LFM2.5-24B-A2B | LFM2.5-24B-A2B | `lfm2.5-24b-a2b` |
 | LiquidAI/LFM2.5-24B-A2B-FP8 | LFM2.5-24B-A2B FP8 | `lfm2.5-24b-a2b-fp8-dspark` |
 | RedHatAI/Muse-Glimmer-30B-FP8-block | Muse-Glimmer-30B FP8 | `muse-glimmer-30b-fp8-dflash2` |
@@ -88,11 +91,12 @@ first and then the quantized variants in the order above:
 1. Qwen3.6-35B-A3B (bf16, W8A8, FP8), then the models on its base: Sage-A1.5,
    MiniCPM-V-4.7
 2. Qwen3.8-27B (bf16, INT8, AWQ INT4, AWQ MXFP4, FP8), then Qwen3.8-Flash-Next
-3. LFM2.5-24B-A2B (bf16, FP8)
-4. Muse-Glimmer-30B FP8
-5. Flint FP8
-6. gemma-4-26B-A4B (bf16, AWQ, FP8), then gemma-4-31B (bf16, FP8, MXFP4, QAT W4A16)
-7. Raon-1-mini
+3. Qwen4-35B-A3B (bf16, W8A8, FP8)
+4. LFM2.5-24B-A2B (bf16, FP8)
+5. Muse-Glimmer-30B FP8
+6. Flint FP8
+7. gemma-4-26B-A4B (bf16, AWQ, FP8), then gemma-4-31B (bf16, FP8, MXFP4, QAT W4A16)
+8. Raon-1-mini
 
 A `-dflash2` or `-dspark` recipe sits directly under its base recipe.
 
@@ -101,13 +105,17 @@ A `-dflash2` or `-dspark` recipe sits directly under its base recipe.
 - Each recipe `extends` `common.yaml` and sets only what differs. Defaults:
   `GPU_UTIL` 0.85, `int8_per_token_head` KV, `TRITON_ATTN`, 131,072 context
   unless the model needs otherwise.
-- Speculation: every recipe except `lfm2.5-24b-a2b` sets `MTP: 0` and passes
+- Speculation: every recipe except `lfm2.5-24b-a2b` and the Qwen4-35B-A3B
+  ones sets `MTP: ${MTP:-0}` and passes
   `--speculative-config` with an external draft `"model"` and
   `"num_speculative_tokens": ${SPEC_TOKENS:-N}`, N the measured best:
   the incoai `*-DFlash2` drafts (Qwen3.6/3.8, Flint, Flash-Next, Inkling 2 Mini), the
   meta-models Muse-Glimmer assistant, the z-lab gemma-4 `*-DFlash` drafts, and
   the DSpark drafts (LFM2.5 FP8, MiniCPM-V-4.7). `MTP=<n>` still overrides
-  with the checkpoint's own MTP head where it has one (`MTP=0` = off).
+  with the checkpoint's own MTP head where it has one (`MTP=0` = off); the
+  entrypoint appends its MTP config after the recipe's, so the last one wins.
+  The Qwen4-35B-A3B recipes speculate with their MTP head
+  (`MTP: ${MTP:-2}`), which measured faster than its DFlash 2 draft.
   `REPLAYSSM: ${REPLAYSSM:-1}` on every Qwen GDN recipe that speculates (the
   entrypoint adds `--use-replayssm` for MTP and DFlash alike). Flash-Next does
   not support ReplaySSM.

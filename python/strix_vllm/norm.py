@@ -1,4 +1,18 @@
 # SPDX-License-Identifier: GPL-3.0-only
+"""RMSNormGated (the GDN output norm) on strix::gdn_gated_rmsnorm_h128_bf16.
+
+Two call sites reach it:
+- the layer's RMSNormGated (an OOT CustomOp, StrixRMSNormGated below), which
+  Qwen GDN layers run after the core when the engine has no draft;
+- QwenGatedDeltaNetAttention._rms_norm_gated_cuda, which the same layers run
+  inside the custom op qwen_gdn_attention_core_fused_norm_packed once any
+  speculative config is set: forward_cuda then sends every batch through that
+  op, and all but its spec-decode batches (prefill, mixed batches) end in FLA's
+  Triton layer_norm_fwd. On Qwen4-35B-A3B FP8 with its MTP head that kernel
+  took 11.8 ms per layer at 8k rows and 26.9 ms at 16k against 1.5 / 3.0 ms
+  here (output copy included), 12 % of the prefill. The plugin rebinds the
+  method to the layer's strix kernel when the layer has one.
+"""
 import torch
 
 from strix_vllm import disabled
@@ -54,3 +68,40 @@ def register() -> None:
             return torch.ops.strix.gdn_gated_rmsnorm_h128_bf16(
                 x, z, self.weight, self.eps, act
             )
+
+    _register_gdn_spec_norm()
+
+
+def _register_gdn_spec_norm() -> None:
+    """_rms_norm_gated_cuda(x, gate, out) on the GDN layer's strix kernel."""
+    try:
+        from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
+            QwenGatedDeltaNetAttention as cls,
+        )
+    except ImportError:
+        return
+    orig = getattr(cls, "_rms_norm_gated_cuda", None)
+    if orig is None or getattr(orig, "_strix", False):
+        return
+
+    def _rms_norm_gated_cuda(self, x, output_gate, out):
+        norm = self.norm
+        if not (
+            getattr(norm, "_strix_kernel", None) is not None
+            and norm.norm_before_gate
+            and getattr(norm, "bias", None) is None
+            and x.dtype == output_gate.dtype == out.dtype == torch.bfloat16
+            and x.shape[-1] == 128
+            and x.shape == output_gate.shape == out.shape
+        ):
+            return orig(self, x, output_gate, out)
+        act = 1 if norm.activation == "sigmoid" else 0
+        out.copy_(
+            torch.ops.strix.gdn_gated_rmsnorm_h128_bf16(
+                x, output_gate, norm.weight, norm.eps, act
+            )
+        )
+
+    _rms_norm_gated_cuda._strix = True
+    _rms_norm_gated_cuda._strix_orig = orig
+    cls._rms_norm_gated_cuda = _rms_norm_gated_cuda

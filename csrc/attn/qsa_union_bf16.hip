@@ -16,8 +16,8 @@
 // qsa_union_attn_kernel: attn_prefill_kernel's layout (bf16, head_dim 256,
 // two waves per head splitting head_dim, S^T = K Q^T and O^T = V^T P^T so a
 // lane owns one query column) with 16 columns = 4 rows x 4 heads per wave
-// pair, 3 head groups for GQA 12 times ROWS / 4 row sets; keys come from the
-// union list, the mask from the membership bits.
+// pair, G / 4 head groups (3 for GQA 12, 2 for GQA 8) times ROWS / 4 row
+// sets; keys come from the union list, the mask from the membership bits.
 #include <ATen/hip/HIPContext.h>
 #include <torch/all.h>
 
@@ -314,7 +314,8 @@ __attribute__((amdgpu_waves_per_eu(8))) void qsa_union_attn_kernel(
 
 }  // namespace
 
-// out, q: [rows, Hq, 256] bf16 (last dim contiguous), Hq = 12 * Hkv;
+// out, q: [rows, Hq, 256] bf16 (last dim contiguous), Hq = 12 * Hkv (Flash-Next)
+// or 8 * Hkv (Qwen4-35B-A3B);
 // key_cache / value_cache: [num_blocks, block_size, Hkv, 256] bf16 views, or
 // int8 views of an int8_per_token_head cache with k_scale / v_scale fp32
 // [num_blocks, block_size, Hkv] (dequantized into the compact fp16 copy, so
@@ -345,7 +346,8 @@ void qsa_union_attn_bf16(torch::Tensor& out, const torch::Tensor& q,
                   key_cache.stride(3) == 1 && value_cache.stride(3) == 1,
               "caches must be [blocks, block_size, Hkv, 256]");
   const int64_t rows = q.size(0), hkv = key_cache.size(2);
-  TORCH_CHECK(q.size(1) == 12 * hkv, "GQA 12 only, got ", q.size(1), "/", hkv);
+  TORCH_CHECK(q.size(1) == 12 * hkv || q.size(1) == 8 * hkv, "GQA 12 or 8 only, got ",
+              q.size(1), "/", hkv);
   TORCH_CHECK(indices.dim() == 2 && indices.size(0) == rows && indices.stride(1) == 1,
               "indices must be [rows, width]");
   TORCH_CHECK(block_table.dim() == 1 && block_table.stride(0) == 1, "block table 1-D");
@@ -372,7 +374,8 @@ void qsa_union_attn_bf16(torch::Tensor& out, const torch::Tensor& q,
       indices.data_ptr<int32_t>(), indices.stride(0), int(rows), width,
       uni.data_ptr<int32_t>(), reinterpret_cast<uint32_t*>(mem.data_ptr()),
       ulen.data_ptr<int32_t>(), u_cap, words);
-  constexpr int D = 256, G = 12;
+  constexpr int D = 256;
+  const int G = q.size(1) == 8 * hkv ? 8 : 12;
   const float scale_log2 = 1.4426950408889634f / 16.f;  // log2(e) / sqrt(256)
   // fp16 cross-wave partials: 67 vs 73 ms on the 26k-token selections; 32-key
   // steps and float partials were slower at every group size.
@@ -391,8 +394,11 @@ void qsa_union_attn_bf16(torch::Tensor& out, const torch::Tensor& q,
     ksrc = k16.data_ptr();
     vsrc = v16.data_ptr();
   }
-  auto kernel = compact_tokens > 0 ? qsa_union_attn_kernel<D, G, 16, rows_per, _Float16, true>
-                                   : qsa_union_attn_kernel<D, G, 16, rows_per, _Float16>;
+  auto kernel =
+      G == 8 ? (compact_tokens > 0 ? qsa_union_attn_kernel<D, 8, 16, rows_per, _Float16, true>
+                                   : qsa_union_attn_kernel<D, 8, 16, rows_per, _Float16>)
+             : (compact_tokens > 0 ? qsa_union_attn_kernel<D, 12, 16, rows_per, _Float16, true>
+                                   : qsa_union_attn_kernel<D, 12, 16, rows_per, _Float16>);
   kernel<<<dim3(hkv, groups), (G / 4) * (rows_per / 4) * (D / 128) * kWave, 0, stream>>>(
           reinterpret_cast<uint16_t*>(out.data_ptr()),
           reinterpret_cast<const uint16_t*>(q.data_ptr()),

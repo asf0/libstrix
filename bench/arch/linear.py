@@ -584,14 +584,33 @@ def _strix_w8a8(s: _Spec, copies: int, cu: int, opts: Options) -> _Path:
 
     if _disabled("w8a8"):
         raise _NotTaken("STRIX_DISABLE=w8a8")
+    from strix_vllm import _env_names
+
+    # w8a8_decode is architecture-gated (ARCH_GATED): the profiler has no model
+    # config, so it follows STRIX_ENABLE=w8a8_decode.
+    decode = "w8a8_decode" in _env_names("STRIX_ENABLE") and not _disabled("w8a8_decode")
     bias = _bias(s)
     sets = []
     for _ in range(copies):
         w_q = torch.randint(0, 256, (s.n, s.k), dtype=torch.uint8, device="cuda")
         w_s = torch.rand(s.n, device="cuda").mul_(1e-3).add_(1e-4)
-        sets.append((w_q, w_s))
-    calls = [lambda x, q=q, sc=sc: p._apply_impl(x, q, sc, bias) for q, sc in sets]
-    return _Path(calls, lambda rows: ("w8a8_wmma_gemm", HIP))
+        s16 = None
+        if decode and s.k % 64 == 0:
+            w_q, s16 = p._pad_rows(w_q), w_s.to(torch.bfloat16)
+        sets.append((w_q, w_s, s16))
+    calls = [lambda x, q=q, sc=sc, s16=s16: p._apply_impl(x, q, sc, bias, s16, cu)
+             for q, sc, s16 in sets]
+
+    def label(rows: int) -> tuple[str, str]:
+        if sets[0][2] is not None:
+            stream_max = p._STREAM_MAX_ROWS_SHORT_K if s.k <= p._SHORT_K else p._STREAM_MAX_ROWS
+            if rows <= p._SKINNY_MAX_ROWS:
+                return "w8a16_skinny_gemm", HIP
+            if rows <= stream_max:
+                return "w8a16_stream_gemm", HIP
+        return "w8a8_wmma_gemm", HIP
+
+    return _Path(calls, label)
 
 
 def _int4_skinny(n: int, k: int) -> torch.Tensor:

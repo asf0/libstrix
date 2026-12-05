@@ -98,12 +98,17 @@ MODELS = {
 RECIPE_LAYERS = {r: layers for layers, rs in MODELS.items() for r in rs}
 
 # Recipes whose attention does not go through attn.py: fp8 KV (no strix kernel
-# takes it), Inkling 2's own attention, and Raon-1-mini (MLA layers on vLLM's
+# takes it), the qwen4_exp QSA layers (Flash-Next, Qwen4-35B-A3B: sparse
+# attention through strix_vllm/qwen4_exp.py), Inkling 2's own attention, and
+# Raon-1-mini (MLA layers on vLLM's
 # MLA backends, prefill on mla_prefill_bf16 through strix_vllm/raon1_prefill.py;
 # RDA layers keep a recurrent state, no KV; its DFlash 2 draft's attention runs
 # on ROCM_ATTN).
 OTHER_RECIPES = {
     "qwen3.8-flash-next-dflash2",
+    "qwen4-35b-a3b",
+    "qwen4-35b-a3b-w8a8",
+    "qwen4-35b-a3b-fp8",
     "inkling-2-mini-dflash2",
     "bench-inkling-2-mini",
     "raon-1-mini",

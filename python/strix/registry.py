@@ -1606,8 +1606,8 @@ KERNELS: list[Kernel] = [
         "qsa_rows_attn_bf16",
         "qsa_rows",
         "Qwen4Exp QSA sparse attention for prefill, any batch: one query row "
-        "per wave pair, its 12 query heads as the WMMA columns over its own "
-        "selected tokens (S^T = K Q^T, O^T = V^T P^T, two waves split "
+        "per wave pair, its G query heads (GQA 12 or 8) as the WMMA columns "
+        "over its own selected tokens (S^T = K Q^T, O^T = V^T P^T, two waves split "
         "head_dim; K fragments straight from the cache, V^T through LDS, each "
         "key's index and page loaded a step ahead). 1.5x the gfx1151 Triton "
         "kernel on real selections, 300 to 15k rows, 45k to 205k context; "
@@ -1615,7 +1615,7 @@ KERNELS: list[Kernel] = [
         "requests take qsa_union_attn_bf16)",
         {
             "head_dim": 256,
-            "gqa": 12,
+            "gqa": (12, 8),
             **_BF16,
             "rows_min": 128,
         },
@@ -1628,8 +1628,17 @@ KERNELS: list[Kernel] = [
         "fp8 (e4m3, unit scale) cache: the per-row WMMA form of "
         "qsa_rows_attn_bf16 reading fp8 directly (widened with integer ops), "
         "each row's selection split over blocks, a merge of the partial "
-        "softmaxes. 2.3-4.8x vLLM's Triton kernel on fp8 at 1-16 rows",
-        {"head_dim": 256, "gqa": 12, "kv_heads": 2, "kv_dtype": "fp8_e4m3", "rows_max": 1023},
+        "softmaxes. 2.3-4.8x vLLM's Triton kernel on fp8 at 1-16 rows. GQA 8 "
+        "(Qwen4-35B-A3B) on fp16 WMMA (e4m3 -> fp16 exact with integer ops, "
+        "key pairs staged per 32-bit LDS write), splits for ~96 blocks: "
+        "3.5-13x at 1-16 rows",
+        {
+            "head_dim": 256,
+            "gqa": (12, 8),
+            "kv_heads": 2,
+            "kv_dtype": "fp8_e4m3",
+            "rows_max": 1023,
+        },
         {"block_n": 16, "kv_heads_per_block": 2},
     ),
     Kernel(
@@ -1643,7 +1652,7 @@ KERNELS: list[Kernel] = [
         "kernel on real selections, more as the context grows",
         {
             "head_dim": 256,
-            "gqa": 12,
+            "gqa": (12, 8),
             **_BF16,
             "requests": 1,
             "rows_min": 1024,
@@ -1721,6 +1730,28 @@ KERNELS: list[Kernel] = [
         "gate never reaching memory (6.7 -> 5.2 ms per site at 16k rows)",
         {"hc_count": 4, **_BF16, "k_min": Range(lo=64), "rows_min": 512},
         {"block_m": 128, "block_n": 32, "waves": 8},
+    ),
+    Kernel(
+        "hc_prefill_mix_bf16",
+        "hc_prefill_mix_bf16",
+        "Qwen4-35B-A3B hyper-connection combine_and_mix for prefill: combine, "
+        "per-stream RMSNorm and the down GEMM split by stream in one kernel (the "
+        "normed state never written), reduce + silu, and the up GEMM fused with "
+        "the gate mix (1.58 -> 1.40 ms per site at 2k rows, 5.60 -> 5.34 at 8k)",
+        {"hc_count": 4, **_BF16, "low_rank": 256,
+         "columns_per_stream": Range(lo=256, multiple=256), "rows_min": 512},
+        {"block_m": 64, "waves": 8, "up_block_m": 128, "up_block_n": 32},
+    ),
+    Kernel(
+        "hc_dec_mix",
+        "hc_dec_mix",
+        "Qwen4-35B-A3B hyper-connection combine_and_mix for decode on dense_w8's "
+        "int8 copies of the HC weights: combine, per-stream RMSNorm, down GEMV, "
+        "silu, up GEMV and gate mix in two kernels instead of five",
+        {"hc_count": 4, **_BF16, "weights": "uint8b128, group 128",
+         "columns_per_stream": Range(lo=512, hi=4096, multiple=512),
+         "low_rank": Range(lo=128, hi=512, multiple=128), "rows": Range(lo=1, hi=8)},
+        {"threads": 256, "down_rows_per_block": 16, "up_columns_per_block": 32},
     ),
     # --------------------------------------------- XDNA2 NPU chain programs
     # Not selected by geometry: the NPU path (STRIX_DISABLE=npu) calls them

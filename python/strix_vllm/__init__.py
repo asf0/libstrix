@@ -34,6 +34,12 @@ ARCH_GATED = {
     "dense_w8": (
         "Qwen4ExpForConditionalGeneration",
         "Qwen4ExpForCausalLM",
+        # Qwen4-35B-A3B (the Qwen4Exp model; FP8 experts, bf16 dense):
+        # decode 33.7 -> 48.2 tok/s at 1 request and 86.3 -> 107.2 at 4, 2k
+        # context (hot-A/B, one engine); prefill unchanged. The bf16
+        # checkpoint (+1.3 GiB): 27.8 -> 36.9 tok/s at 1 request and 66.7 ->
+        # 79.0 at 4, 2k context.
+        "Qwen4MoeForConditionalGeneration",
         "FlintForCausalLM",
         # Inkling 2 Mini (ROCm Inkling2 port, NVFP4/MXFP8 experts): decode
         # 25.3 -> 30.0 tok/s (+1.1 GiB); GSM8K 87 / 88 of 100 off / on,
@@ -47,6 +53,17 @@ ARCH_GATED = {
     # dense_w8 copies also for 9-64 rows (speculative verify) on
     # strix::w8a16_stream_gemm instead of the bf16 GEMM; needs dense_w8.
     "dense_w8_verify": ("Raon1MiniForCausalLM",),
+    # Compressed-tensors W8A8 int8 linears at decode and verify sizes on the
+    # W8A16 skinny / stream kernels (bf16 activations, the stored int8
+    # weights, rows re-laid off the 1 KiB stride; strix_vllm/int8.py).
+    # Qwen4-35B-A3B W8A8 (hot-A/B, one engine, 3 rounds, no draft): decode
+    # 29.6 -> 50.2 tok/s at 1 request and 81.9 -> 110.4 at 4, 2k context;
+    # prefill unchanged.
+    "w8a8_decode": (
+        "Qwen4ExpForConditionalGeneration",
+        "Qwen4ExpForCausalLM",
+        "Qwen4MoeForConditionalGeneration",
+    ),
     # int8 activations in the int4 MoE GEMM.
     "moe_w4a8": ("Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM"),
     # int4 experts at <= STRIX_MOE_W4_DECODE_MAX_TOKENS (16) tokens on
