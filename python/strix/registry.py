@@ -1731,6 +1731,28 @@ KERNELS: list[Kernel] = [
         {"hc_count": 4, **_BF16, "k_min": Range(lo=64), "rows_min": 512},
         {"block_m": 128, "block_n": 32, "waves": 8},
     ),
+    Kernel(
+        "hc_prefill_mix_bf16",
+        "hc_prefill_mix_bf16",
+        "Qwen4-35B-A3B hyper-connection combine_and_mix for prefill: combine, "
+        "per-stream RMSNorm and the down GEMM split by stream in one kernel (the "
+        "normed state never written), reduce + silu, and the up GEMM fused with "
+        "the gate mix (1.58 -> 1.40 ms per site at 2k rows, 5.60 -> 5.34 at 8k)",
+        {"hc_count": 4, **_BF16, "low_rank": 256,
+         "columns_per_stream": Range(lo=256, multiple=256), "rows_min": 512},
+        {"block_m": 64, "waves": 8, "up_block_m": 128, "up_block_n": 32},
+    ),
+    Kernel(
+        "hc_dec_mix",
+        "hc_dec_mix",
+        "Qwen4-35B-A3B hyper-connection combine_and_mix for decode on dense_w8's "
+        "int8 copies of the HC weights: combine, per-stream RMSNorm, down GEMV, "
+        "silu, up GEMV and gate mix in two kernels instead of five",
+        {"hc_count": 4, **_BF16, "weights": "uint8b128, group 128",
+         "columns_per_stream": Range(lo=512, hi=4096, multiple=512),
+         "low_rank": Range(lo=128, hi=512, multiple=128), "rows": Range(lo=1, hi=8)},
+        {"threads": 256, "down_rows_per_block": 16, "up_columns_per_block": 32},
+    ),
     # --------------------------------------------- XDNA2 NPU chain programs
     # Not selected by geometry: the NPU path (STRIX_DISABLE=npu) calls them
     # directly around each chain (csrc/npu/c_api.cpp has the layouts).

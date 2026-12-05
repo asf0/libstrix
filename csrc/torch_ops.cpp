@@ -42,8 +42,19 @@ void moe_gemm_w4a16(torch::Tensor& c, const torch::Tensor& a,
                     int64_t top_k, int64_t block_m, int64_t block_n,
                     bool silu_mul, c10::string_view activation,
                     int64_t group_size);
+void hc_dec_mix(torch::Tensor& res_out, torch::Tensor& xn_out, torch::Tensor& down_out,
+                torch::Tensor& y, torch::Tensor& part, const torch::Tensor& residual,
+                const torch::Tensor& block_output, const torch::Tensor& injection,
+                const torch::Tensor& norm_w, const torch::Tensor& wd,
+                const torch::Tensor& wd_s, const torch::Tensor& wu,
+                const torch::Tensor& wu_s, double eps);
 void hc_up_gate_mix_bf16(torch::Tensor& y, const torch::Tensor& x,
                          const torch::Tensor& a, const torch::Tensor& w);
+void hc_prefill_mix_bf16(torch::Tensor& out, torch::Tensor& y, torch::Tensor& down,
+                         torch::Tensor& lowrank, torch::Tensor& part, torch::Tensor& rrms,
+                         const torch::Tensor& residual, const torch::Tensor& block_output,
+                         const torch::Tensor& injection, const torch::Tensor& norm_w,
+                         const torch::Tensor& w_down, const torch::Tensor& w_up, double eps);
 void mhc_pre_bf16(torch::Tensor& branch_in, torch::Tensor& coef,
                   const torch::Tensor& stream, const torch::Tensor& phi,
                   const torch::Tensor& params, const torch::Tensor& norm_weight,
@@ -367,6 +378,15 @@ TORCH_LIBRARY(strix, m) {
       "float gate_cap=0.0, float up_cap=0.0, Tensor? row_token=None) -> ()");
   // Qwen3.8-Flash-Next hyper-connection up GEMM fused with the gated mix.
   m.def("hc_up_gate_mix_bf16(Tensor(a!) y, Tensor x, Tensor a, Tensor w) -> ()");
+  // Qwen4-35B-A3B hyper-connection combine_and_mix for prefill rows.
+  m.def(
+      "hc_prefill_mix_bf16(Tensor(a!) out, Tensor(b!) y, Tensor(c!) down, Tensor(d!) lowrank, "
+      "Tensor(e!) part, Tensor(f!) rrms, Tensor residual, Tensor block_output, "
+      "Tensor injection, Tensor norm_w, Tensor w_down, Tensor w_up, float eps) -> ()");
+  m.def(
+      "hc_dec_mix(Tensor(a!) res_out, Tensor(b!) xn_out, Tensor(c!) down_out, Tensor(d!) y, "
+      "Tensor(e!) part, Tensor residual, Tensor block_output, Tensor injection, Tensor norm_w, "
+      "Tensor wd, Tensor wd_s, Tensor wu, Tensor wu_s, float eps) -> ()");
   // Raon-1-mini mHC residual sites (4 streams): route + aggregate + RMSNorm of a
   // site, the mix of a site fused with the next site's route, the mix alone.
   // coef [T, 24] fp32 = h_pre, h_post, h_res; counters int32, zeroed once.
@@ -650,6 +670,8 @@ TORCH_LIBRARY_IMPL(strix, CUDA, m) {
   m.impl("qsa_kv_to_f16", &strix::qsa_kv_to_f16);
   m.impl("qsa_indexer_bf16", &strix::qsa_indexer_bf16);
   m.impl("hc_up_gate_mix_bf16", &strix::hc_up_gate_mix_bf16);
+  m.impl("hc_prefill_mix_bf16", &strix::hc_prefill_mix_bf16);
+  m.impl("hc_dec_mix", &strix::hc_dec_mix);
   m.impl("mhc_pre_bf16", &strix::mhc_pre_bf16);
   m.impl("mhc_post_pre_bf16", &strix::mhc_post_pre_bf16);
   m.impl("mhc_post_bf16", &strix::mhc_post_bf16);
