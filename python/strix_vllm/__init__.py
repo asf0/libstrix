@@ -34,6 +34,12 @@ ARCH_GATED = {
     "dense_w8": (
         "Qwen4ExpForConditionalGeneration",
         "Qwen4ExpForCausalLM",
+        # Qwen4-35B-A3B (the Qwen4Exp model; FP8 experts, bf16 dense):
+        # decode 33.7 -> 48.2 tok/s at 1 request and 86.3 -> 107.2 at 4, 2k
+        # context (hot-A/B, one engine); prefill unchanged. The bf16
+        # checkpoint (+1.3 GiB): 27.8 -> 36.9 tok/s at 1 request and 66.7 ->
+        # 79.0 at 4, 2k context.
+        "Qwen4MoeForConditionalGeneration",
         "FlintForCausalLM",
         # Inkling 2 Mini (ROCm Inkling2 port, NVFP4/MXFP8 experts): decode
         # 25.3 -> 30.0 tok/s (+1.1 GiB); GSM8K 87 / 88 of 100 off / on,
