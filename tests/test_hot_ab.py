@@ -88,6 +88,28 @@ def test_recipe_tokenizer_and_engram_config():
     assert not any(f.startswith(("--tokenizer", "--engram-config")) for f in ignored)
 
 
+def test_recipe_tokenizer_mode_and_trust_remote_code(tmp_path):
+    recipe = tmp_path / "m.yaml"
+    recipe.write_text(
+        "services:\n"
+        "  m:\n"
+        "    command:\n"
+        "      - /models/M\n"
+        "      - --tokenizer-mode=${TOK_MODE:-qwen4}\n"
+        "      - --trust-remote-code\n"
+        "      - --enable-auto-tool-choice\n"
+    )
+    kwargs, _ = util.recipe_llm_kwargs(str(recipe), {})
+    assert kwargs == {"model": "/models/M", "tokenizer_mode": "qwen4", "trust_remote_code": True}
+    kwargs, _ = util.recipe_llm_kwargs(f"{recipe}:TOK_MODE=hf", {})
+    assert kwargs["tokenizer_mode"] == "hf"
+    assert util.recipe_ignored_flags(str(recipe)) == ["--enable-auto-tool-choice"]
+    recipe.write_text(
+        "services:\n  m:\n    command: [/models/M, --trust-remote-code=false]\n"
+    )
+    assert util.recipe_llm_kwargs(str(recipe), {})[0]["trust_remote_code"] is False
+
+
 def test_first_divergence():
     assert util.first_divergence([1, 2, 3], [1, 2, 3]) is None
     assert util.first_divergence([1, 2, 3], [1, 9, 3]) == 1
