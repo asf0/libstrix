@@ -14,6 +14,7 @@ other rows.
 
     rt = NpuRuntime.open(rows_max, layers, pci, banks=2)  # layers: (index, shape, weight)
     seq = rt.kick(layer, shape, x, bank)       # packs x on the current stream
+                                               # (rows=R: run the R-row program, x zero-padded)
     rt.result_into(seq, [(out, c_col, n)], bank)  # stream waits, epilogue into out
     rt.retire(seq, bank)                       # after the last reader of the bank
 
@@ -26,6 +27,13 @@ strix.npu_chain_epilogue (HIP) straight into the tensors the model reads.
 
 The shift: see `choose_shifts`. STRIX_NPU_DIAG=<chains> counts saturated C16
 values (see `_Diag`).
+
+A layer's chain runs only the 1200-column panels that hold its live columns
+(library ABI 3), so a narrow layer (a 2,176-column shared expert: 2 of 14
+panels) costs its own width. Every program of the same shift and row count
+shares one hardware context; switching to a program of another row count or
+shift (or to another runtime's context) costs ~1.9 ms, the firmware reloading
+the array configuration.
 """
 
 from __future__ import annotations
@@ -47,7 +55,7 @@ K = 2560
 KIND_CHAIN = 1  # the C ABI's program kind (chain, the only one)
 C_INT16 = 1  # program_info.c_type of a chain program
 ROW_GRANULARITY = 16
-ABI_VERSION = 2
+ABI_VERSION = 2  # the oldest library this module drives; 3 adds trimming, keep-alive, counters
 
 _LIB: ctypes.CDLL | None = None
 _log = logging.getLogger("vllm.strix_vllm.npu")
@@ -120,14 +128,15 @@ def util_blocks() -> str | None:
     )
 
 
-def sizes(default: str) -> tuple[int, ...]:
-    """The NPU row counts of a bank (STRIX_NPU_SIZES, else `default`), sorted:
-    the largest is the full program, the others the row-adaptive programs the
-    runtime keeps besides it (at most four; a kick of any other row count runs
-    the full program). Chain programs pad a kick to a multiple of 16 rows."""
-    vals = sorted({int(x) for x in (os.environ.get("STRIX_NPU_SIZES") or default).split(",") if x.strip()})
+def sizes(default: str, var: str = "STRIX_NPU_SIZES") -> tuple[int, ...]:
+    """The NPU row counts of a bank (the variable `var`, else `default`),
+    sorted: the largest is the full program, the others the row-adaptive
+    programs the runtime keeps besides it (at most four; a kick of any other
+    row count runs the full program). Chain programs pad a kick to a multiple
+    of 16 rows."""
+    vals = sorted({int(x) for x in (os.environ.get(var) or default).split(",") if x.strip()})
     if not vals or vals[0] <= 0 or vals[-1] > 65536:
-        raise ValueError(f"STRIX_NPU_SIZES: row counts must be in 1..65536, got {vals}")
+        raise ValueError(f"{var}: row counts must be in 1..65536, got {vals}")
     return tuple(vals)
 
 
@@ -188,6 +197,12 @@ def lib() -> ctypes.CDLL:
             "strix_npu_close": ([vp], i),
             "strix_npu_take_stats": ([vp, ctypes.POINTER(u64)], i),
         }
+        # ABI version 3, bound when the library has them.
+        sig3 = {
+            "strix_npu_layer_panels": ([vp, sz, i], sz),
+            "strix_npu_set_keepalive": ([vp, u64], i),
+            "strix_npu_counters": ([vp, ctypes.POINTER(u64), sz], i),
+        }
         for name, (args, res) in sig.items():
             try:
                 f = getattr(L, name)
@@ -200,6 +215,11 @@ def lib() -> ctypes.CDLL:
         v = L.strix_npu_abi_version()
         if v < ABI_VERSION:
             raise RuntimeError(f"{path}: ABI version {v}, needs {ABI_VERSION}")
+        if v >= 3:
+            for name, (args, res) in sig3.items():
+                f = getattr(L, name)
+                f.argtypes, f.restype = args, res
+        L.strix_abi = v
         _LIB = L
     return _LIB
 
@@ -475,12 +495,20 @@ class NpuRuntime:
                 _check(L.strix_npu_arena(self.h, 1, b, s, ctypes.byref(dev), ctypes.byref(host), ctypes.byref(n)), "C arena")
                 cs[s] = (dev.value, n.value)
             self.c.append(cs)
+        # Panels each layer's chain runs (all of the shape's before ABI 3).
+        self.panels = {
+            (layer, shape): (L.strix_npu_layer_panels(self.h, layer, shape) if L.strix_abi >= 3
+                             else full[shape].panels)
+            for layer, shape in live
+        }
+        if any(n == 0 for n in self.panels.values()):
+            _check(-1, "layer panels")
         # Host memory the runtime pinned: the A and C arenas and every resident
         # layer's packed weight panels (see reserve_for_kv_sizing).
         self.pinned_bytes = (
             sum(n for _, n in self.a)
             + sum(n for cs in self.c for _, n in cs.values())
-            + sum(full[s].b_bytes * full[s].panels for _, s in live)
+            + sum(full[s].b_bytes * self.panels[(layer, s)] for layer, s in live)
         )
         # The per-row activation scales of a bank's kick: written by the pack,
         # read by the epilogues, valid from prepare_bank to retire like the A arena.
@@ -497,9 +525,11 @@ class NpuRuntime:
         self._diag = _Diag(chains, self.shift, norms) if chains else None
 
     @classmethod
-    def open(cls, rows_max: int, layers, pci: str, banks: int = 1) -> NpuRuntime:
+    def open(cls, rows_max: int, layers, pci: str, banks: int = 1, keepalive_ms: int = 0) -> NpuRuntime:
         """layers: iterable of (layer_index, shape, weight [n_live, 2560] bf16
-        tensor). The shift per shape follows STRIX_NPU_SHIFT (see above)."""
+        tensor). The shift per shape follows STRIX_NPU_SHIFT (see above).
+        keepalive_ms > 0 keeps the NPU out of runtime suspend while the runtime
+        is open (`set_keepalive`)."""
         L = lib()
         request = shift_request()
         want_norms = _diag_chains() > 0 or any(isinstance(v, tuple) for v in request.values())
@@ -532,7 +562,10 @@ class NpuRuntime:
         if not h:
             _check(-1, "open")
         try:
-            return cls(h, rows_max, banks, live, shifts, norms)
+            rt = cls(h, rows_max, banks, live, shifts, norms)
+            if keepalive_ms:
+                rt.set_keepalive(keepalive_ms)
+            return rt
         except BaseException:
             L.strix_npu_close(h)
             raise
@@ -552,14 +585,18 @@ class NpuRuntime:
     def pitch(self, shape: int) -> int:
         return self.info(shape, self.rows_max).pitch
 
-    def kick(self, layer: int, shape: int, x: torch.Tensor, bank: int = 0) -> int:
-        """Packs x ([rows, 2560] bf16, unit column stride) into the bank's A
-        arena on the current stream and queues the layer's chain."""
+    def kick(self, layer: int, shape: int, x: torch.Tensor, bank: int = 0, rows: int | None = None) -> int:
+        """Packs x ([n, 2560] bf16, unit column stride) into the bank's A
+        arena on the current stream and queues the layer's chain. `rows`
+        (>= n) runs the program of that many rows instead of n's, the rows past
+        n packed as zeros: kicks of different sizes then share one program (and
+        hardware context)."""
         import strix
 
-        rows = x.shape[0]
-        if not 0 < rows <= self.rows_max:
-            raise ValueError(f"kick of {rows} rows, the runtime holds 1..{self.rows_max}")
+        n = x.shape[0]
+        rows = n if rows is None else rows
+        if not 0 < n <= rows <= self.rows_max:
+            raise ValueError(f"kick of {n} rows as {rows}, the runtime holds 1..{self.rows_max}")
         info = self.info(shape, rows)
         L = lib()
         stream = _stream()
@@ -567,6 +604,7 @@ class NpuRuntime:
         strix.npu_chain_pack_a(x, self.a[bank], info.rows, self.a_scale[bank])
         seq = ctypes.c_uint32()
         _check(L.strix_npu_kick(self.h, layer, shape, bank, rows, stream, ctypes.byref(seq)), "kick")
+        rows = n
         self._pending[bank] = _Pending(seq.value, layer, shape, rows, info)
         if self._diag is not None:
             self._diag.kicked(shape, x, self.a_scale[bank])
@@ -639,6 +677,27 @@ class NpuRuntime:
         out = (ctypes.c_uint64 * 6)()
         _check(lib().strix_npu_take_stats(self.h, out), "stats")
         return list(out)
+
+    def set_keepalive(self, ms: int) -> bool:
+        """After `ms` without a chain (and every `ms` while idle) the runtime
+        sends a firmware query that keeps the NPU out of runtime suspend; 0
+        turns it off. False when the library predates it (ABI < 3)."""
+        L = lib()
+        if L.strix_abi < 3:
+            return False
+        _check(L.strix_npu_set_keepalive(self.h, int(ms)), "keepalive")
+        return True
+
+    def counters(self) -> dict[str, int]:
+        """Totals since open: keep-alive queries, chains that switched hardware
+        context within this runtime, chains on the recovery streams ({} before
+        ABI 3)."""
+        L = lib()
+        if L.strix_abi < 3:
+            return {}
+        out = (ctypes.c_uint64 * 3)()
+        _check(L.strix_npu_counters(self.h, out, 3), "counters")
+        return {"keepalives": out[0], "context_switches": out[1], "full_chains": out[2]}
 
     def check(self) -> None:
         """Raises if any chain failed: the C rows of that chain are not to be used."""

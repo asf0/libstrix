@@ -8,7 +8,9 @@
 // (strix_npu_abi_version): version 1's functions are unchanged; version 2 adds
 // strix_npu_abi_version, strix_npu_builder_set_shift, strix_npu_geometry,
 // strix_npu_program_info, strix_npu_layer_scales, strix_npu_clear_error,
-// strix_npu_ref_pack_a and strix_npu_ref_epilogue.
+// strix_npu_ref_pack_a and strix_npu_ref_epilogue. Version 3 adds
+// strix_npu_layer_panels, strix_npu_set_keepalive and strix_npu_counters, and
+// a layer's chain runs only the panels holding its live columns.
 //
 // Flow:
 //   1. strix_npu_builder_new(rows_max), then strix_npu_builder_add_layer per
@@ -49,6 +51,9 @@
 //   C: int16 C16[rows][pitch], element (r, n) at byte (r * pitch + n) * 2, for
 //      the layer's output column n (panel n / 1200 writes columns 1200 * p ..
 //      1200 * p + 1199 of every row; C argument of panel p = arena + p * 2400).
+//      A kick runs panels 0 .. strix_npu_layer_panels - 1 only (those holding
+//      the layer's n_live columns); columns of later panels keep whatever an
+//      earlier kick left there.
 //      C16 = clamp((S + 2^(shift-1)) >> shift, -32768, 32767) of the exact int32
 //      sum S = sum_k codes[r][k] * wcode[n][k] (arithmetic shift, 2^-1 = 0).
 //      Epilogue: y[r][n] = bf16(((float(C16) * 2^shift) * a_scale[r]) * b_scale[n]),
@@ -316,8 +321,8 @@ STRIX_NPU_API int strix_npu_take_stats(const void* rt, std::uint64_t* out) {
 
 // ---- ABI version 2 -------------------------------------------------------------
 
-// 2: the functions below exist.
-STRIX_NPU_API std::uint32_t strix_npu_abi_version() { return 2; }
+// 3: the functions below exist, version 3's at the end.
+STRIX_NPU_API std::uint32_t strix_npu_abi_version() { return 3; }
 
 // The shift of the chain programs built for `shape`: 0..31, or -1 for the
 // automatic one (no activation codes in [-127, 127] can saturate). Before
@@ -388,5 +393,37 @@ STRIX_NPU_API int strix_npu_ref_epilogue(const std::int16_t* c16, std::size_t ro
     if (n > pitch || shift > 31) fail("n above pitch or shift above 31");
     chain_epilogue(c16, static_cast<std::uint32_t>(rows), static_cast<std::uint32_t>(pitch),
                    static_cast<std::uint32_t>(n), shift, a_scale, b_scale, out);
+  });
+}
+
+// ---- ABI version 3 -------------------------------------------------------------
+
+// Panels (commands) a chain of layer (`layer`, `shape`) runs: ceil(n_live / 1200).
+// 0 on error.
+STRIX_NPU_API std::size_t strix_npu_layer_panels(const void* rt, std::size_t layer, int shape) {
+  std::size_t out = 0;
+  guarded([&] { out = runtime_of(rt).layer_panels(layer, shape_of(shape)); });
+  return out;
+}
+
+// After `ms` without a chain (and every `ms` while idle) the submit thread sends
+// a firmware query that keeps the device out of runtime suspend; 0 turns it
+// off. Overrides STRIX_NPU_KEEPALIVE_MS. At most 3600000.
+STRIX_NPU_API int strix_npu_set_keepalive(void* rt, std::uint64_t ms) {
+  return guarded([&] {
+    if (ms > 3'600'000) fail("keep-alive " + std::to_string(ms) + " ms: at most 3600000");
+    runtime_of(rt).set_keepalive(std::chrono::milliseconds(ms));
+  });
+}
+
+// Totals since open: writes min(n, 3) u64, [keep-alive queries sent, chains
+// submitted on another hardware context than the chain before, chains that ran
+// the recovery streams].
+STRIX_NPU_API int strix_npu_counters(const void* rt, std::uint64_t* out, std::size_t n) {
+  return guarded([&] {
+    if (!out && n) fail("null output");
+    const Counters c = runtime_of(rt).counters();
+    const std::uint64_t v[3] = {c.keepalives, c.context_switches, c.full_chains};
+    for (std::size_t i = 0; i < n && i < 3; ++i) out[i] = v[i];
   });
 }
