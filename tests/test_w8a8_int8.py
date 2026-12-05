@@ -159,3 +159,64 @@ def test_k_multiple_of_128_stays_on_strix():
     layer = mock_layer(256, 2048)
     kernel.process_weights_after_loading(layer)
     assert kernel._strix and layer.weight.dtype == torch.uint8
+
+
+def reference_bf16_act(x: torch.Tensor, w_i8: torch.Tensor, s: torch.Tensor):
+    """Per-channel int8 weights, bf16 activations (the W8A16 decode route)."""
+    return x.float() @ (w_i8.float() * s.reshape(-1, 1)).t()
+
+
+# w8a8_decode (STRIX_ENABLE here; ARCH_GATED in a model): <= 8 rows on
+# w8a16_skinny_gemm, 9-32 (9-64 at K <= 512) on w8a16_stream_gemm, both on the
+# layer's own bytes re-laid off the 1 KiB stride, more rows on w8a8_wmma_gemm.
+@pytest.mark.parametrize("n,k", [(2048, 2048), (1024, 2048), (2048, 512), (256, 4096)])
+@pytest.mark.parametrize("m", [1, 4, 8, 9, 32, 33, 64, 65])
+def test_decode_route_matches_bf16_activations(monkeypatch, n, k, m):
+    monkeypatch.setenv("STRIX_ENABLE", "w8a8_decode")
+    kernel = build_kernel()
+    layer = mock_layer(n, k)
+    x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+    w_i8 = layer.weight.data.clone()
+    s = layer.weight_scale.data.clone()
+    # bf16-exact scales, as the checkpoint stores them.
+    s = s.to(torch.bfloat16).float()
+    layer.weight_scale.data.copy_(s)
+
+    kernel.process_weights_after_loading(layer)
+    assert kernel._decode_on
+    w = layer.weight
+    assert w.dtype == torch.uint8 and w.shape == (n, k)
+    assert w.stride(0) == (k + 128 if k % 1024 == 0 else k)
+    assert torch.equal((w.to(torch.int16) - 128).to(torch.int8), w_i8)
+    assert layer._strix_w_s16.dtype == torch.bfloat16
+
+    from strix_vllm import int8 as strix_int8
+
+    out = kernel.apply_weights(layer, x)
+    bf16_route = m <= (
+        strix_int8._STREAM_MAX_ROWS_SHORT_K if k <= strix_int8._SHORT_K
+        else strix_int8._STREAM_MAX_ROWS
+    )
+    if bf16_route:
+        ref = reference_bf16_act(x, w_i8, s)
+        err = (out.float() - ref).norm() / ref.norm()
+        assert err < 5e-3, err
+    else:
+        ref = reference(x, w_i8, s)
+        torch.testing.assert_close(
+            out.float() / ref.abs().amax(), ref / ref.abs().amax(), rtol=0, atol=6e-2
+        )
+    bias = torch.randn(n, device="cuda", dtype=torch.bfloat16)
+    with_bias = kernel.apply_weights(layer, x, bias).float()
+    want = out.float() + bias.float()
+    assert (with_bias - want).norm() / want.norm() < 1e-2
+
+
+def test_decode_route_off_without_gate(monkeypatch):
+    monkeypatch.delenv("STRIX_ENABLE", raising=False)
+    kernel = build_kernel()
+    layer = mock_layer(256, 2048)
+    kernel.process_weights_after_loading(layer)
+    assert not kernel._decode_on
+    assert layer._strix_w_s16 is None
+    assert layer.weight.stride(0) == 2048
