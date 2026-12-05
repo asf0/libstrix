@@ -89,9 +89,10 @@ Use the AWQ W4A16 checkpoint; bf16 does not fit.
 The `qwen4-35b-a3b` recipes need the strix-vllm fork: it serves the
 `qwen4_moe` architecture with its Qwen3.8-Flash-Next code (QSA attention, GDN,
 hyper-connections, the n-gram table) and loads the table as int8 or from disk.
-The checkpoint's own tokenizer needs remote code, so the recipes point
-`--tokenizer` at its `tokenizer-compat/` folder (the same vocabulary as a plain
-Hugging Face tokenizer).
+They load the checkpoint's own tokenizer with `--trust-remote-code`; vLLM then
+uses its `qwen4` tokenizer mode and native chat encoder (no Jinja template,
+so `--chat-template` does not apply), with the `qwen4` tool and reasoning
+parsers. Thinking is turned off per request with `reasoning_effort: "none"`.
 
 - Speculation runs with the checkpoint's MTP head, `MTP=2` by default: at 1
   and 8 requests it is faster than no draft, than MTP 3 and than the
@@ -119,7 +120,8 @@ calls in the GLM layout, so its recipes use the `glm45` tool and reasoning
 parsers.
 
 Every recipe sets the tool-call and reasoning parsers its chat template needs
-(`qwen3_coder` + `qwen3` for Qwen, Sage and Raon-1-mini, `gemma4`, `lfm2` +
+(`qwen3_coder` + `qwen3` for Qwen, Sage and Raon-1-mini, `qwen4` for
+Qwen4-35B-A3B, `gemma4`, `lfm2` +
 `deepseek_r1`, `glm45`, `muse_glimmer`, `qwen3_coder` + `minicpmv`), so chat clients that send
 `tool_choice: auto` work and the thinking comes back as `reasoning` instead of
 in the answer. `minicpm-v-4.7-35b-a3b-fp8` also sets

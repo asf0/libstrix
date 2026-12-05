@@ -120,8 +120,7 @@ def main() -> None:
     )
     p.add_argument(
         "--tokenizer",
-        help="tokenizer folder when the checkpoint's own needs remote code "
-        "(Qwen4-35B-A3B: <model>/tokenizer-compat)",
+        help="tokenizer folder (default: the model's own)",
     )
     p.add_argument("--kv-cache-dtype", default="auto")
     p.add_argument("--gpu-memory-utilization", type=float, default=0.80)

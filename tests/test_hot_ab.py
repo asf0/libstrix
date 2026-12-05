@@ -70,7 +70,7 @@ def test_recipe_base_env_and_ignored_flags():
 
 
 def test_recipe_tokenizer_and_engram_config():
-    # Qwen4-35B-A3B: plain HF tokenizer folder, fp8 KV, the checkpoint's MTP
+    # Qwen4-35B-A3B: its own tokenizer (remote code), fp8 KV, the checkpoint's MTP
     # head (MTP defaults to 2); the bf16 n-gram table on disk, the FP8 one in
     # GPU memory.
     kwargs, _ = util.recipe_llm_kwargs("qwen4-35b-a3b", {})
@@ -78,14 +78,15 @@ def test_recipe_tokenizer_and_engram_config():
     assert kwargs["speculative_config"] == {"method": "mtp", "num_speculative_tokens": 2}
     kwargs, _ = util.recipe_llm_kwargs("qwen4-35b-a3b-fp8", {})
     assert kwargs["model"] == "/models/Qwen4-35B-A3B-FP8"
-    assert kwargs["tokenizer"] == "/models/Qwen4-35B-A3B-FP8/tokenizer-compat"
+    assert "tokenizer" not in kwargs
+    assert kwargs["trust_remote_code"] is True
     assert kwargs["engram_config"] == {"disk_offload": False, "cpu_offload": False}
     assert kwargs["kv_cache_dtype"] == "fp8"
     assert kwargs["speculative_config"] == {"method": "mtp", "num_speculative_tokens": 2}
     kwargs, _ = util.recipe_llm_kwargs("qwen4-35b-a3b-fp8:MTP=0", {})
     assert "speculative_config" not in kwargs
     ignored = util.recipe_ignored_flags("qwen4-35b-a3b-fp8")
-    assert not any(f.startswith(("--tokenizer", "--engram-config")) for f in ignored)
+    assert not any(f.startswith(("--trust-remote-code", "--engram-config")) for f in ignored)
 
 
 def test_recipe_tokenizer_mode_and_trust_remote_code(tmp_path):
