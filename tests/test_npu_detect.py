@@ -201,3 +201,30 @@ def test_sizes(monkeypatch):
     monkeypatch.setenv("STRIX_NPU_SIZES", "0")
     with pytest.raises(ValueError):
         npu.sizes("2048")
+
+
+def test_kv_reserve_held_through_the_step(monkeypatch):
+    """The reservation stands in for the pinned memory in vLLM's profile run:
+    it must stay allocated until the wrapped forward returns (freed at once,
+    the step's activations reuse it and it barely reaches the peak), and be
+    freed then, also when the step raises."""
+    import torch
+
+    monkeypatch.setattr(npu.torch, "empty", lambda n, dtype, device: torch.zeros(n, dtype=dtype))
+    seen = []
+
+    @npu.releases_kv_reserve
+    def forward(fail=False):
+        npu.reserve_for_kv_sizing(64)
+        seen.append(None if npu._kv_reserve is None else npu._kv_reserve.numel())
+        if fail:
+            raise RuntimeError("step failed")
+        return "out"
+
+    assert forward() == "out"
+    assert seen == [64] and npu._kv_reserve is None
+    with pytest.raises(RuntimeError):
+        forward(fail=True)
+    assert npu._kv_reserve is None
+    npu.reserve_for_kv_sizing(0)
+    assert npu._kv_reserve is None

@@ -750,5 +750,5 @@ def register() -> None:
                     self._clear_deepstack_input_embeds(inputs_embeds.size(0))
         return orig(self, input_ids, positions, intermediate_tensors, inputs_embeds, **kwargs)
 
-    cls.forward = patched
+    cls.forward = npu.releases_kv_reserve(patched)
     _logger().info("libstrix: npu prefill patch installed (%s)", "STRIX_ENABLE=npu" if npu.forced() else f"{npu.DEVICE} found")
