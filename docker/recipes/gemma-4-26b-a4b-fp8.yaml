@@ -12,7 +12,7 @@ services:
       file: common.yaml
       service: strix
     environment:
-      MTP: 0
+      MTP: ${MTP:-0}
       HF_REPO: RedHatAI/gemma-4-26B-A4B-it-FP8-dynamic
     command:
       - /models/gemma-4-26B-A4B-it-FP8-dynamic
