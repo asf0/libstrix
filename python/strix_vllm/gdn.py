@@ -172,15 +172,19 @@ _MTP_SCHEMA = (
     "Tensor mixed_qkv, Tensor a, Tensor b, Tensor A_log, Tensor dt_bias, "
     "Tensor state_indices, Tensor cu_seqlens, Tensor num_accepted_tokens, "
     "Tensor! state, Tensor output_gate, Tensor norm_weight, Tensor! out, "
-    "float scale, float norm_eps=1e-5, str output_gate_activation='silu') -> ()"
+    "float scale, float norm_eps=1e-5, str output_gate_activation='silu', "
+    "bool enable_pdl=False) -> ()"
 )
+# Arguments of strix::gdn_decode_mtp_bf16: all but enable_pdl (NVIDIA only).
+_MTP_HIP_ARGS = 15
 _mtp_lib = None
 
 
 def _register_mtp_decode() -> None:
-    """Expose strix's port of vLLM's fused GDN MTP decode kernel under the name
-    QwenGatedDeltaNetAttention probes (CUDA-only in vLLM's build), so spec
-    decoding skips the Triton fallback."""
+    """Expose strix's port of vLLM's fused GDN MTP decode kernel under vLLM's
+    CUDA-only op name and schema. QwenGatedDeltaNetAttention on ROCm calls
+    the Triton port (`fused_mtp_decode_impl`) without probing for the op, so
+    this does not take MTP decode there."""
     global _mtp_lib
     if hasattr(torch.ops._C, _MTP_OP):
         return
@@ -188,7 +192,8 @@ def _register_mtp_decode() -> None:
     _mtp_lib.define(f"{_MTP_OP}({_MTP_SCHEMA}")
 
     def impl(*args, **kwargs):
-        torch.ops.strix.gdn_decode_mtp_bf16(*args, **kwargs)
+        kwargs.pop("enable_pdl", None)
+        torch.ops.strix.gdn_decode_mtp_bf16(*args[:_MTP_HIP_ARGS], **kwargs)
 
     _mtp_lib.impl(_MTP_OP, impl, "CUDA")
     _mtp_lib._register_fake(_MTP_OP, lambda *args, **kwargs: None)
