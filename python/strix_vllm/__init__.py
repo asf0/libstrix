@@ -266,7 +266,7 @@ def register() -> None:
     raon1_prefill.register()
     raon1_decode.register()
     # On where the XDNA2 NPU is usable (npu.unavailable()); STRIX_DISABLE=npu turns it off.
-    from strix_vllm import gemma4_npu, npu, qwen3_5_npu, qwen4_exp_npu
+    from strix_vllm import gemma4_npu, npu, qwen3_5_npu, qwen4_exp_npu, raon1_npu
 
     # The device is there but not usable in this process (memlock, library,
     # permissions): say why once; the hooks stay off. No device: nothing logged.
@@ -277,4 +277,7 @@ def register() -> None:
     qwen4_exp_npu.register()
     qwen3_5_npu.register()
     gemma4_npu.register()
+    # Raon-1-mini: opt-in only (STRIX_ENABLE=npu); after raon1_mini (it wraps
+    # the fused-mHC forward and fills raon1_mini.shared_late).
+    raon1_npu.register()
     logger.info("libstrix: plugin registered")

@@ -230,6 +230,19 @@ def hip_tb(tokens: int) -> int:
     return K.expert_tb(tokens, HIP_DECODE_TB_CAP if plain else HIP_VERIFY_TB_CAP)
 
 
+def _no_shared_late(moe, x):
+    return None
+
+
+# Hook for batches past the decode paths (> HIP_MAX_TOKENS and GEMV_MAX_TOKENS
+# rows): `shared_late(moe, x)` may start the shared expert elsewhere and
+# return a function that finishes it after the routed experts are enqueued
+# (strix_vllm.raon1_npu: its gate_up on the NPU while the GPU runs the routed
+# experts), or None to compute it first as usual. Replaced only with
+# STRIX_ENABLE=npu.
+shared_late = _no_shared_late
+
+
 def moe_forward(self, x: torch.Tensor, alpha: float = 0.0) -> torch.Tensor:
     """`Raon1MiniMoE.forward` on the libstrix kernels, plus `alpha` times the
     layer's steering vector (0: none, the fork's layer adds it)."""
@@ -240,7 +253,16 @@ def moe_forward(self, x: torch.Tensor, alpha: float = 0.0) -> torch.Tensor:
     experts, gate = self.experts, self.gate
     ktile = layout.is_ktile(experts)
     topk = experts.topk
-    shared = self.shared_experts(x) if self.shared_experts is not None else None
+    late = None
+    if (
+        shared_late is not _no_shared_late
+        and self.shared_experts is not None
+        and x.shape[0] > max(K.HIP_MAX_TOKENS, K.GEMV_MAX_TOKENS)
+    ):
+        late = shared_late(self, x)
+    shared = None
+    if self.shared_experts is not None and late is None:
+        shared = self.shared_experts(x)
     steer = self.reasoning_effort_steering if alpha else None
     tokens = x.shape[0]
     route = (
@@ -328,6 +350,8 @@ def moe_forward(self, x: torch.Tensor, alpha: float = 0.0) -> torch.Tensor:
     if ktile and _routed_layout is _routed_layout_inkling:
         raise RuntimeError("Raon-1-mini experts are ktile but the WMMA routed layout is off")
     down, src2dst, weights = _routed_layout(self, x)
+    if late is not None:
+        shared = late()
     return K.combine(
         down, src2dst, weights.reshape(-1), topk, False, shared, steer, alpha
     )
