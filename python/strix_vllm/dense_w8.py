@@ -27,6 +27,11 @@ Rows 9-64 (speculative verify) read the copy through strix::w8a16_stream_gemm
 where ARCH_GATED["dense_w8_verify"] allows it (Raon-1-mini): see stream_ok.
 
 STRIX_LM_HEAD_W8 (strix_vllm.lm_head_w8) takes the target's LM head instead.
+
+dense_kmajor: converted weights of the shapes in _KMAJOR_SHAPES are stored
+K-major (the same [N, K] tensor with strides (1, N)), so the bf16 prefill
+GEMM runs as x @ W^T on a contiguous [K, N] operand, for which hipBLASLt
+picks a faster kernel than for F.linear's layout. No extra memory.
 """
 
 import os
@@ -108,9 +113,30 @@ def skinny_rows(x_2d: torch.Tensor) -> torch.Tensor:
 
 
 _GROUP = 128
+# Module-path parts of vision encoders (layer.prefix): no copies there.
+_VISION_PARTS = {"visual", "vision_tower", "vision_model", "vision_encoder"}
 _MAX_BYTES = float(os.environ.get("STRIX_DENSE_W8_MAX_GB", "12")) * 2**30
 # weight.data_ptr() -> (w_q, w_s, group, cu_count) for every converted layer.
 _BY_WEIGHT: dict[int, tuple] = {}
+
+# (N, K) of bf16 weights stored K-major (see the module docstring). Qwen4-35B-A3B's
+# shared-expert down projection, 2048 x 512, under a CUDA graph (ms, F.linear /
+# K-major): 0.069 / 0.060 at 96 rows, 0.154 / 0.080 at 512, 0.476 / 0.211 at
+# 2k, 1.56 / 0.75 at 8k, 3.00 / 1.45 at 16k (hot_candidates/qwen4_pf_gemm_kbench.py).
+# Shapes measured and left row-major (no gain with the checkpoint's padded
+# rows, or slower): 12288 x 2048, 9216 x 2048, 2048 x 4096, 1024 x 2048,
+# 256 x 2048, 64 x 2048.
+_KMAJOR_SHAPES = {(2048, 512)}
+
+
+def _kmajor(layer: torch.nn.Module) -> None:
+    w = layer.weight
+    if (
+        tuple(w.shape) in _KMAJOR_SHAPES
+        and w.is_contiguous()
+        and not disabled("dense_kmajor")
+    ):
+        w.data = w.data.t().contiguous().t()
 
 
 def lookup(weight: torch.Tensor) -> tuple | None:
@@ -202,6 +228,10 @@ def register() -> None:
             _STREAM["on"] = gate["on"] and _has_stream_op() and model_gate("dense_w8_verify")
         if not gate["on"]:
             return
+        # A vision encoder runs one row per patch, never a decode-sized
+        # batch: a copy of its linears is memory nobody reads.
+        if _VISION_PARTS & set(str(getattr(layer, "prefix", "")).split(".")):
+            return
         w = getattr(layer, "weight", None)
         if (
             w is None
@@ -234,7 +264,8 @@ def register() -> None:
             logger.warning_once("dense_w8: a layer's int8 copy disagrees; kept bf16")
             return
         layer._strix_w8 = (w_q, w_s, group, cu)
-        _BY_WEIGHT[w.data_ptr()] = layer._strix_w8
+        _kmajor(layer)
+        _BY_WEIGHT[layer.weight.data_ptr()] = layer._strix_w8
         stats["layers"] += 1
         stats["bytes"] += w_q.numel()
 
