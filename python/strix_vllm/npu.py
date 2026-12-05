@@ -31,6 +31,7 @@ values (see `_Diag`).
 from __future__ import annotations
 
 import ctypes
+import functools
 import logging
 import math
 import os
@@ -381,18 +382,40 @@ class _Diag:
         _log.warning("libstrix: npu diag over %d chains: %s", self.chains, "; ".join(parts))
 
 
+_kv_reserve: torch.Tensor | None = None
+
+
 def reserve_for_kv_sizing(nbytes: int) -> None:
-    """Allocates and frees `nbytes` of GPU memory. The runtimes open in vLLM's
-    startup profile run, whose peak memory sizes the KV cache, and their pinned
-    host memory is not GPU memory vLLM sees; this puts that much in the peak, so
-    `--gpu-memory-utilization` covers the NPU too (both are host RAM here)."""
+    """Holds `nbytes` of GPU memory until the hook's forward returns
+    (`releases_kv_reserve`). The runtimes open in vLLM's startup profile run,
+    whose peak memory sizes the KV cache, and their pinned host memory is not
+    GPU memory vLLM sees; this puts that much in the peak, so
+    `--gpu-memory-utilization` covers the NPU too (both are host RAM here). It
+    has to stay allocated through the step: freed at once, the step's
+    activations reuse the block and only 0.16 of 0.88 GiB reached the peak
+    (Raon-1-mini)."""
+    global _kv_reserve
     if nbytes <= 0:
         return
     try:
-        t = torch.empty(nbytes, dtype=torch.uint8, device="cuda")
-        del t
+        _kv_reserve = torch.empty(nbytes, dtype=torch.uint8, device="cuda")
     except torch.OutOfMemoryError:
         _log.warning("libstrix: npu: could not reserve %.2f GiB for the pinned memory", nbytes / 2**30)
+
+
+def releases_kv_reserve(fn):
+    """Wraps a hook's patched model forward: frees the reservation of
+    `reserve_for_kv_sizing` when the step that opened the runtimes ends."""
+
+    @functools.wraps(fn)
+    def run(*args, **kwargs):
+        global _kv_reserve
+        try:
+            return fn(*args, **kwargs)
+        finally:
+            _kv_reserve = None
+
+    return run
 
 
 @dataclass

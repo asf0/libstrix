@@ -470,5 +470,5 @@ def _patch(cls) -> None:
             return forward(inner, input_ids, positions, inputs_embeds)
         return orig(self, input_ids, positions, intermediate_tensors, inputs_embeds, **kwargs)
 
-    cls.forward = patched
+    cls.forward = npu.releases_kv_reserve(patched)
     cls._strix_npu = True
