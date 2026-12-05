@@ -769,6 +769,18 @@ def route_bf16(
     )
 
 
+# Upstream's `_route_tokens_kernel` took `MAX_CTAS` as a constexpr; it now
+# takes a runtime `max_ctas` and a power-of-two bound `CTAS_POW2` (the plan's
+# `ctas_pow2`), so a new token count does not compile a new kernel.
+_ROUTE_RUNTIME_CTAS = "CTAS_POW2" in _route_tokens_kernel.arg_names
+
+
+def _route_ctas_args(plan):
+    if _ROUTE_RUNTIME_CTAS:
+        return {"max_ctas": plan.max_ctas, "CTAS_POW2": plan.ctas_pow2}
+    return {"MAX_CTAS": plan.max_ctas}
+
+
 def route_bf16_unfused(
     x,
     gate_weight,
@@ -829,7 +841,7 @@ def route_bf16_unfused(
         NUM_LOCAL=num_local,
         LOCAL_POW2=local_pow2,
         TILE=plan.tile,
-        MAX_CTAS=plan.max_ctas,
+        **_route_ctas_args(plan),
         num_warps=4 if tokens <= 128 else 1,
     )
     _scatter_bf16_kernel[(tokens,)](
