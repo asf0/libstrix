@@ -16,7 +16,7 @@ services:
       file: common.yaml
       service: strix
     environment:
-      MTP: 0
+      MTP: ${MTP:-0}
       HF_REPO: HawkBearPig/flint-FP8-BF16
     command:
       - /models/flint-FP8-BF16

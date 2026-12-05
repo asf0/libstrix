@@ -11,7 +11,7 @@ services:
       file: common.yaml
       service: strix
     environment:
-      MTP: 0
+      MTP: ${MTP:-0}
       HF_REPO: cyankiwi/gemma-4-26B-A4B-it-AWQ-4bit
     command:
       - /models/gemma-4-26B-A4B-it-AWQ-4bit

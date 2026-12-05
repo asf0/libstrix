@@ -112,6 +112,17 @@ def main() -> None:
         action="store_true",
         help="Qwen3.8-Flash-Next: n-gram table read from disk",
     )
+    p.add_argument(
+        "--engram-config",
+        type=json.loads,
+        help='JSON engram config, e.g. \'{"disk_offload": false, "cpu_offload": false}\' '
+        "(Qwen4-35B-A3B: n-gram table in GPU memory); overrides --engram-disk-offload",
+    )
+    p.add_argument(
+        "--tokenizer",
+        help="tokenizer folder when the checkpoint's own needs remote code "
+        "(Qwen4-35B-A3B: <model>/tokenizer-compat)",
+    )
     p.add_argument("--kv-cache-dtype", default="auto")
     p.add_argument("--gpu-memory-utilization", type=float, default=0.80)
     args = p.parse_args()
@@ -132,6 +143,12 @@ def main() -> None:
         )
 
     seq_len = args.depth + args.continuation
+    if args.engram_config is not None:
+        engram = {"engram_config": args.engram_config}
+    elif args.engram_disk_offload:
+        engram = {"engram_config": {"disk_offload": True}}
+    else:
+        engram = {}
     llm = LLM(
         model=args.model,
         language_model_only=True,
@@ -144,7 +161,8 @@ def main() -> None:
         # not move the numerics under the comparison.
         max_num_batched_tokens=8192,
         attention_backend=args.attention_backend or None,
-        **({"engram_config": {"disk_offload": True}} if args.engram_disk_offload else {}),
+        **engram,
+        **({"tokenizer": args.tokenizer} if args.tokenizer else {}),
         mamba_ssm_cache_dtype=args.mamba_ssm_cache_dtype,
         kv_cache_dtype=args.kv_cache_dtype,
         enable_prefix_caching=False,

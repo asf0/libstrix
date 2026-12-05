@@ -13,7 +13,7 @@ services:
       file: common.yaml
       service: strix
     environment:
-      MTP: 0
+      MTP: ${MTP:-0}
       HF_REPO: RedHatAI/Muse-Glimmer-30B-FP8-block
     command:
       - /models/Muse-Glimmer-30B-FP8-block

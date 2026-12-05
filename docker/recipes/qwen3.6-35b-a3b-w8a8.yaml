@@ -12,7 +12,7 @@ services:
       file: common.yaml
       service: strix
     environment:
-      MTP: 0
+      MTP: ${MTP:-0}
       REPLAYSSM: ${REPLAYSSM:-1}
       HF_REPO: Avesed/Qwen3.6-35B-A3B-INT8-W8A8
     command:

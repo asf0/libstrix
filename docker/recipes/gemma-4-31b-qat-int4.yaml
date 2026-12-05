@@ -12,7 +12,7 @@ services:
       file: common.yaml
       service: strix
     environment:
-      MTP: 0
+      MTP: ${MTP:-0}
       HF_REPO: google/gemma-4-31B-it-qat-w4a16-ct
     command:
       - /models/gemma-4-31B-it-qat-w4a16-ct

@@ -13,7 +13,7 @@ services:
       file: common.yaml
       service: strix
     environment:
-      MTP: 0
+      MTP: ${MTP:-0}
       HF_REPO: openbmb/MiniCPM-V-4.7-35B-A3B-FP8
     command:
       - /models/MiniCPM-V-4.7-35B-A3B-FP8

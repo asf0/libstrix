@@ -63,3 +63,45 @@ def test_select():
         strix.select("rms_norm_gated", **{**geometry, "norm_before_gate": False})
         is None
     )
+
+
+def test_gdn_spec_norm_rebinding():
+    """With a draft, Qwen GDN layers norm prefill rows through
+    _rms_norm_gated_cuda(x, gate, out); the plugin points it at the strix
+    kernel when the layer's RMSNormGated has one, else keeps vLLM's."""
+    gdn = pytest.importorskip("vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn")
+    from types import SimpleNamespace
+
+    from strix_vllm import norm as strix_norm
+
+    cls = gdn.QwenGatedDeltaNetAttention
+    saved = cls._rms_norm_gated_cuda
+    calls = []
+
+    def fallback(self, x, gate, out):
+        calls.append(x.shape)
+
+    try:
+        cls._rms_norm_gated_cuda = fallback
+        strix_norm._register_gdn_spec_norm()
+        torch.manual_seed(0)
+        tokens, heads = 517, 32
+        qkvz = torch.randn(tokens, heads * 128 * 3, device="cuda", dtype=torch.bfloat16)
+        gate = qkvz[:, -heads * 128 :].view(tokens, heads, 128)
+        x = torch.randn(tokens, heads, 128, device="cuda", dtype=torch.bfloat16)
+        w = torch.rand(128, device="cuda", dtype=torch.float32) + 0.5
+        layer = SimpleNamespace(norm=SimpleNamespace(
+            _strix_kernel="gdn_gated_rmsnorm_h128_bf16", norm_before_gate=True,
+            bias=None, weight=w, eps=1e-6, activation="sigmoid"))
+        out = torch.empty_like(x)
+        cls._rms_norm_gated_cuda(layer, x, gate, out)
+        assert not calls
+        torch.testing.assert_close(out, reference(x, gate, w, 1e-6, "sigmoid"))
+        # In place, as _forward_core_fused_norm calls it.
+        cls._rms_norm_gated_cuda(layer, x, gate, x)
+        torch.testing.assert_close(x, out)
+        layer.norm._strix_kernel = None
+        cls._rms_norm_gated_cuda(layer, x, gate, out)
+        assert calls == [x.shape]
+    finally:
+        cls._rms_norm_gated_cuda = saved

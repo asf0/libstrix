@@ -12,7 +12,7 @@ services:
       file: common.yaml
       service: strix
     environment:
-      MTP: 0
+      MTP: ${MTP:-0}
       HF_REPO: wtdcode/Qwen3.8-Flash-Next-AWQ-W4A16
       # NPU prefill on at GPU_UTIL 0.85 (above STRIX_NPU_MAX_UTIL); the KV
       # cache is pinned below, which leaves room for its 2.77 GiB of panels.

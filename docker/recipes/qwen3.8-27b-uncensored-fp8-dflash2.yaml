@@ -12,7 +12,7 @@ services:
       file: common.yaml
       service: strix
     environment:
-      MTP: 0
+      MTP: ${MTP:-0}
       REPLAYSSM: ${REPLAYSSM:-1}
       # int8 LM head, group 64 (off: STRIX_LM_HEAD_W8=off).
       STRIX_LM_HEAD_W8: ${STRIX_LM_HEAD_W8:-replace64}

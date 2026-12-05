@@ -13,7 +13,7 @@ services:
       file: common.yaml
       service: strix
     environment:
-      MTP: 0
+      MTP: ${MTP:-0}
       HF_REPO: LiquidAI/LFM2.5-24B-A2B-FP8
     command:
       - /models/LFM2.5-24B-A2B-FP8
