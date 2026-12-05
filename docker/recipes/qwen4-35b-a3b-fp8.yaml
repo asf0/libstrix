@@ -19,10 +19,9 @@ services:
       HF_REPO: Qwen/Qwen4-35B-A3B-FP8
     command:
       - /models/Qwen4-35B-A3B-FP8
-      # The checkpoint's own tokenizer needs remote code and tiktoken;
-      # tokenizer-compat is the same vocabulary as a plain HF tokenizer with a
-      # Jinja chat template (qwen3_coder-style tool calls, <think> reasoning).
-      - --tokenizer=/models/Qwen4-35B-A3B-FP8/tokenizer-compat
+      # The checkpoint's own Qwen4Tokenizer (remote code, tiktoken); vLLM picks
+      # the qwen4 tokenizer mode and its native chat encoder from qwen4_moe.
+      - --trust-remote-code
       - --mm-encoder-attn-backend=TRITON_ATTN
       - '--engram-config={"disk_offload": false, "cpu_offload": false}'
       - --kv-cache-dtype=fp8
@@ -32,7 +31,7 @@ services:
       - --max-num-seqs=${MAX_NUM_SEQS:-8}
       # Tool calls and reasoning come back parsed, as chat clients expect.
       - --enable-auto-tool-choice
-      - --tool-call-parser=qwen3_coder
-      - --reasoning-parser=qwen3
+      - --tool-call-parser=qwen4
+      - --reasoning-parser=qwen4
       # Sampling defaults (Qwen4 model card, thinking mode); a request's own values win.
       - '--override-generation-config={"temperature": 1.0, "top_p": 0.95, "top_k": 20}'
