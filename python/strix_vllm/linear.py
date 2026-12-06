@@ -415,6 +415,15 @@ def register() -> None:
 
             # Read once here: apply_weights is traced by torch.compile.
             self._cu_count = num_compute_units()
+            # The W4A8 op's fp32 scales (_w8a8_scales), built here so that
+            # "Model loading took" counts them. Built lazily, 32-element groups
+            # reach that op only at 65-128 rows, which neither the profile
+            # forward (8192 rows) nor CUDA graphs (<= 32) run: the cache then
+            # appeared after the KV cache was sized (3.4 GiB on gemma-4-31B
+            # QAT) and took the host under the memory guard.
+            w_q, w_s, _ = self._get_weight_params(layer)
+            g = self.config.group_size
+            _w8a8_scales(w_q, w_s, 0 if g == -1 else g, 2 * w_q.size(1), (128, 32))
 
         def apply_weights(
             self,
