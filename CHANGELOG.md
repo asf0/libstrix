@@ -16,73 +16,340 @@ release) and a GitHub
 release with this entry, the two commits it was built from and
 `libstrix-recipes-X.Y.Z.zip` (the recipes pinned to that image).
 
-## Unreleased
+## v0.2.0 (2026-12-05): Qwen4-35B-A3B, Raon-1-mini, fork on upstream main of 2026-12-05
+
+Fork commit: `5cb4fb97c6` (branch `v0.2.x`).
+
+### Fork (asf0/strix-vllm, branch `v0.2.x`)
+
+- **Rebased onto upstream vLLM `main` of 2026-12-05** (`943e6dd493`); the
+  image reports `0.35.0.dev0+strix.g<fork commit>`. From upstream:
+  - **Qwen4 MoE** (`Qwen4MoeForConditionalGeneration`, upstream #71659) on
+    the Qwen4Exp (Qwen3.8-Flash-Next) model code, with the native `qwen4`
+    tokenizer mode and chat encoder and the `qwen4` tool and reasoning
+    parsers.
+  - **Prefix-cache checkpoints for hybrid models:** GDN / Mamba states kept
+    at common cache-block boundaries, and prefill checkpoints planned apart
+    from the block slots (#70838, #70994).
+  - **Inkling 2 Small on ROCm** (#67685), which v0.1.0 carried as a fork
+    commit.
+  - `transformers` stays at 5.21.1 in the image (`docker/constraints.txt`);
+    upstream's `qwen4_moe` config adapter covers the config.
+- **New over strix/v0.1.0:**
+  - **Raon-1-mini** on AMD: model and config (18 RDA + 7 MLA layers, 4-stream
+    mHC residual), MXFP8 experts, a Triton MLA prefill backend for builds
+    without AITER or flash-attn; and its DFlash 2 draft (KV pages for a
+    sliding-window draft beside an MLA + Mamba target, aux states from the
+    mHC carrier).
+  - **Inkling 2 Mini:** serves the incoai DFlash 2 draft; takes an
+    `int8_per_token_head` KV cache through libstrix's kernels; sizes the K/V
+    conv state as a window instead of per token
+    (`INKLING2_CONV_STATE_TAIL=0` turns it off).
+  - **Qwen4Exp n-gram (PLE) table:** `"table_dtype": "int8"` in
+    `--engram-config` stores a bf16 table as int8 rows while loading (38 ->
+    19.4 GiB on Qwen4-35B-A3B); int8 checkpoint tables load as they are; a
+    disk table may span several safetensors files; one QSA top-k buffer for
+    all layers (port of upstream #65619).
+  - An optional package that is not installed no longer logs an import
+    failure at every start.
+  - **API server memory:** after the multimodal warmup the renderer collects
+    its garbage and trims glibc's malloc arenas. Building the HF processors
+    deep-copies the tokenizer about 30 times (gemma-4), and when the GC freed
+    those copies late their pages stayed in the warmup thread's arena:
+    gemma-4-26B-A4B FP8's API server 3.74 -> 1.23 GB anonymous memory, and
+    about 1.5 GB less on Qwen3.6-35B-A3B.
+- **Kept from v0.1.0:** hybrid KV pages without lcm padding; adaptive
+  verification with routed experts; one GDN state per request under
+  speculative decoding (`--use-replayssm`) with the `register_gdn_recoverssm`
+  seam libstrix fills; Qwen3.8-Flash-Next's disk-streamed n-gram table,
+  gfx1151 prefill, DFlash 2 and MTP draft vocab subset; Flint on ROCm and the
+  Flint / LFM2.5 hidden states for their drafts; Inkling 2 Mini on ROCm and
+  gfx1151.
+- **Dropped:**
+  - Covered by upstream: Inkling 2 Small on ROCm, the Qwen4-35B-A3B alias
+    and tokenizer-compat processor patch written during this release
+    (upstream's Qwen4 MoE and `qwen4` tokenizer mode replace them), and the
+    QSA indexer's `max_seq_len` score bound (#65474).
+  - Moved to libstrix: the `dgpp_mixed` quantization config, the GDN
+    RecoverSSM Triton kernels, the Qwen4Exp hyper-connection ops (libstrix
+    now hooks upstream's unmodified `GatedResidual`), the Inkling 2 loop
+    controller norms, the Inkling 2 NVFP4 BMM, and the gfx1151 requirement
+    floors (now in `docker/constraints.txt`).
+  - Not used by the image: the native RMSNorm for DFlash on gfx1151, which
+    only applied with aiter installed and `VLLM_ROCM_USE_AITER=1`; the image
+    ships neither.
+
+### libstrix
+
+Models:
+
+- **Qwen3.8-27B int8 LM head:** every Qwen3.8-27B recipe serves the head in
+  int8, group 64 (`STRIX_LM_HEAD_W8=replace64`, 1.04 GiB less than bf16;
+  `STRIX_LM_HEAD_W8=off` keeps bf16); see
+  [docs/kernels.md](docs/kernels.md#int8-lm-head).
+- **Qwen4-35B-A3B** in bf16, W8A8 and FP8 (`qwen4-35b-a3b`,
+  `qwen4-35b-a3b-w8a8`, `qwen4-35b-a3b-fp8`):
+  - **MTP 2:** speculates with the checkpoint's MTP head (`MTP: ${MTP:-2}`),
+    faster than no draft, MTP 3 and the RadixArk DFlash 2 draft at 1 and 8
+    requests. Served, 1 / 8 requests: 49.6 / 92.8 tok/s (bf16), 68.0 / 163.1
+    (W8A8), 69.9 / 159.8 (FP8), 1.45-1.52x / 1.14-1.20x over no draft.
+  - **n-gram table:** FP8 (FP8) and int8 (W8A8) in GPU memory with full CUDA
+    graphs; bf16 streamed from disk (piecewise graphs), or stored as int8
+    rows with `"table_dtype": "int8"` (19.4 GiB).
+  - **Tokenizer and parsers:** the checkpoint's own tokenizer with
+    `--trust-remote-code`, upstream's `qwen4` tokenizer mode and native chat
+    encoder, the `qwen4` tool and reasoning parsers.
+  - **Flags:** fp8 KV, 131k context, 16,384-token prefill chunks, 8
+    sequences, `--mm-encoder-attn-backend=TRITON_ATTN` (images answer),
+    sampling 1.0 / 0.95 / 20 from the model card.
+  - **W8A8** is a local conversion without calibration data
+    (`bench/model/quant_w8a8.py`, int8 n-gram table included).
+  - Prefill 2,924-3,358 tok/s at 2k, decode 37.7 (bf16) to 51.5 (FP8) tok/s
+    without a draft; GSM8K against stock 245 -> 243, 244 -> 241, 244 -> 241
+    (McNemar p >= 0.375); see
+    [docs/performance.md](docs/performance.md#appendix-qwen4-35b-a3b).
+- **Inkling 2 Mini DFlash 2:** `inkling-2-mini-dflash2` (the incoai DFlash 2
+  draft, 7 draft tokens, int8 KV, 8 sequences, `GPU_UTIL` 0.75) replaces the
+  DSpark recipe `inkling-2-mini` as the served recipe: 65.1 / 137.7 tok/s at
+  1 / 8 requests, 1.51x / 1.33x over no draft. `bench-inkling-2-mini` (32k)
+  still speculates with the checkpoint's own DSpark head.
+- **gemma-4-31B bf16 and FP8:** `gemma-4-31b` and `gemma-4-31b-fp8` with the
+  z-lab DFlash draft in FP8, 7 draft tokens: 10.2 and 16.4 tok/s for one
+  request, 2.76x and 2.52x over no draft.
+- **Raon-1-mini** (`raon-1-mini`, `raon-1-mini-dflash2`), on the fork only:
+  bf16 KV, 262k context, `RAON_REASONING_EFFORT`; the DFlash 2 recipe runs
+  the KRAFTON draft at 3 tokens on an int4 shortlist of the shared LM head
+  (`STRIX_DRAFT_HEAD_W4=128`). Against the plugin off: prefill 4,163 tok/s at
+  2k (3.66x), decode 47.9 tok/s (2.52x); with the draft 60.8 / 155.9 tok/s at
+  1 / 8 requests (1.38x / 1.17x); GSM8K on all 1319 questions 1228 (1229 with
+  the draft) against 1230.
 
 Recipes:
 
-- Every recipe except `lfm2.5-24b-a2b` speculates with a draft by default:
-  the incoai DFlash 2 drafts (Qwen3.6/3.8, Flint, Flash-Next), the
-  meta-models Muse-Glimmer assistant, the z-lab gemma-4 DFlash drafts and the
-  DSpark drafts (LFM2.5 FP8, MiniCPM-V-4.7); `MTP=<n>` still selects a
-  checkpoint's own MTP head.
-- Removed the draftless duplicates: `qwen3.6-35b-a3b-fp8`, `qwen3.8-27b-fp8`,
-  `qwen3.8-27b-uncensored-fp8`, `qwen3.8-flash-next`, `muse-glimmer-30b-fp8`,
-  `lfm2.5-24b-a2b-fp8`; `flint-fp8-dflash2` is now `flint-fp8`. The NPU
-  overlay `npu/qwen3.8-flash-next.yaml` went with `qwen3.8-flash-next`.
-- New `inkling-2-mini`: Inkling 2 Mini with its DSpark draft, 131k context
-  (smoke: text, image, tool call and reasoning pass).
-- NPU prefill (Qwen3.8-Flash-Next, Qwen3.8-27B bf16) turns on by itself
+- **Speculation by default:** every recipe except `lfm2.5-24b-a2b`,
+  `raon-1-mini` and `bench-inkling-2-mini` speculates: the incoai DFlash 2
+  drafts (Qwen3.6/3.8, Flint, Flash-Next, Inkling 2 Mini), the meta-models
+  Muse-Glimmer assistant, the z-lab gemma-4 DFlash drafts, the DSpark drafts
+  (LFM2.5 FP8, MiniCPM-V-4.7), the KRAFTON Raon-1-mini DFlash 2 draft, and
+  the Qwen4-35B-A3B MTP head.
+- **`MTP=<n>` works in every recipe** (`MTP: ${MTP:-0}`; the entrypoint
+  appends its MTP config after the recipe's, and the last one wins).
+- **FP8 drafts:** the Qwen3.6-35B-A3B FP8, Qwen3.8-27B FP8,
+  Muse-Glimmer-30B FP8, gemma-4-26B-A4B FP8 and every gemma-4-31B recipe but
+  QAT W4A16 run the draft in FP8 with an FP8 copy of the target's LM head
+  (one request: 35B 81.0 -> 89.0 tok/s, Muse 23.1 -> 26.2, 27B 27.5 -> 29.7).
+- **Draft tokens** are the measured best: gemma-4 3 or 7 per checkpoint;
+  Inkling 2 Mini and Flash-Next DFlash serve 8 sequences.
+- **Removed** the draftless duplicates: `qwen3.6-35b-a3b-fp8`,
+  `qwen3.8-27b-fp8`, `qwen3.8-27b-uncensored-fp8`, `qwen3.8-flash-next`,
+  `muse-glimmer-30b-fp8`, `lfm2.5-24b-a2b-fp8`; `flint-fp8-dflash2` is now
+  `flint-fp8`; `inkling-2-mini` is now `inkling-2-mini-dflash2`.
+  `docker/recipes/nospec/` holds draft-free overlays of the draft recipes,
+  the baseline for `spec_equiv.py` (test only).
+- **NPU prefill** (Qwen3.8-Flash-Next, Qwen3.8-27B bf16) turns on by itself
   where the host has the XDNA2 NPU and `GPU_UTIL` is at most 0.82:
   `common.yaml` passes `/dev/accel` in when it exists and sets unlimited
   memlock, so the `npu/` overrides are gone. `STRIX_DISABLE=npu` turns it
-  off; `STRIX_ENABLE=npu` forces it above 0.82.
+  off; `STRIX_ENABLE=npu` forces it above 0.82. `qwen3.8-flash-next-dflash2`
+  forces it and pins 8.6 GiB of KV (530,529 tokens, 2.02 requests at 262k).
+
+Kernels:
+
+- **Attention:** split-KV routing tables per geometry (decode and verify);
+  `attn_prefill_bf16` adds head 128 GQA 4 with non-causal masks (DFlash
+  drafts) and `attn_decode_bf16` head 64 GQA 4 (LFM2.5); verify batches of
+  one sequence take the launch measured fastest for their shape
+  (`attn_verify_fill`).
+- **GDN:** `gdn_recoverssm_verify_bf16` replaces vLLM's Triton ReplaySSM
+  verify (bitwise the order of vLLM's commit). With a draft configured, the
+  gated norm of prefill batches runs on the strix kernel instead of FLA's
+  Triton `layer_norm_fwd` (`rms_norm_gated`); served time to first token with
+  the DFlash 2 draft, 8k / 32k: Qwen3.6-35B-A3B FP8 2.41 -> 2.15 s / 11.55 ->
+  10.55 s, Qwen3.8-Flash-Next 4.89 -> 4.51 s / 21.46 -> 19.40 s, Qwen3.8-27B
+  FP8 12.74 -> 12.19 s / 55.25 -> 52.79 s; Qwen4-35B-A3B FP8 with MTP
+  (hot-A/B) 2.67 -> 2.36 s / 11.79 -> 10.34 s; equal at 2k.
+- **MoE:**
+  - Second version of the weight-staging kernels for the bf16, FP8 and
+    W4A16 expert GEMMs (`STRIX_MOE_STAGE_V2=0` keeps the first);
+    `moe_gemm_w8a16` takes FP8 weights only, and the slower opt-in int8 MoE
+    path is gone.
+  - `moe_decode` streams each touched expert once for a batch's tokens: FP8
+    experts (`moe_fp8_decode`, Qwen3.6-35B-A3B FP8, up to 8 tokens) and int4
+    experts (`moe_w4a16_decode`, Qwen3.8-Flash-Next, up to 16).
+  - **FP8 expert decode streaming kernel** for the block-scaled shapes of
+    Qwen3.6-35B-A3B FP8 and Qwen4-35B-A3B (`STRIX_MOE_FP8_STREAM=0` keeps
+    the previous kernel): Qwen3.6-35B-A3B FP8 decode without a draft, int8
+    KV, 50.2 -> 53.3 tok/s at 2k, 46.4 -> 49.1 at 32k, 43.5 -> 45.0 at 64k;
+    Qwen4-35B-A3B FP8 48.26 -> 50.45 tok/s at 1 sequence (hot-A/B).
+    Sage-A1.5 FP8 and MiniCPM-V-4.7 FP8 decode unchanged.
+  - W8A8 int8 experts in the checkpoint's own arithmetic: `moe_w8a8_decode`
+    (<= 16 tokens) and `moe_w8a8_prefill` (>= 1024 tokens).
+- **GEMM:**
+  - `w4a16_skinny_gemm` (1-14 rows) replaces vLLM's `wvSplitK_int4_g`;
+    `fp8_skinny_gemm` takes 1-16 rows with a tile per shape.
+  - **int8 skinny GEMM v2:** `w8a16_skinny_gemm` streams 512-k passes with
+    the next loads in flight and chunks deep-K activations through LDS
+    (bitwise the old kernel); `w8a16_stream_gemm` v2 for 9-64 rows
+    (`dense_w8_verify`, Raon-1-mini).
+  - `w8a8_decode` (Qwen4-35B-A3B): W8A8 linears at 1-32 rows on the W8A16
+    skinny and stream kernels with bf16 activations, rows re-laid off the
+    1 KiB stride; W8A8 decode 29.6 -> 50.2 tok/s at 1 sequence.
+  - `dense_w8` on Qwen4-35B-A3B (FP8 decode 33.7 -> 48.2 tok/s at 1
+    sequence); vision encoder linears get no int8 copy; `dense_kmajor`
+    stores the 2048 x 512 shared-expert down weight K-major for a faster
+    hipBLASLt prefill kernel (-1.3 % prefill at 32k, no extra memory).
+  - `lm_head_w8`: int8 LM head, `STRIX_LM_HEAD_W8=replace128`, `replace64`
+    or `rescore`; the experimental `STRIX_DENSE_W4` copies are gone.
+  - `draft_head`: a draft that shares the target's LM head gets a private
+    FP8 copy of it, or with `STRIX_DRAFT_HEAD_W4` an int4 shortlist rescored
+    from bf16.
+- **QSA and hyper-connections (Qwen3.8-Flash-Next, Qwen4-35B-A3B):**
+  - `qsa_rows_attn_bf16`, the per-row prefill kernel for long and batched
+    prompts (1.5x vLLM's Triton kernel on real selections); `qsa_decode_fp8`
+    for decode and verify on the fp8 cache; `qsa_indexer` walks key tiles
+    fastest (72.8 -> 45.4 ms at 16k rows over 64k context).
+  - **GQA 8** (Qwen4-35B-A3B's 16 query heads over 2 KV heads) for the
+    decode, rows and union kernels, which otherwise fall back to vLLM's
+    Triton path: prefill 1.157 -> 0.639 s at 2k and 17.95 -> 10.04 s at 32k.
+  - `hc_up_gate_mix` in 32-wide K steps, three blocks per CU.
+  - `hc_dec_mix` (Qwen4-35B-A3B): the hyper-connection `combine_and_mix` of
+    decode and verify batches in two kernels on the `dense_w8` copies (-1.9 %
+    step time); `hc_prefill_mix_bf16` for prefill batches, three kernels
+    instead of five (prefill -1.2 to -1.9 %).
+- **LFM2.5:** `short_conv_bf16`, the ShortConv between `in_proj` and
+  `out_proj` in one launch, bitwise.
+- **Inkling 2 Mini:** int8 KV (relative-attention decode kernel, int8 prefill
+  tiles, K/V conv cache writes); routing for 1-2 tokens in one launch; loop
+  controllers picked by batch size; int4-g32 attention projections up to 16
+  rows; expert tiles with a remainder block.
+- **Raon-1-mini:** `mla_prefill_bf16` and split-KV `mla_decode_bf16`;
+  `kda_chunk` and `kda_decode` for the RDA layers; `mhc_*_bf16` for the
+  4-stream residual; `raon_moe_mxfp8_wmma` (prefill) and
+  `raon_moe_mxfp8_decode` (decode and verify) on the K-tile-major expert
+  layout; fused routing.
+- **Moved from the fork:** the `dgpp_mixed` quantization config (Flint FP8)
+  and the GDN RecoverSSM Triton kernels register whatever `STRIX_DISABLE`
+  says; the Qwen4Exp hyper-connection hooks and `hc_combine_norm`; the
+  Inkling 2 loop controller norms.
+- Every `STRIX_*` switch counts in the compile-cache digest.
 
 NPU:
 
-- NPU prefill runs on libstrix's own NPU stack instead of the Rust shim over
-  hipfire's transport and programs: a C++ runtime (`csrc/npu`,
-  `libstrix_npu.so`, C ABI 2) that drives the `amdxdna` driver and builds the
-  array configuration itself, a
-  whole-array int8 GEMM ("chain" design, 30 cores, int16 output) whose core
-  programs the image builds with llvm-aie (new `aie` stage; no Rust toolchain
-  or hipfire clone any more), and HIP kernels for the activation pack and the
-  epilogue (`npu_chain_pack_a`, `npu_chain_epilogue`); weights and activations
-  are int8 with fp32 max-abs / 127 scales. Served TTFT NPU on
-  against off: 8.0-9.2 % lower on the 27B (8.9k-35k tokens), 7.7-9.5 % on
-  Flash-Next (8.9k-62k). KLD at 16k against the NPU off: 0.00187 on the 27B,
-  0.01447 on Flash-Next (its NPU-off floor 0.01045); GSM8K with 5.5k-token
-  prompts on Flash-Next 246/250 against 245/250 (McNemar p = 1.0).
-- The runtime's pinned memory (2.77 GiB Flash-Next, 4.87 GiB the 27B) is
-  reserved in vLLM's profile run, so the KV cache is sized with it counted;
-  the layers' fused weights are handed to the runtime one at a time instead of
-  all at once (the 27B at `GPU_UTIL=0.80`: 1,028,169 KV tokens with the NPU
-  instead of 839,802).
+- **Own NPU stack:** NPU prefill runs on a C++ runtime (`csrc/npu`,
+  `libstrix_npu.so`, C ABI 3) that drives the `amdxdna` driver and builds the
+  array configuration itself, instead of the Rust shim over hipfire; a
+  whole-array int8 GEMM ("chain" design, 30 cores, int16 output, 45.7 TOPS at
+  8,192 rows) whose core programs the image builds with llvm-aie (new `aie`
+  stage; no Rust toolchain or hipfire clone); HIP kernels for the activation
+  pack and the epilogue (`npu_chain_pack_a`, `npu_chain_epilogue`). Weights
+  and activations are int8 with fp32 max-abs / 127 scales.
+- **Speed and accuracy:** served TTFT 6.2-7.0 % lower on the 27B (8.8k-35k
+  tokens), 5.5-7.9 % on Flash-Next (8.8k-61k tokens); decode unchanged. KLD
+  at 16k against the NPU off: 0.00187 on the 27B, 0.01447 on Flash-Next (its
+  NPU-off floor 0.01045); GSM8K with 5.5k-token prompts on Flash-Next
+  246/250 against 245/250 (McNemar p = 1.0).
+- **ABI 3:** a layer's chain runs only the 1,200-column panels that hold its
+  live columns (panel trimming), a keep-alive query keeps the NPU out of
+  runtime suspend while a runtime is open (`STRIX_NPU_KEEPALIVE_MS`), and
+  counters report keep-alives, context switches and recovery chains. Kicks of
+  different row counts share one hardware context.
+- **Raon-1-mini NPU prefill**, opt-in (`STRIX_ENABLE=npu`): the RDA layers'
+  merged `in_proj` is row-split between NPU and GPU, and the MoE shared
+  expert's `gate_up` runs on the NPU while the GPU runs the routed experts,
+  in one runtime (`STRIX_NPU_RAON`: `in_proj`, `shared`, `mlp`). Served TTFT
+  4.9-6.4 % lower with the default sites (`in_proj` and the shared experts,
+  8.9k-35k tokens).
+- **Memory:** the runtime's pinned memory (2.77 GiB Flash-Next, 4.87 GiB the
+  27B) is reserved in vLLM's profile run and held until the step's forward
+  returns, so the KV cache is sized with all of it counted; the layers' fused
+  weights go to the runtime one at a time.
 - `STRIX_NPU_SHIFT` (the int16 shift, automatic by default) and
-  `STRIX_NPU_DIAG` (saturation count) are new and passed by `common.yaml`; the
-  QSA indexer's projection stays on the GPU unless `STRIX_NPU_INDEXER=1`;
+  `STRIX_NPU_DIAG` (saturation count) are passed by `common.yaml`; the QSA
+  indexer's projection stays on the GPU unless `STRIX_NPU_INDEXER=1`;
   `STRIX_NPU_VIEWS` is gone (the epilogue writes into the mixers' tensors).
 - With `/dev/accel/accel0` present but unusable (memlock, library,
-  permissions) the plugin now logs `libstrix: npu prefill off: <reason>`.
+  permissions) the plugin logs `libstrix: npu prefill off: <reason>`.
+- Experimental: gemma-4-31B bf16 NPU prefill (`STRIX_ENABLE=npu_gemma`), not
+  correct yet.
+
+Tools:
+
+- **Hot-swap A/B** (`bench/model/hot_ab.py`, [docs/hot-ab.md](docs/hot-ab.md)):
+  kernel variants swapped into one running engine with a CUDA graph
+  recapture and measured interleaved; a persistent engine (`--serve` /
+  `--submit`, job spool); screening, workload choice, parameter sweeps with
+  sequential elimination; HIP kernels as `.hip` side libraries; recompiles
+  for compiled models; candidates for Qwen, Qwen4-35B-A3B, gemma-4 and
+  Raon-1-mini.
+- **Architecture profiler** (`bench/arch_profile.py`): `inventory` lists a
+  checkpoint's layers and the path the plugin gives each, `bench` times every
+  layer shape in the image, `report` ranks the gaps per decode, verify and
+  prefill row count; covers Inkling 2 and Raon-1-mini, MoE prefill against
+  the hipBLASLt floor and `dense_w8` linears on their int8 copies. Step 1 of
+  testing a new checkpoint in AGENTS.md.
+- `bench/model/quant_w8a8.py` converts a bf16 checkpoint to
+  compressed-tensors W8A8 without calibration (`--rules qwen4`);
+  `kld_check.py` takes `--engram-config` and `--tokenizer`.
+- `profile_model.py --text-file` / `--text-instruction` builds real-text
+  prompts of exact length; `spec_equiv.py --prompts-file`;
+  `recipe_spec.py` prints a recipe's speculative config;
+  `spec_step_profile.py` times a speculative step's phases; the served tests
+  print the server log on a failed request and wait for the previous
+  server's GPU memory to return.
+- `docker/build-test-image.sh` overlays on bases built from uncommitted
+  changes (`<sha>-dirty`) and refuses compiled changes unless
+  `COMPILED_IN_BASE=1`.
+
+Image and releases:
+
+- Layered so an update re-downloads only what changed (ROCm, torch, Triton
+  and the pinned packages change only with the pins; libstrix is its own
+  layer); vLLM and libstrix compile through ccache; CI rebuilds the toolchain
+  image only when its block of the Dockerfile or the pins change.
+- `docker/build-and-push.sh` builds the fork's `dev` branch by default; CI
+  builds the commit in `docker/strix-vllm.ref`. `:latest` moves only for the
+  highest release.
+- Each release carries `libstrix-recipes-X.Y.Z.zip` (the recipes with the
+  image pinned to that version; `docker/release-recipes.sh`), attached to a
+  draft release before it is published; the fork commit it builds is tagged
+  `strix/vX.Y.Z` in asf0/strix-vllm.
 
 Fixes:
 
-- NPU prefill on the current vLLM: the two banks now share the step's GDN
+- **NPU prefill on the current vLLM:** the two banks share the step's GDN
   state slots (with prefix caching, and under ReplaySSM, the second bank read
   a slot the first never wrote: wrong output on both models); the 27B hook
-  follows Qwen3.5's move to `vllm.models.qwen3_5`; the 27B loop records the
-  draft's hidden states, so it runs under DFlash 2.
-
-Experimental: gemma-4-31B bf16 NPU prefill (`STRIX_ENABLE=npu_gemma`), not
-correct yet.
-
-Image: layered so an update re-downloads only what changed (ROCm, torch,
-Triton and the pinned packages change only with the pins; libstrix is its own
-47 MB layer); vLLM and libstrix compile through ccache; CI rebuilds the
-toolchain image only when its block of the Dockerfile or the pins change.
-
-Releases: each version's GitHub release carries `libstrix-recipes-X.Y.Z.zip`
-(the recipes with the image pinned to that version; `docker/release-recipes.sh`),
-and the fork commit it builds is tagged `strix/vX.Y.Z` in asf0/strix-vllm.
+  patches `vllm.models.qwen3_5`, the classes vLLM loads; the 27B loop records
+  the draft's hidden states, so it runs under DFlash 2.
+- **FP8 MoE row padding** goes through upstream's `prepare_fp8_weights` hook
+  where the fork has it, and wraps `convert_to_fp8_moe_kernel_format` only on
+  older forks.
+- **Inkling 2:** the routing kernel launches with upstream's runtime
+  `max_ctas` and `CTAS_POW2`; relative-attention padding rows are zeroed from
+  `cu_seqlens_q` under CUDA graph capture, so a replay on a smaller batch
+  leaves no stale rows.
+- **Qwen4-35B-A3B disk n-gram table** (fork): the disk lookup op hashes the
+  n-gram ids itself; run eagerly inside a piecewise graph it read ids the
+  captured hash kernel had not written yet.
+- **GDN on the current vLLM:** the post-conv wrapper takes vLLM's
+  `beta_scale` (every Qwen GDN model failed at startup); the MTP decode op
+  schema takes upstream's `enable_pdl`.
+- **FP8 per-channel linears:** a square weight's transposed view is
+  recognised by its stride (an online-FP8 draft's 2048 x 2048 `o_proj`
+  proposed garbage).
+- **Weights memory:** the plugin sets `VLLM_RELOAD_MODE=layerwise` unless it
+  is already set. Upstream #71565 turns direct weight reload (RL weight
+  updates only) on by default, and its checkpoint-layout record kept a
+  draft's own `embed_tokens` and `lm_head` alive after the target's replaced
+  them, and ROCm-padded FP8 storages after the strix FP8 repack: 1-5.5 GiB
+  more weights on every recipe with a draft.
+- **W4A16 scale cache:** the W4A8 op's fp32 scales are built when the weights
+  load, so vLLM counts them before sizing the KV cache. With 32-element
+  groups that op runs only at 65-128 rows, which startup never runs: the
+  cache appeared at the first such prompt (3.4 GiB on gemma-4-31B QAT) and
+  took the host under the memory guard at `GPU_UTIL=0.85`.
+- Loading the plugin no longer prints torch's `torch.jit.script_method`
+  FutureWarning.
 
 ## v0.1.0 (2026-11-23): Inkling 2 Mini, fork on upstream main
 

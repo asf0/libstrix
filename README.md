@@ -212,7 +212,22 @@ development going.
 
 ## License
 
-GPL-3.0-only (`LICENSE`). Files derived from
-[vLLM](https://github.com/vllm-project/vllm) and the Inkling 2 Mini CIRU
-runtime keep their Apache-2.0 license; `NOTICE` lists them and the register
-maps and formats the NPU runtime implements.
+| what | license |
+| --- | --- |
+| libstrix 0.1.0 and 0.2.0, this repository (the commits `release: v0.1.0` and `release: v0.2.0` on `main`) | GPL-3.0-only (`LICENSE`) |
+| files derived from [vLLM](https://github.com/vllm-project/vllm) and the Inkling 2 Mini CIRU runtime | Apache-2.0, in their headers; `NOTICE` lists them |
+| the history of `main` up to commit `4f1c06f` | MIT |
+| libstrix in the images `ghcr.io/asf0/strix-vllm:0.1.0` and `:0.2.0`, every build | GPL-3.0-only |
+| libstrix in the images from 0.3.0 on | libstrix License ([docs/image-license.md](docs/image-license.md)) |
+| the strix-vllm fork, [asf0/strix-vllm](https://github.com/asf0/strix-vllm) | Apache-2.0 |
+
+- **Source:** this repository holds libstrix up to 0.2.0. From 0.3.0 on,
+  libstrix ships in the image only. The GPL images carry `LICENSE`, `NOTICE`
+  and `SOURCE` (the source link) in `/opt/strix`; `docker/relicense/` builds
+  their license layer.
+- **libstrix License, 0.3.0 on:** run the libstrix components for any
+  purpose, personal or commercial, and share the unmodified image; do not
+  copy them out, modify or reverse engineer them.
+- **Third-party software** in the images (vLLM through the strix-vllm fork,
+  PyTorch, ROCm) keeps its own licenses. `NOTICE` lists the register maps and
+  formats the NPU runtime implements.
