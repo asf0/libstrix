@@ -1,0 +1,53 @@
+# Inkling 2 Mini (thinkingmachines/Inkling-2-Mini: looped MoE, NVFP4 experts
+# with MXFP8 in layers 20-23) + speculative decoding with the DFlash 2
+# block-diffusion draft (incoai/Inkling-2-Mini-DFlash2, mounted next to the
+# target under /models). SPEC_TOKENS sets the draft tokens per step (the
+# draft's block size minus one at most, 7).
+#
+# The draft reads the target's AttnRes features at layer visits 5, 23 and 41
+# (loop passes counted) plus its final-norm output, embeds through the
+# target's normalized embedding and shares its LM head; it has its own five
+# sliding-window (2048) layers, whose KV cache comes out of the same budget.
+#
+# Needs an image built from the strix-vllm v0.1.x branch or later.
+#
+# The KV cache is int8 (int8_per_token_head): the Inkling 2 attention has no
+# int8 path in the port's own kernels, so this dtype is the libstrix plugin's
+# (the startup fails without its kernels).
+# GPU_UTIL is 0.75: see docs/docker.md for the memory numbers.
+#
+# MAX_BATCHED_TOKENS is 8192: prefill 2,573 / 2,686 / 2,404 tok/s at 2.7k /
+# 10.8k / 43k prompts against 2,301 / 2,488 / 2,269 at 2048 (same image).
+# The conv states (window 4) back only each step's tail, so the chunk size no
+# longer sets their share of the KV cache; the 1024-token attention windows
+# still hold `1023 + 2 * max_num_batched_tokens` tokens a
+# request. INKLING2_CONV_STATE_TAIL=0 charges the conv states as plain
+# sliding windows again (every token of a chunk).
+#
+#   docker compose -f inkling-2-mini-dflash2.yaml up -d
+#
+# Overrides go in .env (see .env.example) or the shell.
+services:
+  inkling-2-mini-dflash2:
+    extends:
+      file: common.yaml
+      service: strix
+    environment:
+      MTP: ${MTP:-0}
+      HF_REPO: thinkingmachines/Inkling-2-Mini
+      # int4-g32 decode copies of the attention projections (0 keeps int8).
+      STRIX_INKLING2_W4: ${STRIX_INKLING2_W4:-1}
+      # 0: conv states charged as plain sliding windows (see the header).
+      INKLING2_CONV_STATE_TAIL: ${INKLING2_CONV_STATE_TAIL:-1}
+    command:
+      - /models/Inkling-2-Mini
+      - '--speculative-config={"method": "dflash", "model": "/models/Inkling-2-Mini-DFlash2", "num_speculative_tokens": ${SPEC_TOKENS:-7}}'
+      - --kv-cache-dtype=int8_per_token_head
+      - --gpu-memory-utilization=${GPU_UTIL:-0.75}
+      - --max-model-len=${MAX_MODEL_LEN:-131072}
+      - --max-num-batched-tokens=${MAX_BATCHED_TOKENS:-8192}
+      - --max-num-seqs=${MAX_NUM_SEQS:-8}
+      # Tool calls and reasoning come back parsed, as chat clients expect.
+      - --enable-auto-tool-choice
+      - --tool-call-parser=inkling
+      - --reasoning-parser=inkling

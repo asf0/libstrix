@@ -1,0 +1,21 @@
+# Draft-free overlay for inkling-2-mini-dflash2: drops the recipe's DFlash 2
+# --speculative-config, for the no-speculation baseline of spec_equiv.py.
+# Compose replaces `command` wholesale, so this repeats the recipe's flags
+# minus that one line; `MTP: 0` comes from the base.
+#
+#   docker compose -f inkling-2-mini-dflash2.yaml -f nospec/inkling-2-mini-dflash2.yaml up -d
+#
+# Test-only: not a recipe users run, so it is not in docs/docker.md's table.
+services:
+  inkling-2-mini-dflash2:
+    command:
+      - /models/Inkling-2-Mini
+      - --kv-cache-dtype=int8_per_token_head
+      - --gpu-memory-utilization=${GPU_UTIL:-0.75}
+      - --max-model-len=${MAX_MODEL_LEN:-131072}
+      - --max-num-batched-tokens=${MAX_BATCHED_TOKENS:-8192}
+      - --max-num-seqs=${MAX_NUM_SEQS:-4}
+      # Tool calls and reasoning come back parsed, as chat clients expect.
+      - --enable-auto-tool-choice
+      - --tool-call-parser=inkling
+      - --reasoning-parser=inkling

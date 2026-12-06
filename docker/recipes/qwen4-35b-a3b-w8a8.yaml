@@ -1,0 +1,38 @@
+# Qwen4-35B-A3B W8A8: int8 weights (one scale per output channel) and int8
+# activations per token for the routed and shared experts, attention and the
+# GDN projections; routers, hyper-connections, the QSA indexer, lm_head, MTP
+# and vision stay bf16. The n-gram table is int8 with one fp16 scale per row
+# (about 21 GB) in GPU memory. Converted from Qwen/Qwen4-35B-A3B without
+# calibration data by bench/model/quant_w8a8.py; the folder is not on the Hub.
+# Speculates with the checkpoint's own MTP head (MTP=<n> draft tokens per
+# step, MTP=0 for none). Do not run it with
+# STRIX_ENABLE=npu: the NPU prefill reads bf16 attention and GDN weights.
+#
+#   docker compose -f qwen4-35b-a3b-w8a8.yaml up -d
+#
+# Overrides go in .env (see .env.example) or the shell.
+services:
+  qwen4-35b-a3b-w8a8:
+    extends:
+      file: common.yaml
+      service: strix
+    environment:
+      MTP: ${MTP:-2}
+    command:
+      - /models/Qwen4-35B-A3B-W8A8
+      # The checkpoint's own Qwen4Tokenizer (remote code, tiktoken); vLLM picks
+      # the qwen4 tokenizer mode and its native chat encoder from qwen4_moe.
+      - --trust-remote-code
+      - --mm-encoder-attn-backend=TRITON_ATTN
+      - '--engram-config={"disk_offload": false, "cpu_offload": false}'
+      - --kv-cache-dtype=fp8
+      - --gpu-memory-utilization=${GPU_UTIL:-0.85}
+      - --max-model-len=${MAX_MODEL_LEN:-131072}
+      - --max-num-batched-tokens=${MAX_BATCHED_TOKENS:-16384}
+      - --max-num-seqs=${MAX_NUM_SEQS:-8}
+      # Tool calls and reasoning come back parsed, as chat clients expect.
+      - --enable-auto-tool-choice
+      - --tool-call-parser=qwen4
+      - --reasoning-parser=qwen4
+      # Sampling defaults (Qwen4 model card, thinking mode); a request's own values win.
+      - '--override-generation-config={"temperature": 1.0, "top_p": 0.95, "top_k": 20}'

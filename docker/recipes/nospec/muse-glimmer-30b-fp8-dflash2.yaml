@@ -1,0 +1,22 @@
+# Draft-free overlay for muse-glimmer-30b-fp8-dflash2: drops the recipe's DFlash 2
+# --speculative-config, for the no-speculation baseline of spec_equiv.py.
+# Compose replaces `command` wholesale, so this repeats the recipe's flags
+# minus that one line; `MTP: 0` comes from the base.
+#
+#   docker compose -f muse-glimmer-30b-fp8-dflash2.yaml -f nospec/muse-glimmer-30b-fp8-dflash2.yaml up -d
+#
+# Test-only: not a recipe users run, so it is not in docs/docker.md's table.
+services:
+  muse-glimmer-30b-fp8-dflash2:
+    command:
+      - /models/Muse-Glimmer-30B-FP8-block
+      - --mm-encoder-attn-backend=TRITON_ATTN
+      - --attention-backend=TRITON_ATTN
+      - --kv-cache-dtype=int8_per_token_head
+      - --gpu-memory-utilization=${GPU_UTIL:-0.85}
+      - --max-model-len=${MAX_MODEL_LEN:-131072}
+      - --max-num-batched-tokens=${MAX_BATCHED_TOKENS:-8192}
+      - --max-num-seqs=${MAX_NUM_SEQS:-8}
+      - --reasoning-parser=muse_glimmer
+      - --tool-call-parser=muse_glimmer
+      - --enable-auto-tool-choice

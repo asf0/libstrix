@@ -15,41 +15,47 @@ request in this configuration.
 
 | recipe | model | weights | KV cache | KV tokens | 131k requests | images |
 | --- | --- | ---: | ---: | ---: | ---: | :---: |
-| `qwen3.6-35b-a3b` | Qwen/Qwen3.6-35B-A3B (MTP 2) | 71.0 GiB | 20.1 GiB | 1,711,761 | 13.1 | ✓ |
-| `qwen3.6-35b-a3b-w8a8` | Avesed/Qwen3.6-35B-A3B-INT8-W8A8 (MTP 2) | 37.5 GiB | 53.5 GiB | 4,546,694 | 34.7 | ✓ |
-| `qwen3.6-35b-a3b-fp8` | Qwen/Qwen3.6-35B-A3B-FP8 (MTP 2) | 35.6 GiB | 55.7 GiB | 4,736,198 | 36.1 | ✓ |
-| `qwen3.6-35b-a3b-fp8-dflash2` | Qwen/Qwen3.6-35B-A3B-FP8 + incoai/Qwen3.6-35B-A3B-DFlash2 (7 draft tokens) | 35.9 GiB | 50.2 GiB | 3,923,703 | 29.9 | ✓ |
-| `sage-a1.5-fp8` | InternScience/Sage-A1.5-FP8 (MTP 2) | 37.5 GiB | 53.6 GiB | 4,559,586 | 34.8 | ✓ |
-| `minicpm-v-4.7-35b-a3b-fp8` | openbmb/MiniCPM-V-4.7-35B-A3B-FP8 | 36.1 GiB | 56.1 GiB | 5,484,012 | 41.8 | ✓ |
-| `qwen3.8-27b` | Qwen/Qwen3.8-27B (MTP 2) | 53.3 GiB | 43.5 GiB | 1,219,863 | 9.3 | ✓ |
-| `qwen3.8-27b-int8` | lued/Qwen3.8-27B-INT8-W8A16-MTP (MTP 2, 40 sequences) | 30.6 GiB | 65.4 GiB | 1,833,518 | 14.0 | ✓ |
-| `qwen3.8-27b-awq-int4` | amd/Qwen3.8-27B-Quark-AWQ-INT4-W4A16 | 17.7 GiB | 79.3 GiB | 2,375,139 | 18.1 | ✓ |
-| `qwen3.8-27b-awq-mxfp4` | amd/Qwen3.8-27B-Quark-AWQ-MXFP4 (not benchmarked) | 17.9 GiB | 79.5 GiB | 2,380,901 | 18.2 | ✓ |
-| `qwen3.8-27b-fp8` | Qwen/Qwen3.8-27B-FP8 (MTP 2) | 30.3 GiB | 66.5 GiB | 1,864,797 | 14.2 | ✓ |
-| `qwen3.8-27b-fp8-dflash2` | Qwen/Qwen3.8-27B-FP8 + incoai/Qwen3.8-27B-DFlash2 (7 draft tokens) | 33.6 GiB | 61.6 GiB | 1,737,503 | 13.3 | ✓ |
-| `qwen3.8-flash-next` | wtdcode/Qwen3.8-Flash-Next-AWQ-W4A16 (n-gram table streamed from disk, MTP 2) | 80.8 GiB | 10.9 GiB | 607,697 | 4.6 | ✓ |
-| `qwen3.8-flash-next-dflash2` | wtdcode/Qwen3.8-Flash-Next-AWQ-W4A16 + incoai/Qwen3.8-Flash-Next-DFlash2 (4 draft tokens) | 77.0 GiB | 14.1 GiB | 627,020 | 4.8 | ✓ |
-| `lfm2.5-24b-a2b` | LiquidAI/LFM2.5-24B-A2B | 46.2 GiB | 52.4 GiB | 5,169,781 | 39.4 | text model |
-| `lfm2.5-24b-a2b-fp8` | LiquidAI/LFM2.5-24B-A2B-FP8 | 23.4 GiB | 75.3 GiB | 7,422,739 | 56.6 | text model |
-| `lfm2.5-24b-a2b-fp8-dspark` | LiquidAI/LFM2.5-24B-A2B-FP8 + LiquidAI/LFM2.5-24B-A2B-DSpark (4 draft tokens) | 24.1 GiB | 73.8 GiB | 4,837,780 | 36.9 | text model |
-| `muse-glimmer-30b-fp8` | RedHatAI/Muse-Glimmer-30B-FP8-block | 33.2 GiB | 64.1 GiB | 7,046,883 | 53.8 | ✓ |
-| `muse-glimmer-30b-fp8-dflash2` | RedHatAI/Muse-Glimmer-30B-FP8-block + incoai/Muse-Glimmer-30B-DFlash2 (15 draft tokens) | 38.5 GiB | 56.4 GiB | 5,380,274 | 41.0 | ✓ |
-| `flint-fp8` | HawkBearPig/flint-FP8-BF16 | 41.4 GiB | 56.9 GiB | 2,981,019 | 22.7 | text model |
-| `flint-fp8-dflash2` | HawkBearPig/flint-FP8-BF16 + incoai/Flint-DFlash2 (3 draft tokens) | 42.9 GiB | 54.6 GiB | 2,667,556 | 20.4 | text model |
-| `gemma-4-26b-a4b` | google/gemma-4-26B-A4B-it | 50.5 GiB | 47.2 GiB | 1,462,860 | 11.2 | ✓ |
-| `gemma-4-26b-a4b-awq-int4` | cyankiwi/gemma-4-26B-A4B-it-AWQ-4bit | 16.6 GiB | 80.7 GiB | 2,503,285 | 19.1 | ✓ |
-| `gemma-4-26b-a4b-fp8` | RedHatAI/gemma-4-26B-A4B-it-FP8-dynamic | 25.9 GiB | 71.8 GiB | 2,225,946 | 17.0 | ✓ |
-| `gemma-4-31b-mxfp4` | amd/gemma-4-31B-it-MXFP4 | 17.8 GiB | 78.7 GiB | 609,839 | 4.7 | text only |
-| `gemma-4-31b-qat-int4` | google/gemma-4-31B-it-qat-w4a16-ct | 19.9 GiB | 73.8 GiB | 571,739 | 4.4 | ✓ |
+| `qwen3.6-35b-a3b` | Qwen/Qwen3.6-35B-A3B + incoai/Qwen3.6-35B-A3B-DFlash2 (7 draft tokens) | 70.5 GiB | 26.0 GiB | 2,318,802 | 17.7 | ✓ |
+| `qwen3.6-35b-a3b-w8a8` | Avesed/Qwen3.6-35B-A3B-INT8-W8A8 + incoai/Qwen3.6-35B-A3B-DFlash2 (7 draft tokens) | 37.4 GiB | 58.9 GiB | 5,247,142 | 40.0 | ✓ |
+| `qwen3.6-35b-a3b-fp8-dflash2` | Qwen/Qwen3.6-35B-A3B-FP8 + incoai/Qwen3.6-35B-A3B-DFlash2 (7 draft tokens) | 36.0 GiB | 60.6 GiB | 5,400,592 | 41.2 | ✓ |
+| `sage-a1.5-fp8` | InternScience/Sage-A1.5-FP8 + incoai/Qwen3.6-35B-A3B-DFlash2 (7 draft tokens) | 36.9 GiB | 54.4 GiB | 4,315,878 | 32.9 | ✓ |
+| `minicpm-v-4.7-35b-a3b-fp8` | openbmb/MiniCPM-V-4.7-35B-A3B-FP8 + openbmb/MiniCPM-V-4.7-35B-A3B-DSpark (4 draft tokens) | 37.0 GiB | 54.7 GiB | 3,570,619 | 27.2 | ✓ |
+| `qwen3.8-27b` | Qwen/Qwen3.8-27B + incoai/Qwen3.8-27B-DFlash2 (7 draft tokens) | 55.2 GiB | 47.1 GiB | 1,359,381 | 10.4 | ✓ |
+| `qwen3.8-27b-int8` | lued/Qwen3.8-27B-INT8-W8A16-MTP + incoai/Qwen3.8-27B-DFlash2 (7 draft tokens, 40 sequences) | 32.5 GiB | 69.0 GiB | 1,988,841 | 15.2 | ✓ |
+| `qwen3.8-27b-awq-int4` | amd/Qwen3.8-27B-Quark-AWQ-INT4-W4A16 + incoai/Qwen3.8-27B-DFlash2 (7 draft tokens) | 21.2 GiB | 81.0 GiB | 2,337,319 | 17.8 | ✓ |
+| `qwen3.8-27b-awq-mxfp4` | amd/Qwen3.8-27B-Quark-AWQ-MXFP4 + incoai/Qwen3.8-27B-DFlash2 (7 draft tokens, not benchmarked) | 20.8 GiB | 81.6 GiB | 2,354,586 | 18.0 | ✓ |
+| `qwen3.8-27b-fp8-dflash2` | Qwen/Qwen3.8-27B-FP8 + incoai/Qwen3.8-27B-DFlash2 (7 draft tokens) | 30.0 GiB | 72.1 GiB | 2,081,454 | 15.9 | ✓ |
+| `qwen3.8-flash-next-dflash2` | wtdcode/Qwen3.8-Flash-Next-AWQ-W4A16 (n-gram table streamed from disk) + incoai/Qwen3.8-Flash-Next-DFlash2 (4 draft tokens, 8 sequences) | 75.5 GiB | 8.6 GiB | 530,529 | 4.0 | ✓ |
+| `qwen4-35b-a3b` | Qwen/Qwen4-35B-A3B (n-gram table streamed from disk) + its MTP head (2 draft tokens) | 75.1 GiB | 22.5 GiB | 1,559,420 | 11.9 | ✓ |
+| `qwen4-35b-a3b-w8a8` | Qwen4-35B-A3B W8A8 (local conversion) + its MTP head (2 draft tokens) | 58.6 GiB | 38.8 GiB | 2,683,615 | 20.5 | ✓ |
+| `qwen4-35b-a3b-fp8` | Qwen/Qwen4-35B-A3B-FP8 + its MTP head (2 draft tokens) | 60.2 GiB | 37.1 GiB | 2,565,986 | 19.6 | ✓ |
+| `lfm2.5-24b-a2b` | LiquidAI/LFM2.5-24B-A2B | 46.2 GiB | 58.1 GiB | 5,709,883 | 43.6 | text model |
+| `lfm2.5-24b-a2b-fp8-dspark` | LiquidAI/LFM2.5-24B-A2B-FP8 + LiquidAI/LFM2.5-24B-A2B-DSpark (4 draft tokens) | 24.1 GiB | 79.5 GiB | 5,198,129 | 39.7 | text model |
+| `muse-glimmer-30b-fp8-dflash2` | RedHatAI/Muse-Glimmer-30B-FP8-block + meta-models/Muse-Glimmer-30B-assistant (15 draft tokens) | 36.2 GiB | 64.8 GiB | 6,231,033 | 47.5 | ✓ |
+| `flint-fp8` | HawkBearPig/flint-FP8-BF16 + incoai/Flint-DFlash2 (3 draft tokens) | 42.9 GiB | 60.1 GiB | 3,509,994 | 26.8 | text model |
+| `inkling-2-mini-dflash2` | thinkingmachines/Inkling-2-Mini + incoai/Inkling-2-Mini-DFlash2 (7 draft tokens; `GPU_UTIL` 0.75; 8 sequences; `MAX_BATCHED_TOKENS` 8192; `bench-inkling-2-mini` is the 32k benchmark variant with no external draft: it speculates with the checkpoint's own DSpark head, 2 tokens at 1 request and none at 2+) | 21.4 GiB | 68.5 GiB | 2,472,806 | 18.9 | ✓ |
+| `gemma-4-26b-a4b` | google/gemma-4-26B-A4B-it + z-lab/gemma-4-26B-A4B-it-DFlash (3 draft tokens) | 52.8 GiB | 49.0 GiB | 2,400,460 | 18.3 | ✓ |
+| `gemma-4-26b-a4b-awq-int4` | cyankiwi/gemma-4-26B-A4B-it-AWQ-4bit + z-lab/gemma-4-26B-A4B-it-DFlash (7 draft tokens) | 17.7 GiB | 84.1 GiB | 4,124,055 | 31.5 | ✓ |
+| `gemma-4-26b-a4b-fp8` | RedHatAI/gemma-4-26B-A4B-it-FP8-dynamic + z-lab/gemma-4-26B-A4B-it-DFlash (3 draft tokens) | 27.1 GiB | 74.9 GiB | 3,672,337 | 28.0 | ✓ |
+| `gemma-4-31b` | google/gemma-4-31B-it + z-lab/gemma-4-31B-it-DFlash (7 draft tokens) | 62.0 GiB | 39.0 GiB | 416,920 | 3.2 | ✓ |
+| `gemma-4-31b-fp8` | RedHatAI/gemma-4-31B-it-FP8-dynamic + z-lab/gemma-4-31B-it-DFlash (7 draft tokens) | 34.8 GiB | 66.3 GiB | 709,391 | 5.4 | ✓ |
+| `gemma-4-31b-mxfp4` | amd/gemma-4-31B-it-MXFP4 + z-lab/gemma-4-31B-it-DFlash (3 draft tokens) | 20.7 GiB | 80.8 GiB | 864,220 | 6.6 | text only |
+| `gemma-4-31b-qat-int4` | google/gemma-4-31B-it-qat-w4a16-ct + z-lab/gemma-4-31B-it-DFlash (3 draft tokens) | 26.6 GiB | 74.3 GiB | 794,025 | 6.1 | ✓ |
+| `raon-1-mini` | KRAFTON/Raon-1-mini (bf16 KV) | 33.1 GiB | 69.8 GiB | 8,563,370 | 65.3 | text model |
+| `raon-1-mini-dflash2` | KRAFTON/Raon-1-mini + KRAFTON/Raon-1-mini-dflash2 (3 draft tokens, int4 draft head; bf16 KV) | 35.3 GiB | 66.4 GiB | 6,653,831 | 50.8 | text model |
+
+Rows for recipes that gained a draft after their last smoke run still show the
+no-draft weights/KV numbers; they are re-measured at the next smoke.
 
 Overrides go in `.env` or the shell: `GPU_UTIL` (default 0.85), `MAX_MODEL_LEN`,
 `MAX_NUM_SEQS`, `MAX_BATCHED_TOKENS`, `MTP` (draft tokens, `0` = off),
-`MTP_VOCAB` (restrict the Flash-Next MTP draft's LM head to the leading
-vocabulary rows plus special tokens, `0` = full head; see below),
-`SPEC_TOKENS` (DFlash 2 and DSpark draft tokens), `REPLAYSSM` (`1` = one GDN state per
-request when speculating; on in the Qwen recipes), `SERVED_MODEL_NAME`, `STRIX_DISABLE`,
-`STRIX_ENABLE` (see [kernels.md](kernels.md)), `HF_TOKEN`,
-`PORT`, and `EXTRA_ARGS` (appended to `vllm serve`). `CACHE` keeps the compile
+`SPEC_TOKENS` (DFlash and DSpark draft tokens), `REPLAYSSM` (`1` = one GDN state per
+request when speculating; on in the Qwen3.6, Sage-A1.5 and Qwen3.8-27B
+recipes), `SERVED_MODEL_NAME`, `STRIX_DISABLE`,
+`STRIX_ENABLE` (see [kernels.md](kernels.md)), `STRIX_LM_HEAD_W8`
+(`replace128`, `replace64` or `rescore`: an int8 LM head, see
+[kernels.md](kernels.md#int8-lm-head)) with `STRIX_LM_HEAD_RESCORE_K`
+(default 64), `HF_TOKEN`, `PORT`, and `EXTRA_ARGS` (appended to `vllm serve`). `CACHE` keeps the compile
 caches, so later starts skip recompiling; the container runs as root, so
 removing it needs `sudo`. For local test runs that should not write compile
 artifacts to the SSD, point `CACHE` at a tmpfs directory such as
@@ -58,43 +64,67 @@ take `CACHE_TMPFS=1`, which mounts a sized tmpfs (`CACHE_SIZE`, default 8g)
 for the container only. Models must be present under `MODELS` with a tmpfs: a
 Hugging Face download will not fit.
 
-`qwen3.8-flash-next` needs the strix-vllm fork: its 102 GB n-gram (engram)
-table does not fit next to the weights, so the fork streams it from disk
+`qwen3.8-flash-next-dflash2` needs the strix-vllm fork: its 102 GB n-gram
+(engram) table does not fit next to the weights, so the fork streams it from
+disk
 ([engram docs](https://github.com/asf0/strix-vllm/blob/gfx1151/docs/features/engram.md#disk-offload)).
 Use the AWQ W4A16 checkpoint; bf16 does not fit.
 
 - `GPU_UTIL=0.85` leaves page cache for the table rows; lower prefills slower.
-  0.88 holds more KV (805,497 tokens, 6.2 full 131k requests) but leaves only
-  about 11 GiB of host memory free, 1 GiB above the memory guard.
+  0.88 holds more KV but leaves only about 11 GiB of host memory free, 2 GiB
+  above the memory guard.
 - 16k prefill chunks (`MAX_BATCHED_TOKENS`) are the measured best.
-- MTP 2 costs about 4 % prefill and more than doubles decode (18 -> 40-43
-  tok/s). ReplaySSM is not supported for this architecture.
-- `MTP_VOCAB=<n>` gives the MTP draft a reduced LM head (the first `<n>`
-  vocabulary rows plus special tokens, cut from the target's head at load;
-  the target verifies over the full vocabulary). Measured as an opt-in
-  ([speculative decoding](performance.md#speculative-decoding)): about 5 %
-  faster at one request and 6-10 % with 8 at once over the full head, same
-  acceptance (2.60) and the same divergences from the no-draft output the
-  full head has. 65,536-131,072 land within a few percent of each other;
-  `MTP_VOCAB=0` (off) stays the recipe default.
-- `qwen3.8-flash-next-dflash2` runs incoai/Qwen3.8-Flash-Next-DFlash2 instead
-  of MTP: 19 % faster for one request and 16 % with 8 at once at the default
-  4 draft tokens ([speculative decoding](performance.md#speculative-decoding)).
+- Speculation runs with the incoai/Qwen3.8-Flash-Next-DFlash2 draft: 1.95x
+  for one request and 1.42x with 8 at once at the default 4 draft tokens
+  ([speculative decoding](performance.md#speculative-decoding)).
+  `REPLAYSSM` stays off: the fork accepts `--use-replayssm` on this model
+  code (upstream #62004), but it is not measured here, and on ROCm it would
+  take vLLM's Triton ReplaySSM path, not libstrix's GDN RecoverSSM kernels.
 - Keep `gdn_conv` enabled: with vLLM's own GDN causal conv this model fails at
   startup, so `STRIX_DISABLE=all` does not run.
-- int8 KV (`int8_per_token_head`) needs the strix-vllm fork's int8 QSA
-  layers: 607,697 tokens at `GPU_UTIL=0.85`, against 361,482 with bf16 KV.
-  GSM8K 244 / 250 (bf16 KV 242, McNemar p = 0.625).
+- fp8 KV (`--kv-cache-dtype=fp8`, unit scales): vLLM's fp8 QSA cache, which
+  libstrix casts to bf16 per request for its union prefill kernel, at the
+  bf16 kernel's speed (vLLM's own fp8 kernel is 4-7.6x slower per layer).
+  KLD 0.0225 against bf16 KV at 2k
+  ([checkpoint notes](performance.md#checkpoint-notes)).
 
-`flint-fp8`, `flint-fp8-dflash2` and `lfm2.5-24b-a2b-fp8-dspark` need the
+The `qwen4-35b-a3b` recipes need the strix-vllm fork: it serves the
+`qwen4_moe` architecture with its Qwen3.8-Flash-Next code (QSA attention, GDN,
+hyper-connections, the n-gram table) and loads the table as int8 or from disk.
+They load the checkpoint's own tokenizer with `--trust-remote-code`; vLLM then
+uses its `qwen4` tokenizer mode and native chat encoder (no Jinja template,
+so `--chat-template` does not apply), with the `qwen4` tool and reasoning
+parsers. Thinking is turned off per request with `reasoning_effort: "none"`.
+
+- Speculation runs with the checkpoint's MTP head, `MTP=2` by default: at 1
+  and 8 requests it is faster than no draft, than MTP 3 and than the
+  RadixArk/Qwen4-35B-A3B-Dflash2 draft, and it adds the head's own prefill
+  pass to every prompt
+  ([appendix](performance.md#appendix-qwen4-35b-a3b)).
+- n-gram table: FP8 (about 20 GB) and int8 (about 21 GB, W8A8) in GPU memory,
+  with full CUDA graphs. The bf16 table (38 GiB) is streamed from disk, which
+  leaves room for KV and the MTP head but runs piecewise graphs only;
+  `'--engram-config={"disk_offload": false, "cpu_offload": false, "table_dtype": "int8"}'`
+  instead stores it as int8 rows while loading (19.4 GiB): full graphs, but
+  little room for KV (2.09 GiB, 153,506 tokens, at `GPU_UTIL=0.78` without
+  the MTP head)
+  ([checkpoint notes](performance.md#checkpoint-notes)).
+- The W8A8 folder is not on the Hub: build it from Qwen/Qwen4-35B-A3B with
+  `bench/model/quant_w8a8.py --src /models/Qwen4-35B-A3B --dst /models/Qwen4-35B-A3B-W8A8`
+  (no calibration data).
+- At the default `GPU_UTIL=0.85` host `MemAvailable` falls to 12-14 GiB
+  during startup, above the [memory guard](#memory-guard).
+
+`flint-fp8` and `lfm2.5-24b-a2b-fp8-dspark` need the
 strix-vllm fork: it runs Flint on ROCm, and hands Flint's and LFM2.5's hidden
 states to their draft models. Flint writes `<think>` blocks and `<tool_call>`
 calls in the GLM layout, so its recipes use the `glm45` tool and reasoning
 parsers.
 
 Every recipe sets the tool-call and reasoning parsers its chat template needs
-(`qwen3_coder` + `qwen3` for Qwen and Sage, `gemma4`, `lfm2` + `deepseek_r1`,
-`glm45`, `muse_glimmer`, `qwen3_coder` + `minicpmv`), so chat clients that send
+(`qwen3_coder` + `qwen3` for Qwen, Sage and Raon-1-mini, `qwen4` for
+Qwen4-35B-A3B, `gemma4`, `lfm2` +
+`deepseek_r1`, `glm45`, `muse_glimmer`, `qwen3_coder` + `minicpmv`), so chat clients that send
 `tool_choice: auto` work and the thinking comes back as `reasoning` instead of
 in the answer. `minicpm-v-4.7-35b-a3b-fp8` also sets
 `--default-chat-template-kwargs` to turn thinking on: its template leaves
@@ -110,59 +140,106 @@ request's own values win.
 | family | temperature | top_p | top_k | other |
 | --- | ---: | ---: | ---: | --- |
 | Qwen3.6-35B-A3B (bf16, W8A8, FP8), Sage-A1.5 | 1.0 | 0.95 | 20 | presence_penalty 1.5 |
-| MiniCPM-V-4.7, Qwen3.8-27B (all), Qwen3.8-Flash-Next, Flint | 1.0 | 0.95 | 20 | |
+| MiniCPM-V-4.7, Qwen3.8-27B (all), Qwen3.8-Flash-Next, Qwen4-35B-A3B (all), Flint | 1.0 | 0.95 | 20 | |
 | LFM2.5-24B-A2B (bf16, FP8) | 0.1 | | 50 | repetition_penalty 1.05 |
 | gemma-4 (all) | 1.0 | 0.95 | 64 | |
+| Raon-1-mini | 1.0 | 0.95 | 20 | presence_penalty 1.5 |
 
 Sage-A1.5 needs them for tool calls: greedy, it reasons in circles past 4,096
 tokens without calling the tool; with its defaults it called it in 7 of 8
 tries, after 52-251 tokens.
 
+`raon-1-mini` and `raon-1-mini-dflash2` need the strix-vllm fork (it runs
+Raon-1-mini on ROCm; there is no stock vLLM support).
+
+- **KV cache:** bf16 (`--kv-cache-dtype=auto`). Only the 7 MLA layers keep KV
+  (a 576-wide latent per token), vLLM's MLA backend has no
+  `int8_per_token_head` path, and the 18 RDA layers keep fixed-size recurrent
+  state.
+- **Reasoning effort:** the checkpoint's steering applies one level to every
+  request, `RAON_REASONING_EFFORT` (`none`, `low`, `medium`, `high`, `xhigh`,
+  `max`; empty: the config's default, `high`), because vLLM hands the model no
+  per-request effort; `none` (thinking off) also needs
+  `"chat_template_kwargs": {"enable_thinking": false}` in the request.
+- **Draft:** `raon-1-mini-dflash2` speculates with KRAFTON/Raon-1-mini-dflash2
+  at `SPEC_TOKENS` 3 by default: 4 is level for one request (inside the
+  noise) and slower with 8 at once
+  ([speculative decoding](performance.md#speculative-decoding)). The RDA
+  layers keep one recurrent state per verified position; ReplaySSM does not
+  cover them, so leave `REPLAYSSM` unset.
+- **Draft head:** the draft shares the target's LM head and reads an int4
+  shortlist of it, `STRIX_DRAFT_HEAD_W4` (the int4 group: the recipe sets
+  128, 32 and 64 also work; `0` reads the head's int8 copy instead): int4
+  logits for every token, the top `STRIX_DRAFT_HEAD_W4_K` (default 64)
+  recomputed from the bf16 rows, so the draft proposes what the bf16 head
+  would, at the same acceptance. It takes 327 MB (38,551 fewer KV tokens).
+  The target's own head is unchanged, and so is every verified token
+  ([kernels.md](kernels.md#turning-kernels-on-and-off), `draft_head`).
+
 ## NPU prefill
 
-Qwen3.8-Flash-Next and Qwen3.8-27B, off by default
-(`STRIX_ENABLE=npu`, see
-[kernels.md](kernels.md#turning-kernels-on-and-off)): the XDNA2 NPU computes
-the input projections of prefill steps of 4,096 tokens or more — one request
-or several — while the GPU runs the rest of the layer: TTFT 7-8 % lower from
-16k to 100k on Flash-Next, prefill about 7 % faster on the 27B (served,
-8k-25k prompts; 6.7-7.3 % offline at 8k-16k; bf16 - the
-FP8 and INT8 checkpoints are not covered, see below).
-Layer the
-override over the recipe and leave room for the NPU's pinned memory:
+Qwen3.8-Flash-Next and Qwen3.8-27B bf16 run the input projections of prefill
+steps of 4,096 tokens or more on the XDNA2 NPU while the GPU runs the rest of
+the layer; how it works is in [kernels.md](kernels.md#npu-prefill), speed and
+accuracy in [performance.md](performance.md#npu-prefill). It is on by itself
+wherever the host has the NPU; the FP8, INT8 and AWQ checkpoints and every
+other model but Raon-1-mini run the GPU path. Every recipe passes `/dev/accel`
+in when it exists (`common.yaml`), so it needs no override, only room for the
+NPU's pinned memory:
 
 ```sh
-GPU_UTIL=0.82 docker compose -f qwen3.8-flash-next-dflash2.yaml \
-  -f npu/qwen3.8-flash-next-dflash2.yaml up -d
-GPU_UTIL=0.82 docker compose -f qwen3.8-flash-next.yaml \
-  -f npu/qwen3.8-flash-next.yaml up -d
-GPU_UTIL=0.82 docker compose -f qwen3.8-27b.yaml \
-  -f npu/qwen3.8-27b.yaml up -d
+docker compose -f qwen3.8-flash-next-dflash2.yaml up -d   # NPU on, KV pinned
+GPU_UTIL=0.82 docker compose -f qwen3.8-27b.yaml up -d
+STRIX_ENABLE=npu docker compose -f raon-1-mini-dflash2.yaml up -d   # opt-in
 ```
+
+Raon-1-mini's path is opt-in: `STRIX_ENABLE=npu` puts the RDA layers'
+`in_proj` (rows split with the GPU) and the MoE shared experts' `gate_up`
+(beside the routed experts) on the NPU for steps of 1,024 tokens or more
+(`STRIX_NPU_RAON`, default `in_proj,shared`). It pins 1.33 GiB: at
+`GPU_UTIL=0.80` the KV cache is 58.33 GiB against 60.14 GiB with it off, and
+served TTFT is 4.9-6.4 % lower (8.9k-35k tokens).
+
+Above `GPU_UTIL=0.82` (`STRIX_NPU_MAX_UTIL`) it stays off and the log says
+why; `STRIX_ENABLE=npu` forces it on anyway, `STRIX_DISABLE=npu` turns it off.
 
 | needs | why |
 | --- | --- |
-| kernel 7.4+, `amdxdna` loaded (`/dev/accel/accel0`), the IOMMU enabled with the GPU in a passthrough (identity) group | the override passes the device in; `amd_iommu=off`, the GPU-only recommendation, keeps the NPU off |
-| `ulimits: memlock: -1` (in the override) | weight panels and arenas are pinned host memory |
-| `GPU_UTIL=0.78-0.82` (Flash-Next DFlash 2) | at 0.85 the memory guard stopped vLLM at the first long prompt (MemAvailable 9 GiB); 0.78 keeps 4.59 GiB of KV (203,692 tokens) and served a full benchmark, 0.82 keeps 412,699 KV tokens with the NPU, 471,150 without |
-| `GPU_UTIL=0.80` (Flash-Next with MTP) | the MTP drafter adds ~4 GiB: at 0.78 only 1.6 GiB of KV is left and the 131,072-token context no longer fits. 0.82 boots shallow work fine but the memory guard stops vLLM during 32k+-prompt benches (connection resets, reproduced twice); a probe confirmed 0.80 serves 57k-token prompts |
-| `GPU_UTIL=0.82` (the 27B) | at 0.85 the memory guard stopped vLLM at startup (MemAvailable 6 GiB); at 0.82 the NPU opens during the startup profile run and its panels pin ~10.5 GiB before the KV cache is sized: 826,647 KV tokens with the NPU resident (1,121,559 without), 6.31 requests at 131k |
+| kernel 7.4+, `amdxdna` loaded (`/dev/accel/accel0`), the IOMMU enabled with the GPU in a passthrough (identity) group | `common.yaml` bind-mounts `/dev/accel` and allows its character devices (major 261); `amd_iommu=off`, the GPU-only recommendation, keeps the NPU off. On a host without it Docker creates an empty `/dev/accel` and the GPU path runs |
+| `ulimits: memlock: -1` (in `common.yaml`) | weight panels and arenas are pinned host memory |
+| a pinned KV cache (Flash-Next DFlash 2) | the recipe sets `STRIX_ENABLE=npu` and `KV_CACHE_BYTES=9234179686` at its default `GPU_UTIL=0.85`: 8.6 GiB of KV, 530,529 tokens (2.02 requests at 262k), with host MemAvailable ~20 GiB at startup. Sized by `GPU_UTIL` alone, 0.85 would take 17.64 GiB of KV and MemAvailable falls to 6.1 GiB through 129k-token prompts, below the [memory guard](#memory-guard) |
+| `GPU_UTIL` <= 0.82 (the 27B, or Flash-Next without the pinned KV cache) | the runtime pins its memory in vLLM's startup profile run and reserves as much there, so the KV cache is sized after it; at 0.82 the lowest host `MemAvailable` (table below) stays above the memory guard's 9 GB |
 
-The log shows `libstrix: npu prefill on: 46 layers resident` (Flash-Next) or
-`libstrix: npu prefill on (Qwen3.5): 47 GDN layers ...` (the 27B) after startup.
+Memory at `GPU_UTIL=0.82` from each recipe's startup log (Flash-Next without
+its pinned KV cache), and the lowest host `MemAvailable` over the startup and
+a 35,314-token prompt:
 
-Steps of several requests take the NPU path too (the banks are token ranges;
-a request straddling the boundary appears in both), and the QSA indexer's
-projection rides the panels unless `STRIX_NPU_INDEXER=0`. A full benchmark
-with the NPU on: 40 of 71 NPU steps were multi-request or ragged packs, with
-the GPU never waiting at a chain. `STRIX_NPU_STATS=<file>` logs per-chain
-relay stats and GPU windows for
-[bench/model/npu_stats.py](../bench/model/npu_stats.py).
-Without a usable NPU (no device, no driver, the memlock limit, no
-`libstrix_npu.so`) it logs `libstrix: npu prefill off: <reason>` once and runs
-the GPU path, with the full KV cache (471,150 tokens at 0.82). A failed NPU
-chain during a step fails that request and turns the NPU off for later steps.
-Speed and accuracy: [performance.md](performance.md#npu-prefill).
+| recipe | pinned by the NPU | KV cache, NPU on | KV cache, `STRIX_DISABLE=npu` | lowest host `MemAvailable`, NPU on |
+| --- | ---: | ---: | ---: | ---: |
+| `qwen3.8-27b` | 4.87 GiB | 37.36 GiB, 1,078,400 tokens | 43.34 GiB, 1,251,070 tokens | 14.1 GiB |
+| `qwen3.8-flash-next-dflash2` | 2.77 GiB | 12.14 GiB, 748,982 tokens | 16.21 GiB, 999,892 tokens | 14.3 GiB |
+
+The log shows `libstrix: npu prefill on: 46 layers resident ..., <n> GiB
+pinned` (Flash-Next) or `libstrix: npu prefill on (Qwen3.5): 47 GDN layers ...`
+(the 27B) after startup. Flash-Next steps of several requests take the NPU
+path too (the banks are token ranges; a request straddling the boundary
+appears in both). `STRIX_NPU_INDEXER=1` also moves the QSA indexer's
+projection onto the NPU (off by default).
+
+Without the device the patch is not installed and nothing is logged. With
+the device but no usable NPU it logs `libstrix: npu prefill off: <reason>` at
+startup and runs the GPU path with the KV cache of `STRIX_DISABLE=npu`: the
+memlock limit, a missing `libstrix_npu.so` or device permissions are caught
+before the model loads, a driver or firmware failure (or no device under
+`STRIX_ENABLE=npu`) when the runtime opens. A failed NPU chain during a step
+fails that request and turns the NPU off for later steps.
+
+Overrides that `common.yaml` passes through: `STRIX_NPU_SHIFT` (the int16
+shift: empty for the automatic one, `<n>`, `gdn_in=<n>,qsa_in=<m>` or
+`rms:<r>`) and `STRIX_NPU_DIAG=<chains>` (logs the saturated int16 values
+over that many chains). The other `STRIX_NPU_*` switches in
+[kernels.md](kernels.md#npu-prefill) need an `environment:` entry in an
+override file.
 
 ## Memory guard
 
@@ -172,34 +249,8 @@ entrypoint watches two numbers and stops vLLM (exit 137) before that happens:
 
 | variable | default | stops vLLM when |
 | --- | ---: | --- |
-| `STRIX_MIN_AVAIL_GB` | 10 | host `MemAvailable` drops below this many GB |
+| `STRIX_MIN_AVAIL_GB` | 9 | host `MemAvailable` drops below this many GB |
 | `STRIX_MIN_GPU_FREE_GB` | 14 | less than this many GB are left under the GPU memory cap (the driver fails a few GB before the cap, while `MemAvailable` still looks fine) |
 
 `0` turns a check off. Every recipe stays within both at `GPU_UTIL=0.85` and
 the 117 GiB cap.
-
-## Building the image
-
-About 40 minutes, mostly vLLM's C++: `docker/build-and-push.sh`, or
-`docker build -f docker/Dockerfile .` from the repo root.
-
-**What the image leaves out.** Only the build stage has the full ROCm SDK. The
-runtime keeps `_rocm_sdk_core` and `_rocm_sdk_libraries` without the ROCm
-compiler (`hipcc`, clang, lld), headers, static libraries and MLIR, and the
-Python packages that compile kernels with `hipcc` at runtime: tilelang,
-flydsl and aiter. No recipe needs them.
-
-- DeepSeek V4 and GLM-5-Next use tilelang for their mHC layers on gfx1151;
-  without it vLLM runs its PyTorch version of those layers (not measured).
-- To serve them with tilelang, build an image that keeps the compiler and
-  installs tilelang: keep `_rocm_sdk_core/lib/llvm/bin`,
-  `_rocm_sdk_core/lib/llvm/include` and clang's `libclang_rt` builtins in the
-  `/stage` step of `docker/Dockerfile`, link `_rocm_sdk_core/amdgcn` to
-  `lib/llvm/amdgcn` (where clang looks for the device libraries), add the
-  unversioned `lib*.so` names `hipcc` links against, and `pip install
-  tilelang==0.1.15 z3-solver==4.15.4.0`.
-
-`STRIX_VLLM_LOCAL=/path/to/strix-vllm docker/build-and-push.sh` builds from a
-local fork checkout instead of GitHub: its committed HEAD goes in as the
-BuildKit named context `strix-vllm-local`, the image is tagged
-`strix-vllm:local`, and the script will not push it.

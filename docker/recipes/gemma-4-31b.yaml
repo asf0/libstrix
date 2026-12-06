@@ -1,0 +1,32 @@
+# gemma-4-31B bf16 + speculative decoding
+# with the DFlash draft (z-lab/gemma-4-31B-it-DFlash, mounted under /models).
+# SPEC_TOKENS sets the draft tokens per step (7, the best measured on the FP8
+# checkpoint; the draft's block size of 16 minus one at most).
+#
+#   docker compose -f gemma-4-31b.yaml up -d
+#
+# Overrides go in .env (see .env.example) or the shell.
+services:
+  gemma-4-31b:
+    extends:
+      file: common.yaml
+      service: strix
+    environment:
+      MTP: ${MTP:-0}
+      HF_REPO: google/gemma-4-31B-it
+    command:
+      - /models/gemma-4-31B-it
+      - '--speculative-config={"method": "dflash", "model": "/models/gemma-4-31B-it-DFlash", "num_speculative_tokens": ${SPEC_TOKENS:-7}, "quantization": "fp8_per_channel"}'
+      - --mm-encoder-attn-backend=TRITON_ATTN
+      - --attention-backend=TRITON_ATTN
+      - --kv-cache-dtype=int8_per_token_head
+      - --gpu-memory-utilization=${GPU_UTIL:-0.85}
+      - --max-model-len=${MAX_MODEL_LEN:-131072}
+      - --max-num-batched-tokens=${MAX_BATCHED_TOKENS:-8192}
+      - --max-num-seqs=${MAX_NUM_SEQS:-8}
+      # Tool calls and reasoning come back parsed, as chat clients expect.
+      - --enable-auto-tool-choice
+      - --tool-call-parser=gemma4
+      - --reasoning-parser=gemma4
+      # Sampling defaults (gemma-4 generation_config.json); a request's own values win.
+      - '--override-generation-config={"temperature": 1.0, "top_p": 0.95, "top_k": 64}'

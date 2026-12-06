@@ -1,7 +1,6 @@
 # Qwen3.8-Flash-Next AWQ W4A16 + DFlash 2 draft (incoai/Qwen3.8-Flash-Next-DFlash2,
-# mounted next to the target under /models). Same serving setup as
-# qwen3.8-flash-next.yaml (n-gram table streamed from disk, 16k chunks) with
-# DFlash 2 speculation in place of MTP. SPEC_TOKENS sets the draft tokens per
+# mounted next to the target under /models). The n-gram table streams from
+# disk in 16k chunks. SPEC_TOKENS sets the draft tokens per
 # step: 4 is fastest, for one request and for several (at most 7).
 #
 #   docker compose -f qwen3.8-flash-next-dflash2.yaml up -d
@@ -13,18 +12,27 @@ services:
       file: common.yaml
       service: strix
     environment:
-      MTP: 0
+      MTP: ${MTP:-0}
       HF_REPO: wtdcode/Qwen3.8-Flash-Next-AWQ-W4A16
+      # NPU prefill on at GPU_UTIL 0.85 (above STRIX_NPU_MAX_UTIL); the KV
+      # cache is pinned below, which leaves room for its 2.77 GiB of panels.
+      STRIX_ENABLE: ${STRIX_ENABLE:-npu}
     command:
       - /models/Qwen3.8-Flash-Next-AWQ-W4A16
-      - '--speculative-config={"method": "dflash", "model": "/models/Qwen3.8-Flash-Next-DFlash2", "num_speculative_tokens": ${SPEC_TOKENS:-4}}'
+      # The draft on TRITON_ATTN: ROCM_ATTN takes only layer-major KV layouts, the
+      # target's QSA indexer only block-major ones, and startup fails with "No KV
+      # cache layout satisfies every supported set".
+      - '--speculative-config={"method": "dflash", "model": "/models/Qwen3.8-Flash-Next-DFlash2", "num_speculative_tokens": ${SPEC_TOKENS:-4}, "attention_backend": "TRITON_ATTN"}'
       - --mm-encoder-attn-backend=TRITON_ATTN
       - '--engram-config={"disk_offload": true}'
-      - --kv-cache-dtype=int8_per_token_head
+      - --kv-cache-dtype=fp8
       - --gpu-memory-utilization=${GPU_UTIL:-0.85}
+      # 8.6 GiB of KV: 530,529 tokens, two requests at 262k. Host MemAvailable
+      # stays ~20 GiB with the NPU on, inside the memory guard.
+      - --kv-cache-memory-bytes=${KV_CACHE_BYTES:-9234179686}
       - --max-model-len=${MAX_MODEL_LEN:-262144}
       - --max-num-batched-tokens=${MAX_BATCHED_TOKENS:-16384}
-      - --max-num-seqs=${MAX_NUM_SEQS:-4}
+      - --max-num-seqs=${MAX_NUM_SEQS:-8}
       # Tool calls and reasoning come back parsed, as chat clients expect.
       - --enable-auto-tool-choice
       - --tool-call-parser=qwen3_coder

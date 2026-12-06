@@ -1,0 +1,30 @@
+# Inkling 2 Mini (looped, NVFP4 + MXFP8 experts) on the ROCm Inkling2 port.
+# 32k context; eager mode via EXTRA_ARGS=--enforce-eager.
+#
+#   docker compose -f bench-inkling-2-mini.yaml up -d
+services:
+  bench-inkling-2-mini:
+    extends:
+      file: common.yaml
+      service: strix
+    environment:
+      MTP: ${MTP:-0}
+      HF_REPO: thinkingmachines/Inkling-2-Mini
+      STRIX_INKLING2_W4: ${STRIX_INKLING2_W4:-1}
+      STRIX_INKLING2_W4_HEAD: ${STRIX_INKLING2_W4_HEAD:-0}
+    command:
+      - /models/Inkling-2-Mini
+      - --kv-cache-dtype=int8_per_token_head
+      - --gpu-memory-utilization=${GPU_UTIL:-0.80}
+      - --max-model-len=${MAX_MODEL_LEN:-32768}
+      - --max-num-batched-tokens=${MAX_BATCHED_TOKENS:-8192}
+      - --max-num-seqs=${MAX_NUM_SEQS:-4}
+      # Tool calls and reasoning come back parsed, as chat clients expect.
+      # DSpark (the checkpoint's mtp.safetensors): 2 drafts for a single
+      # request, none for 2+ (verify steps there cost more than they win).
+      # 44.0 -> 48.4 tok/s at 1 request, 86 at 4 either way; 139k KV tokens
+      # instead of 161k.
+      - '--speculative-config={"method":"dspark","model":"/models/Inkling-2-Mini","num_speculative_tokens":7,"num_speculative_tokens_per_batch_size":[[1,1,2],[2,64,0]]}'
+      - --enable-auto-tool-choice
+      - --tool-call-parser=inkling
+      - --reasoning-parser=inkling
