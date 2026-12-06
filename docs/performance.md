@@ -16,8 +16,8 @@ numbers; the ratios are the point.
 
 ## Setup and method
 
-- **Image:** vLLM 0.35 (the strix-vllm fork, `dev`, on upstream main of
-  2026-11-30) with libstrix, torch 2.14.0+rocm10.1.0, HIP 7.16.
+- **Image:** vLLM 0.35 (the strix-vllm fork on upstream main of
+  2026-12-05) with libstrix, torch 2.14.0+rocm10.1.0, HIP 7.16.
 - **Depth:** `bench/model/profile_model.py` inside the image, one request
   per depth in a fresh engine: a prompt of exactly that many random tokens,
   then 128 decode steps. Prefill is depth / TTFT, decode 1000 / ms per step.
@@ -58,9 +58,9 @@ from disk, as the recipe does, for the draft columns.
 | --- | --- | --- | --- | --- |
 | Qwen3.6-35B-A3B | 3,677 / 2,443 | 34.2 / 31.1 | 47.2 / 130.0 | 1.47× / 1.37× |
 | Qwen3.6-35B-A3B W8A8 | 4,249 / 2,478 | 41.5 / 37.0 | 59.3 / 180.9 | 1.53× / 1.41× |
-| Qwen3.6-35B-A3B FP8 | 3,793 / 2,378 | 50.2 / 43.5 | 70.5 / 194.8 | 1.52× / 1.39× |
-| Sage-A1.5 FP8 | 3,864 / 2,373 | 42.5 / 37.6 | 65.4 / 182.4 | 1.64× / 1.44× |
-| MiniCPM-V-4.7 FP8 | 3,916 / 2,591 | 42.3 / 37.6 | 57.2 / 188.5 | 1.45× / 1.23× |
+| Qwen3.6-35B-A3B FP8 | 3,793 / 2,380 | 53.3 / 45.0 | 86.0 / 235.2 | 1.73× / 1.62× |
+| Sage-A1.5 FP8 | 3,901 / 2,371 | 42.4 / 36.7 | 76.0 / 204.6 | 1.90× / 1.52× |
+| MiniCPM-V-4.7 FP8 | 3,923 / 2,593 | 42.3 / 37.5 | 68.8 / 209.7 | 1.72× / 1.52× |
 | Qwen3.8-27B | 774 / 561 | 4.5 / 4.3 | 13.7 / 54.8 | 3.11× / 1.99× |
 | Qwen3.8-27B INT8 | 689 / 519 | 7.9 / 7.3 | 21.7 / 72.5 | 2.78× / 1.76× |
 | Qwen3.8-27B AWQ INT4 | 688 / 517 | 14.5 / 12.9 | 30.8 / 75.8 | 2.18× / 1.34× |
@@ -89,7 +89,7 @@ from disk, as the recipe does, for the draft columns.
   Qwen4-35B-A3B, 2.7k on Inkling 2 Mini, 1.6k on Qwen3.8-Flash-Next and
   540-770 on the dense 27B and 31B checkpoints.
 - **Decode** follows the bytes read per token: the quantized checkpoints
-  decode 1.2-1.5x faster than bf16 on the MoE models and 1.8-3.2x on the
+  decode 1.2-1.6x faster than bf16 on the MoE models and 1.8-3.2x on the
   dense ones (Qwen3.8-27B 4.5 tok/s, AWQ INT4 14.5; gemma-4-31B 3.8, QAT
   11.0).
 - **The draft** speeds up every recipe, from 1.20x (Flint FP8) to 4.13x
@@ -105,9 +105,9 @@ served cache):
 | --- | --- | --- |
 | Qwen3.6-35B-A3B | 3,677 / 3,068 / 2,443 | 34.2 / 32.6 / 31.1 |
 | Qwen3.6-35B-A3B W8A8 | 4,249 / 3,117 / 2,478 | 41.5 / 39.1 / 37.0 |
-| Qwen3.6-35B-A3B FP8 | 3,793 / 2,980 / 2,378 | 50.2 / 46.4 / 43.5 |
-| Sage-A1.5 FP8 | 3,864 / 2,965 / 2,373 | 42.5 / 39.7 / 37.6 |
-| MiniCPM-V-4.7 FP8 | 3,916 / 3,321 / 2,591 | 42.3 / 39.8 / 37.6 |
+| Qwen3.6-35B-A3B FP8 | 3,793 / 2,968 / 2,380 | 53.3 / 49.1 / 45.0 |
+| Sage-A1.5 FP8 | 3,901 / 2,959 / 2,371 | 42.4 / 39.7 / 36.7 |
+| MiniCPM-V-4.7 FP8 | 3,923 / 3,321 / 2,593 | 42.3 / 39.6 / 37.5 |
 | Qwen3.8-27B | 774 / 640 / 561 | 4.5 / 4.4 / 4.3 |
 | Qwen3.8-27B INT8 | 689 / 581 / 519 | 7.9 / 7.6 / 7.3 |
 | Qwen3.8-27B AWQ INT4 | 688 / 580 / 517 | 14.5 / 13.7 / 12.9 |
@@ -134,9 +134,9 @@ bf16 KV:
 | --- | --- | --- |
 | Qwen3.6-35B-A3B | 3,677 / 3,105 / 2,502 | 34.1 / 31.3 / 28.8 |
 | Qwen3.6-35B-A3B W8A8 | 4,258 / 3,171 / 2,553 | 41.3 / 37.2 / 33.7 |
-| Qwen3.6-35B-A3B FP8 | 3,786 / 3,020 / 2,454 | 50.1 / 43.8 / 39.0 |
-| Sage-A1.5 FP8 | 3,864 / 2,992 / 2,435 | 42.3 / 37.8 / 33.9 |
-| MiniCPM-V-4.7 FP8 | 3,916 / 3,392 / 2,675 | 42.0 / 37.7 / 34.1 |
+| Qwen3.6-35B-A3B FP8 | 3,758 / 3,021 / 2,442 | 52.7 / 46.0 / 40.9 |
+| Sage-A1.5 FP8 | 3,908 / 3,003 / 2,436 | 42.2 / 37.8 / 34.2 |
+| MiniCPM-V-4.7 FP8 | 3,879 / 3,345 / 2,651 | 41.4 / 37.1 / 34.0 |
 | Qwen3.8-27B | 777 / 644 / 568 | 4.5 / 4.3 / 4.1 |
 | Qwen3.8-27B INT8 | 690 / 584 / 522 | 7.8 / 7.3 / 6.9 |
 | Qwen3.8-27B AWQ INT4 | 684 / 582 / 521 | 14.5 / 12.9 / 11.4 |
@@ -163,7 +163,7 @@ Raon-1-mini has no int8 KV (see [Checkpoint notes](#checkpoint-notes)); at
 128k it prefills at 1,679 tok/s and decodes at 38.1.
 
 - **int8 KV** costs nothing at 2k and decodes faster as the context grows: it
-  reads half the cache bytes (Qwen3.6-35B-A3B FP8 at 64k: 43.5 against 39.0
+  reads half the cache bytes (Qwen3.6-35B-A3B FP8 at 64k: 45.0 against 40.9
   tok/s; Inkling 2 Mini: 39.2 against 31.2).
 - **Muse-Glimmer-30B FP8** keeps its prefill rate to 32k (706 tok/s) and
   decodes at 8.2-8.3 at every depth.
@@ -179,9 +179,9 @@ With the recipe's draft, decode tok/s and tokens accepted per step:
 | --- | --- | --- | --- |
 | Qwen3.6-35B-A3B | 34.2 / 32.6 / 31.1 | 46.8 / 42.5 / 50.8 | 3.26 / 3.07 / 3.79 |
 | Qwen3.6-35B-A3B W8A8 | 41.5 / 39.1 / 37.0 | 65.2 / 56.7 / 66.8 | 3.45 / 3.12 / 3.91 |
-| Qwen3.6-35B-A3B FP8 | 50.2 / 46.4 / 43.5 | 69.3 / 67.7 / 64.0 | 3.05 / 3.13 / 3.13 |
-| Sage-A1.5 FP8 | 42.5 / 39.7 / 37.6 | 63.3 / 52.6 / 46.4 | 3.38 / 2.92 / 2.67 |
-| MiniCPM-V-4.7 FP8 | 42.3 / 39.8 / 37.6 | 55.0 / 19.4 / 11.7 | 2.65 / 1.48 / 1.23 |
+| Qwen3.6-35B-A3B FP8 | 53.3 / 49.1 / 45.0 | 66.9 / 74.9 / 74.1 | 2.92 / 3.51 / 3.70 |
+| Sage-A1.5 FP8 | 42.4 / 39.7 / 36.7 | 59.4 / 53.0 / 47.5 | 3.20 / 2.94 / 2.74 |
+| MiniCPM-V-4.7 FP8 | 42.3 / 39.6 / 37.5 | 54.7 / 20.8 / 11.7 | 2.64 / 1.58 / 1.23 |
 | Qwen3.8-27B | 4.5 / 4.4 / 4.3 | 12.9 / 15.1 / 12.0 | 3.42 / 4.17 / 3.34 |
 | Qwen3.8-27B INT8 | 7.9 / 7.6 / 7.3 | 21.2 / 23.4 / 16.1 | 3.44 / 4.02 / 2.86 |
 | Qwen3.8-27B AWQ INT4 | 14.5 / 13.7 / 12.9 | 33.4 / 31.7 / 28.6 | 3.56 / 3.63 / 3.43 |
@@ -201,9 +201,9 @@ With the recipe's draft, decode tok/s and tokens accepted per step:
 | gemma-4-31B QAT W4A16 | 11.0 / 10.2 / 9.5 | 19.6 / 16.1 / 13.3 | 2.41 / 2.10 / 1.86 |
 
 - **The DSpark drafts lose acceptance with depth.** MiniCPM-V-4.7 drops from
-  2.65 tokens a step at 2k to 1.23 at 64k and LFM2.5-24B-A2B FP8 from 3.35 to
+  2.64 tokens a step at 2k to 1.23 at 64k and LFM2.5-24B-A2B FP8 from 3.35 to
   1.48; past 32k both decode slower than without the draft (11.7 against
-  37.6 and 31.0 against 46.9 tok/s at 64k). It is the draft model, not the
+  37.5 and 31.0 against 46.9 tok/s at 64k). It is the draft model, not the
   kernels: stock vLLM with the same LFM2.5 draft (bf16 KV) accepts 3.21 /
   2.29 / 1.50 tokens a step at 2k / 32k / 64k, libstrix 3.19 / 2.07 / 1.53.
   MiniCPM's drafted step also grows from 48 to 105 ms between 2k and 64k,
@@ -224,9 +224,9 @@ logprob gap of the baseline at a token where the drafted output differs.
 | --- | --- | --- | --- | ---: | ---: |
 | Qwen3.6-35B-A3B | 32.2 / 68.7 / 95.0 | 47.2 / 98.1 / 130.0 | 1.47× / 1.37× | 3.74 | 0.25 |
 | Qwen3.6-35B-A3B W8A8 | 38.7 / 90.9 / 128.1 | 59.3 / 123.4 / 180.9 | 1.53× / 1.41× | 3.53 | 0.25 |
-| Qwen3.6-35B-A3B FP8 | 46.5 / 101.8 / 139.9 | 70.5 / 132.4 / 194.8 | 1.52× / 1.39× | 3.58 | 0.125 |
-| Sage-A1.5 FP8 | 39.9 / 91.5 / 126.9 | 65.4 / 136.4 / 182.4 | 1.64× / 1.44× | 3.91 | 1.25 (FAIL) |
-| MiniCPM-V-4.7 FP8 | 39.4 / 100.0 / 153.2 | 57.2 / 128.8 / 188.5 | 1.45× / 1.23× | 3.01 | 0.875 |
+| Qwen3.6-35B-A3B FP8 | 49.6 / 109.7 / 145.2 | 86.0 / 218.1 / 235.2 | 1.73× / 1.62× | 4.41 | 0.25 |
+| Sage-A1.5 FP8 | 40.1 / 94.3 / 134.9 | 76.0 / 199.4 / 204.6 | 1.90× / 1.52× | 4.21 | 0.5 |
+| MiniCPM-V-4.7 FP8 | 40.1 / 99.6 / 138.4 | 68.8 / 165.5 / 209.7 | 1.72× / 1.52× | 3.44 | 0.375 |
 | Qwen3.8-27B | 4.4 / 15.9 / 27.5 | 13.7 / 39.5 / 54.8 | 3.11× / 1.99× | 3.86 | 0.125 |
 | Qwen3.8-27B INT8 | 7.8 / 26.1 / 41.2 | 21.7 / 54.3 / 72.5 | 2.78× / 1.76× | 3.93 | 0.25 |
 | Qwen3.8-27B AWQ INT4 | 14.1 / 41.9 / 56.7 | 30.8 / 69.9 / 75.8 | 2.18× / 1.34× | 3.78 | 0.125 |
@@ -266,9 +266,9 @@ out of the same memory):
 | --- | ---: | ---: | ---: |
 | Qwen3.6-35B-A3B | 3,119,713 | 2,318,802 | 26 % |
 | Qwen3.6-35B-A3B W8A8 | 6,335,480 | 5,247,142 | 17 % |
-| Qwen3.6-35B-A3B FP8 | 6,519,581 | 5,400,592 | 17 % |
-| Sage-A1.5 FP8 | 6,008,416 | 4,315,878 | 28 % |
-| MiniCPM-V-4.7 FP8 | 5,983,675 | 3,570,619 | 40 % |
+| Qwen3.6-35B-A3B FP8 | 6,511,576 | 5,396,330 | 17 % |
+| Sage-A1.5 FP8 | 5,998,918 | 4,310,179 | 28 % |
+| MiniCPM-V-4.7 FP8 | 5,976,246 | 3,565,158 | 40 % |
 | Qwen3.8-27B | 1,602,162 | 1,359,381 | 15 % |
 | Qwen3.8-27B INT8 | 2,254,438 | 1,954,307 | 13 % |
 | Qwen3.8-27B AWQ INT4 | 2,669,242 | 2,338,889 | 12 % |
@@ -288,15 +288,9 @@ out of the same memory):
 | gemma-4-31B QAT W4A16 | 905,982 | 822,067 | 9 % |
 | Raon-1-mini | 8,563,370 | 6,653,831 | 22 % |
 
-- **Sage-A1.5 FP8 fails** on one token: prompt 0 diverges at token 144, where
-  the baseline's top two are 1.25 apart; the other seven diverge at gaps of
-  0.125 or less, and two runs gave the same tokens. With 1 and 3 draft tokens
-  every prompt diverges at the same token with the same gap (all 0.25 or
-  less; prompt 0 at token 10), whatever the draft length: a verify step that
-  checks several tokens rounds differently from one-token decode, and each
-  output first differs at its first near-tie. With 7 tokens prompt 0 passes
-  token 10 and first differs where the gap is 1.25. Stock vLLM cannot load
-  this checkpoint.
+- **Sage-A1.5 FP8** passes: three of the eight outputs match the no-draft
+  run and the other five diverge at gaps of 0.5 or less. Stock vLLM cannot
+  load this checkpoint.
 - **Flint FP8:** stock vLLM with the same draft also passes (largest gap
   0.731).
 - **Scaling with requests:** the draft adds least where 8 requests already
@@ -443,20 +437,26 @@ tok/s:
 On wherever the host has the XDNA2 NPU and `GPU_UTIL` is at most 0.82
 ([docker.md](docker.md#npu-prefill)); how it works is in
 [kernels.md](kernels.md#npu-prefill). Served, the recipe as it ships (DFlash 2,
-prefix caching on, int8 KV for the 27B, fp8 for Flash-Next) at
+prefix caching on, int8 KV for the 27B, fp8 for Flash-Next, bf16 for
+Raon-1-mini) at
 `GPU_UTIL=0.80`, the same image with `STRIX_DISABLE=npu` as the baseline
 (`bench/container/ttft.py`); TTFT of the second send of each length, one
-server run each; kernel 7.4.0-rc2.
+server run each; kernel 7.4.0-rc2. Raon-1-mini's NPU path is opt-in
+(`STRIX_ENABLE=npu`); its row runs the default sites, the RDA layers'
+`in_proj` and the MoE shared experts.
 
 | model | prompt | NPU off | NPU on |
 | --- | ---: | ---: | ---: |
-| Qwen3.8-27B | 8,881 tokens | 13.03 s (682 tok/s) | 11.92 s (745 tok/s, **-8.5 %**) |
-| | 17,668 tokens | 26.71 s (662 tok/s) | 24.56 s (719 tok/s, **-8.0 %**) |
-| | 35,356 tokens | 57.29 s (617 tok/s) | 52.01 s (680 tok/s, **-9.2 %**) |
-| Qwen3.8-Flash-Next AWQ | 8,881 tokens | 5.66 s (1,570 tok/s) | 5.12 s (1,736 tok/s, **-9.5 %**) |
-| | 17,668 tokens | 11.24 s (1,572 tok/s) | 10.38 s (1,702 tok/s, **-7.7 %**) |
-| | 32,277 tokens | 21.34 s (1,512 tok/s) | 19.67 s (1,641 tok/s, **-7.8 %**) |
-| | 61,515 tokens | 41.29 s (1,490 tok/s) | 38.02 s (1,618 tok/s, **-7.9 %**) |
+| Qwen3.8-27B | 8,842 tokens | 12.33 s (717 tok/s) | 11.54 s (766 tok/s, **-6.4 %**) |
+| | 17,628 tokens | 25.05 s (704 tok/s) | 23.49 s (751 tok/s, **-6.2 %**) |
+| | 35,314 tokens | 53.95 s (655 tok/s) | 50.15 s (704 tok/s, **-7.0 %**) |
+| Qwen3.8-Flash-Next AWQ | 8,842 tokens | 4.93 s (1,793 tok/s) | 4.66 s (1,898 tok/s, **-5.5 %**) |
+| | 17,628 tokens | 10.15 s (1,738 tok/s) | 9.38 s (1,880 tok/s, **-7.6 %**) |
+| | 32,237 tokens | 19.08 s (1,690 tok/s) | 17.57 s (1,835 tok/s, **-7.9 %**) |
+| | 61,475 tokens | 36.88 s (1,667 tok/s) | 33.98 s (1,809 tok/s, **-7.9 %**) |
+| Raon-1-mini (opt-in, `STRIX_ENABLE=npu`) | 8,911 tokens | 2.34 s (3,802 tok/s) | 2.19 s (4,073 tok/s, **-6.4 %**) |
+| | 17,690 tokens | 5.08 s (3,484 tok/s) | 4.83 s (3,666 tok/s, **-4.9 %**) |
+| | 35,379 tokens | 11.85 s (2,985 tok/s) | 11.25 s (3,146 tok/s, **-5.1 %**) |
 
 Accuracy, NPU on against `STRIX_DISABLE=npu` on the same image
 (`bench/model/kld_check.py`, four wikitext sequences, the 512-token tail
@@ -500,8 +500,8 @@ count all rows: no C16 value saturated.
 
 Reading it:
 
-- **Only prefill moves.** Steps below 4,096 tokens, steps carrying draft rows
-  and graph capture keep the GPU path. One request at a time with DFlash 2,
+- **Only prefill moves.** Steps below 4,096 tokens (1,024 on Raon-1-mini),
+  steps carrying draft rows and graph capture keep the GPU path. One request at a time with DFlash 2,
   greedy, 16 prompts with up to 384 output tokens each, `GPU_UTIL=0.72` in both arms,
   generation takes 58.8 ms per token on the 27B with the NPU on and off (per
   prompt 0.999 +- 0.004 of the NPU-off time) and 19.5 / 19.9 ms on Flash-Next
@@ -529,8 +529,9 @@ Reading it:
   as much in that run's peak, so `GPU_UTIL` covers the NPU too. Above
   `GPU_UTIL=0.82` the path stays off (`STRIX_NPU_MAX_UTIL`).
 - **Scope.** Flash-Next's GDN and QSA input projections, and the 27B bf16's
-  GDN projections (K = 5,120 as two chains); the quantized 27B checkpoints and
-  every other model run the GPU path.
+  GDN projections (K = 5,120 as two chains); with `STRIX_ENABLE=npu`, also
+  Raon-1-mini's RDA `in_proj` and shared experts. The quantized 27B
+  checkpoints and every other model run the GPU path.
 
 ## Accuracy
 
@@ -848,7 +849,7 @@ tok/s, which would take hours.
 - **Sage-A1.5 FP8, MiniCPM-V-4.7 FP8, gemma-4-26B-A4B FP8** are
   compressed-tensors per-channel FP8; for KLD the stock side is an exact bf16
   copy of the same weights. MiniCPM-V-4.7 is measured text only.
-- **Sage-A1.5** decodes slower than Qwen3.6-35B-A3B FP8 (42.5 against 50.2
+- **Sage-A1.5** decodes slower than Qwen3.6-35B-A3B FP8 (42.4 against 53.3
   tok/s at 2k): it keeps the linear-attention projections in bf16.
 - **Raon-1-mini** needs the fork (no stock vLLM runs it on ROCm), so its
   stock is the same image with `STRIX_DISABLE=all`. Every run used the

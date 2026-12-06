@@ -95,8 +95,9 @@ first and then the quantized variants in the order above:
 4. LFM2.5-24B-A2B (bf16, FP8)
 5. Muse-Glimmer-30B FP8
 6. Flint FP8
-7. gemma-4-26B-A4B (bf16, AWQ, FP8), then gemma-4-31B (bf16, FP8, MXFP4, QAT W4A16)
-8. Raon-1-mini
+7. Inkling 2 Mini
+8. gemma-4-26B-A4B (bf16, AWQ, FP8), then gemma-4-31B (bf16, FP8, MXFP4, QAT W4A16)
+9. Raon-1-mini
 
 A `-dflash2` or `-dspark` recipe sits directly under its base recipe.
 
@@ -105,20 +106,29 @@ A `-dflash2` or `-dspark` recipe sits directly under its base recipe.
 - Each recipe `extends` `common.yaml` and sets only what differs. Defaults:
   `GPU_UTIL` 0.85, `int8_per_token_head` KV, `TRITON_ATTN`, 131,072 context
   unless the model needs otherwise.
-- Speculation: every recipe except `lfm2.5-24b-a2b` and the Qwen4-35B-A3B
-  ones sets `MTP: ${MTP:-0}` and passes
-  `--speculative-config` with an external draft `"model"` and
+- Speculation: every recipe except `lfm2.5-24b-a2b`, `raon-1-mini`,
+  `bench-inkling-2-mini` and the Qwen4-35B-A3B ones sets `MTP: ${MTP:-0}`
+  and passes `--speculative-config` with an external draft `"model"` and
   `"num_speculative_tokens": ${SPEC_TOKENS:-N}`, N the measured best:
-  the incoai `*-DFlash2` drafts (Qwen3.6/3.8, Flint, Flash-Next, Inkling 2 Mini), the
-  meta-models Muse-Glimmer assistant, the z-lab gemma-4 `*-DFlash` drafts, and
-  the DSpark drafts (LFM2.5 FP8, MiniCPM-V-4.7). `MTP=<n>` still overrides
-  with the checkpoint's own MTP head where it has one (`MTP=0` = off); the
-  entrypoint appends its MTP config after the recipe's, so the last one wins.
+  the incoai `*-DFlash2` drafts (Qwen3.6/3.8, Flint, Flash-Next, Inkling 2
+  Mini), the KRAFTON Raon-1-mini DFlash 2 draft, the meta-models
+  Muse-Glimmer assistant, the z-lab gemma-4 `*-DFlash` drafts, and the DSpark
+  drafts (LFM2.5 FP8, MiniCPM-V-4.7). Without a draft model:
+  `lfm2.5-24b-a2b` and `raon-1-mini` set `MTP: ${MTP:-0}` and pass no
+  `--speculative-config`; `bench-inkling-2-mini` passes one with the
+  checkpoint's own DSpark head (`"model"` is the checkpoint itself).
+  `MTP=<n>` still overrides with the checkpoint's own MTP head where it has
+  one (`MTP=0` = off); the entrypoint appends its MTP config after the
+  recipe's, so the last one wins.
   The Qwen4-35B-A3B recipes speculate with their MTP head
   (`MTP: ${MTP:-2}`), which measured faster than its DFlash 2 draft.
   `REPLAYSSM: ${REPLAYSSM:-1}` on every Qwen GDN recipe that speculates (the
-  entrypoint adds `--use-replayssm` for MTP and DFlash alike). Flash-Next does
-  not support ReplaySSM.
+  entrypoint adds `--use-replayssm` for MTP and DFlash alike). The fork
+  accepts `--use-replayssm` on the qwen4_exp code too (Flash-Next and
+  Qwen4-35B-A3B, upstream #62004), but their recipes leave it off: it is not
+  measured there, and on ROCm it takes vLLM's Triton ReplaySSM path, not
+  libstrix's GDN RecoverSSM kernels (`_GDN_RECOVERSSM_ARCHITECTURES` lists
+  only the Qwen3_5 classes).
 - Multimodal checkpoints serve images with
   `--mm-encoder-attn-backend=TRITON_ATTN`; use `--language-model-only` only
   when the vision tower does not load.

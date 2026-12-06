@@ -239,7 +239,7 @@ checks them against a timing model; `csrc/npu/gemm/model` simulates the whole
 array cycle by cycle. The image builds them with llvm-aie ("Peano", the
 Dockerfile's `aie` stage) and `libstrix_npu.so` embeds them.
 
-**The runtime** (`csrc/npu`, C ABI version 2 in `c_api.cpp`) talks to the
+**The runtime** (`csrc/npu`, C ABI version 3 in `c_api.cpp`) talks to the
 `amdxdna` driver directly: it builds the array configuration and the command
 streams itself (`csrc/npu/aie`), packs every layer's weights once and pins
 them, keeps two banks of A and C arenas registered with the GPU (the hooks
@@ -286,9 +286,10 @@ instead, which the Docker image ships:
   ([docker.md](docker.md#recipes));
 - serving Qwen4-35B-A3B (`qwen4_moe`, on the Flash-Next code), with its
   n-gram table stored as int8 rows while loading or streamed from disk;
-- `--use-replayssm` on Qwen GDN models (upstream rejects the flag for Qwen3.5
-  layers): the fork has the scheduler and cache-layout side and a seam, the
-  plugin supplies the kernels;
+- RecoverSSM for `--use-replayssm` on Qwen3.5-class GDN models (Qwen3.6,
+  Qwen3.8-27B): upstream runs ReplaySSM on its Triton path; the fork keeps one
+  GDN state per request under speculative decoding and forwards verify and
+  commit to the plugin, which supplies the kernels;
 - the KV cache layout for draft models: a draft's layers get their own cache
   pool at their own page size instead of padding every page of the target up
   to theirs (with ReplaySSM, the 35B with DFlash 2 goes from 1.45M to 3.92M

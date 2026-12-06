@@ -38,23 +38,24 @@ Against stock upstream vLLM on one gfx1151 APU, single stream, int8 KV
 - **Accuracy:** KLD against stock 0.001-0.006 on Qwen3.6 and Qwen3.8-27B (97-99 %
   top-1), higher on Flash-Next, gemma-4-26B and Raon-1-mini; GSM8K unchanged
   within noise on every model checked.
-- **Speculative decoding:** every recipe but the bf16 LFM2.5 speculates, with
-  a draft model or (Qwen4-35B-A3B) the checkpoint's MTP head; served, one
+- **Speculative decoding:** every recipe but `lfm2.5-24b-a2b` and
+  `raon-1-mini` speculates, with a draft model or the checkpoint's own head
+  (Qwen4-35B-A3B's MTP head, `bench-inkling-2-mini`'s DSpark head); served, one
   request, it decodes Qwen3.8-27B FP8 at 21.7 tok/s
   (8.1 without), Muse-Glimmer-30B FP8 at 32.6 (7.9) and Qwen3.6-35B-A3B FP8
-  at 70.5 (46.5). Outputs match the no-draft run except at near-ties
-  (Sage-A1.5 FP8: one divergence just past the limit).
+  at 86.0 (49.6). Outputs match the no-draft run except at near-ties.
 - **Inkling 2 Mini** (NVFP4/MXFP8 experts, which gfx1151 has no FP4/FP8 hardware
   for): prefill 2.7k tok/s at 2k and 2.3k at 64k, decode 48.9 tok/s for one
-  request; served with its DFlash 2 draft 64.5 tok/s for one request and 108.4
+  request; served with its DFlash 2 draft 65.1 tok/s for one request and 137.7
   for eight; recipe `inkling-2-mini-dflash2`. See
   [docs/performance.md](docs/performance.md#summary).
 - **NPU prefill** (Flash-Next and the 27B bf16, on by itself where the XDNA2
   NPU is there, kernel 7.4+): libstrix's own NPU runtime and whole-array int8
-  GEMM take the layers' input projections; served TTFT 8.0-9.2 % lower on the
-  27B (8.9k-35k tokens) and 7.7-9.5 % on Flash-Next (8.9k-62k), single-request
+  GEMM take the layers' input projections; served TTFT 6.2-7.0 % lower on the
+  27B (8.8k-35k tokens) and 5.5-7.9 % on Flash-Next (8.8k-61k), single-request
   decode and short prompts unchanged, KLD at 16k against the NPU off 0.0019
-  (27B) and 0.0145 (Flash-Next), GSM8K unchanged. See
+  (27B) and 0.0145 (Flash-Next), GSM8K unchanged. Raon-1-mini has an opt-in
+  path (`STRIX_ENABLE=npu`): TTFT 4.9-6.4 % lower (8.9k-35k tokens). See
   [docs/docker.md](docs/docker.md#npu-prefill).
 
 ## Docker
