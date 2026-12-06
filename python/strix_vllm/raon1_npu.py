@@ -35,7 +35,7 @@ on the same projection or on independent halves of the same layer:
 * **Dense MLP gate_up** (`mlp`, off by default): layer 0's 24,064-column
   gate_up, row split like in_proj.
 
-STRIX_NPU_RAON picks them (default `in_proj`). MLA layers, the router,
+STRIX_NPU_RAON picks them (default `in_proj,shared`). MLA layers, the router,
 the output projections and the mHC residual stay on the GPU.
 
 The amdxdna driver suspends an NPU idle for its autosuspend delay (5 s), and

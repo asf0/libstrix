@@ -4,7 +4,7 @@
 // Every function returns 0 on success and -1 on failure (a null pointer or 0
 // where it returns a pointer or a size); strix_npu_last_error has the message of
 // the calling thread's last failure. Shape ids: 0 GdnIn, 1 QsaIn. Program kind
-// id: 1 (chain, csrc/npu/gemm; the only kind). ABI version 2
+// id: 1 (chain, csrc/npu/gemm; the only kind). ABI version 3
 // (strix_npu_abi_version): version 1's functions are unchanged; version 2 adds
 // strix_npu_abi_version, strix_npu_builder_set_shift, strix_npu_geometry,
 // strix_npu_program_info, strix_npu_layer_scales, strix_npu_clear_error,
