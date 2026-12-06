@@ -209,6 +209,15 @@ def register() -> None:
         return
     _registered = True
 
+    # vLLM's VLLM_RELOAD_MODE=auto (upstream #71565) records a checkpoint layout
+    # at every load for direct weight reload, which only RL weight updates use.
+    # The record keeps a draft's own embed_tokens / lm_head alive after the
+    # target's replace them (model._ckpt_modules) and keeps ROCm-padded FP8
+    # storages after the strix FP8 repack (replace_parameter whole_storage):
+    # 1-5.5 GiB of weights. vLLM reads it lazily at load, after plugins load; an
+    # explicit setting wins.
+    os.environ.setdefault("VLLM_RELOAD_MODE", "layerwise")
+
     from vllm import envs
     from vllm.logger import init_logger
     from vllm.platforms import current_platform
