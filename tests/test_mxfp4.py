@@ -23,12 +23,15 @@ def dq(w_u8, s_u8):
     global _QUARK_SKIP
     if _QUARK_SKIP is not None:
         pytest.skip(_QUARK_SKIP)
+    clang = Path(os.environ.get("ROCM_PATH", ""), "lib/llvm/bin/clang++")
+    if not clang.is_file():
+        _QUARK_SKIP = "quark JIT extension requires ROCm devel clang++ (not shipped in runtime image)"
+        pytest.skip(_QUARK_SKIP)
     try:
         from quark.torch.kernel.mx import dq_mxfp4
 
         return dq_mxfp4(w_u8, s_u8, torch.bfloat16)
     except RuntimeError:
-        clang = Path(os.environ.get("ROCM_PATH", ""), "lib/llvm/bin/clang++")
         if not clang.is_file():
             _QUARK_SKIP = "quark JIT extension requires ROCm devel clang++ (not shipped in runtime image)"
             pytest.skip(_QUARK_SKIP)

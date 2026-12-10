@@ -104,17 +104,41 @@ RUN pip install --no-deps --ignore-requires-python -r /tmp/constraints.txt \
 # <<< toolchain
 
 FROM ${TOOLCHAIN} AS runtime-libs
+# Uninstall build-only, dev, cloud-storage, telemetry, plotting, ONNX, video,
+# audio, and Mistral packages before staging /opt/venv for runtime. Keep
+# opentelemetry-api (imported by vllm's API server) and pytest (for
+# bench/container tests).
+RUN pip uninstall -y \
+        llvmlite numba pyarrow pandas plotly datasets evaluate \
+        onnx onnx-ir onnxscript onnxslim \
+        cmake ruff build wheel pyproject-hooks setuptools-scm setuptools-rust pybind11 \
+        runai-model-streamer runai-model-streamer-azure runai-model-streamer-gcs runai-model-streamer-s3 \
+        boto3 botocore s3transfer \
+        azure-core azure-identity azure-storage-blob isodate msal msal-extensions \
+        google-api-core google-auth google-cloud-core google-cloud-storage \
+        google-crc32c google-resumable-media googleapis-common-protos proto-plus pyasn1 pyasn1-modules \
+        anthropic torchaudio timm grpcio grpcio-reflection \
+        opentelemetry-exporter-http-transport opentelemetry-exporter-otlp \
+        opentelemetry-exporter-otlp-common opentelemetry-exporter-otlp-proto-common \
+        opentelemetry-exporter-otlp-proto-grpc opentelemetry-exporter-otlp-proto-http \
+        opentelemetry-proto opentelemetry-sdk opentelemetry-semantic-conventions \
+        opentelemetry-semantic-conventions-ai \
+        peft accelerate tensorizer \
+        opencv-python-headless scipy \
+        cryptography redis hiredis sentry-sdk narwhals rignore supervisor fastapi-cloud-cli \
+    && pip uninstall -y pip
 # The runtime needs only _rocm_sdk_core and _rocm_sdk_libraries: no recipe
 # loads a file from _rocm_sdk_devel, and nothing compiles with hipcc at
 # runtime (Triton has its own LLVM and builds its launcher with gcc; the image
 # leaves out tilelang, see docs/docker.md#building-the-image). Also unused at
-# runtime: static libraries, rpp (image processing; nothing links it), LLVM's
+# runtime: static libraries, rpp, unreferenced ROCm libs/kpacks (keep
+# libhipdnn_backend.so* because torch/_rocm_init.py preloads it), LLVM's
 # tools, headers and MLIR (comgr links only libLLVM and libclang-cpp; the clang
 # resource headers and device bitcode stay for hiprtc), hipify, rocgdb and its
-# per-Python bindings for versions other than 3.14. Triton's NVIDIA backend
-# keeps only its Python files (Triton discovers backends through package
-# metadata and imports each one); its CUDA binaries (ptxas, cuobjdump,
-# nvdisasm, CUPTI, headers, ~370 MB) never run on gfx1151.
+# per-Python bindings for versions other than 3.14, PyTorch tests/headers/AOTriton
+# flash images, and Triton's NVIDIA CUDA binaries. Strip non-kpack ELFs (ELFs
+# carrying .rocm_kpack_ref break if passed through GNU strip) and drop .pyc
+# bytecode caches.
 # This stage depends only on the toolchain, so its layers keep their digests
 # from one build to the next until the pins change. The big trees move to
 # /stage so the runtime stage copies each as its own layer (no layer near the
@@ -125,15 +149,79 @@ RUN mkdir -p /stage/rocm \
     && cd /stage/rocm \
     && find . -name '*.a' -delete \
     && rm -rf _rocm_sdk_libraries/lib/librpp.so* \
+        _rocm_sdk_libraries/lib/libMIOpenCKGroupedConv_gfx1151.so \
+        _rocm_sdk_libraries/lib/hipdnn_plugins \
+        _rocm_sdk_libraries/.kpack/solver_lib_gfx1151.kpack \
+        _rocm_sdk_libraries/.kpack/rccl_lib_gfx1151.kpack \
+        _rocm_sdk_libraries/.kpack/sparse_lib_gfx1151.kpack \
+        _rocm_sdk_libraries/.kpack/rand_lib_gfx1151.kpack \
+        _rocm_sdk_core/lib/host-math/lib/librocm-openblas64.so* \
+        _rocm_sdk_core/lib/rocm_sysdeps/lib/librocm_sysdeps_gallium_drv_video.so* \
+        _rocm_sdk_core/lib/rocprofiler-sdk \
+        _rocm_sdk_core/lib/librocjitsu_gfx1250_b0_to_a0.so* \
+        _rocm_sdk_core/lib/libhsa_hotswap_rocjitsu.so* \
+        _rocm_sdk_core/lib/librocdxg.so* \
+        _rocm_sdk_core/lib/librocdecode.so* \
+        _rocm_sdk_core/lib/librocjpeg.so* \
+        _rocm_sdk_core/lib/librocm-dbgapi.so* \
+        _rocm_sdk_core/lib/roctracer \
+        _rocm_sdk_core/lib/opencl \
+        _rocm_sdk_core/share/roctracer \
+        _rocm_sdk_core/share/opencl \
+        _rocm_sdk_core/share/rocprofiler-sdk \
+        _rocm_sdk_core/share/rocprofiler-sdk-rocpd \
+        _rocm_sdk_core/share/rocgdb \
+        _rocm_sdk_core/share/doc \
+        _rocm_sdk_core/libexec/hipify \
+        _rocm_sdk_core/bin/roccoremerge \
+        _rocm_sdk_core/bin/hipify-perl \
+        _rocm_sdk_core/bin/hrr-playback \
+        _rocm_sdk_core/bin/clinfo \
+        _rocm_sdk_core/bin/rocprofv3 \
+        _rocm_sdk_core/include/CL \
+        _rocm_sdk_core/include/roctracer \
         _rocm_sdk_core/lib/llvm/bin _rocm_sdk_core/lib/llvm/include \
         _rocm_sdk_core/lib/llvm/lib/libMLIR* _rocm_sdk_core/lib/llvm/lib/libmlir_* \
         _rocm_sdk_core/lib/llvm/lib/libclang.so* _rocm_sdk_core/lib/llvm/lib/libomptarget* \
         _rocm_sdk_core/lib/llvm/lib/libLLVMOffload* \
+        _rocm_sdk_core/lib/llvm/lib/clang/*/lib \
+        _rocm_sdk_core/lib/llvm/lib/clang/*/finclude \
         _rocm_sdk_core/bin/hipify-clang _rocm_sdk_core/bin/rocgdb* _rocm_sdk_core/bin/rocgcore* \
         _rocm_sdk_core/lib/python3.1[0-3] \
     && rm -rf "$SP"/triton/backends/nvidia/bin "$SP"/triton/backends/nvidia/lib \
         "$SP"/triton/backends/nvidia/include \
-    && mv "$SP/torch" "$SP/triton" /stage/
+        "$SP"/mistral_common/data "$SP"/pycountry/locales "$SP"/pycountry/tests \
+    && mv "$SP/torch" "$SP/triton" /stage/ \
+    && rm -rf /stage/torch/test /stage/torch/include /stage/torch/share \
+        /stage/torch/lib/aotriton.images /stage/torch/lib/libtorchbind_test.so \
+        /stage/torch/lib/libjitbackend_test.so /stage/torch/lib/libc10d_hip_test.so \
+        /stage/triton/FileCheck /stage/triton/_C/libproton.so \
+    && find /stage/torch/bin -mindepth 1 ! -name torch_shm_manager -delete \
+    && for v in /stage/torch/lib/libaotriton_v2.so.*; do \
+        [ -f "$v" ] && ln -sf "$(basename "$v")" /stage/torch/lib/libaotriton_v2.so && break; \
+       done \
+    && python - <<'EOF'
+import os, subprocess
+for base_dir in ("/stage", "/opt/venv"):
+    for root, _, files in os.walk(base_dir):
+        for f in files:
+            if ".so" not in f:
+                continue
+            p = os.path.join(root, f)
+            if os.path.islink(p):
+                continue
+            try:
+                with open(p, "rb") as fp:
+                    if fp.read(4) != b"\x7fELF":
+                        continue
+            except OSError:
+                continue
+            sec = subprocess.check_output(["readelf", "-S", "-W", p], text=True, stderr=subprocess.DEVNULL)
+            if "kpack" in sec:
+                continue
+            subprocess.run(["strip", "--strip-unneeded", p], stderr=subprocess.DEVNULL)
+EOF
+RUN find /stage /opt/venv -name __pycache__ -type d -exec rm -rf {} +
 
 FROM ${TOOLCHAIN} AS builder
 RUN apt-get update && apt-get install -y --no-install-recommends ccache \
@@ -185,29 +273,65 @@ ARG LIBSTRIX_REF=unknown
 RUN cd /src/libstrix && pip install --no-build-isolation --no-deps . \
     && echo "$LIBSTRIX_REF" > /src/libstrix.ref
 # vLLM's and libstrix's installed files (their RECORD), each staged as a tree
-# the runtime stage copies over / as its own layer.
+# the runtime stage copies over / as its own layer (without .pyc bytecode;
+# non-kpack ELF shared objects are stripped).
 RUN python - <<'EOF'
-import importlib.metadata as md, os, shutil
+import importlib.metadata as md, os, pathlib, shutil, subprocess
 sp = os.environ["SP"]
 for dist, dest in (("vllm", "/stage/vllm"), ("libstrix", "/stage/libstrix")):
     n = 0
     for f in md.distribution(dist).files:
+        p = pathlib.Path(str(f))
+        if "__pycache__" in p.parts or p.suffix in (".pyc", ".pyo"):
+            continue
+        if "helion" in p.parts and p.name.startswith("nvidia_") and p.suffix == ".json":
+            continue
         src = os.path.normpath(os.path.join(sp, str(f)))
         if os.path.isfile(src):
-            os.makedirs(os.path.dirname(dest + src), exist_ok=True)
-            shutil.copy2(src, dest + src)
+            dst = dest + src
+            os.makedirs(os.path.dirname(dst), exist_ok=True)
+            shutil.copy2(src, dst)
+            if ".so" in os.path.basename(dst) and not os.path.islink(dst):
+                try:
+                    with open(dst, "rb") as fp:
+                        is_elf = fp.read(4) == b"\x7fELF"
+                except OSError:
+                    is_elf = False
+                if is_elf:
+                    sec = subprocess.check_output(["readelf", "-S", "-W", dst], text=True, stderr=subprocess.DEVNULL)
+                    if "kpack" not in sec:
+                        subprocess.run(["strip", "--strip-unneeded", dst], stderr=subprocess.DEVNULL)
             n += 1
     print(dist, n, "files")
 EOF
 
-FROM base AS runtime
-RUN apt-get update && apt-get install -y --no-install-recommends tini \
-    && rm -rf /var/lib/apt/lists/*
+FROM ${UBUNTU} AS runtime-base
+ENV DEBIAN_FRONTEND=noninteractive \
+    VIRTUAL_ENV=/opt/venv \
+    PATH=/opt/venv/bin:$PATH \
+    PYTHONDONTWRITEBYTECODE=1
+# Triton compiles its C launcher stub with gcc and Python headers at first use.
+# g++ and static Python/libc archives are not needed at runtime.
+RUN apt-get update && apt-get install -y --no-install-recommends \
+        python3.14 python3.14-dev gcc libnuma1 libdrm2 \
+        libelf1t64 ca-certificates curl tini \
+    && rm -rf /var/lib/apt/lists/* \
+    /usr/lib/python3.14/config-*/libpython3.14*.a \
+    /usr/lib/x86_64-linux-gnu/libc.a \
+    /usr/lib/x86_64-linux-gnu/libm*.a \
+    /usr/share/doc /usr/share/man /usr/share/info /usr/share/locale \
+    /usr/share/bash-completion /usr/share/fish /usr/share/zsh /usr/share/lintian
+ENV SP=/opt/venv/lib/python3.14/site-packages
 # Without the devel tree the ROCm root is _rocm_sdk_core.
 ENV ROCM_PATH=${SP}/_rocm_sdk_core \
     ROCM_HOME=${SP}/_rocm_sdk_core \
     HIP_PATH=${SP}/_rocm_sdk_core \
-    LD_LIBRARY_PATH=${SP}/torch/lib:${SP}/_rocm_sdk_core/lib:${SP}/_rocm_sdk_libraries/lib
+    LD_LIBRARY_PATH=${SP}/torch/lib:${SP}/_rocm_sdk_core/lib:${SP}/_rocm_sdk_libraries/lib \
+    PYTHONPATH=${SP}/_rocm_sdk_core/share/amd_smi \
+    VLLM_TARGET_DEVICE=rocm \
+    PYTORCH_ROCM_ARCH=gfx1151
+
+FROM runtime-base AS runtime
 # Layers from least to most often changed (see the header). Both _rocm_sdk_*
 # trees in one layer.
 COPY --from=runtime-libs /stage/rocm/ ${SP}/
@@ -232,8 +356,12 @@ ENV XDG_CACHE_HOME=/cache \
     VLLM_CACHE_ROOT=/cache/vllm \
     TRITON_CACHE_DIR=/cache/triton \
     HF_HOME=/cache/huggingface
-# A check, not a layer of files: no bytecode written.
-RUN cd /tmp && PYTHONDONTWRITEBYTECODE=1 python -c "import ctypes, vllm, strix, strix_vllm; import torch; torch.classes.strix.NpuRuntime; print('vllm', vllm.__version__, '| strix kernels', len(strix.kernels()), '| npu abi', ctypes.CDLL('/opt/strix/lib/libstrix_npu.so').strix_npu_abi_version())"
+# A check, not a layer of files: no bytecode written; verify imports and Triton's gcc launcher path.
+RUN cd /tmp && PYTHONDONTWRITEBYTECODE=1 python -c "import ctypes, vllm, vllm.entrypoints.openai.api_server, vllm.parser.engine.registered_adapters, model_hosting_container_standards.sagemaker, strix, strix_vllm, torch; torch.classes.strix.NpuRuntime; print('vllm', vllm.__version__, '| strix kernels', len(strix.kernels()), '| npu abi', ctypes.CDLL('/opt/strix/lib/libstrix_npu.so').strix_npu_abi_version())" \
+    && inc=$(python -c "import sysconfig; print(sysconfig.get_path('include'))") \
+    && printf '#include <Python.h>\nint probe(void) { return 0; }\n' > /tmp/triton_probe.c \
+    && gcc /tmp/triton_probe.c -O3 -shared -fPIC -Wno-psabi -I"$inc" -o /tmp/triton_probe.so \
+    && rm -f /tmp/triton_probe.c /tmp/triton_probe.so
 ARG BUILD_DATE
 LABEL org.opencontainers.image.source=https://github.com/asf0/libstrix \
       org.opencontainers.image.description="vLLM (asf0/strix-vllm) with the libstrix plugin for AMD Strix Halo (gfx1151)" \

@@ -83,6 +83,7 @@ def cache_tmpfs_override(recipe: str) -> Path:
         f"  {svc}:\n"
         "    volumes: !override\n"
         "      - ${MODELS:-./models}:/models:ro\n"
+        "      - /dev/accel:/dev/accel\n"
         "    tmpfs:\n"
         "      - /cache:size=${CACHE_SIZE:-8g},mode=1777,exec\n"
     )

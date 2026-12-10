@@ -1,26 +1,135 @@
 # Changelog
 
-One entry per release, newest first, covering both libstrix and the vLLM fork
-the image is built with ([asf0/strix-vllm](https://github.com/asf0/strix-vllm)).
-Versions follow [semantic versioning](https://semver.org): the minor version
-for new models and features, the patch version for fixes and tuning; 0.x
-until the API is called stable.
+## v0.3.1 (2026-12-10): 57% smaller Docker image
 
-Changes land under **Unreleased**. To release: rename that heading to
-`vX.Y.Z (date): summary`, set `version` in `pyproject.toml`, pin the fork
-commit in `docker/strix-vllm.ref`, commit, tag that fork commit
-`strix/vX.Y.Z` in asf0/strix-vllm (upstream vLLM owns the plain `vX.Y.Z`
-tags there), and push the tag `vX.Y.Z` here. The image workflow then
-publishes `ghcr.io/asf0/strix-vllm:X.Y.Z` (and `:latest` if it is the highest
-release) and a GitHub
-release with this entry, the two commits it was built from and
-`libstrix-recipes-X.Y.Z.zip` (the recipes pinned to that image).
+Fork commit: `d28f25084c` (branch `v0.3.x`).
+
+### Highlights
+
+- **63% smaller download, 57% less disk space:** Trimmed the runtime Docker image
+  from **10.0 GB down to 4.27 GB** on disk (**2.29 GB → 846 MB** compressed pull)
+  with no change to serving speed or model quality.
+- **Same stable ROCm & full recipe support:** Stays on AMD's pinned stable
+  TheRock `gfx1151` wheels (`rocm 10.1.0` / `torch 2.14.0`), keeping multimodal
+  image input, tool calling, reasoning parsers, XDNA2 NPU prefill, and in-container
+  `pytest`.
+
+### Performance & Efficiency
+
+| Metric | v0.3.0 | v0.3.1 | Change |
+| --- | ---: | ---: | ---: |
+| Docker disk usage | 10.0 GB | **4.27 GB** | **−57.3%** (−5.73 GB) |
+| Compressed pull size | 2.29 GB | **846 MB** | **−63.1%** (−1.44 GB) |
+| Unpacked layers | 7.75 GB | **3.48 GB** | **−55.1%** (−4.27 GB) |
+
+### Trade-offs & Breaking Changes
+
+- Video (`opencv-python-headless`) and audio (`scipy`, `torchaudio`) wheels are
+  no longer bundled in the default runtime image; image inputs (`pillow`) are
+  unaffected.
+- `mistral-common` and `pycountry` remain installed for vLLM parser imports,
+  trimmed of `mistral_common/data/`, `pycountry/locales/`, and
+  `pycountry/tests/`.
+
+<details>
+<summary>Technical details (Dockerfile trimming)</summary>
+
+- **ELF stripping:** `strip --strip-unneeded` across non-kpack `.so` files (skipping
+  ELFs carrying `.rocm_kpack_ref` so segment alignment stays intact), reducing
+  `triton` from 1.05 GB → 185 MB and `vllm` from 371 MB → 210 MB.
+- **Lean `runtime-base` & Python environment:** Drops `g++`, `libstdc++-15-dev`,
+  static `.a` archives (`libpython3.14*.a`, `libc.a`, `libm*.a`), and
+  `/usr/share/{doc,man,info,locale,...}` while keeping `gcc` + `python3.14-dev`
+  for Triton's runtime launcher; removes build/dev, cloud-storage, telemetry,
+  plotting, ONNX, video, and audio wheels (keeping `pytest`,
+  `opentelemetry-api`, `jmespath`, `apache-tvm-ffi`, and slim
+  `mistral-common`/`pycountry`) and sets `PYTHONDONTWRITEBYTECODE=1` with
+  `__pycache__` removed.
+- **ROCm, PyTorch & Triton pruning:** Drops unreferenced ROCm libs/kpacks/tools
+  (`libMIOpenCKGroupedConv_gfx1151.so`, unused `.kpack`s, `librocm-openblas64`,
+  `gallium_drv_video`, profiler/debugger/hipify/video-decode libs, `hipdnn_plugins`,
+  clang runtime/flang headers), `torch/test`, `torch/include`, `torch/share`,
+  `torch/lib/aotriton.images`, `libproton.so`, `FileCheck`, and Helion
+  `nvidia_*.json` configs, and symlinks duplicate `libaotriton_v2.so`.
+- **CI cache preserved:** `# >>> toolchain ... # <<< toolchain` and
+  `docker/constraints.txt` are untouched so the prebuilt `strix-vllm-toolchain`
+  cache key stays unchanged.
+
+</details>
 
 ## v0.3.0 (2026-12-09): C++/HIP dispatch & kernels, Qwen4 GPTQ-Int4 & banks3 NPU, Gemma-4 assistant draft, fork on upstream main of 2026-12-09
 
 Fork commit: `d28f25084c` (branch `v0.3.x`).
 
-### Fork (asf0/strix-vllm, branch `v0.3.x`)
+### Highlights
+
+- **Gemma-4-26B up to 42% faster with Google's assistant drafter:** Switched
+  all `gemma-4-26b-a4b*` recipes from DFlash to Google's 4-token assistant
+  drafter with an int4 shortlist draft head — reaching **82.2 tok/s** single-stream
+  and **317.6 tok/s** at 8 concurrent requests on AWQ-Int4, and freeing **+900k**
+  KV tokens on FP8.
+- **Qwen4-35B-A3B GPTQ-Int4 + default-on `banks3` XDNA2 NPU prefill:** Added
+  `qwen4-35b-a3b-gptq-int4` (`89.4 / 231.2 tok/s` served with `MTP=2`,
+  `4,413 tok/s` prefill at 32k depth) and enabled 3-bank XDNA2 NPU prefill by
+  default across Qwen4 recipes (`GPU_UTIL=0.80`).
+- **~2× KV capacity on Raon-1-mini:** Added packed `int8_per_token_head` MLA KV
+  (`584` B/token vs. `1,152` in bf16) and defaulted Raon-1-mini recipes to it.
+- **37–38% faster warm startups:** Added startup plan caching, background weight
+  prefetching, and GPU-staged weight preparation.
+- **Native C++ dispatch & NPU runtime:** Moved kernel selection, weight prep,
+  and XDNA2 NPU orchestration out of Python into C++ (`_C.so`), retiring the
+  remaining Triton kernel fallbacks in favor of gfx1151 HIP kernels.
+
+### Performance & Efficiency
+
+| Workload / Metric | Before | After | Gain |
+| --- | ---: | ---: | ---: |
+| `gemma-4-26b-a4b-awq-int4` (1 / 8 req, assistant vs. DFlash) | 62.2 / 223.7 tok/s | **82.2 / 317.6 tok/s** | **+32% / +42%** (`2.13× / 1.99×` vs. no draft) |
+| `gemma-4-26b-a4b-fp8` (1 / 8 req, assistant vs. DFlash) | 65.4 / 213.0 tok/s | **80.4 / 266.2 tok/s** | **+23% / +25%** (+900k KV tokens) |
+| `gemma-4-26b-a4b` bf16 (1 / 8 req, assistant vs. DFlash) | 38.5 / 122.2 tok/s | **52.3 / 160.3 tok/s** | **+36% / +31%** |
+| `qwen4-35b-a3b-gptq-int4` (1 / 8 req, `MTP=2` + `w4rescore`) | — | **89.4 / 231.2 tok/s** | `4,413 tok/s` 32k prefill (`banks3` NPU) |
+| Warm startup (`qwen3.8-27b-fp8-dflash2` / `gemma-4-26b-a4b-awq-int4`) | 81 s / 87 s | **50 s / 55 s** | **−38% / −37%** (cold AWQ: 215 s → **172 s**, −20%) |
+| `raon-1-mini` MLA KV (`int8_per_token_head`) | 1,152 B/tok | **584 B/tok** | **~2× KV capacity** (`70.0 / 159.5 tok/s` served) |
+| `kv_cache_write_i8` (HIP vs. Triton) | Triton | **HIP** | **up to 5.4×** |
+
+### New Models & Recipes
+
+- **`qwen4-35b-a3b-gptq-int4`** (`asf0/Qwen4-35B-A3B-GPTQ-Int4`): int4 routed
+  experts with `STRIX_LM_HEAD_W8=w4rescore` and `MTP=2`.
+- **`gemma-4-26b-a4b`, `-awq-int4`, `-fp8`**: updated to Google's 4-token
+  assistant drafter (`google/gemma-4-26B-A4B-it-assistant`) + `STRIX_DRAFT_HEAD_W4=128`
+  (`spec_equiv` PASS).
+- **`raon-1-mini*`**: defaulted to `--kv-cache-dtype=int8_per_token_head` on its
+  7 MLA layers.
+
+### Features
+
+- **Rebased onto upstream vLLM `main` of 2026-12-09** (`746f1a2563`, reporting
+  `0.35.0.dev0+strix.g<fork commit>`).
+- **Default-on `banks3` XDNA2 NPU prefill** (`K=2048`) on Qwen4-35B-A3B recipes at
+  `GPU_UTIL=0.80`.
+- **Startup optimization:** startup plan fingerprinting/caching, background weight
+  prefetch (`prefetch.py`), and GPU-staged weight conversions (`startup.py`).
+- **Draft & LM head quantization:** `STRIX_LM_HEAD_W8=w4rescore` (int4 LM head with
+  exact bf16 top-K rescore) and `STRIX_DRAFT_HEAD_W4=128` (`STRIX_LM_HEAD_W4_MISS=1`
+  diagnostics).
+- **Licensing:** restored `GPL-3.0-only` licensing with Apache-2.0 and MIT/LLVM notices.
+
+### Bug Fixes
+
+- Fixed Qwen4Exp KV cache planning (`MambaBase.uses_speculative_state_blocks = False`
+  on `Qwen4ExpPLELayer`) so PLE short convs do not reserve speculative state blocks.
+- Fixed bit-reproducible `rescore` past 4 rows and `tests/models/qwen4_exp/test_mtp_vocab.py`
+  NaN flakes from uninitialized padding rows.
+- Fixed wave-barrier and edge-case bugs across 8/16-wave HIP kernels (49 `__syncthreads()`
+  -> `strix::barrier()`), NVFP4/MXFP8/zero-scale handling, `PrepCache` capture
+  guards, and RAII NPU bank cleanup.
+- Reverted `STRIX_LM_HEAD_W8=replace64` to opt-in across Qwen3.8-27B recipes.
+
+<details>
+<summary>Technical & kernel details (libstrix + strix-vllm fork)</summary>
+
+#### Fork (`asf0/strix-vllm`, branch `v0.3.x`)
 
 - **Rebased onto upstream vLLM `main` of 2026-12-09** (`746f1a2563`, up from
   `943e6dd493` in `v0.2.0`); the image reports `0.35.0.dev0+strix.g<fork commit>`.
@@ -43,7 +152,7 @@ Fork commit: `d28f25084c` (branch `v0.3.x`).
   states; multimodal warmup GC + malloc arena trim; quiet optional-package
   imports.
 
-### libstrix
+#### libstrix
 
 - **C++ dispatch, registry & NPU runtime:** C++ kernel registry
   (`csrc/registry/`), Meta tensor ops (`meta_ops.cpp`), and shared dispatch
@@ -119,6 +228,8 @@ Fork commit: `d28f25084c` (branch `v0.3.x`).
   Triton kernels in `inkling2_loop.py`, `inkling2_moe.py`,
   `raon1_mini_kernels.py`), retired `legacy_triton` snapshots/stale bench scripts,
   and rewrote `AGENTS.md` and trimmed `README.md` and `docs/`.
+
+</details>
 
 ## v0.2.0 (2026-12-05): Qwen4-35B-A3B, Raon-1-mini, fork on upstream main of 2026-12-05
 

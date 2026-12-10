@@ -76,11 +76,12 @@ All served container tests start port `18200` in an isolated compose project and
 ### File ownership
 | File | Owns | Does not hold |
 | --- | --- | --- |
-| `README.md` | Overview, requirements, quick start, headline bullets, layout, license | Full recipe/kernel/result tables |
+| `README.md` | Overview, requirements, quick start, headline results, layout, license | Full recipe/kernel/result tables |
 | `docs/docker.md` | Recipe roster, memory table (weights/KV/tokens/concurrency), overrides, memory guard, image build | Speed numbers |
 | `docs/kernels.md` | `STRIX_DISABLE`/`STRIX_ENABLE` table, kernel registry, `strix-vllm` fork hooks, hardware notes | Model results |
 | `docs/performance.md` | Method, summary, speed/speculation/NPU/accuracy tables, checkpoint notes | Recipe settings |
 | `docs/hot-ab.md` | `bench/model/hot_ab.py` usage, arms, screening, limits | Model results |
+| `CHANGELOG.md` | User-first release notes (Highlights, gains tables, collapsible kernel details) | Release-process boilerplate |
 | `NOTES.md`, `docs/handoff.md` | Local working notes (gitignored, never published) | |
 
 ### Recipe conventions
@@ -88,3 +89,15 @@ All served container tests start port `18200` in an isolated compose project and
 - Each recipe `extends` `common.yaml` and overrides only what differs (defaults: `GPU_UTIL=0.85`, `int8_per_token_head` KV unless fp8/auto measured better, `TRITON_ATTN`, `131072` context, `--override-generation-config={...}` last from the model card or `generation_config.json`).
 - Keep `docs/docker.md` as the single source of truth for per-checkpoint rows and memory numbers measured from `smoke.py` at `GPU_UTIL=0.85`. Keep family order consistent across `docs/docker.md` and `docs/performance.md` (bf16 first, then quantized in suffix order; `-dflash2`/`-dspark` directly under its base).
 - Every published number must trace to a log or result file. Describe current behavior only (no stale "before fix" notes or cross-table footnotes); use relative links (`docker.md#memory-guard`).
+
+### Changelog & releases
+- Keep `CHANGELOG.md` free of boilerplate intro paragraphs (`# Changelog` goes straight into newest-first `## vX.Y.Z (YYYY-MM-DD): summary` entries covering both `libstrix` and `asf0/strix-vllm`, following semantic versioning).
+- Order each release entry for humans first (omit sections that do not apply):
+  1. `### Highlights` — 3–5 plain-English bullets, outcomes and numbers first.
+  2. `### Performance & Efficiency` — compact Before vs. After table using measured numbers from `docs/performance.md` / `docs/docker.md`.
+  3. `### New Models & Recipes`
+  4. `### Features`
+  5. `### Bug Fixes`
+  6. `### Trade-offs & Breaking Changes`
+  7. `<details><summary>Technical & kernel details</summary>` — collapsible block for HIP kernel names, C++ dispatch changes, and `strix-vllm` fork sync commits.
+- **To cut a release:** add/rename the top `## vX.Y.Z (date): summary` entry in `CHANGELOG.md`, bump `version` in `pyproject.toml`, pin the fork commit in `docker/strix-vllm.ref`, commit, tag that fork commit `strix/vX.Y.Z` in `asf0/strix-vllm` (upstream vLLM owns plain `vX.Y.Z` tags there), and push tag `vX.Y.Z` here. `.github/workflows/image.yml` publishes `ghcr.io/asf0/strix-vllm:X.Y.Z` (`:latest` when highest), the GitHub release using the top `## ` block of `CHANGELOG.md`, and `libstrix-recipes-X.Y.Z.zip`.
