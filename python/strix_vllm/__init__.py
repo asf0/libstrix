@@ -170,27 +170,44 @@ def _strix_build_id() -> bytes:
     return b"no strix/_C.buildid"
 
 
+_CACHE_SKIP_FILES = {"startup.py", "prefetch.py"}
+_CACHE_SKIP_ENV = {
+    "STRIX_PREFETCH",
+    "STRIX_MIN_AVAIL_GB",
+    "STRIX_MIN_GPU_FREE_GB",
+    "STRIX_NPU_DIAG",
+    "STRIX_DENSE_W8_CHECK",
+    "STRIX_TRIM_CUDAGRAPHS",
+}
+
+
 def _cache_factor(active: bool) -> str:
-    """Whether the plugin is active, every STRIX_* env var, a digest of the
-    plugin's Python source and the build id of _C.so.
+    """Whether the plugin is active, graph-relevant STRIX_* env vars, a digest
+    of graph-relevant plugin Python sources and the build id of _C.so.
 
     Some swaps (OOT norm, W8A16 apply, GEMM wrapper) live in code that
     torch.compile traces, and vLLM keys its compile caches on its own env vars
     and config only, so without this a graph traced with the plugin off (or an
     older plugin) is replayed with it on. Activity counts on its own: a host
     whose first GPU is not the gfx1151 traces with the plugin inactive.
-    Every STRIX_* switch counts, not only STRIX_DISABLE / STRIX_ENABLE: one
-    that changes the shapes of tensors the traced graph takes would make a
-    cached graph replayed with the other setting fail its size guards. An
-    unrelated one only costs a compile. Routing that runs in C++ (inside
-    _C.so) counts through the build id.
+    Startup-only files and runtime/diagnostic switches that do not alter
+    traced graphs are excluded so editing them never triggers a cold recompile.
+    Routing that runs in C++ (inside _C.so) counts through the build id.
     """
     h = hashlib.sha256(b"active" if active else b"inactive")
     # Empty counts as unset (compose passes every switch, mostly empty).
-    for key in sorted(k for k, v in os.environ.items() if k.startswith("STRIX_") and v):
+    for key in sorted(
+        k
+        for k, v in os.environ.items()
+        if k.startswith("STRIX_")
+        and v
+        and k not in _CACHE_SKIP_ENV
+        and not k.startswith("STRIX_TEST_")
+    ):
         h.update(f"{key}={os.environ[key]};".encode())
     for f in sorted(Path(__file__).parent.glob("*.py")):
-        h.update(f.read_bytes())
+        if f.name not in _CACHE_SKIP_FILES:
+            h.update(f.read_bytes())
     spec = importlib.util.find_spec("strix")
     for d in (spec.submodule_search_locations or []) if spec else []:
         for f in sorted(Path(d).glob("*.py")):

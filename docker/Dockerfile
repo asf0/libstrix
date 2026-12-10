@@ -308,8 +308,7 @@ EOF
 FROM ${UBUNTU} AS runtime-base
 ENV DEBIAN_FRONTEND=noninteractive \
     VIRTUAL_ENV=/opt/venv \
-    PATH=/opt/venv/bin:$PATH \
-    PYTHONDONTWRITEBYTECODE=1
+    PATH=/opt/venv/bin:$PATH
 # Triton compiles its C launcher stub with gcc and Python headers at first use.
 # g++ and static Python/libc archives are not needed at runtime.
 RUN apt-get update && apt-get install -y --no-install-recommends \
@@ -353,6 +352,7 @@ COPY --from=builder /src/libstrix/LICENSES /opt/strix/LICENSES
 # Compile, Triton and HF caches go to /cache; the recipes mount a persistent
 # host directory there by default, or a tmpfs for local test runs.
 ENV XDG_CACHE_HOME=/cache \
+    PYTHONPYCACHEPREFIX=/cache/pycache \
     VLLM_CACHE_ROOT=/cache/vllm \
     TRITON_CACHE_DIR=/cache/triton \
     HF_HOME=/cache/huggingface

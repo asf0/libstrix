@@ -77,7 +77,7 @@ architectures (`ARCH_GATED` in [\_\_init\_\_.py](../python/strix_vllm/__init__.p
 | `hc_ops` | `hc_silu_bf16`, `hc_gate_mix_bf16`, `hc_combine_bf16`, `grouped_gemma_rmsnorm_bf16` | Remaining Qwen4Exp HC ops (also toggleable by individual kernel name) | bf16, `hc_count` 1..8, 16B aligned |
 | `hc_dec_mix` | `hc_dec_mix` | Fused 2/3-launch `combine_and_mix` at decode/verify (`<= 8` rows) on `dense_w8` | `hc_count=4`, per-stream norm, Flash-Next & Qwen4 |
 | `hc_prefill_mix` | `hc_prefill_mix_bf16` | **Opt-in** (`STRIX_ENABLE=hc_prefill_mix` or `hc_prefill_mix_all`): 3-kernel prefill HC fusion | `>= STRIX_HC_PF_MIN_ROWS` (512); off by default (chain with `hc_combine_norm_inj` is faster) |
-| `dense_w8` | `w8a16_skinny_gemm` | Arch-gated int8 decode copies (`<= 5`, or `6..8` past 8M elements) | bf16 2D weights, `K % 16 == 0`, vision excluded |
+| `dense_w8` | `w8a16_skinny_gemm` | Arch-gated int8 decode copies (`<= 5`, or `6..8` past 8M elements); load check once per geometry (`STRIX_DENSE_W8_CHECK=all` checks every layer) | bf16 2D weights, `K % 16 == 0`, vision excluded |
 | `dense_w8_verify` | `w8a16_stream_gemm` on `dense_w8` copies | Arch-gated `9..64`-row verify GEMMs (Raon-1-mini, Qwen4, Inkling 2 Mini) | needs `dense_w8`; `STRIX_DENSE_W8_STREAM_MIN` |
 | `dense_kmajor` | hipBLASLt (K-major view) | Re-lays `2048 x 512` `dense_w8` weights (Qwen4 shared `down_proj`) K-major for prefill | bf16 `2048 x 512` with `dense_w8` copy |
 | `draft_head` | FP8 copy or `w4a16_skinny_gemm` shortlist | Draft-shared LM head as private FP8 copy or int4 shortlist (`STRIX_DRAFT_HEAD_W4`, `STRIX_DRAFT_HEAD_W4_K`) | bf16 LM head, `<= 16` draft rows |
@@ -119,15 +119,19 @@ architectures (`ARCH_GATED` in [\_\_init\_\_.py](../python/strix_vllm/__init__.p
 | `kda_chunk` | `kda_chunk_fwd_k128_v128_c64_bf16` | 2-launch RDA chunk prefill (`STRIX_KDA_SCAN=1` selects LDS scan) with fused `v_scale` | head 128, bf16, L2 norm in kernel |
 | `npu` | XDNA2 NPU chains (`csrc/npu`) | Prefill input projections on NPU (`STRIX_NPU_MAX_UTIL=0.82`); see [NPU prefill](#npu-prefill) | usable `/dev/accel/accel0`, `--gpu-memory-utilization <= 0.82` |
 | `npu_epilogue_fused` | `npu_chain_epilogue_fused` | Combines multi-destination/multi-half NPU chain epilogues per bank | needs `npu`, `<= 16` tiles, `<= 4` chunks/tile |
-| `startup` | none (`startup.py`) | Startup plan cache, skipped encoder profile when KV fixed, GPU dtype conversion | disabled for A/B (`STRIX_PREFETCH=0` disables prefetch) |
+| `startup` | none (`startup.py`) | Startup plan cache, skipped encoder profile when KV fixed, GPU dtype conversion, low-concurrency CUDA graph trimming (`STRIX_TRIM_CUDAGRAPHS=0` disables), `PYTHONPYCACHEPREFIX=/cache/pycache` | disabled for A/B (`STRIX_PREFETCH=0` disables prefetch) |
 
 **Runtime checks & compile cache:** Most switches gate class registration in
 Python (`strix_vllm.disabled`), while C++ dispatchers (`csrc/dispatch/common.h`
 `env::disabled` / `env::enabled`) check `moe_w4a8`, `moe_w4a16_decode`,
 `w4a16_stream`, `w8a16_stream`, `inkling2_moe_*`, `inkling2_loop_*`, and
-`moe_w8a8_pair` / `moe_w4a8_pair`. `STRIX_VLLM_CACHE_KEY` hashes all non-empty
+`moe_w8a8_pair` / `moe_w4a8_pair`. `STRIX_VLLM_CACHE_KEY` hashes graph-relevant
 `STRIX_*` env vars, plugin + `strix` Python sources, and `_C.buildid` into
-vLLM's compile key so flag flips never replay stale graphs.
+vLLM's compile key so flag flips never replay stale graphs, while excluding
+startup-only files (`startup.py`, `prefetch.py`) and runtime-only `STRIX_*`
+switches (`STRIX_PREFETCH`, `STRIX_MIN_AVAIL_GB`, `STRIX_MIN_GPU_FREE_GB`,
+`STRIX_NPU_DIAG`, `STRIX_DENSE_W8_CHECK`, `STRIX_TRIM_CUDAGRAPHS`) so
+edits or toggles do not invalidate compiled graphs.
 
 ## int8 LM head
 

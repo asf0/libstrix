@@ -142,11 +142,136 @@ def _patch_copy_weight() -> None:
             mod.copy_weight_ = copy_weight_
 
 
+def _trim_cudagraph_sizes(vllm_config) -> None:
+    """Trim default prefill/shared CUDA graph sizes for low-concurrency runs.
+
+    vLLM sizes the default prefill grid up to 2 * max_num_seqs * decode_query_len
+    (e.g. 12 prefill graphs up to 48 tokens for max_num_seqs=8, MTP=2). For
+    max_num_seqs <= 8 without user-specified capture sizes, capping prefill
+    graphs at max_num_seqs * decode_query_len over [1, 2, 4] and
+    {n * decode_query_len for n in (1, 2, 4, max_num_seqs)} cuts capture count
+    while keeping every decode request size intact.
+    """
+    from vllm.config.compilation import CUDAGraphMode
+
+    cc = vllm_config.compilation_config
+    mc = vllm_config.model_config
+    sc = vllm_config.scheduler_config
+    if (
+        mc is None
+        or sc is None
+        or mc.enforce_eager
+        or cc.cudagraph_mode == CUDAGraphMode.NONE
+        or sc.max_num_seqs > 8
+    ):
+        return
+
+    max_num_seqs = sc.max_num_seqs
+    decode_query_len = getattr(vllm_config, "uniform_decode_query_len", 1) or 1
+    max_num_tokens = sc.max_num_batched_tokens
+    cap = min(max_num_seqs * decode_query_len, max_num_tokens)
+    if cap < 1:
+        return
+
+    trimmed_prefill = sorted(
+        {
+            s
+            for s in ([1, 2, 4] + [n * decode_query_len for n in (1, 2, 4, max_num_seqs) if n <= max_num_seqs])
+            if 1 <= s <= cap
+        }
+    )
+    old_prefill = list(getattr(cc, "prefill_cudagraph_capture_token_sizes", None) or [])
+    old_sizes = list(cc.cudagraph_capture_sizes or [])
+    if not old_sizes:
+        return
+
+    # Preserve all decode token sizes (target + draft) that vLLM computed.
+    decode_tokens: set[int] = set()
+    decode_reqs = list(getattr(cc, "decode_cudagraph_capture_request_sizes", None) or [])
+    try:
+        q_lens = vllm_config.get_decode_cudagraph_query_lens(decode_query_len)
+    except Exception:
+        q_lens = {decode_query_len: max_num_seqs}
+    for n in decode_reqs:
+        for q in q_lens:
+            if n * q <= cap:
+                decode_tokens.add(n * q)
+    if hasattr(vllm_config, "get_draft_decode_cudagraph_request_sizes"):
+        for n in vllm_config.get_draft_decode_cudagraph_request_sizes():
+            if n <= cap:
+                decode_tokens.add(n)
+    spec = getattr(vllm_config, "speculative_config", None)
+    if spec is not None and getattr(spec, "enable_adaptive_verification", False):
+        if hasattr(vllm_config, "get_varlen_decode_cudagraph_token_sizes"):
+            for n in vllm_config.get_varlen_decode_cudagraph_token_sizes(decode_query_len):
+                if n <= cap:
+                    decode_tokens.add(n)
+
+    if cc.cudagraph_mode.mixed_mode() == CUDAGraphMode.NONE:
+        new_sizes = sorted(s for s in old_sizes if s <= cap)
+        new_prefill = old_prefill
+    else:
+        new_prefill = (
+            trimmed_prefill
+            if (not old_prefill or len(trimmed_prefill) < len(old_prefill))
+            else old_prefill
+        )
+        new_sizes = sorted(decode_tokens | set(new_prefill))
+        if not new_sizes:
+            new_sizes = trimmed_prefill
+
+    if len(new_sizes) < len(old_sizes) or len(new_prefill) < len(old_prefill):
+        if cc.prefill_cudagraph_capture_token_sizes is not None:
+            cc.prefill_cudagraph_capture_token_sizes = new_prefill
+            cc.max_prefill_cudagraph_capture_tokens = max(new_prefill, default=0)
+        cc.cudagraph_capture_sizes = new_sizes
+        cc.max_cudagraph_capture_size = max(new_sizes, default=0)
+        cc.post_init_cudagraph_sizes()
+        logger.info_once(
+            "libstrix: trimmed cudagraph_capture_sizes from %d to %d sizes (prefill %d -> %d, max=%d)",
+            len(old_sizes),
+            len(new_sizes),
+            len(old_prefill),
+            len(new_prefill),
+            cc.max_cudagraph_capture_size,
+        )
+
+
+def _patch_cudagraph_sizes() -> None:
+    if os.environ.get("STRIX_TRIM_CUDAGRAPHS", "1") == "0":
+        return
+    from vllm.config.vllm import VllmConfig
+
+    orig = getattr(VllmConfig, "_set_cudagraph_sizes", None)
+    if orig is None or getattr(orig, "strix_wrapped", False):
+        return
+
+    _EXPLICIT_ATTRS = (
+        "cudagraph_capture_sizes",
+        "max_cudagraph_capture_size",
+        "prefill_cudagraph_capture_token_sizes",
+        "max_prefill_cudagraph_capture_tokens",
+        "decode_cudagraph_capture_request_sizes",
+        "max_decode_cudagraph_capture_requests",
+    )
+
+    def _set_cudagraph_sizes(self):
+        cc = self.compilation_config
+        explicit = any(getattr(cc, a, None) is not None for a in _EXPLICIT_ATTRS)
+        orig(self)
+        if not explicit:
+            _trim_cudagraph_sizes(self)
+
+    _set_cudagraph_sizes.strix_wrapped = True
+    VllmConfig._set_cudagraph_sizes = _set_cudagraph_sizes
+
+
 def register() -> None:
     from vllm.v1.worker import gpu_worker, startup_plan
     from vllm.v1.worker.gpu import model_runner
 
     _patch_copy_weight()
+    _patch_cudagraph_sizes()
 
     fingerprint = startup_plan.compute_plan_fingerprint
     if not getattr(fingerprint, "strix_wrapped", False):

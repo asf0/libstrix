@@ -296,7 +296,9 @@ def _hc_cam_chain(residual, block_output, injection, norm_w, w_down, w_up, eps, 
                 hc,
             )
             low_down = torch.mm(xn, w_down[:low].t())
-            lowrank = hc_ops._hc_silu(low_down, hc)
+            lowrank = (getattr(hc_ops, "_hc_silu", None) or hc_ops.hc_silu)(
+                low_down, hc
+            )
             y = _hc_up_gate_mix(xn, lowrank, w_up, hc, _hc_unfused)
             return out, y, next_inj
 
@@ -314,7 +316,7 @@ def _hc_cam_chain(residual, block_output, injection, norm_w, w_down, w_up, eps, 
 
     lin = types.SimpleNamespace(weight=w_down, _strix_w8=dense_w8.lookup(w_down))
     down = _HC_LIN_METHOD.apply(lin, xn)
-    lowrank = hc_ops._hc_silu(down[:, :low], hc)
+    lowrank = (getattr(hc_ops, "_hc_silu", None) or hc_ops.hc_silu)(down[:, :low], hc)
     y = _hc_up_gate_mix(xn, lowrank, w_up, hc, _hc_unfused)
     return out, y, down[:, low : low + hc]
 
@@ -614,7 +616,7 @@ def _register_hc_combine_norm() -> None:
                 hc_count,
             )
             return out, y
-        return hc._hc_combine_norm(
+        return orig(
             residual, block_output, injection_logits, norm_weight, eps, hc_count
         )
 
@@ -1134,13 +1136,15 @@ def _register_qsa_gate_mul() -> None:
         return
     _encode_layer_name = getattr(qsa_mod, "_encode_layer_name", None)
     cls = getattr(qsa_mod, "Qwen4ExpQSAAttention", None)
-    if (
-        cls is None
-        or _encode_layer_name is None
-        or getattr(cls.forward, "_strix_gate_mul", False)
-        or not hasattr(qsa_mod, "qwen4_exp_qsa_prepare_with_output")
-        or not hasattr(qsa_mod, "qwen4_exp_qsa_with_output")
-    ):
+    if cls is None or getattr(cls.forward, "_strix_gate_mul", False):
+        return
+    has_legacy = (
+        _encode_layer_name is not None
+        and hasattr(qsa_mod, "qwen4_exp_qsa_prepare_with_output")
+        and hasattr(qsa_mod, "qwen4_exp_qsa_with_output")
+    )
+    has_eager = hasattr(cls, "_run_qsa")
+    if not has_legacy and not has_eager:
         return
     hip_op = torch.ops.strix.fused_sigmoid_gate_mul_bf16
     if not hasattr(torch.ops.vllm, "strix_qsa_sigmoid_gate_mul"):
@@ -1180,28 +1184,40 @@ def _register_qsa_gate_mul() -> None:
     ) -> torch.Tensor:
         qkv, _ = self.qkv_proj(hidden_states)
         num_tokens = hidden_states.shape[0]
-        encoded_layer_name = _encode_layer_name(self.layer_name)
         if self.use_fused_qsa_prepare:
             # Norm/RoPE/gate and the K/V cache write happen inside the op.
             attn_output = qkv.new_empty(num_tokens, self.num_heads, self.head_dim)
             gate = torch.empty_like(attn_output)
-            if current_platform.opaque_attention_op():
-                torch.ops.vllm.qwen4_exp_qsa_prepare_with_output(
-                    hidden_states,
-                    positions,
-                    qkv,
-                    attn_output,
-                    gate,
-                    encoded_layer_name,
-                )
+            if has_legacy:
+                encoded_layer_name = _encode_layer_name(self.layer_name)
+                if current_platform.opaque_attention_op():
+                    torch.ops.vllm.qwen4_exp_qsa_prepare_with_output(
+                        hidden_states,
+                        positions,
+                        qkv,
+                        attn_output,
+                        gate,
+                        encoded_layer_name,
+                    )
+                else:
+                    qsa_mod.qwen4_exp_qsa_prepare_with_output(
+                        hidden_states,
+                        positions,
+                        qkv,
+                        attn_output,
+                        gate,
+                        encoded_layer_name,
+                    )
             else:
-                qsa_mod.qwen4_exp_qsa_prepare_with_output(
+                self._run_qsa(
                     hidden_states,
                     positions,
-                    qkv,
+                    None,
+                    None,
+                    None,
                     attn_output,
-                    gate,
-                    encoded_layer_name,
+                    qkv=qkv,
+                    gate=gate,
                 )
             flat_output = torch.ops.vllm.strix_qsa_sigmoid_gate_mul(
                 attn_output.view(num_tokens, -1),
@@ -1215,26 +1231,30 @@ def _register_qsa_gate_mul() -> None:
         key = k.view(num_tokens, self.num_kv_heads, self.head_dim)
         value = v.view(num_tokens, self.num_kv_heads, self.head_dim)
         attn_output = torch.empty_like(query)
-        if current_platform.opaque_attention_op():
-            torch.ops.vllm.qwen4_exp_qsa_with_output(
-                hidden_states,
-                positions,
-                query,
-                key,
-                value,
-                attn_output,
-                encoded_layer_name,
-            )
+        if has_legacy:
+            encoded_layer_name = _encode_layer_name(self.layer_name)
+            if current_platform.opaque_attention_op():
+                torch.ops.vllm.qwen4_exp_qsa_with_output(
+                    hidden_states,
+                    positions,
+                    query,
+                    key,
+                    value,
+                    attn_output,
+                    encoded_layer_name,
+                )
+            else:
+                qsa_mod.qwen4_exp_qsa_with_output(
+                    hidden_states,
+                    positions,
+                    query,
+                    key,
+                    value,
+                    attn_output,
+                    encoded_layer_name,
+                )
         else:
-            qsa_mod.qwen4_exp_qsa_with_output(
-                hidden_states,
-                positions,
-                query,
-                key,
-                value,
-                attn_output,
-                encoded_layer_name,
-            )
+            self._run_qsa(hidden_states, positions, query, key, value, attn_output)
         flat_output = attn_output.view(num_tokens, -1)
         if gate is not None:
             flat_output = torch.ops.vllm.strix_qsa_sigmoid_gate_mul(
@@ -1263,7 +1283,9 @@ def _hc_up_gate_mix(x, lowrank, weight, hc_count, unfused):
             # Decode: the int8 copy dense_w8 made of input_mix_weight_up.
             w_q, w_s, group, cu = w8
             gate = torch.ops.strix.w8a16_skinny_gemm(w_q, lowrank, w_s, None, cu, group)
-            return hc._hc_gate_mix(x, gate, hc_count)
+            return (getattr(hc, "_hc_gate_mix", None) or hc.hc_gate_mix)(
+                x, gate, hc_count
+            )
     if not (
         hc_count == 4
         and x.shape[0] >= _HC_MIN_ROWS
@@ -1284,7 +1306,7 @@ def _hc_unfused(x, lowrank, weight, hc_count):
     from vllm.models.qwen4_exp.amd.ops import hc
 
     gate = dispatch_unquantized_gemm()(None, lowrank, weight)
-    return hc._hc_gate_mix(x, gate, hc_count)
+    return (getattr(hc, "_hc_gate_mix", None) or hc.hc_gate_mix)(x, gate, hc_count)
 
 
 def _register_hc_up_gate_mix() -> None:

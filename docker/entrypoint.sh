@@ -17,6 +17,15 @@
 # the kernel OOM-kills the host while MemAvailable still looks healthy.
 # 0 disables either check.
 set -euo pipefail
+# Store Python bytecode under /cache/pycache instead of /opt/venv so the
+# runtime image stays small while warm boots skip re-parsing Python modules.
+if [ -w /cache ]; then
+  unset PYTHONDONTWRITEBYTECODE
+  export PYTHONPYCACHEPREFIX="${PYTHONPYCACHEPREFIX:-/cache/pycache}"
+  mkdir -p "$PYTHONPYCACHEPREFIX"
+else
+  export PYTHONDONTWRITEBYTECODE=1
+fi
 # Compose passes unset switches as empty strings; vLLM cannot parse an empty
 # VLLM_ENABLE_STARTUP_PLAN (the plugin then picks its default).
 [ -n "${VLLM_ENABLE_STARTUP_PLAN:-}" ] || unset VLLM_ENABLE_STARTUP_PLAN

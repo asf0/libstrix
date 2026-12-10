@@ -1,5 +1,53 @@
 # Changelog
 
+## v0.3.2 (2026-12-10): 20–23% faster warm startup, +1.6 GiB KV cache
+
+Fork commit: `d28f25084c` (branch `v0.3.x`).
+
+### Highlights
+
+- **20–22.5% faster warm startups & 15% faster cold starts:** Runtime Python
+  bytecode caching (`PYTHONPYCACHEPREFIX=/cache/pycache`), shape-deduplicated
+  `dense_w8` load checks, and trimmed low-concurrency prefill CUDA graph
+  capture sizes cut warm startup by **13–14 s** and cold startup by **20 s**
+  without increasing the Docker image size.
+- **+1.6 GiB more KV cache & smaller HIP graph pool:** Trimming unused prefill
+  CUDA graph capture sizes (`max_num_seqs <= 8`) frees ~1.65 GiB of GPU memory
+  for KV cache (`42.0 → 43.6 GiB` on Qwen4-35B-A3B GPTQ-Int4, `27.8 → 29.5 GiB`
+  on Qwen4-35B-A3B FP8) while preserving every decode capture size.
+- **Smarter compile-cache invalidation:** Startup-only modules (`startup.py`,
+  `prefetch.py`) and runtime-only switches no longer invalidate `torch.compile`
+  caches across edits or toggles.
+
+### Performance & Efficiency
+
+Measured via `bench/container/startup_profile.py` at default `GPU_UTIL=0.80` (`CACHE=/dev/shm/strix-cache`):
+
+| Metric | v0.3.1 | v0.3.2 | Change |
+| --- | ---: | ---: | ---: |
+| `qwen4-35b-a3b-gptq-int4` cold startup | 138.4 s | **118.0 s** | **−14.7%** (−20.3 s) |
+| `qwen4-35b-a3b-gptq-int4` warm startup | 60.8 s | **47.1 s** | **−22.5%** (−13.7 s) |
+| `qwen4-35b-a3b-gptq-int4` KV cache | 42.00 GiB | **43.64 GiB** | **+1.64 GiB** |
+| `qwen4-35b-a3b-fp8` warm startup | 65.6 s | **52.4 s** | **−20.1%** (−13.2 s) |
+| `qwen4-35b-a3b-fp8` KV cache | 27.84 GiB | **29.49 GiB** | **+1.65 GiB** |
+
+### Features
+
+- Added [startup_profile.py](bench/container/startup_profile.py) for 0.25 s-resolution cold/warm startup phase profiling and before/after JSON comparison.
+- Added `STRIX_TRIM_CUDAGRAPHS=0` (opt-out of low-concurrency prefill CUDA graph trimming) and `STRIX_DENSE_W8_CHECK=all` (per-layer `dense_w8` load verification).
+
+<details>
+<summary>Technical & kernel details</summary>
+
+- `docker/Dockerfile` & `docker/entrypoint.sh`: drops global `PYTHONDONTWRITEBYTECODE=1` at runtime (retained for the image build check only) and exports `PYTHONPYCACHEPREFIX=/cache/pycache` when `/cache` is writable.
+- `python/strix_vllm/startup.py`: wraps `VllmConfig._set_cudagraph_sizes` when `max_num_seqs <= 8` and no explicit capture sizes are configured, capping prefill capture sizes at `max_num_seqs * decode_query_len` while preserving all decode request capture sizes.
+- `python/strix_vllm/dense_w8.py`: caches `dense_w8_convert` check verdicts per `(N, K, dtype, cu)` geometry and calls `dense_w8_quantize` directly on repeat geometries.
+- `python/strix_vllm/__init__.py`: excludes `startup.py`, `prefetch.py`, and non-graph `STRIX_*` switches from `STRIX_VLLM_CACHE_KEY`.
+- Includes `5a06f6e` (`python/strix_vllm/qwen4_exp.py`: Qwen4Exp eager HC and QSA hooks after upstream `#73162`).
+- `strix-vllm` fork stays pinned at `d28f25084c` (tag `strix/v0.3.2`).
+
+</details>
+
 ## v0.3.1 (2026-12-10): 57% smaller Docker image
 
 Fork commit: `d28f25084c` (branch `v0.3.x`).

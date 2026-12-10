@@ -90,9 +90,18 @@ Because GPU memory is shared host RAM, [entrypoint.sh](../docker/entrypoint.sh) 
 
 ## Startup
 
-Cold starts read weights into the page cache while vLLM boots via [prefetch.py](../python/strix_vllm/prefetch.py) (`STRIX_PREFETCH=0` disables), cache sized KV plans under `CACHE/vllm/startup_plan/` (`VLLM_ENABLE_STARTUP_PLAN`), skip redundant multimodal encoder profiling when KV size is fixed, free profile activation caches before KV allocation, and convert fp16-to-bf16 weight metadata (e.g. AWQ scales) on GPU (`STRIX_DISABLE=startup` disables all except prefetch):
+Cold starts read weights into the page cache while vLLM boots via [prefetch.py](../python/strix_vllm/prefetch.py) (`STRIX_PREFETCH=0` disables), cache sized KV plans under `CACHE/vllm/startup_plan/` (`VLLM_ENABLE_STARTUP_PLAN`), skip redundant multimodal encoder profiling when KV size is fixed, free profile activation caches before KV allocation, convert fp16-to-bf16 weight metadata (e.g. AWQ scales) on GPU, store Python `.pyc` bytecode in `CACHE/pycache` (`PYTHONPYCACHEPREFIX=/cache/pycache`) rather than baking it into the image, deduplicate `dense_w8` load-time checks by weight shape (`STRIX_DENSE_W8_CHECK=all` checks every layer), and trim default prefill CUDA graph capture sizes on low-concurrency recipes (`max_num_seqs <= 8` without explicit capture sizes; `STRIX_TRIM_CUDAGRAPHS=0` disables). `STRIX_DISABLE=startup` disables all plugin startup optimizations except prefetch and bytecode caching:
 
-| recipe (`GPU_UTIL=0.55` unless noted) | cold | cold (`STRIX_PREFETCH=0 STRIX_DISABLE=startup`) | warm | warm (`STRIX_PREFETCH=0 STRIX_DISABLE=startup`) |
+Measured with [startup_profile.py](../bench/container/startup_profile.py) (`strix-vllm:test` on `strix-vllm:compact`, `CACHE=/dev/shm/strix-cache`, default `GPU_UTIL=0.80`):
+
+| recipe | cold | warm |
+| --- | ---: | ---: |
+| `qwen4-35b-a3b-gptq-int4` | 118 s | 47 s |
+| `qwen4-35b-a3b-fp8` | — | 52 s |
+
+A/B baseline (`STRIX_PREFETCH=0 STRIX_DISABLE=startup`) vs. plugin startup on (prior image, `GPU_UTIL=0.55` unless noted):
+
+| recipe | cold | cold (`STRIX_PREFETCH=0 STRIX_DISABLE=startup`) | warm | warm (`STRIX_PREFETCH=0 STRIX_DISABLE=startup`) |
 | --- | ---: | ---: | ---: | ---: |
 | `qwen3.8-27b-fp8-dflash2` | 269 s | 295 s | 50 s | 81 s |
 | `gemma-4-26b-a4b-awq-int4` | 172 s | 215 s | 55 s | 87 s |
@@ -103,4 +112,4 @@ Cold starts read weights into the page cache while vLLM boots via [prefetch.py](
 - **Full image build:** Run `docker/build-and-push.sh` (tags `ghcr.io/asf0/strix-vllm:<libstrix>-<fork>`, plus `:latest` when `PUSH=1`; `STRIX_VLLM_LOCAL=/path/to/strix-vllm` builds a non-pushed `strix-vllm:local` from a local fork checkout; `TOOLCHAIN=<image>` reuses a prebuilt toolchain stage).
 - **Fast dev overlay:** `STRIX_VLLM=/path/to/strix-vllm STRIX_C_SO=python/strix/_C.so docker/build-test-image.sh` layers Python / `_C.so` changes onto the base image as `strix-vllm:test` in seconds.
 - **Releases:** Pushing tag `vX.Y.Z` triggers `.github/workflows/image.yml` to build `docker/strix-vllm.ref`, publish `ghcr.io/asf0/strix-vllm:X.Y.Z`, and attach `libstrix-recipes-X.Y.Z.zip`.
-- **Runtime image trimming:** Keeps only runtime libraries and dependencies needed by the recipes (`pytest`, `opentelemetry-api`, `apache-tvm-ffi`, and slim `mistral-common`/`pycountry` without `data/` or `locales/` stay). Leaves out the build-stage ROCm compiler (`hipcc`/clang/lld), `g++`/static archives/docs, CUDA Triton binaries (~370 MB), `libproton`, `FileCheck`, NVIDIA Helion configs, unreferenced ROCm libraries/kpacks/headers/tools (`libMIOpenCKGroupedConv_gfx1151.so`, unused `.kpack`s, OpenBLAS64, profiler/debugger/hipify/video-decode libs), PyTorch C++ tests, headers, and AOTriton flash backward/forward zips, non-kpack ELF debug symbols (`strip --strip-unneeded`), Python `.pyc` bytecode (`PYTHONDONTWRITEBYTECODE=1`), and unused build, cloud, telemetry, plotting, ONNX, video (`opencv-python-headless`), and audio (`scipy`, `torchaudio`) wheels, plus runtime-JIT packages (`tilelang`, `flydsl`, `aiter`). See [Dockerfile](../docker/Dockerfile) if adding them back (e.g. DeepSeek V4 / GLM-5-Next tilelang mHC layers).
+- **Runtime image trimming:** Keeps only runtime libraries and dependencies needed by the recipes (`pytest`, `opentelemetry-api`, `apache-tvm-ffi`, and slim `mistral-common`/`pycountry` without `data/` or `locales/` stay). Leaves out the build-stage ROCm compiler (`hipcc`/clang/lld), `g++`/static archives/docs, CUDA Triton binaries (~370 MB), `libproton`, `FileCheck`, NVIDIA Helion configs, unreferenced ROCm libraries/kpacks/headers/tools (`libMIOpenCKGroupedConv_gfx1151.so`, unused `.kpack`s, OpenBLAS64, profiler/debugger/hipify/video-decode libs), PyTorch C++ tests, headers, and AOTriton flash backward/forward zips, non-kpack ELF debug symbols (`strip --strip-unneeded`), Python `.pyc` bytecode (omitted via `PYTHONDONTWRITEBYTECODE=1` during the build check only and written to `PYTHONPYCACHEPREFIX=/cache/pycache` at runtime when `/cache` is writable), and unused build, cloud, telemetry, plotting, ONNX, video (`opencv-python-headless`), and audio (`scipy`, `torchaudio`) wheels, plus runtime-JIT packages (`tilelang`, `flydsl`, `aiter`). See [Dockerfile](../docker/Dockerfile) if adding them back (e.g. DeepSeek V4 / GLM-5-Next tilelang mHC layers).

@@ -101,3 +101,29 @@ def test_cache_factor_hashes_the_build_id(fake_strix, monkeypatch):
     assert len({none, a, b}) == 3
     assert strix_vllm._cache_factor(True) == b and strix_vllm._cache_factor(False) != b
     assert "strix" not in sys.modules  # found without importing it
+
+
+def test_cache_factor_skips_non_graph_env_vars(fake_strix, monkeypatch):
+    strix_vllm, _ = fake_strix
+    for k in [k for k in os.environ if k.startswith("STRIX_")]:
+        monkeypatch.delenv(k)
+    base = strix_vllm._cache_factor(True)
+    for var, val in (
+        ("STRIX_PREFETCH", "1"),
+        ("STRIX_MIN_AVAIL_GB", "12"),
+        ("STRIX_MIN_GPU_FREE_GB", "8"),
+        ("STRIX_NPU_DIAG", "1"),
+        ("STRIX_DENSE_W8_CHECK", "all"),
+        ("STRIX_TRIM_CUDAGRAPHS", "0"),
+        ("STRIX_TEST_FOO", "bar"),
+    ):
+        monkeypatch.setenv(var, val)
+        assert strix_vllm._cache_factor(True) == base, var
+    monkeypatch.setenv("STRIX_DISABLE", "norm")
+    disabled_key = strix_vllm._cache_factor(True)
+    assert disabled_key != base
+    monkeypatch.delenv("STRIX_DISABLE")
+    monkeypatch.setenv("STRIX_ENABLE", "dense_w8")
+    enabled_key = strix_vllm._cache_factor(True)
+    assert enabled_key != base and enabled_key != disabled_key
+    assert "strix" not in sys.modules

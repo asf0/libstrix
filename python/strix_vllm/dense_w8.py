@@ -174,6 +174,10 @@ def register() -> None:
     stats = {"layers": 0, "bytes": 0}
     # Decided at the first layer, while vLLM's config names the model.
     gate: dict[str, bool] = {}
+    # Cache self-check verdicts by (N, K, dtype, cu) so identical layer shapes
+    # skip redundant fp32 reference matmuls and GPU->CPU syncs at load time.
+    checked: dict[tuple[int, int, torch.dtype, int], int] = {}
+    check_all = os.environ.get("STRIX_DENSE_W8_CHECK", "").lower() in ("1", "all", "true")
 
     def convert(layer: torch.nn.Module) -> None:
         # STRIX_LM_HEAD_W8 converts the target's LM head itself.
@@ -214,13 +218,23 @@ def register() -> None:
             )
             return
         cu = num_compute_units()
-        # The copy, checked against the bf16 product on one random row.
-        w_q, w_s, group, status = torch.ops.strix.dense_w8_convert(w.data, cu)
-        if status == strix._C.DENSE_W8_CONVERT_REFUSED:
-            return
-        if status != strix._C.DENSE_W8_CONVERT_OK:
-            logger.warning_once("dense_w8: a layer's int8 copy disagrees; kept bf16")
-            return
+        geom = (w.size(0), w.size(1), w.dtype, cu)
+        if check_all or geom not in checked:
+            # First layer of this geometry (or STRIX_DENSE_W8_CHECK=all):
+            # check against the bf16 product on one random row.
+            w_q, w_s, group, status = torch.ops.strix.dense_w8_convert(w.data, cu)
+            if not check_all:
+                checked[geom] = status
+            if status == strix._C.DENSE_W8_CONVERT_REFUSED:
+                return
+            if status != strix._C.DENSE_W8_CONVERT_OK:
+                logger.warning_once("dense_w8: a layer's int8 copy disagrees; kept bf16")
+                return
+        else:
+            status = checked[geom]
+            if status != strix._C.DENSE_W8_CONVERT_OK:
+                return
+            w_q, w_s, group = torch.ops.strix.dense_w8_quantize(w.data)
         layer._strix_w8 = (w_q, w_s, group, cu)
         _kmajor(layer)
         _BY_WEIGHT[layer.weight.data_ptr()] = layer._strix_w8
