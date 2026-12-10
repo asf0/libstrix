@@ -18,7 +18,7 @@ repo=$(cd "$(dirname "$0")/../.." && pwd)
 # test runs do not write torch.compile/Triton artifacts to the SSD. Off by
 # default; CACHE_SIZE caps it (default 8g).
 if [ "${CACHE_TMPFS:-0}" = 1 ]; then
-  cache_mount=(--tmpfs "/cache:size=${CACHE_SIZE:-8g},mode=1777")
+  cache_mount=(--tmpfs "/cache:size=${CACHE_SIZE:-8g},mode=1777,exec")
 else
   cache=${CACHE:-$repo/docker/recipes/cache}
   mkdir -p "$cache"

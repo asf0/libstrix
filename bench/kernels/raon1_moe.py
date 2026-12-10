@@ -96,8 +96,8 @@ def main() -> None:
     hip = RK.hip_experts_ok(experts)
     print(f"hip experts: {hip}, tb cap {os.environ.get('STRIX_RAON_MOE_TB') or 8}")
     print(
-        f"{'shape':>6} {'tokens':>6} {'experts':>7} {'fork us':>9} {'round1 us':>10} "
-        f"{'triton us':>10} {'hip us':>9} {'experts us':>10} {'floor us':>9}"
+        f"{'shape':>6} {'tokens':>6} {'experts':>7} {'fork us':>9} {'prefill us':>10} "
+        f"{'hip us':>9} {'experts us':>10} {'floor us':>9}"
     )
     for shape in args.shapes.split(","):
         requests, per = (int(v) for v in shape.split("x"))
@@ -105,26 +105,18 @@ def main() -> None:
         base = torch.randn(requests, 1, H, device=dev)
         x = (base + args.noise * torch.randn(requests, per, H, device=dev)).reshape(-1, H)
         x = x.bfloat16().contiguous()
-        ids, _ = RK.route_decode(x, router, gate.e_score_correction_bias, K, 1.0)
+        ids, _ = RK.route_hip(x, router, gate.e_score_correction_bias, K, 1.0)
         distinct = int(ids.unique().numel())
         floor = distinct * (2 * I * H + H * I) * (1 + 1 / 32) / FLOOR_GBS / 1e3
 
         def fork():
             Raon1MiniMoE.forward_routed(moe, x)
 
-        def round1():
+        def prefill_path():
+            if raon1_mini._routed_layout is None:
+                return
             down, src2dst, w = raon1_mini._routed_layout(moe, x)
-            RK.combine(down, src2dst, w.reshape(-1), K, False)
-
-        def triton_path():
-            i, w = RK.route_decode(x, router, gate.e_score_correction_bias, K, 1.0)
-            act = RK.expert_gemv(
-                x, i, experts.w13_weight, experts.w13_weight_scale, K, True, (4.0, 25.0)
-            )
-            down = RK.expert_gemv(
-                act, i, experts.w2_weight, experts.w2_weight_scale, K, False
-            )
-            RK.combine(down, i, w, K, True)
+            RK.combine_hip(down, src2dst, w.reshape(-1), K, False)
 
         tb = RK.expert_tb(tokens)
 
@@ -135,21 +127,21 @@ def main() -> None:
             RK.expert_mxfp8(act, ids, experts.w2_weight, experts.w2_weight_scale, 1, tb)
 
         def hip_path():
-            i, w = RK.route_decode(x, router, gate.e_score_correction_bias, K, 1.0)
+            i, w = RK.route_hip(x, router, gate.e_score_correction_bias, K, 1.0)
             act = RK.expert_mxfp8(
                 x, i, experts.w13_weight, experts.w13_weight_scale, K, tb, (4.0, 25.0)
             )
             down = RK.expert_mxfp8(
                 act, i, experts.w2_weight, experts.w2_weight_scale, 1, tb
             )
-            RK.combine(down, i, w, K, True)
+            RK.combine_hip(down, i, w, K, True)
 
         def t(fn, ok=True):
             return f"{_time(fn, args.iters):.1f}" if ok else "-"
 
         print(
             f"{shape:>6} {tokens:6d} {distinct:7d} {t(fork, not args.skip_fork):>9} "
-            f"{t(round1, not args.skip_fork):>10} {t(triton_path, tokens <= RK.GEMV_MAX_TOKENS):>10} "
+            f"{t(prefill_path, not args.skip_fork and raon1_mini._routed_layout is not None):>10} "
             f"{t(hip_path, hip):>9} {t(hip_experts, hip):>10} {floor:9.1f}"
         )
 

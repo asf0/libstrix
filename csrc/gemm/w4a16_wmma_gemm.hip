@@ -106,7 +106,7 @@ __global__ __launch_bounds__(WAVES_M* WAVES_N* kWave) void w4a16_gemm_kernel(
 
   load(0);
   store();
-  __syncthreads();
+  barrier();
   for (int k0 = 0; k0 < K; k0 += kBK) {
     const bool more = k0 + kBK < K;
     if (more) load(k0 + kBK);
@@ -123,9 +123,11 @@ __global__ __launch_bounds__(WAVES_M* WAVES_N* kWave) void w4a16_gemm_kernel(
         for (int j = 0; j < FN; ++j) acc[i][j] = wmma_bf16(fa, fb[j], acc[i][j]);
       }
     }
-    __syncthreads();
-    if (more) store();
-    __syncthreads();
+    if (more) {
+      barrier();
+      store();
+      barrier();
+    }
   }
 
   // acc[i][j][e] = C[m wm*TM + i*16 + acc_row(e)][n wn*TN + j*16 + col]

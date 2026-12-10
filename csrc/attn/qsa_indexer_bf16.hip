@@ -69,7 +69,7 @@ __global__ __launch_bounds__(WM* WN* kWave) void qsa_indexer_kernel(
       *reinterpret_cast<uint4*>(s_k + key * kPitch + d) = v;
     }
   }
-  __syncthreads();
+  barrier();
 
   f32x8 score[FM][FN];
 #pragma unroll
@@ -153,21 +153,22 @@ void qsa_indexer_bf16(torch::Tensor& logits, torch::Tensor& visible,
   TORCH_CHECK(q.stride(0) % 8 == 0 && q.stride(1) % 8 == 0, "16-byte aligned q rows");
   const int rows = int(q.size(0)), columns = int(logits.size(1));
   if (rows == 0 || columns == 0) return;
-  // 64 x 64, 4 waves: larger tiles (64 x 128, 128 x 64, 32 x 128) were slower.
-  // Key tiles fastest in the grid (consecutive blocks share their Q rows in L2):
-  // 143 -> 47 ms at 16k rows over 64k context (64 x 128 / 128 x 128 / 128 x 64
-  // that way: 47 / 58 / 55 ms).
-  constexpr int BM = 64, BN = 64, WM = 2, WN = 2;
-  qsa_indexer_kernel<BM, BN, WM, WN, 4>
-      <<<dim3((columns + BN - 1) / BN, (rows + BM - 1) / BM), WM * WN * kWave, 0,
+  // 64 x 64, 4 waves (4x1 M x N warp split): each wave loads one Q fragment per
+  // K-step and reuses it across all four key fragments (11-14% faster than 2x2
+  // on gfx1151; larger tiles were slower). Key tiles walk fastest in the grid
+  // so consecutive blocks share Q rows in L2.
+  constexpr int BM = 64, BN = 64, kWarpM = 4, kWarpN = 1;
+  constexpr int kThreads = kWarpM * kWarpN * kWave;
+  qsa_indexer_kernel<BM, BN, kWarpM, kWarpN, 4>
+      <<<dim3((columns + BN - 1) / BN, (rows + BM - 1) / BM), kThreads, 0,
          at::hip::getCurrentHIPStream()>>>(
-          logits.data_ptr<float>(), visible.data_ptr<int32_t>(),
-          reinterpret_cast<const uint16_t*>(q.data_ptr()),
-          reinterpret_cast<const uint16_t*>(k_cache.data_ptr()),
-          block_table.data_ptr<int32_t>(), positions.data_ptr<int64_t>(),
-          seq_lens.data_ptr<int32_t>(), rows, columns, int(compress_ratio),
-          int(k_cache.size(1)), q.stride(0), q.stride(1), k_cache.stride(0),
-          k_cache.stride(1), logits.stride(0), float(1.0 / score_divisor));
+      logits.data_ptr<float>(), visible.data_ptr<int32_t>(),
+      reinterpret_cast<const uint16_t*>(q.data_ptr()),
+      reinterpret_cast<const uint16_t*>(k_cache.data_ptr()),
+      block_table.data_ptr<int32_t>(), positions.data_ptr<int64_t>(),
+      seq_lens.data_ptr<int32_t>(), rows, columns, int(compress_ratio),
+      int(k_cache.size(1)), q.stride(0), q.stride(1), k_cache.stride(0),
+      k_cache.stride(1), logits.stride(0), float(1.0 / score_divisor));
 }
 
 }  // namespace strix

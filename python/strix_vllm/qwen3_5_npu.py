@@ -11,9 +11,16 @@ other bank's next layer.
 Two differences from Flash-Next:
 
 * **K = 5,120, the NPU program is K = 2,560.** Each projection runs as two chains
-  over the K halves, from two runtimes (their arenas and relay threads are
-  independent). Each half quantizes its activations with its own per-row
+  over the K halves. Each half quantizes its activations with its own per-row
   scale; half 0's epilogue writes the projection, half 1's adds to it in fp32.
+  Both halves live in one runtime: half h of layer i is layer id
+  i + h * _HALF1, and bank b's half h is runtime bank 2b + h (four banks), so
+  each half keeps its own A arena, C arena and a_scale, and the two chains of
+  a projection run on one hardware context (same shift and row count) instead
+  of switching between two runtimes' contexts (~1.9 ms each, see npu.py).
+  STRIX_NPU_HALF_RUNTIMES=1 opens one runtime per K half instead (the A/B
+  arm); both layouts give the same bytes when both halves get the same shift
+  (the automatic shift of one runtime is the larger of the two halves').
 * **No hyper-connections, no PLE, a dense MLP.** The layer is Qwen3Next's:
   input_layernorm, mixer, post_attention_layernorm, MLP. The bank's next-layer
   norm is computed right after its MLP so the projection can be kicked early.
@@ -37,12 +44,18 @@ is `none`, and the IR ops they call (`vllm_ir::fused_add_rms_norm`) are opaque
 to a plain torch.compile - vLLM lowers them with its own VllmIRLoweringPass -
 so the compiled regions call them through the IR op's dispatch (`_inner_call`),
 the traceable body Dynamo needs.
+
+The NPU calls (the two halves' kicks, the assembly, the warm-up, the runtime
+switch count) are torch.classes.strix.NpuGroup (csrc/dispatch/npu_qwen.cpp)
+with one chunk per K half (`_halves`); its `kick` is where NPU-8's grouped
+kick of both halves goes.
 """
 
 from __future__ import annotations
 
 import os
 
+import strix
 import torch
 
 from strix_vllm import disabled, npu
@@ -62,14 +75,25 @@ _ROWS_MAX = _SIZES[-1]
 _COMPILE = os.environ.get("STRIX_NPU_COMPILE", "1") != "0"
 # Debug: run the two-bank loop with every projection on the GPU (no NPU rows).
 _GPU_ONLY = os.environ.get("STRIX_NPU_GPU_ONLY", "0") != "0"
+# STRIX_NPU_HALF_RUNTIMES=1: one runtime per K half (two banks each) instead of
+# one runtime holding both halves (four banks); see the module docstring.
+_HALF_RUNTIMES = os.environ.get("STRIX_NPU_HALF_RUNTIMES", "0") != "0"
+# Layer-id offset of half 1 in the one-runtime layout (layer indices are < 1024).
+_HALF1 = 1024
+# STRIX_NPU_STATS=<file>: one JSON line per bank-loop step with the runtimes'
+# counter deltas (context switches inside each runtime) and the kicks that went
+# to another runtime than the kick before (the switches between runtimes'
+# contexts, which no runtime counts).
+_STATS = os.environ.get("STRIX_NPU_STATS") or ""
 
 
 class _State:
-    runtimes: list | None = None  # one per K half
+    runtimes: list | None = None  # one holding both K halves, or one per half
     failed = False
     layers: set[int] = set()  # GDN layer indices resident on the NPU
     wake_x = None
     wake_layer = 0
+    groups: dict = {}  # runtimes' ids -> (runtimes, their NpuGroup)
 
 
 def enabled() -> bool:
@@ -102,7 +126,7 @@ def _weight(layer) -> torch.Tensor | None:
 
 
 def _open(model) -> list | None:
-    """Two runtimes, one per K half, with every GDN layer from 1 resident."""
+    """The runtime(s) holding both K halves of every GDN layer from 1."""
     if _State.runtimes is not None or _State.failed:
         return _State.runtimes
     log = _logger()
@@ -127,8 +151,9 @@ def _open(model) -> list | None:
         _State.wake_x = torch.zeros((_SIZES[0], 2 * npu.K), dtype=torch.bfloat16, device="cuda")
         _State.runtimes = runtimes
         log.info(
-            "libstrix: npu prefill on (Qwen3.5): %d GDN layers, two K halves, two banks of <= %d rows, "
-            "from %d tokens, %.2f GiB pinned", len(weights), _ROWS_MAX, _MIN_TOKENS, pinned / 2**30,
+            "libstrix: npu prefill on (Qwen3.5): %d GDN layers, two K halves on %s, two banks of <= %d rows, "
+            "from %d tokens, %.2f GiB pinned", len(weights),
+            "two runtimes" if len(runtimes) == 2 else "one runtime", _ROWS_MAX, _MIN_TOKENS, pinned / 2**30,
         )
     except Exception as e:  # noqa: BLE001
         _State.failed = True
@@ -140,10 +165,14 @@ def _open(model) -> list | None:
     return _State.runtimes
 
 
-def open_runtimes(weights: dict, pci: str | None = None) -> list:
-    """One runtime per K half, `weights` = {layer index: [qkvz | ba] bf16 [n, 2*K],
-    or a function returning it}; the runtimes take one layer at a time."""
-    pci = pci or shared._pci()
+def open_runtimes(weights: dict, pci: str | None = None, half_runtimes: bool | None = None) -> list:
+    """The runtimes of both K halves, `weights` = {layer index: [qkvz | ba] bf16
+    [n, 2*K], or a function returning it}; the runtimes take one layer at a
+    time. One runtime with four banks holding both halves (layer ids idx and
+    _HALF1 + idx, each fused weight built once), or with `half_runtimes`
+    (default STRIX_NPU_HALF_RUNTIMES) one runtime per half with two banks."""
+    pci = pci or npu.pci()
+    split = _HALF_RUNTIMES if half_runtimes is None else half_runtimes
     runtimes = []
 
     def entries(half: int):
@@ -151,36 +180,72 @@ def open_runtimes(weights: dict, pci: str | None = None) -> list:
             w = w() if callable(w) else w
             yield idx, npu.GDN_IN, w[:, half * npu.K: (half + 1) * npu.K].contiguous()
 
+    def both():
+        for idx, w in weights.items():
+            w = w() if callable(w) else w
+            for half in (0, 1):
+                yield idx + half * _HALF1, npu.GDN_IN, w[:, half * npu.K: (half + 1) * npu.K].contiguous()
+
     try:
-        for half in (0, 1):
-            runtimes.append(npu.NpuRuntime.open(_ROWS_MAX, entries(half), pci, banks=2))
+        if split:
+            for half in (0, 1):
+                runtimes.append(npu.NpuRuntime.open(_ROWS_MAX, entries(half), pci, banks=2))
+        else:
+            runtimes.append(npu.NpuRuntime.open(_ROWS_MAX, both(), pci, banks=4))
         _State.layers = set(weights)
-        for rt in runtimes:
-            _warm(rt)
+        _warm(_halves(runtimes))
     except BaseException:
-        shared._close_quietly(*runtimes)
+        npu.close_quietly(*runtimes)
         raise
     return runtimes
 
 
-def _warm(rt) -> None:
-    """Runs every row-count program once on both banks, so their hardware
-    contexts exist before a request (a variant's first chain takes ~180 ms)."""
-    first = min(_State.layers)
-    for rows in _SIZES:
-        x = torch.zeros((rows, npu.K), dtype=torch.bfloat16, device="cuda")
-        for bank in range(2):
-            seq = rt.kick(first, npu.GDN_IN, x, bank)
-            rt.wait(seq, bank)
-            rt.retire(seq, bank)
-    torch.cuda.synchronize()
-    rt.check()
+def _halves(runtimes: list | None = None) -> tuple:
+    """Per K half: (runtime, layer-id offset, bank stride, bank offset); the
+    half's runtime bank for bank b is b * stride + offset."""
+    rts = _State.runtimes if runtimes is None else runtimes
+    if len(rts) == 1:
+        return ((rts[0], 0, 2, 0), (rts[0], _HALF1, 2, 1))
+    return ((rts[0], 0, 1, 0), (rts[1], 0, 1, 0))
+
+
+def _group(runtimes: list | None = None):
+    """The NpuGroup of `runtimes` (default the open ones): one chunk per K half."""
+    rts = _State.runtimes if runtimes is None else runtimes
+    key = tuple(id(rt) for rt in rts)
+    got = _State.groups.get(key)
+    if got is None:
+        halves = _halves(rts)
+        group = torch.classes.strix.NpuGroup(
+            [h[0].c_rt for h in halves], [h[1] for h in halves], [h[2] for h in halves], [h[3] for h in halves],
+            [0, npu.K], "vllm.strix_vllm.qwen3_5_npu", True, False,
+        )
+        group.set_fused(npu.fused_epilogue(), False)
+        got = _State.groups[key] = (list(rts), group)
+    return got[1]
+
+
+def _warm(halves: tuple) -> None:
+    """Runs every row-count program once on both banks of each half, so their
+    hardware contexts exist before a request (a variant's first chain takes
+    ~180 ms)."""
+    rts = list(dict.fromkeys(h[0] for h in halves))
+    _group(rts).warm_rows_bank(list(_SIZES), min(_State.layers))
+
+
+def _kick_on(rt, layer: int, x: torch.Tensor, bank: int) -> int:
+    """rt.kick, counting kicks that go to another runtime than the last one."""
+    c = next(i for i, h in enumerate(_halves()) if h[0] is rt)
+    return _group().kick_chunk(c, layer, npu.GDN_IN, x, bank)
+
+
+def _runtime_switches() -> int:
+    """Kicks on another runtime than the kick before (process-wide)."""
+    return strix._C.npu_qwen_runtime_switches()
 
 
 def _rows(k: int) -> int:
-    if _GPU_ONLY:
-        return 0
-    return max((r for r in _SIZES if r <= k), default=0)
+    return strix._C.npu_qwen_rows(k, list(_SIZES), _GPU_ONLY)
 
 
 def _split(n: int) -> int:
@@ -190,61 +255,24 @@ def _split(n: int) -> int:
     cleanly (a 8,192-token budget chunks at 8,080); a plain half-split
     leaves one bank too big for its program and the other too small to hide
     its chain."""
-    half = n // 2
-    best_a, best_cov, best_bias = half, -1, n
-    for a in range(_SIZES[0], n - _SIZES[0] + 1, 1024):
-        cov = _rows(a) + _rows(n - a)
-        bias = abs(a - half)
-        if cov > best_cov or (cov == best_cov and bias < best_bias):
-            best_a, best_cov, best_bias = a, cov, bias
-    return best_a
+    return strix._C.npu_qwen_split35(n, list(_SIZES), _GPU_ONLY)
 
 
 def _kick(x: torch.Tensor, layer_idx: int, bank: int) -> tuple:
     """Two chains over x's K halves, each with its own per-row activation scale
-    (kept by its runtime per bank until the retire); returns the two sequence
+    (kept per runtime bank until the retire); returns the two sequence
     numbers."""
-    a, b = _State.runtimes
-    return (
-        a.kick(layer_idx, npu.GDN_IN, x[:, : npu.K], bank),
-        b.kick(layer_idx, npu.GDN_IN, x[:, npu.K:], bank),
-    )
+    return tuple(_group().kick(layer_idx, npu.GDN_IN, x, bank))
 
 
 def _assemble(ws: tuple, x: torch.Tensor, k: int, seqs: tuple, bank: int) -> tuple:
     """[in_proj_qkvz | in_proj_ba] for x: rows < k from the two NPU halves (half
     0's epilogue writes bf16, half 1's adds its fp32 values and rounds once), the
     rest computed by the GPU straight into the result."""
-    m = x.shape[0]
-    out = []
-    for w in ws:
-        full = torch.empty((m, w.shape[0]), dtype=x.dtype, device=x.device)
-        if k < m:
-            torch.mm(x[k:], w.t(), out=full[k:])
-        out.append(full)
-    dests, col = [], 0
-    for full in out:
-        dests.append((full[:k], col, full.shape[1]))
-        col += full.shape[1]
-    a, b = _State.runtimes
-    a.result_into(seqs[0], dests, bank)
-    b.result_into(seqs[1], dests, bank, accumulate=True)
-    a.retire(seqs[0], bank)
-    b.retire(seqs[1], bank)
-    return tuple(out)
+    return tuple(_group().assemble_q35(list(ws), x, k, list(seqs), bank))
 
 
-class _Given(torch.nn.Module):
-    """Stand-in projection returning the tensors set for this call."""
-
-    def __init__(self):
-        super().__init__()
-        self.out = None
-
-    def forward(self, x):  # noqa: ARG002
-        out, self.out = self.out, None
-        assert out is not None, "NPU stand-in called without a projection"
-        return out, None
+_Given = npu.Given
 
 
 def _mixer(layer, normed, positions, given):
@@ -341,8 +369,9 @@ def forward(model, input_ids, positions, inputs_embeds=None):
     rows = (slice(0, a), slice(a, n))
     layers = model.layers
 
+    stats = _stats_begin() if _STATS else None
     rt_a = _State.runtimes[0]
-    wake = rt_a.kick(_State.wake_layer, npu.GDN_IN, _State.wake_x[:, : npu.K], 0)
+    wake = _kick_on(rt_a, _State.wake_layer, _State.wake_x[:, : npu.K], 0)
     hidden = model.embed_input_ids(input_ids) if inputs_embeds is None else inputs_embeds
     # The draft's hidden states (DFlash / EAGLE), recorded as Qwen3_5Model.forward
     # does: index 0 the embeddings, index i + 1 the residual stream after layer i.
@@ -403,10 +432,43 @@ def forward(model, input_ids, positions, inputs_embeds=None):
             _State.runtimes = None
             _logger().error("libstrix: npu prefill off after a failed NPU chain: %s", e)
             raise
+    if stats is not None:
+        _stats_end(stats, n, a)
     out = torch.cat(sample)
     if aux_layers:
         return out, [torch.cat(aux[i]) for i in sorted(aux)]
     return out
+
+
+def _stats_begin() -> dict:
+    import time
+
+    return {
+        "t0": time.perf_counter(),
+        "counters": [rt.counters() for rt in _State.runtimes],
+        "runtime_switches": _runtime_switches(),
+    }
+
+
+def _stats_end(stats: dict, n: int, a: int) -> None:
+    """One JSON line (STRIX_NPU_STATS) after the step's synchronize: every
+    chain of the step has been submitted, so the counter deltas are the step's."""
+    import json
+    import time
+
+    deltas = [
+        {k: v - before.get(k, 0) for k, v in rt.counters().items()}
+        for rt, before in zip(_State.runtimes, stats["counters"])
+    ]
+    inside = sum(d.get("context_switches", 0) for d in deltas)
+    between = _runtime_switches() - stats["runtime_switches"]
+    line = {
+        "model": "qwen3_5", "tokens": n, "bank_a": a, "runtimes": len(_State.runtimes),
+        "counters": deltas, "context_switches": inside, "runtime_switches": between,
+        "switches": inside + between, "wall_ms": (time.perf_counter() - stats["t0"]) * 1e3,
+    }
+    with open(_STATS, "a") as f:
+        f.write(json.dumps(line) + "\n")
 
 
 def register() -> None:

@@ -15,15 +15,17 @@ namespace strix::npu {
 
 namespace fs = std::filesystem;
 
-Program program_geometry(Shape shape, std::uint32_t rows, std::uint32_t shift) {
+Program program_geometry(Shape shape, std::uint32_t rows, std::uint32_t shift, std::uint32_t k) {
+  if (!valid_chain_k(k)) fail("k " + std::to_string(k) + " must be a multiple of 128 in 1536..3200");
   Program p;
   p.shape = shape;
   p.rows = rows;
+  p.k = k;
   p.pitch = shape_pitch(shape);
   p.panels = shape_panels(shape);
   p.shift = shift;
-  p.a_bytes = rows ? chain_a_bytes(rows) : 0;
-  p.b_bytes = kChainBPanelBytes;
+  p.a_bytes = rows ? chain_a_bytes(rows, k) : 0;
+  p.b_bytes = chain_b_panel_bytes(k);
   p.lean_after_load = true;
   p.c_bytes = std::uint64_t{rows} * p.pitch * 2;
   p.c_span = rows ? (std::uint64_t{rows - 1} * p.pitch + p.panel_n) * 2 : 0;
@@ -31,7 +33,7 @@ Program program_geometry(Shape shape, std::uint32_t rows, std::uint32_t shift) {
   return p;
 }
 
-void validate_program(const Program& p, Shape shape, std::uint32_t rows) {
+void validate_program(const Program& p, Shape shape, std::uint32_t rows, std::uint32_t k) {
   const std::string who = std::string("program ") + shape_name(shape) + "/" + std::to_string(rows) + ": ";
   auto need = [&](bool ok, const char* what) {
     if (!ok) fail(who + what);
@@ -40,7 +42,8 @@ void validate_program(const Program& p, Shape shape, std::uint32_t rows) {
   need(p.shape == shape, "built for another shape");
   need(p.rows == rows && rows != 0 && p.row_granularity == kChainRows && rows % kChainRows == 0,
        "row count mismatch");
-  need(p.k == kProgramK && p.panel_n == kChainPanelN, "the runtime runs K = 2560 with 1200-column panels only");
+  need(valid_chain_k(k) && p.k == k && p.panel_n == kChainPanelN,
+       "program K or panel_n differs from expected chain geometry");
   need(p.pitch == shape_pitch(shape) && p.panels == shape_panels(shape), "pitch or panel count differs from the shape's");
   need(p.shift <= 31, "shift must be 0..31");
   need(p.num_tiles != 0, "num_tiles is 0");
@@ -51,8 +54,8 @@ void validate_program(const Program& p, Shape shape, std::uint32_t rows) {
   need(p.recovery.empty() || p.recovery.size() == 1 || p.recovery.size() == p.panels,
        "needs one recovery stream, or one per panel");
   for (const auto& s : p.recovery) need(!s.empty(), "empty recovery stream");
-  need(p.a_bytes == chain_a_bytes(rows), "a_bytes is not chain_steps(rows) * 12288");
-  need(p.b_bytes == kChainBPanelBytes, "b_bytes is not one packed panel (3072000)");
+  need(p.a_bytes == chain_a_bytes(rows, k), "a_bytes is not chain_steps(rows, k) * 12288");
+  need(p.b_bytes == chain_b_panel_bytes(k), "b_bytes is not one packed panel");
   need(p.c_bytes == std::uint64_t{rows} * p.pitch * 2, "c_bytes is not rows * pitch * 2");
   need(p.c_offset.size() == p.panels, "c_offset needs one entry per panel");
   for (std::uint64_t off : p.c_offset) need(off <= p.c_bytes && p.c_span <= p.c_bytes - off, "panel output outside the C arena");
@@ -160,12 +163,17 @@ class DirProvider final : public ProgramProvider {
     return fs::is_regular_file(at(shape, rows) / "pdi.bin", ec);
   }
 
+  void request_k(std::uint32_t k) override {
+    if (!valid_chain_k(k)) fail("k " + std::to_string(k) + " must be a multiple of 128 in 1536..3200");
+    k_ = k;
+  }
+
   Program load(Shape shape, std::uint32_t rows) override {
     const fs::path d = at(shape, rows);
     std::error_code ec;
     Manifest m;
     if (fs::is_regular_file(d / "program.txt", ec)) m = read_manifest(d / "program.txt");
-    Program p = program_geometry(shape, rows);
+    Program p = program_geometry(shape, rows, 0, k_);
     if (!read_file(d / "pdi.bin", &p.pdi)) fail("cannot read " + (d / "pdi.bin").string());
     std::string stream = apply_manifest(m, &p);
     const bool have_lean = fs::is_regular_file(d / "txn_lean.bin", ec) || fs::is_regular_file(d / "txn_lean.0.bin", ec);
@@ -179,7 +187,7 @@ class DirProvider final : public ProgramProvider {
       p.streams = std::move(full);
       p.streams_lean = false;
     }
-    validate_program(p, shape, rows);
+    validate_program(p, shape, rows, k_);
     return p;
   }
 
@@ -205,6 +213,7 @@ class DirProvider final : public ProgramProvider {
     return fs::path(dir_) / shape_name(shape) / std::to_string(rows);
   }
   std::string dir_;
+  std::uint32_t k_ = kProgramK;
 };
 
 }  // namespace

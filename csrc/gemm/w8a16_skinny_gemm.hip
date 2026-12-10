@@ -367,40 +367,46 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS)
         }
 
 #pragma unroll
-        for (int n = 0; n < N; n++) {
+        for (int y = 0; y < YTILE; y++) {
+          [[maybe_unused]] float row_scale = 0.0f;
+          if constexpr (GROUP_SIZE > 0) {
+            const int group_pos = (m + y) * num_groups + k_ / GROUP_SIZE;
+            row_scale = __s2float8(scale[group_pos]);
+          }
+
+          half2 wd[2 * (A_CHUNK / 4)];
 #pragma unroll
-          for (int y = 0; y < YTILE; y++) {
+          for (uint32_t w = 0; w < A_CHUNK / 4; w++) {
+            uint32_t qa = bigB[y][k2].u32[w];
+
+            // Per-byte fp16 lanes: lane0 = 0x6400 | byte0 at bits 0-7,
+            // lane1 = 0x6400 | byte1 shifted from bits 8-15 into 16-23.
+            // One word covers elements k..k+3 in consecutive halves; the
+            // group scale is applied at the chunk accumulate below (the
+            // int4 sibling's structure: raw values only in the dot).
+            uint32_t lo = 0x64006400u | (qa & 0x000000FFu) |
+                          ((qa << 8) & 0x00FF0000u);
+            uint32_t hi = 0x64006400u | ((qa >> 16) & 0x000000FFu) |
+                          ((qa & 0xFF000000u) >> 8);
+            wd[2 * w] = __hsub2(*(half2*)(&lo), magic_bias2);
+            wd[2 * w + 1] = __hsub2(*(half2*)(&hi), magic_bias2);
+          }
+
+#pragma unroll
+          for (int n = 0; n < N; n++) {
             float partial = 0;
 #pragma unroll
             for (uint32_t w = 0; w < A_CHUNK / 4; w++) {
-              uint32_t qa = bigB[y][k2].u32[w];
-
-              // Per-byte fp16 lanes: lane0 = 0x6400 | byte0 at bits 0-7,
-              // lane1 = 0x6400 | byte1 shifted from bits 8-15 into 16-23.
-              // One word covers elements k..k+3 in consecutive halves; the
-              // group scale is applied at the chunk accumulate below (the
-              // int4 sibling's structure: raw values only in the dot).
-              half2 w01, w23;
-              {
-                uint32_t lo = 0x64006400u | (qa & 0x000000FFu) |
-                              ((qa << 8) & 0x00FF0000u);
-                uint32_t hi = 0x64006400u | ((qa >> 16) & 0x000000FFu) |
-                              ((qa & 0xFF000000u) >> 8);
-                w01 = __hsub2(*(half2*)(&lo), magic_bias2);
-                w23 = __hsub2(*(half2*)(&hi), magic_bias2);
-              }
-
               partial += __builtin_amdgcn_fdot2(
-                  *((half2*)(&bigA[n].f[2 * w])), *((half2*)(&w01)), 0.0f,
+                  *((half2*)(&bigA[n].f[2 * w])), *((half2*)(&wd[2 * w])), 0.0f,
                   false);
               partial += __builtin_amdgcn_fdot2(
-                  *((half2*)(&bigA[n].f[2 * w + 1])), *((half2*)(&w23)), 0.0f,
-                  false);
+                  *((half2*)(&bigA[n].f[2 * w + 1])),
+                  *((half2*)(&wd[2 * w + 1])), 0.0f, false);
             }
 
             if constexpr (GROUP_SIZE > 0) {
-              const int group_pos = (m + y) * num_groups + k_ / GROUP_SIZE;
-              sum[n][y] += partial * __s2float8(scale[group_pos]);
+              sum[n][y] += partial * row_scale;
             } else {
               sum[n][y] += partial;
             }
@@ -895,6 +901,12 @@ torch::Tensor w8a16_skinny_gemm(const at::Tensor& in_a, const at::Tensor& in_b,
       "Activation must be float16 or bfloat16");
   TORCH_CHECK(in_scale.dtype() == in_b.dtype(),
               "Scale dtype must match activation dtype");
+  if (in_bias.has_value() && in_bias->numel() > 0) {
+    TORCH_CHECK(in_bias->dtype() == in_b.dtype(),
+                "Bias dtype must match activation dtype, got ", in_bias->dtype(),
+                " vs ", in_b.dtype());
+    TORCH_CHECK(in_bias->is_contiguous(), "Bias must be contiguous");
+  }
   TORCH_CHECK(group_size == 0 || group_size == 32 || group_size == 64 ||
                   group_size == 128,
               "group_size must be 0 (per-channel), 32, 64, or 128, got ",

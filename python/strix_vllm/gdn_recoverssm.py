@@ -1,8 +1,10 @@
 # SPDX-License-Identifier: Apache-2.0
 # Moved from the asf0/strix-vllm fork (dev, "perf(mamba): keep one GDN state
 # per request under speculative decoding"):
-# vllm/model_executor/layers/mamba/ops/gdn_recoverssm.py, unchanged. The fork
-# keeps a seam of that name, which strix_vllm.register points at this module.
+# vllm/model_executor/layers/mamba/ops/gdn_recoverssm.py; the commit context
+# also hands its commit to strix_vllm.gdn_recoverssm_hip when the plugin is
+# active. The fork keeps a seam of that name, which strix_vllm.register points
+# at this module.
 # SPDX-FileCopyrightText: Copyright contributors to the vLLM project
 """RecoverSSM speculative verify and accepted-state commit for Qwen GDN.
 
@@ -26,6 +28,8 @@ from vllm.models.kimi_k3.nvidia.ops.recoverssm import (
 )
 from vllm.triton_utils import tl, triton
 from vllm.v1.attention.backends.utils import NULL_BLOCK_ID
+
+from strix_vllm import gdn_recoverssm_hip
 
 _NUM_RECORDS = 3
 
@@ -458,6 +462,8 @@ class GDNRecoverSSMCommitContext:
     boundary_recovery_lens: torch.Tensor
     num_k_heads: int
     spec_query_len: int
+    # Runs on strix::gdn_recoverssm_commit (strix_vllm.gdn_recoverssm_hip).
+    hip: bool = False
 
     @classmethod
     def create(
@@ -517,7 +523,7 @@ class GDNRecoverSSMCommitContext:
         def _int32_plan() -> torch.Tensor:
             return torch.empty(max_num_reqs, dtype=torch.int32, device=device)
 
-        return cls(
+        ctx = cls(
             conv_states=tuple(conv_states),
             conv_state_base_addrs=_addresses(conv_states, device),
             conv_state_block_strides=_block_strides(conv_states, device),
@@ -545,6 +551,8 @@ class GDNRecoverSSMCommitContext:
             num_k_heads=num_k_heads,
             spec_query_len=spec_query_len,
         )
+        ctx.hip = gdn_recoverssm_hip.select(ctx)
+        return ctx
 
     def commit(
         self,
@@ -590,6 +598,12 @@ class GDNRecoverSSMCommitContext:
                 raise ValueError(
                     "GDN RecoverSSM align block size must cover one window"
                 )
+
+        if self.hip and gdn_recoverssm_hip.commit(
+            self, num_accepted_tokens, state_indices, query_start_loc,
+            request_indices, block_table, num_computed_tokens, mamba_block_size,
+        ):
+            return
 
         block_table_strides = (0, 0) if block_table is None else block_table.stride()
         _prepare_commit_plan_kernel[(batch,)](

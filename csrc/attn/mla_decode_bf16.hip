@@ -39,6 +39,17 @@
 // Query rows are reloaded from global memory (L1 / L2 resident) every step:
 // held in registers they would take 120 VGPRs next to the 96 of the
 // accumulators.
+//
+// int8_per_token_head cache (the fork's TRITON_MLA layout): rows of 584 bytes,
+// [kv_c int8 512 | k_pe int8 64 | kv_c scale fp32 | k_pe scale fp32], half the
+// bytes per key. A wave loads its raw slice of the step's 16 rows (and each
+// row's scale pair) across the exchange, then widens the latent to bf16
+// without the scale (|v| <= 127 is exact) and the pe slice with k_pe scale /
+// kv_c scale (one bf16 rounding, as a bf16 cache stores k_pe), so every
+// partial score is in kv_c-scale units. The owner applies each key's kv_c
+// scale to its summed score and to its P (rounded to bf16 after the scale;
+// the softmax sum stays unweighted), so O^T += V^T P^T reads the integer
+// latent as V. Queries and the arithmetic stay bf16 / fp32.
 #include <ATen/hip/HIPContext.h>
 #include <torch/all.h>
 
@@ -50,6 +61,7 @@ namespace {
 constexpr int kLat = 512;              // latent (V) dims
 constexpr int kRope = 64;              // q_pe / k_pe dims
 constexpr int kRowDims = kLat + kRope; // cache row: K
+constexpr int kRowBytes8 = kRowDims + 8;  // int8 row: K, then its fp32 scale pair
 constexpr int kWaves = 8;
 constexpr int kThreads = kWaves * kWave;
 constexpr int kDecodeMT = 3;           // 16-row tiles per workgroup, decode
@@ -83,6 +95,45 @@ static_assert(kPeWaves <= kWaves && kNF * 16 * kWaves == kLat);
 // 16 contiguous bf16 at p (16-byte aligned) as a WMMA fragment row.
 __device__ __forceinline__ bf16x16 load16(const uint16_t* p) {
   return load_frag_bf16(p, 0, 0);
+}
+
+// Raw int8 cache words (rows are 8-byte aligned only: 584-byte stride). In
+// registers, not private memory, as in attn_decode_bf16.
+typedef uint32_t u32x4 __attribute__((ext_vector_type(4), aligned(4)));
+typedef uint32_t u32x2 __attribute__((ext_vector_type(2), aligned(4)));
+
+// 16 int8 (one u32x4) as a bf16 fragment row of the integers (exact).
+__device__ __forceinline__ bf16x16 q8x16_frag(u32x4 r) {
+  uint32_t w[2][4];
+  q8x8_to_bf16(r.x, r.y, w[0]);
+  q8x8_to_bf16(r.z, r.w, w[1]);
+  bf16x16 f;
+#pragma unroll
+  for (int i = 0; i < 8; ++i) {
+    f[2 * i] = static_cast<short>(w[i / 4][i % 4] & 0xffffu);
+    f[2 * i + 1] = static_cast<short>(w[i / 4][i % 4] >> 16);
+  }
+  return f;
+}
+
+// 16 int8 times `scale`, rounded to bf16 (nearest even), as a fragment row.
+__device__ __forceinline__ bf16x16 q8x16_scaled_frag(u32x4 r, float scale) {
+  const uint32_t w[4] = {r.x, r.y, r.z, r.w};
+  bf16x16 f;
+#pragma unroll
+  for (int i = 0; i < 4; ++i) {
+    const uint32_t u = w[i] ^ 0x80808080u;
+    const float f0 = (static_cast<float>(u & 0xffu) - 128.f) * scale;
+    const float f1 = (static_cast<float>((u >> 8) & 0xffu) - 128.f) * scale;
+    const float f2 = (static_cast<float>((u >> 16) & 0xffu) - 128.f) * scale;
+    const float f3 = (static_cast<float>(u >> 24) - 128.f) * scale;
+    const uint32_t lo = pack_bf16x2(f0, f1), hi = pack_bf16x2(f2, f3);
+    f[4 * i] = static_cast<short>(lo & 0xffffu);
+    f[4 * i + 1] = static_cast<short>(lo >> 16);
+    f[4 * i + 2] = static_cast<short>(hi & 0xffffu);
+    f[4 * i + 3] = static_cast<short>(hi >> 16);
+  }
+  return f;
 }
 
 // Keeps the compiler from hoisting the per-step query loads out of the key
@@ -122,12 +173,14 @@ __device__ __forceinline__ const uint16_t* qrow_ptr(const uint16_t*, QRow p) {
 }
 #endif
 
-template <int kMT>
+// kQ8: the int8_per_token_head cache (kv in bytes, its strides in bytes);
+// else bf16 (kv in bf16 elements).
+template <int kMT, bool kQ8>
 __global__ __launch_bounds__(kThreads) void mla_decode_kernel(
     float* __restrict__ o_part, float* __restrict__ ml_part,
     const uint16_t* __restrict__ q_nope, const uint16_t* __restrict__ q_pe,
     int64_t sqn_t, int64_t sqn_h, int64_t sqp_t, int64_t sqp_h,
-    const uint16_t* __restrict__ kv, int64_t skv_b, int64_t skv_s,
+    const void* __restrict__ kv_raw, int64_t skv_b, int64_t skv_s,
     const int32_t* __restrict__ seq_lens, const int32_t* __restrict__ block_table,
     int64_t bt_stride, int block_size, int heads, int qlen, int causal,
     float scale_log2, int nsplit, int min_chunk) {
@@ -146,6 +199,10 @@ __global__ __launch_bounds__(kThreads) void mla_decode_kernel(
   __shared__ uint4 s_p[kMT][2][kWave];
   __shared__ float s_alpha[kMT][kWave];
   __shared__ __attribute__((aligned(16))) uint16_t s_vt[kWaves][kNF * 16 * kVP];
+  // kQ8: the step's 16 kv_c scales, for the owners (one per key, every tile).
+  __shared__ float s_ksc[kQ8 ? 16 : 1];
+  const uint16_t* kv = static_cast<const uint16_t*>(kv_raw);
+  const int8_t* kv8 = static_cast<const int8_t*>(kv_raw);
 
   const int grp = blockIdx.x, split = blockIdx.y, n = blockIdx.z;
   const int tid = threadIdx.x, lane = tid % kWave, wave = tid / kWave;
@@ -202,19 +259,41 @@ __global__ __launch_bounds__(kThreads) void mla_decode_kernel(
   // K fragments of one step: lane lo holds key k0 + lo, dims [16 f, 16 f + 16)
   // of the wave's slice (both halves of the wave load the same, as WMMA wants).
   bf16x16 kf[kNF + 1];
+  // kQ8: the raw rows of the next step (latent fragments, pe) and its scale
+  // pair; a key past k_end keeps zeros and scales of 1 (finite products).
+  u32x4 rk[kNF + 1];
+  float rsc_lat = 1.f, rsc_pe = 1.f;
   auto fetch = [&](int k0) {
     // block_size % 16 == 0 and k0 % 16 == 0: a step stays in one cache block.
     const int bi = k0 / block_size;
     const int64_t blk = bt[bi];
-    const uint16_t* row = kv + blk * skv_b + int64_t(k0 - bi * block_size + lo) * skv_s;
+    const int64_t off = blk * skv_b + int64_t(k0 - bi * block_size + lo) * skv_s;
     const bool ok = k0 + lo < k_end;
+    if constexpr (kQ8) {
+      const int8_t* row = kv8 + off;
 #pragma unroll
-    for (int f = 0; f < kNF; ++f) kf[f] = bf16x16{};
-    kf[kNF] = bf16x16{};
-    if (ok) {
+      for (int f = 0; f <= kNF; ++f) rk[f] = u32x4{};
+      rsc_lat = 1.f;
+      rsc_pe = 1.f;
+      if (ok) {
 #pragma unroll
-      for (int f = 0; f < kNF; ++f) kf[f] = load16(row + 64 * wave + 16 * f);
-      if (has_pe) kf[kNF] = load16(row + kLat + 16 * wave);
+        for (int f = 0; f < kNF; ++f)
+          rk[f] = *reinterpret_cast<const u32x4*>(row + 64 * wave + 16 * f);
+        if (has_pe) rk[kNF] = *reinterpret_cast<const u32x4*>(row + kLat + 16 * wave);
+        const u32x2 sc = *reinterpret_cast<const u32x2*>(row + kRowDims);
+        rsc_lat = __uint_as_float(sc.x);
+        rsc_pe = __uint_as_float(sc.y);
+      }
+    } else {
+      const uint16_t* row = kv + off;
+#pragma unroll
+      for (int f = 0; f < kNF; ++f) kf[f] = bf16x16{};
+      kf[kNF] = bf16x16{};
+      if (ok) {
+#pragma unroll
+        for (int f = 0; f < kNF; ++f) kf[f] = load16(row + 64 * wave + 16 * f);
+        if (has_pe) kf[kNF] = load16(row + kLat + 16 * wave);
+      }
     }
   };
 
@@ -236,6 +315,16 @@ __global__ __launch_bounds__(kThreads) void mla_decode_kernel(
 
   fetch(k_begin);
   for (int k0 = k_begin; k0 < k_end; k0 += 16) {
+    // kQ8: this step's K as bf16 fragments in kv_c-scale units (key lo's
+    // latent as integers, its pe times k_pe scale / kv_c scale).
+    float ksc = 1.f;
+    if constexpr (kQ8) {
+#pragma unroll
+      for (int f = 0; f < kNF; ++f) kf[f] = q8x16_frag(rk[f]);
+      const float pe_ratio = rsc_lat > 0.f ? (rsc_pe / rsc_lat) : 0.f;
+      kf[kNF] = has_pe ? q8x16_scaled_frag(rk[kNF], pe_ratio) : bf16x16{};
+      ksc = rsc_lat;
+    }
     // V^T: dims (16 f + 8 hi + e) x key lo of this step, the wave's own slice.
 #pragma unroll
     for (int f = 0; f < kNF; ++f)
@@ -262,6 +351,9 @@ __global__ __launch_bounds__(kThreads) void mla_decode_kernel(
     for (int g = 0; g < kGroups; ++g) {
       const int i = g / 2, e = 4 * (g % 2);
       s_part[wave][g][lane] = make_float4(s[i][e], s[i][e + 1], s[i][e + 2], s[i][e + 3]);
+    }
+    if constexpr (kQ8) {
+      if (wave == 0 && hi == 0) s_ksc[lo] = ksc;
     }
     barrier();
     if (own >= 0) {
@@ -294,10 +386,14 @@ __global__ __launch_bounds__(kThreads) void mla_decode_kernel(
       }
       // Online softmax per row (the other half of the wave holds the row's
       // other 8 keys), P^T as bf16 B fragments.
+      // kQ8: key k0 + 2 e + hi's kv_c scale, on its score and its P.
+      float kscale[8];
+#pragma unroll
+      for (int e = 0; e < 8; ++e) kscale[e] = kQ8 ? s_ksc[2 * e + hi] : 1.f;
       float m_loc = -INFINITY;
 #pragma unroll
       for (int e = 0; e < 8; ++e) {
-        const float v = sv[e] * scale_log2;
+        const float v = sv[e] * (kQ8 ? scale_log2 * kscale[e] : scale_log2);
         sv[e] = k0 + 2 * e + hi < lim_own ? v : -INFINITY;
         m_loc = fmaxf(m_loc, sv[e]);
       }
@@ -311,7 +407,7 @@ __global__ __launch_bounds__(kThreads) void mla_decode_kernel(
       for (int e = 0; e < 8; ++e) {
         const float p = __builtin_amdgcn_exp2f(sv[e] - m_ref);
         l_loc += p;
-        const uint32_t mine = round_bf16_hi(p) >> 16;
+        const uint32_t mine = round_bf16_hi(kQ8 ? p * kscale[e] : p) >> 16;
         const uint32_t other = static_cast<uint32_t>(xor_shuffle_b32(static_cast<int>(mine), 16));
         pk[e] = __builtin_amdgcn_perm(other, mine, p_sel);
       }
@@ -436,7 +532,9 @@ __global__ __launch_bounds__(128) void mla_decode_reduce_kernel(
 // out: [B, H, 512] bf16; lse (optional): [B, H] fp32, natural log; q_nope
 // [B, H, 512] and q_pe [B, H, 64] bf16 (any row / head strides, 16-byte aligned
 // rows); kv_cache: [num_blocks, block_size, 576] bf16 (block and token strides
-// free, block_size % 16 == 0); seq_lens [N] int32 (each request's length with
+// free, block_size % 16 == 0), or the int8_per_token_head cache [num_blocks,
+// block_size, 584] int8 (rows [kv_c 512 | k_pe 64 | two fp32 scales], 8-byte
+// aligned); seq_lens [N] int32 (each request's length with
 // all its query tokens); block_table [>= N, max_blocks] int32. B = N * qlen:
 // the qlen query tokens of request n are rows n * qlen .. n * qlen + qlen - 1.
 // num_splits key segments per request at most, each at least min_chunk keys
@@ -459,13 +557,23 @@ void mla_decode_bf16(torch::Tensor& out, const std::optional<torch::Tensor>& lse
                   q_pe.stride(0) % 8 == 0 && q_pe.stride(1) % 8 == 0 &&
                   reinterpret_cast<uintptr_t>(q_pe.data_ptr()) % 16 == 0,
               "q_pe must be bf16 [B, H, 64] with 16-byte aligned rows");
-  TORCH_CHECK(kv_cache.scalar_type() == at::kBFloat16 && kv_cache.dim() == 3 &&
-                  kv_cache.size(2) == kRowDims && kv_cache.stride(2) == 1 &&
-                  kv_cache.stride(0) % 8 == 0 && kv_cache.stride(1) % 8 == 0 &&
-                  kv_cache.size(1) % 16 == 0 &&
-                  reinterpret_cast<uintptr_t>(kv_cache.data_ptr()) % 16 == 0,
-              "kv_cache must be bf16 [blocks, block_size % 16 == 0, 576] with "
-              "16-byte aligned rows");
+  const bool q8 = kv_cache.scalar_type() == at::kChar;
+  if (q8) {
+    TORCH_CHECK(kv_cache.dim() == 3 && kv_cache.size(2) == kRowBytes8 &&
+                    kv_cache.stride(2) == 1 && kv_cache.stride(0) % 8 == 0 &&
+                    kv_cache.stride(1) % 8 == 0 && kv_cache.size(1) % 16 == 0 &&
+                    reinterpret_cast<uintptr_t>(kv_cache.data_ptr()) % 8 == 0,
+                "int8 kv_cache must be [blocks, block_size % 16 == 0, 584] with "
+                "8-byte aligned rows");
+  } else {
+    TORCH_CHECK(kv_cache.scalar_type() == at::kBFloat16 && kv_cache.dim() == 3 &&
+                    kv_cache.size(2) == kRowDims && kv_cache.stride(2) == 1 &&
+                    kv_cache.stride(0) % 8 == 0 && kv_cache.stride(1) % 8 == 0 &&
+                    kv_cache.size(1) % 16 == 0 &&
+                    reinterpret_cast<uintptr_t>(kv_cache.data_ptr()) % 16 == 0,
+                "kv_cache must be bf16 [blocks, block_size % 16 == 0, 576] with "
+                "16-byte aligned rows (or int8 [blocks, block_size, 584])");
+  }
   TORCH_CHECK(out.scalar_type() == at::kBFloat16 && out.dim() == 3 &&
                   out.size(0) == nrows && out.size(1) == heads && out.size(2) == kLat &&
                   out.stride(2) == 1 && out.stride(0) % 4 == 0 && out.stride(1) % 4 == 0 &&
@@ -509,15 +617,18 @@ void mla_decode_bf16(torch::Tensor& out, const std::optional<torch::Tensor>& lse
   auto stream = at::hip::getCurrentHIPStream();
   const float scale_log2 = static_cast<float>(scale) * 1.4426950408889634f;
   const dim3 grid((rows + block_rows - 1) / block_rows, num_splits, nseq);
-  auto kernel = verify_tile    ? mla_decode_kernel<kVerifyMT>
-                : small_verify ? mla_decode_kernel<kSmallVerifyMT>
-                               : mla_decode_kernel<kDecodeMT>;
+  auto kernel = q8 ? (verify_tile    ? mla_decode_kernel<kVerifyMT, true>
+                     : small_verify ? mla_decode_kernel<kSmallVerifyMT, true>
+                                    : mla_decode_kernel<kDecodeMT, true>)
+                  : (verify_tile    ? mla_decode_kernel<kVerifyMT, false>
+                     : small_verify ? mla_decode_kernel<kSmallVerifyMT, false>
+                                    : mla_decode_kernel<kDecodeMT, false>);
   kernel<<<grid, kThreads, 0, stream>>>(
       o_part.data_ptr<float>(), ml_part.data_ptr<float>(),
       reinterpret_cast<const uint16_t*>(q_nope.data_ptr()),
       reinterpret_cast<const uint16_t*>(q_pe.data_ptr()), q_nope.stride(0),
       q_nope.stride(1), q_pe.stride(0), q_pe.stride(1),
-      reinterpret_cast<const uint16_t*>(kv_cache.data_ptr()), kv_cache.stride(0),
+      static_cast<const void*>(kv_cache.data_ptr()), kv_cache.stride(0),
       kv_cache.stride(1), seq_lens.data_ptr<int32_t>(), block_table.data_ptr<int32_t>(),
       block_table.stride(0), static_cast<int>(kv_cache.size(1)), static_cast<int>(heads),
       static_cast<int>(qlen), causal ? 1 : 0, scale_log2, static_cast<int>(num_splits),

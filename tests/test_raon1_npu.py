@@ -1,64 +1,44 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Raon-1-mini NPU prefill (strix_vllm.raon1_npu), host side: the opt-in, the
 row-split choice, the assembly of a split projection and of the overlapped
-shared expert, and the deferred shared expert in raon1_mini.moe_forward. No
-NPU or GPU needed: the runtime is a CPU stand-in that computes the chain's
-columns exactly."""
+shared expert (torch.classes.strix.NpuRaon on strix_testing's C++ fake, which
+computes the chain's columns exactly as the NPU's int8 arithmetic), and the
+deferred shared expert in raon1_mini.moe_forward. No NPU or GPU needed;
+tests/test_raon1_npu_cpp.py compares the steps with the frozen Python copy."""
 
 from __future__ import annotations
 
+import contextlib
 import types
 
 import pytest
 import torch
+from npu_fake_cpp import CppFake, cpp_fake_device
 from strix_vllm import npu, raon1_mini, raon1_npu
 
 K = npu.K
 
 
-class FakeRuntime:
-    """NpuRuntime's kick / wait / result_into / retire on the CPU: the chain
-    is x @ w[:pitch].T in fp32, the epilogue writes it into the destinations."""
+@contextlib.contextmanager
+def raon_on_fake(weights: dict[int, torch.Tensor], banks: int = 1, ratio: float = 1.0, lat: float = 0.0):
+    """An NpuRaon on a runtime of the C++ fake holding `weights` (GdnIn)."""
+    fake = CppFake()
+    with cpp_fake_device(fake):
+        rt = npu.NpuRuntime.open(48, list((lid, npu.GDN_IN, w) for lid, w in weights.items()), "p", banks=banks)
+        x0 = torch.zeros(16, K, dtype=torch.bfloat16)
+        raon = torch.classes.strix.NpuRaon(rt.c_rt, [16, 32, 48], ratio, lat, 140.0, float("inf"), True, True,
+                                           next(iter(weights)), x0, False)
+        yield raon, rt, fake
 
-    def __init__(self, weights: dict[int, torch.Tensor], pitch: int, banks: int = 1):
-        self.w = weights
-        self._pitch = pitch
-        self.banks = banks
-        self.pending: dict[int, torch.Tensor] = {}
-        self.log: list[tuple] = []
 
-    def pitch(self, shape):
-        return self._pitch
-
-    def kick(self, lid, shape, x, bank, rows=None):
-        assert bank not in self.pending, "bank kicked twice without a retire"
-        assert 0 <= bank < self.banks
-        assert x.shape[1] == K and x.stride(1) == 1
-        assert rows is None or rows >= x.shape[0]
-        self.pending[bank] = x.float() @ self.w[lid][: self._pitch].float().t()
-        self.log.append(("kick", lid, x.shape[0]) if rows is None else ("kick", lid, x.shape[0], rows))
-        return len(self.log)
-
-    def wait(self, seq, bank):
-        self.log.append(("wait",))
-
-    def result_into(self, seq, dests, bank, accumulate=False, wait=True):
-        c = self.pending[bank]
-        for out, c_col, n in dests:
-            assert out.stride(1) == 1 and out.shape[0] >= c.shape[0]
-            out[: c.shape[0], :n] = c[:, c_col: c_col + n].to(out.dtype)
-        self.log.append(("result",))
-
-    def retire(self, seq, bank):
-        del self.pending[bank]
-        self.log.append(("retire",))
+def _ops(fake, start=0):
+    return [e[0] for e in fake.log[start:] if e[0] in ("kick", "wait", "epilogue", "retire")]
 
 
 @pytest.fixture(autouse=True)
 def _clean(monkeypatch):
     monkeypatch.delenv("STRIX_ENABLE", raising=False)
     monkeypatch.delenv("STRIX_DISABLE", raising=False)
-    monkeypatch.setattr(raon1_npu._State, "stats", None)
     monkeypatch.setattr(raon1_npu._State, "failed", False)
 
 
@@ -114,35 +94,35 @@ def _bf16(*shape, scale=1.0):
 
 
 @pytest.mark.parametrize("total", [100, 64, 48])
-def test_split_project_matches_one_gemm(monkeypatch, total):
-    """NPU rows' first `pitch` columns from the chain, the rest on the 'GPU',
-    into one [n, total] tensor equal to x @ w.T."""
+def test_split_project_matches_one_gemm(total):
+    """The NPU rows' columns from the chain, the rest on the 'GPU', into one
+    [n, total] tensor close to x @ w.T; the GPU rows are the bf16 GEMM itself."""
     torch.manual_seed(0)
-    monkeypatch.setattr(raon1_npu, "_LAT", 0.0)
-    monkeypatch.setattr(raon1_npu, "_RATIO", 0.5)
-    n, pitch = 80, 64
+    n = 80
     x = _bf16(n, K)
     w = _bf16(total, K, scale=0.02)
-    rt = FakeRuntime({3: w}, pitch)
-    sizes = (16, 32, 48)
-    out = raon1_npu.split_project(rt, npu.GDN_IN, 3, x, w, sizes)
+    # The fake's chain is 16,800 columns wide: a ratio of 0.003 makes its
+    # per-row cost about half the GPU's for these narrow projections.
+    with raon_on_fake({3: w}, ratio=0.003) as (raon, rt, fake):
+        start = len(fake.log)
+        out = raon.split_project(npu.GDN_IN, 3, x, w, [16, 32, 48], "in", None)
+        ops = _ops(fake, start)
     assert out is not None and out.shape == (n, total)
-    s = rt.log[0][2]
-    assert s in sizes
-    assert [e[0] for e in rt.log] == ["kick", "wait", "result", "retire"]
-    ref = (x.float() @ w.float().t())
-    torch.testing.assert_close(out.float(), ref, rtol=2e-2, atol=2e-2)
-    # The GPU rows are the bf16 GEMM itself.
+    s = next(e for e in fake.log[start:] if e[0] == "pack_a")[1][0]
+    assert s in (16, 32, 48)
+    assert ops == ["kick", "wait", "epilogue", "retire"]
+    ref = x.float() @ w.float().t()  # the NPU rows carry int8 W8A8 error (values ~1)
+    torch.testing.assert_close(out.float(), ref, rtol=5e-2, atol=8e-2)
     r = n - s
     torch.testing.assert_close(out[:r], x[:r] @ w.t(), rtol=0, atol=0)
 
 
-def test_split_project_declines_when_the_npu_cannot_help(monkeypatch):
-    monkeypatch.setattr(raon1_npu, "_LAT", 10_000.0)
+def test_split_project_declines_when_the_npu_cannot_help():
     x, w = _bf16(64, K), _bf16(100, K)
-    rt = FakeRuntime({0: w}, 64)
-    assert raon1_npu.split_project(rt, npu.GDN_IN, 0, x, w, (16, 32)) is None
-    assert rt.log == []
+    with raon_on_fake({0: w}, lat=10_000.0) as (raon, rt, fake):
+        start = len(fake.log)
+        assert raon.split_project(npu.GDN_IN, 0, x, w, [16, 32], "in", None) is None
+        assert fake.log[start:] == []
 
 
 class _Linear(torch.nn.Module):
@@ -172,23 +152,24 @@ class _Mlp(torch.nn.Module):
 
 
 @pytest.mark.parametrize("n, kicks, want", [
-    (100, 2, [("kick", 5, 48, 48), ("kick", 5, 48, 48)]),  # 96 rows on the NPU, 4 on the GPU
-    (90, 2, [("kick", 5, 48, 48), ("kick", 5, 42, 48)]),  # the last kick zero-padded to the program
-    (40, 2, [("kick", 5, 40, 48)]),
-    (100, 1, [("kick", 5, 48, 48)]),
+    (100, 2, [(48, 48), (48, 48)]),  # 96 rows on the NPU, 4 on the GPU
+    (90, 2, [(48, 48), (42, 48)]),  # the last kick zero-padded to the program
+    (40, 2, [(40, 48)]),
+    (100, 1, [(48, 48)]),
 ])
-def test_shared_start_matches_the_mlp(monkeypatch, n, kicks, want):
+def test_shared_start_matches_the_mlp(n, kicks, want):
     torch.manual_seed(1)
-    monkeypatch.setattr(raon1_npu._State, "bank", {})
     mlp = _Mlp(32)
     x = _bf16(n, K)
-    rt = FakeRuntime({5: mlp.gate_up_proj.weight.data}, 128, banks=kicks)
-    finish = raon1_npu.shared_start(rt, 5, mlp, x, 48, kicks)
-    assert rt.log == want  # kicked now, finished later
-    out = finish()
-    ops = [e[0] for e in rt.log[len(want):]]
-    assert ops == ["wait", "result"] * len(want) + ["retire"] * len(want)
-    assert not rt.pending
+    with raon_on_fake({5: mlp.gate_up_proj.weight.data}, banks=kicks) as (raon, rt, fake):
+        start = len(fake.log)
+        finish = raon1_npu.shared_start(raon, 5, mlp, x, 48, kicks)
+        assert [(e[1][0], e[2]) for e in fake.log[start:] if e[0] == "pack_a"] == want  # kicked now
+        assert "wait" not in _ops(fake, start)
+        mid = len(fake.log)
+        out = finish()
+        ops = _ops(fake, mid)
+    assert ops == ["wait", "epilogue"] * len(want) + ["retire"] * len(want)
     torch.testing.assert_close(out.float(), mlp(x).float(), rtol=3e-2, atol=3e-2)
 
 
@@ -196,8 +177,6 @@ def test_moe_forward_defers_the_shared_expert(monkeypatch):
     """With raon1_mini.shared_late set, a prefill batch starts the shared
     expert before the routed experts and finishes it after them; without it
     (the default) the shared expert runs first, as before."""
-    from strix_vllm import raon1_mini_kernels as Kn
-
     order: list[str] = []
     tokens, hidden = 128, 16
 
@@ -222,7 +201,7 @@ def test_moe_forward_defers_the_shared_expert(monkeypatch):
         return shared
 
     monkeypatch.setattr(raon1_mini, "_routed_layout", routed)
-    monkeypatch.setattr(Kn, "combine", combine)
+    monkeypatch.setattr(raon1_mini, "_combine", combine)
     x = torch.zeros(tokens, hidden, dtype=torch.bfloat16)
 
     out = raon1_mini.moe_forward(moe, x)

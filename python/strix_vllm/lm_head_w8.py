@@ -24,7 +24,19 @@ Modes (unset or empty = off; STRIX_DISABLE=lm_head_w8 also turns it off):
   fp32, rounded once to the logits dtype, as the bf16 head's GEMM does) and
   scattered back, and every other logit is capped at the smallest recomputed
   one. Greedy argmax then equals the bf16 head's whenever the bf16 argmax is
-  in the int8 top-K. Fixed shapes and no host sync: CUDA-graph safe.
+  in the int8 top-K. Fixed shapes and no host sync: CUDA-graph safe. Bitwise
+  reproducible run to run: 1-4 rows keep the first form (torch.topk, bmm),
+  more rows take the deterministic select / apply (csrc/dispatch/dense_w8.cpp
+  header, "Reproducibility").
+- `w4rescore`: `rescore` on an int4 copy instead (group 128, the layout of
+  strix::w4a16_skinny_gemm, built by draft_head.pack_w4; 1-16 rows on the
+  skinny op, 17-64 on w4a16_stream_gemm, more in 64-row chunks): a quarter of
+  the bf16 bytes for the logits, the top STRIX_LM_HEAD_RESCORE_K recomputed
+  from bf16 the deterministic way at every row count. Keeps the bf16 weight.
+  A DFlash 2 draft with STRIX_DRAFT_HEAD_W4=128 that shares the head reuses
+  the copy. STRIX_LM_HEAD_W4_MISS=1 (diagnostics, one extra bf16 head pass a
+  step) counts the rows whose bf16 argmax is outside the int4 top-K, and
+  logs the rate every 256 head calls and at exit.
 
 Only the target model's ParallelLMHead converts (vLLM's model tag
 "backbone"): a draft with its own head keeps it, a draft that shares the
@@ -40,28 +52,27 @@ Takes precedence over dense_w8 for the head.
 import gc
 import os
 
+import strix  # loads _C.so: torch.ops.strix.lm_head_w8* and strix._C
 import torch
 
-# Rows strix::w8a16_skinny_gemm takes; more rows run the W8A8 WMMA op.
-SKINNY_MAX_ROWS = 8
+# The logits, the rescore, the quantization and the load check live in
+# csrc/dispatch/dense_w8.cpp (strix::lm_head_w8, lm_head_w8_rescore,
+# lm_head_w8_quantize, lm_head_w8_check), with the measurements behind them.
+# Its other constants are strix._C.LM_HEAD_W8_*.
+SKINNY_MAX_ROWS = strix._C.LM_HEAD_W8_SKINNY_MAX_ROWS
 # mode -> (group, keep the bf16 weight and rescore the top K)
-MODES = {"replace128": (128, False), "replace64": (64, False), "rescore": (128, True)}
+MODES = {
+    "replace128": (128, False),
+    "replace64": (64, False),
+    "rescore": (128, True),
+    "w4rescore": (128, True),
+}
+# Modes on the int4 copy.
+W4_MODES = frozenset({"w4rescore"})
+W4_MAX_ROWS = strix._C.LM_HEAD_W4_MAX_ROWS
+# STRIX_LM_HEAD_W4_MISS: head calls between two log lines.
+_MISS_LOG_EVERY = 256
 DEFAULT_RESCORE_K = 64
-# Rows rescored per gather: k bf16 head rows each plus their fp32 copy
-# (64 rows x 64 x 5120: 126 MB).
-_RESCORE_ROWS = 64
-# Rows quantized per pass: the fp32 temporaries of a 248k-row head would
-# otherwise take ~15 GB at load.
-_CHUNK_ROWS = 8192
-# Row strides that are a multiple of 1 KiB alias in the gfx11 vector caches;
-# such rows get 128 extra bytes (as linear._pack_w8_rows).
-_WEIGHT_CLIFF_BYTES = 1024
-_STRIDE_PAD_BYTES = 128
-# Load-time check: largest relative error of the int8 logits against bf16 on
-# random rows, on the skinny op (1 row) and on the WMMA op (16 rows, whose
-# activations are int8 too).
-_MAX_ERR_SKINNY = 0.02
-_MAX_ERR_WMMA = 0.05
 
 
 def mode() -> str | None:
@@ -92,13 +103,22 @@ def _is_target_model() -> bool:
 
 def wants(layer: torch.nn.Module) -> bool:
     """Whether this module is an LM head this feature converts."""
-    from strix_vllm import disabled
+    from strix_vllm import disabled, fp16_activations_ok
 
-    if mode() is None or disabled("lm_head_w8"):
+    m = mode()
+    if m is None or disabled("lm_head_w8"):
+        return False
+    # w8a16_skinny_gemm stages activations in fp16; skip FP16_ACT_UNSAFE models
+    # for the int8 modes (w4rescore runs bf16 w4a16 kernels).
+    if m not in W4_MODES and not fp16_activations_ok("lm_head_w8"):
         return False
     from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 
     return isinstance(layer, ParallelLMHead) and _is_target_model()
+
+
+def w4_miss_on() -> bool:
+    return os.environ.get("STRIX_LM_HEAD_W4_MISS", "").strip() not in ("", "0")
 
 
 def replaced(layer: torch.nn.Module) -> bool:
@@ -107,190 +127,53 @@ def replaced(layer: torch.nn.Module) -> bool:
     return st is not None and st[5] == 0 and layer.weight.dtype == torch.uint8
 
 
-@torch.no_grad()
-def quantize(
-    w: torch.Tensor, group: int, chunk_rows: int = _CHUNK_ROWS
-) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
-    """bf16/fp16 [N, K] -> (uint8b128 [N, K] with padded rows, scales [N, K/group]
-    in w's dtype for the skinny op, fp32 [K/group, N] for the WMMA op).
-
-    The scale is rounded to w's dtype before the weight is divided by it, so
-    the stored scale is the one the weight was rounded against (rounding it
-    afterwards adds up to 0.4 % of systematic error per bf16 group)."""
-    n, k = w.shape
-    g = k // group
-    pad = _STRIDE_PAD_BYTES if k % _WEIGHT_CLIFF_BYTES == 0 else 0
-    buf = torch.empty((n, k + pad), dtype=torch.uint8, device=w.device)
-    w_q = buf[:, :k]
-    w_s = torch.empty((n, g), dtype=w.dtype, device=w.device)
-    for r0 in range(0, n, chunk_rows):
-        wf = w[r0 : r0 + chunk_rows].float().view(-1, g, group)
-        s = (wf.abs().amax(-1) / 127.0).to(w.dtype)
-        # A group that is (or rounds to) all zero: any scale stores q = 0.
-        s.masked_fill_(s == 0, 1)
-        q = torch.round(wf / s.float().unsqueeze(-1)).clamp_(-127, 127).add_(128)
-        w_q[r0 : r0 + chunk_rows].copy_(q.view(-1, k))
-        w_s[r0 : r0 + chunk_rows].copy_(s)
-        del wf, q
-    w_s32 = w_s.float().t().contiguous()
-    return w_q, w_s, w_s32
-
-
-def head_logits(
-    x_2d: torch.Tensor,
-    w_q: torch.Tensor,
-    w_s: torch.Tensor,
-    w_s32: torch.Tensor,
-    bias: torch.Tensor | None,
-    cu_count: int,
-    group: int,
-) -> torch.Tensor:
-    """x_2d [M, K] @ int8 head -> [M, N] in x's dtype."""
-    m = x_2d.size(0)
-    if m == 0:
-        return x_2d.new_empty((0, w_q.size(0)))
-    x_2d = x_2d.contiguous()
-    if m <= SKINNY_MAX_ROWS:
-        out = torch.ops.strix.w8a16_skinny_gemm(w_q, x_2d, w_s, None, cu_count, group)
-    else:
-        out = torch.ops.strix.w8a8_wmma_gemm(w_q, x_2d, w_s32)
-    return out if bias is None else out + bias
-
-
-def exact_logits(rows: torch.Tensor, x_2d: torch.Tensor) -> torch.Tensor:
-    """rows [M, K', H] (bf16 head rows), x_2d [M, H] -> fp32 [M, K']: bf16
-    products summed in fp32, unrounded (the bf16 GEMM's accumulator)."""
-    return torch.bmm(rows.float(), x_2d.float().unsqueeze(-1)).squeeze(-1)
-
-
-def rescore_logits(
-    x_2d: torch.Tensor,
-    w_q: torch.Tensor,
-    w_s: torch.Tensor,
-    w_s32: torch.Tensor,
-    weight: torch.Tensor,
-    bias: torch.Tensor | None,
-    cu_count: int,
-    group: int,
-    k: int,
-    out_fp32: bool,
-) -> torch.Tensor:
-    """int8 logits with each row's top k recomputed from the bf16 weight."""
-    return rescore_with_top(
-        x_2d, w_q, w_s, w_s32, weight, bias, cu_count, group, k, out_fp32
-    )[0]
-
-
-def rescore_with_top(
-    x_2d, w_q, w_s, w_s32, weight, bias, cu_count, group, k, out_fp32
-) -> tuple[torch.Tensor, torch.Tensor]:
-    """rescore_logits and the [M, k] indices it recomputed."""
-    logits = head_logits(x_2d, w_q, w_s, w_s32, bias, cu_count, group)
-    if out_fp32:
-        logits = logits.float()
-    m, h = x_2d.shape
-    k = min(k, logits.size(1))
-    if m == 0:
-        return logits, logits.new_empty((0, k), dtype=torch.long)
-    top = torch.topk(logits, k, dim=-1, sorted=False).indices
-    if m <= _RESCORE_ROWS:
-        rows = weight.index_select(0, top.reshape(-1)).view(m, k, h)
-        exact = exact_logits(rows, x_2d)
-    else:
-        # Prompt logprobs (one row per prompt token): bounded gathers.
-        exact = torch.empty((m, k), dtype=torch.float32, device=logits.device)
-        for r0 in range(0, m, _RESCORE_ROWS):
-            t = top[r0 : r0 + _RESCORE_ROWS]
-            rows = weight.index_select(0, t.reshape(-1)).view(t.size(0), k, h)
-            exact[r0 : r0 + _RESCORE_ROWS] = exact_logits(
-                rows, x_2d[r0 : r0 + _RESCORE_ROWS]
-            )
-    if bias is not None:
-        exact = exact + bias.float()[top]
-    exact = exact.to(logits.dtype)
-    # Every logit outside the top k is at most the smallest recomputed one,
-    # so an int8 overestimate cannot take the argmax from the rescored set.
-    torch.minimum(logits, exact.amin(-1, keepdim=True), out=logits)
-    logits.scatter_(1, top, exact)
-    return logits, top
-
-
-def _head_fake(x_2d, w_q, w_s, w_s32, bias, cu_count, group):
-    return x_2d.new_empty((x_2d.size(0), w_q.size(0)))
-
-
-def _rescore_fake(x_2d, w_q, w_s, w_s32, weight, bias, cu_count, group, k, out_fp32):
-    return x_2d.new_empty(
-        (x_2d.size(0), w_q.size(0)), dtype=torch.float32 if out_fp32 else x_2d.dtype
-    )
-
-
-_ops_registered = False
-
-
-def register_ops() -> None:
-    """torch.ops.vllm.strix_lm_head_w8 / strix_lm_head_w8_rescore: opaque to
-    torch.compile (the row dispatch and top-k are not traced)."""
-    global _ops_registered
-    if _ops_registered:
-        return
-    from vllm.utils.torch_utils import direct_register_custom_op
-
-    direct_register_custom_op(
-        op_name="strix_lm_head_w8",
-        op_func=head_logits,
-        mutates_args=[],
-        fake_impl=_head_fake,
-    )
-    direct_register_custom_op(
-        op_name="strix_lm_head_w8_rescore",
-        op_func=rescore_logits,
-        mutates_args=[],
-        fake_impl=_rescore_fake,
-    )
-    _ops_registered = True
-
-
-def _rel_err(got: torch.Tensor, want: torch.Tensor) -> float:
-    want = want.float()
-    return ((got.float() - want).norm() / want.norm().clamp_min(1e-6)).item()
+# The ops under their Python names (tests and bench import these):
+#   quantize(w, group, chunk_rows=8192) -> (w_q, w_s, w_s32)
+#   head_logits(x_2d, w_q, w_s, w_s32, bias, cu_count, group) -> [M, N]
+#   rescore_logits(x_2d, w_q, w_s, w_s32, weight, bias, cu_count, group, k,
+#                  out_fp32) -> [M, N]
+#   rescore_with_top(...same...) -> ([M, N], [M, k] indices)
+#   check(weight, w_q, w_s, w_s32, cu_count, group, k) -> None or why
+quantize = torch.ops.strix.lm_head_w8_quantize
+head_logits = torch.ops.strix.lm_head_w8
+rescore_logits = torch.ops.strix.lm_head_w8_rescore
+rescore_with_top = torch.ops.strix.lm_head_w8_rescore_top
+check = torch.ops.strix.lm_head_w8_check
+#   w4_rescore_with_top(x_2d, w_q4, w_s4, weight, bias, group, k, out_fp32,
+#                       stats=None) -> ([M, N], [M, k] indices)
+#   select_top(logits, k) / apply_top(logits, top, weight, x, bias)
+w4_rescore_with_top = torch.ops.strix.lm_head_w4_rescore_top
+select_top = torch.ops.strix.lm_head_rescore_select
+apply_top = torch.ops.strix.lm_head_rescore_apply
 
 
 @torch.no_grad()
-def check(
-    weight: torch.Tensor,
-    w_q: torch.Tensor,
-    w_s: torch.Tensor,
-    w_s32: torch.Tensor,
-    cu_count: int,
-    group: int,
-    k: int,
-) -> str | None:
-    """None if the int8 head matches the bf16 one on random rows, else why."""
-    gen = torch.Generator(device=weight.device).manual_seed(0)
-    x = torch.randn(
-        16, weight.size(1), generator=gen, device=weight.device, dtype=weight.dtype
-    )
-    ref = torch.nn.functional.linear(x, weight)
+def check_w4(weight, w_q4, w_s4, group: int, k: int) -> str | None:
+    """None if the int4 head matches its dequantized weights on one seeded
+    random row and the rescored argmax is the bf16 one on 16 (ties within
+    one bf16 step count as equal), else why."""
+    from strix_vllm import draft_head as dh
+
+    g = torch.Generator(device=weight.device).manual_seed(0)
+    x = torch.randn(16, weight.size(1), device=weight.device, dtype=weight.dtype, generator=g)
     try:
-        e1 = _rel_err(
-            head_logits(x[:1], w_q, w_s, w_s32, None, cu_count, group), ref[:1]
-        )
-        e16 = _rel_err(head_logits(x, w_q, w_s, w_s32, None, cu_count, group), ref)
+        got = torch.ops.strix.w4a16_skinny_gemm(x[:1], w_q4, w_s4, None, group, -1)
+        got = got.float()[0, : weight.size(0)]
+        out, _ = w4_rescore_with_top(x, w_q4, w_s4, weight, None, group, k, False)
     except RuntimeError as e:
         return f"kernel refused it ({e})"
-    if not (e1 < _MAX_ERR_SKINNY and e16 < _MAX_ERR_WMMA):
-        return f"relative error {e1:.4f} (1 row) / {e16:.4f} (16 rows)"
-    if k:
-        out = rescore_logits(
-            x, w_q, w_s, w_s32, weight, None, cu_count, group, k, False
-        )
-        best = out.argmax(-1)
-        # Ties within one bf16 step of the max count as equal.
-        top = ref.float().amax(-1)
-        picked = ref.float().gather(1, best[:, None]).squeeze(1)
-        if bool(((top - picked) > top.abs() * 2**-7).any()):
-            return "rescored argmax differs from bf16"
+    want = torch.empty(weight.size(0), device=weight.device)
+    for r0 in range(0, weight.size(0), dh._CHUNK_ROWS):
+        q, s = dh.quantize_w4(weight[r0 : r0 + dh._CHUNK_ROWS], group)
+        want[r0 : r0 + q.size(0)] = dh.dequantize_w4(q, s, group) @ x[0].float()
+    err = float((got - want).norm() / want.norm().clamp_min(1e-6))
+    if not err < dh._MAX_ERR_W4:
+        return f"relative error {err:.4f} (int4, 1 row)"
+    ref = torch.nn.functional.linear(x, weight).float()
+    top = ref.amax(-1)
+    picked = ref.gather(1, out.argmax(-1, keepdim=True)).squeeze(1)
+    if bool(((top - picked) > top.abs() * 2**-7).any()):
+        return "rescored argmax differs from bf16"
     return None
 
 
@@ -323,6 +206,19 @@ def convert(
     if w.size(1) % 128:
         return f"K={w.size(1)} is not a multiple of 128"
     before = torch.cuda.memory_allocated(w.device)
+    if mode_name in W4_MODES:
+        from strix_vllm import draft_head as dh
+
+        w_q, w_s = dh.pack_w4(w.data, group)
+        added = torch.cuda.memory_allocated(w.device) - before
+        why = check_w4(w.data, w_q, w_s, group, k)
+        if why is not None:
+            return why
+        stats = (
+            torch.zeros(3, dtype=torch.int64, device=w.device) if w4_miss_on() else None
+        )
+        layer._strix_lm_w8 = (w_q, w_s, None, group, cu_count, k, "w4", stats, [0])
+        return added, 0
     w_q, w_s, w_s32 = quantize(w.data, group)
     added = torch.cuda.memory_allocated(w.device) - before
     why = check(w.data, w_q, w_s, w_s32, cu_count, group, k if keep else 0)
@@ -350,20 +246,58 @@ def forward(
     out_dtype: torch.dtype | None = None,
 ) -> torch.Tensor:
     """Logits of a converted head; out_dtype None = x's dtype."""
-    w_q, w_s, w_s32, group, cu, k = layer._strix_lm_w8
+    st = layer._strix_lm_w8
+    w_q, w_s, w_s32, group, cu, k = st[:6]
     x_2d = x.reshape(-1, x.shape[-1])
     if x_2d.dtype != w_s.dtype:
         x_2d = x_2d.to(w_s.dtype)
     out_fp32 = out_dtype == torch.float32
-    if k:
-        out = torch.ops.vllm.strix_lm_head_w8_rescore(
+    if len(st) > 6 and st[6] == "w4":
+        stats = st[7]
+        out, _ = w4_rescore_with_top(
+            x_2d, w_q, w_s, layer.weight, bias, group, k, out_fp32, stats
+        )
+        if stats is not None:
+            _log_miss(st, k)
+    elif k:
+        out = torch.ops.strix.lm_head_w8_rescore(
             x_2d, w_q, w_s, w_s32, layer.weight, bias, cu, group, k, out_fp32
         )
     else:
-        out = torch.ops.vllm.strix_lm_head_w8(x_2d, w_q, w_s, w_s32, bias, cu, group)
+        out = torch.ops.strix.lm_head_w8(x_2d, w_q, w_s, w_s32, bias, cu, group)
     if out_dtype is not None and out.dtype != out_dtype:
         out = out.to(out_dtype)
     return out.reshape(*x.shape[:-1], out.size(-1))
+
+
+def miss_stats(layer: torch.nn.Module) -> tuple[int, int, int] | None:
+    """(rows, bf16 argmax outside the int4 top k, returned argmax differs)
+    counted so far under STRIX_LM_HEAD_W4_MISS, or None (host sync)."""
+    st = getattr(layer, "_strix_lm_w8", None)
+    if st is None or len(st) < 8 or st[7] is None:
+        return None
+    rows, miss, diff = (int(v) for v in st[7].tolist())
+    return rows, miss, diff
+
+
+def _miss_line(counts: tuple[int, int, int], k: int) -> str:
+    rows, miss, diff = counts
+    rate = 100.0 * miss / max(rows, 1)
+    return (
+        f"libstrix: lm_head w4rescore: {rows} rows, bf16 argmax outside the int4 top {k}: "
+        f"{miss} ({rate:.4f} %), returned argmax differs: {diff}"
+    )
+
+
+def _log_miss(st, k: int) -> None:
+    calls = st[8]
+    calls[0] += 1
+    if calls[0] % _MISS_LOG_EVERY or torch.cuda.is_current_stream_capturing():
+        return
+    from vllm.logger import init_logger
+
+    rows, miss, diff = (int(v) for v in st[7].tolist())
+    init_logger("vllm.strix").info(_miss_line((rows, miss, diff), k))
 
 
 def register() -> None:
@@ -384,7 +318,6 @@ def register() -> None:
                 ", ".join(MODES),
             )
         return
-    register_ops()
     from vllm.model_executor.layers.linear import UnquantizedLinearMethod
     from vllm.model_executor.layers.logits_processor import LogitsProcessor
     from vllm.model_executor.layers.vocab_parallel_embedding import (
@@ -396,18 +329,33 @@ def register() -> None:
 
     def convert_logged(layer: torch.nn.Module) -> None:
         res = convert(layer, name, num_compute_units(), k)
+        bits = "int4" if name in W4_MODES else "int8"
         if isinstance(res, str):
-            logger.warning("libstrix: lm_head int8 %s not applied: %s", name, res)
+            logger.warning("libstrix: lm_head %s %s not applied: %s", bits, name, res)
             return
         added, freed = res
         extra = f", top {k} rescored from bf16" if MODES[name][1] else ""
         logger.info(
-            "libstrix: lm_head int8 %s (%.0f MB int8 + scales, %.0f MB bf16 freed%s)",
+            "libstrix: lm_head %s %s (%.0f MB %s + scales, %.0f MB bf16 freed%s)",
+            bits,
             name,
             added / 1e6,
+            bits,
             freed / 1e6,
             extra,
         )
+        if name in W4_MODES and w4_miss_on():
+            import atexit
+
+            def log_at_exit():
+                try:
+                    c = miss_stats(layer)
+                except RuntimeError:  # the device is gone
+                    return
+                if c is not None:
+                    logger.info(_miss_line(c, k))
+
+            atexit.register(log_at_exit)
 
     # The head's unquantized method is the embedding one, or the linear one
     # when a quantization config excludes lm_head. Wrapped after dense_w8, so

@@ -69,9 +69,7 @@ def graph_us(calls, reps: int) -> float:
 def vllm_ops():
     try:
         import vllm._custom_ops as ops
-        from vllm.model_executor.kernels.linear.mixed_precision.rdna_hybrid_w4a16 import (
-            pack_skinny_int4,
-        )
+        from strix_vllm.linear import pack_skinny_int4
     except Exception as e:  # noqa: BLE001
         raise SystemExit(f"needs vLLM in the image (pack_skinny_int4): {e}")
     return ops, pack_skinny_int4

@@ -65,14 +65,20 @@ struct ProgramProvider {
   // The shift the caller wants in programs this provider builds; a provider
   // of saved programs keeps the shift each program was built with.
   virtual void request_shift(Shape /*shape*/, std::uint32_t /*shift*/) {}
+  // The GEMM K dimension the caller wants (multiple of 128 in 1536..3200,
+  // default 2560). BuiltinProvider builds programs for it; DirProvider
+  // validates loaded programs against it.
+  virtual void request_k(std::uint32_t /*k*/) {}
 };
 
 // Everything of a Program except the PDI and the streams.
-Program program_geometry(Shape shape, std::uint32_t rows, std::uint32_t shift = 0);
+Program program_geometry(Shape shape, std::uint32_t rows, std::uint32_t shift = 0,
+                         std::uint32_t k = kProgramK);
 
-// Throws Error unless `p` is a program of `shape` at `rows` padded rows that the
-// runtime can run.
-void validate_program(const Program& p, Shape shape, std::uint32_t rows);
+// Throws Error unless `p` is a program of `shape` at `rows` padded rows and
+// width `k` that the runtime can run.
+void validate_program(const Program& p, Shape shape, std::uint32_t rows,
+                      std::uint32_t k = kProgramK);
 
 std::unique_ptr<ProgramProvider> make_dir_provider(std::string dir);
 

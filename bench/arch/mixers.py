@@ -583,8 +583,8 @@ def _decode(geo: _Gdn, rows: int, opts: Options) -> Timing:
     notes = [
         "no strix kernel for non-speculative GDN decode (VLLM_ENABLE_FLA_PACKED_RECURRENT_"
         "DECODE path; --use-replayssm runs fused_recurrent_gated_delta_rule_replayssm "
-        "instead). strix gdn_decode_mtp_bf16 is registered as "
-        "_C.fused_gdn_decode_post_conv_mtp, but on ROCm the fork calls its Triton port"
+        "instead). Spec decode without ReplaySSM runs strix gdn_decode_mtp_bf16 "
+        "(the plugin's fused_mtp_decode_impl) up to 8 tokens per request"
     ]
     dim = geo.conv_dim
     lines = seqs + 1

@@ -106,7 +106,11 @@ def test_fill_segment_edges(hq, hkv, hd, page, int8):
 @pytest.mark.parametrize("hq,hkv,hd", [(24, 4, 256), (32, 4, 512), (32, 2, 128)])
 @pytest.mark.parametrize("queries", [3, 4, 8, 16])
 @pytest.mark.parametrize("int8", [False, True])
-def test_fill_graph_replay(hq, hkv, hd, queries, int8):
+def test_fill_graph_replay(hq, hkv, hd, queries, int8, monkeypatch):
+    # strix.attn_rows takes some of these int8 batches (gemma head 512 at 1-8
+    # queries, GQA 6 at 2-5); with it off they reach the verify launch tested
+    # here.
+    monkeypatch.setenv("STRIX_DISABLE", "attn_rows")
     c = served([queries], [9000], hq, hkv, hd, 64, int8)
     kernels = attn.layer_kernels(hd, hq // hkv, sinks=False, window=False)
     kv = "int8" if int8 else "bf16"

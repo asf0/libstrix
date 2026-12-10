@@ -4,8 +4,8 @@
 Per recipe: one text request; one image request (a red square) unless the
 recipe is `--language-model-only` or the model takes no images; a tool call
 when the recipe sets `--tool-call-parser`, and parsed reasoning when it sets
-`--reasoning-parser`. Prints the startup memory numbers that go into
-docs/docker.md. Run before pushing an image.
+`--reasoning-parser`; the NPU state (`npu_state`). Prints the startup memory
+numbers that go into docs/docker.md. Run before pushing an image.
 
     python bench/container/smoke.py                       # every recipe
     python bench/container/smoke.py qwen3.8-27b-fp8-dflash2.yaml muse-glimmer-30b-fp8-dflash2.yaml
@@ -20,7 +20,7 @@ import struct
 import sys
 import zlib
 
-from common import RECIPES, Server, parse_target, recipe_command
+from common import RECIPES, Server, parse_target, recipe_command, recipe_env
 
 TOOLS = [{
     "type": "function",
@@ -49,6 +49,41 @@ def red_square_png(n: int = 512) -> str:
 
 def text_of(r: dict) -> str:
     return (r["choices"][0]["message"].get("content") or "") if "choices" in r else ""
+
+
+def npu_asked(env: dict[str, str]) -> bool:
+    """The recipe or the overrides ask for NPU prefill: STRIX_NPU=1,
+    STRIX_ENABLE=npu or STRIX_NPU_DIAG (and no STRIX_DISABLE=npu / all)."""
+    def names(key: str) -> set[str]:
+        return {s.strip() for s in env.get(key, "").split(",")}
+
+    if names("STRIX_DISABLE") & {"npu", "all"}:
+        return False
+    return env.get("STRIX_NPU") == "1" or "npu" in names("STRIX_ENABLE") or bool(env.get("STRIX_NPU_DIAG"))
+
+
+def npu_state(log: str, asked: bool) -> str:
+    """"on", "-" (no NPU line), "off (GPU_UTIL)", "off (checkpoint)" or FAIL.
+    Asked: FAIL unless the log says "npu prefill on" and never "npu prefill
+    off". Not asked: FAIL on an "npu prefill off" other than the GPU_UTIL gate
+    or a checkpoint the NPU path does not serve (an FP8 Qwen GDN model has no
+    bf16 projections to fuse); anything else means the plugin tried the NPU on
+    its own, as on the 27B at GPU_UTIL <= 0.82, and it broke."""
+    lines = [ln[ln.index("libstrix: npu prefill o"):] for ln in log.splitlines() if "libstrix: npu prefill o" in ln]
+    on = [ln for ln in lines if ln.startswith("libstrix: npu prefill on")]
+    off = [ln for ln in lines if ln.startswith("libstrix: npu prefill off")]
+    util_gate = [ln for ln in off if "leaves too little host memory" in ln]
+    no_weights = [ln for ln in off if "no bf16 GDN projection weights" in ln]
+    if asked:
+        if off:
+            return f"FAIL: {off[0][:160]}"
+        return "on" if on else "FAIL: asked for the NPU, no 'npu prefill on' in the log"
+    broke = [ln for ln in off if ln not in util_gate and ln not in no_weights]
+    if broke:
+        return f"FAIL: {broke[0][:160]}"
+    if on:
+        return "on"
+    return "off (GPU_UTIL)" if util_gate else ("off (checkpoint)" if no_weights else "-")
 
 
 def check(target: str) -> dict:
@@ -97,9 +132,11 @@ def check(target: str) -> dict:
                 reasoning = m.get("reasoning_content") or m.get("reasoning") or ""
                 res["reasoning"] = "ok" if reasoning and "391" in (m.get("content") or "") \
                     else f"FAIL: {json.dumps(m)[:120]}"
+            # After the requests: a failed chain turns the NPU off mid-run.
+            res["npu"] = npu_state(s.logs(), npu_asked({**recipe_env(recipe), **env}))
     except RuntimeError as e:
         res["start"] = f"FAIL: {str(e).splitlines()[0]}"
-        res["log_tail"] = str(e).splitlines()[-5:]
+        res["log_tail"] = str(e).splitlines()[1:]  # the first error lines (the root cause), then the tail
     res["pass"] = not any(str(v).startswith("FAIL") for v in res.values())
     return res
 

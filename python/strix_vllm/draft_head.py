@@ -25,7 +25,9 @@ head rows (bf16 x bf16 summed in fp32, rounded once, as the bf16 head's GEMM
 does), and the selector's top-k (16) taken among those. The candidates and
 their unary logits are the bf16 head's whenever its top-k is inside the int4
 top-K, so the draft proposes what a bf16 head would; the target is
-untouched. Costs half a byte per head weight (Raon-1-mini: 333 MB + scales).
+untouched. Costs half a byte per head weight (Raon-1-mini: 333 MB + scales),
+nothing when the target's head is STRIX_LM_HEAD_W8=w4rescore with the same
+group (the draft reuses that copy).
 
 dense_w8 also converts a draft's own LM head before the loader replaces it
 by the target's (vLLM allocates one, unloaded, for every DFlash draft): that
@@ -161,7 +163,9 @@ def quantize_w4(w: torch.Tensor, group: int) -> tuple[torch.Tensor, torch.Tensor
     if k % group:
         raise ValueError(f"K={k} is not a multiple of the group {group}")
     wf = w.float().view(n, k // group, group)
-    s = (wf.abs().amax(-1) / 7.0).clamp_min(1e-12).to(w.dtype)
+    s = (wf.abs().amax(-1) / 7.0).to(w.dtype)
+    # Guard after casting to w.dtype (1e-12 underflows to 0.0 in fp16).
+    s = torch.where(s == 0, torch.ones_like(s), s)
     q = torch.round(wf / s.float()[..., None]).clamp_(-7, 7).add_(8)
     return q.to(torch.int32).view(n, k), s.contiguous()
 
@@ -176,22 +180,23 @@ def dequantize_w4(q: torch.Tensor, s: torch.Tensor, group: int) -> torch.Tensor:
 def pack_w4(w: torch.Tensor, group: int, chunk_rows: int = _CHUNK_ROWS):
     """(packed int8 [N, K / 2] in w4a16_skinny_gemm's layout, scales) of `w`,
     quantized `chunk_rows` rows at a time."""
-    from vllm.model_executor.kernels.linear.mixed_precision.rdna_hybrid_w4a16 import (
-        pack_skinny_int4,
-    )
+    from strix_vllm.linear import pack_skinny_int4
 
     n = w.shape[0]
-    packed, scales = [], []
+    out_p = None
+    out_s = None
     for r0 in range(0, n, chunk_rows):
         q, s = quantize_w4(w[r0 : r0 + chunk_rows], group)
         p = pack_skinny_int4(q)
-        if not p.is_contiguous():
-            # Padded row stride (K / 2 a whole number of KiB): pack in one go.
-            q, s = quantize_w4(w, group)
-            return pack_skinny_int4(q), s
-        packed.append(p)
-        scales.append(s)
-    return torch.cat(packed), torch.cat(scales)
+        if out_p is None:
+            stride0 = p.stride(0)
+            p_buf = torch.empty((n, stride0), dtype=p.dtype, device=p.device)
+            out_p = p_buf[:, : p.size(1)]
+            out_s = torch.empty((n, s.size(1)), dtype=s.dtype, device=s.device)
+        r1 = r0 + q.size(0)
+        out_p[r0:r1].copy_(p)
+        out_s[r0:r1].copy_(s)
+    return out_p, out_s
 
 
 def shortlist_topk(
@@ -233,7 +238,7 @@ def shortlist_topk(
 
 def _aligned_rows(x: torch.Tensor) -> torch.Tensor:
     ok = x.stride(-1) == 1 and x.stride(0) % 8 == 0 and x.data_ptr() % 16 == 0
-    return x if ok else x.contiguous()
+    return x if ok else x.clone(memory_format=torch.contiguous_format)
 
 
 def install_w4_head(model, head, group: int, k_short: int, rescore: bool = True):
@@ -255,13 +260,19 @@ def install_w4_head(model, head, group: int, k_short: int, rescore: bool = True)
         or not w.is_cuda
         or w.size(1) % group
         or getattr(head, "tp_size", 1) != 1
+        or getattr(head, "bias", None) is not None
     ):
         log.info("libstrix: draft head int4 skipped (head weight not plain bf16)")
         return None
     top_k = int(selector.top_k)
     vocab = int(lp.org_vocab_size)
-    k_short = max(int(k_short), top_k)
-    packed, scales = pack_w4(w.data, group)
+    k_short = min(max(int(k_short), top_k), vocab)
+    st = getattr(head, "_strix_lm_w8", None)
+    if st is not None and len(st) > 6 and st[6] == "w4" and st[3] == group:
+        # STRIX_LM_HEAD_W8=w4rescore made this copy for the target already.
+        packed, scales = st[0], st[1]
+    else:
+        packed, scales = pack_w4(w.data, group)
 
     def approx(x):
         return torch.ops.strix.w4a16_skinny_gemm(
@@ -286,7 +297,7 @@ def install_w4_head(model, head, group: int, k_short: int, rescore: bool = True)
         return None
 
     def compute_candidates(hidden_states):
-        if hidden_states.shape[0] > W4_MAX_ROWS:
+        if hidden_states.shape[0] == 0 or hidden_states.shape[0] > W4_MAX_ROWS:
             return orig(hidden_states)
         return shortlist_topk(
             hidden_states, approx, w, vocab, k_short, top_k, lp.scale, lp.soft_cap,
@@ -314,6 +325,102 @@ def install_w4_head(model, head, group: int, k_short: int, rescore: bool = True)
     return undo
 
 
+def install_w4_logits(model, group: int, k_short: int):
+    """Points an autoregressive draft's compute_logits (the gemma-4 assistant
+    drafters, which read their own tied 262,144-row head once per draft token)
+    at an int4 shortlist of its LM head: the int4 logits of every token, their
+    top `k_short` recomputed from the bf16 rows (fp32 sums, rounded once), and
+    every other logit capped at the smallest recomputed one, as
+    STRIX_LM_HEAD_W8=rescore does. The greedy draft token is the bf16 head's
+    whenever that token is in the int4 top `k_short`; the target verifies every
+    token as before. Returns an undo function, or None (logged)."""
+    log = _log()
+    head = getattr(model, "lm_head", None)
+    lp = getattr(model, "logits_processor", None)
+    orig = getattr(model, "compute_logits", None)
+    w = getattr(head, "weight", None)
+    if orig is None or lp is None or w is None:
+        log.info("libstrix: draft head int4 skipped (no compute_logits / lm_head)")
+        return None
+    if getattr(model, "masked_embedding", None) is not None:
+        log.info("libstrix: draft head int4 skipped (hierarchical head)")
+        return None
+    if (
+        w.dtype not in (torch.bfloat16, torch.float16)
+        or w.dim() != 2
+        or not w.is_cuda
+        or w.size(1) % group
+        or getattr(head, "tp_size", 1) != 1
+        or getattr(head, "bias", None) is not None
+    ):
+        log.info("libstrix: draft head int4 skipped (head weight not plain bf16)")
+        return None
+    vocab = int(lp.org_vocab_size)
+    k_short = min(int(k_short), vocab)
+    packed, scales = pack_w4(w.data, group)
+
+    def approx(x):
+        return torch.ops.strix.w4a16_skinny_gemm(
+            _aligned_rows(x), packed, scales, None, group, -1
+        )
+
+    g = torch.Generator(device=w.device).manual_seed(0)
+    x = torch.randn(1, w.size(1), device=w.device, dtype=w.dtype, generator=g)
+    try:
+        got = approx(x).float()[0]
+    except RuntimeError as e:
+        log.warning("libstrix: draft head int4 skipped: %s", e)
+        return None
+    want = torch.empty(w.size(0), device=w.device)
+    for r0 in range(0, w.size(0), _CHUNK_ROWS):
+        q, s = quantize_w4(w.data[r0 : r0 + _CHUNK_ROWS], group)
+        want[r0 : r0 + q.size(0)] = dequantize_w4(q, s, group) @ x.float()[0]
+    err = float((got - want).norm() / want.norm().clamp_min(1e-6))
+    if not err < _MAX_ERR_W4:
+        log.warning("libstrix: draft head int4 skipped: check error %.3g", err)
+        return None
+    suppress = getattr(model, "_suppress_idx", None)
+
+    def compute_logits(hidden_states, *args, **kwargs):
+        if hidden_states.shape[0] == 0 or hidden_states.shape[0] > W4_MAX_ROWS:
+            return orig(hidden_states, *args, **kwargs)
+        x = hidden_states
+        a = approx(x)[..., :vocab]
+        _, cand = torch.topk(a, k_short, dim=-1)
+        rows = w[cand]  # [R, k_short, K]
+        exact = torch.einsum("rk,rck->rc", x.float(), rows.float()).to(a.dtype)
+        floor = exact.amin(-1, keepdim=True)
+        logits = torch.minimum(a, floor).scatter_(-1, cand, exact)
+        if lp.scale != 1.0:
+            logits = logits * lp.scale
+        if lp.soft_cap is not None:
+            logits = torch.tanh(logits / lp.soft_cap) * lp.soft_cap
+        sup = getattr(model, "_suppress_idx", suppress)
+        if sup is not None:
+            logits.index_fill_(1, sup, -float("inf"))
+        return logits
+
+    had_own = "compute_logits" in vars(model)
+    model.compute_logits = compute_logits
+    model._strix_draft_head_w4 = (packed, scales)
+    log.info(
+        "libstrix: draft LM head int4 group %d, bf16 rescore of the top %d "
+        "(%.0f MB, autoregressive draft)",
+        group,
+        k_short,
+        (packed.numel() + scales.numel() * scales.element_size()) / 2**20,
+    )
+
+    def undo():
+        if had_own:
+            model.compute_logits = orig
+        else:
+            vars(model).pop("compute_logits", None)
+        vars(model).pop("_strix_draft_head_w4", None)
+
+    return undo
+
+
 def _w4_head(model, target_model):
     group = w4_group()
     if not group:
@@ -334,7 +441,29 @@ def _after_load(model, target_model, vllm_config, before: set[int]):
     return _w4_head(model, target_model)
 
 
+def _register_gemma4_mtp() -> None:
+    """STRIX_DRAFT_HEAD_W4 on the gemma-4 assistant (MTP) drafters."""
+    try:
+        from vllm.v1.worker.gpu.spec_decode.gemma4.speculator import Gemma4Speculator
+    except ImportError:
+        return
+    load = Gemma4Speculator.load_draft_model
+    if getattr(load, "strix_wrapped", False):
+        return
+
+    def wrapped(self, target_model, target_attn_layer_names, _load=load):
+        model = _load(self, target_model, target_attn_layer_names)
+        group = w4_group()
+        if group and not disabled("draft_head"):
+            install_w4_logits(model, group, w4_k())
+        return model
+
+    wrapped.strix_wrapped = True
+    Gemma4Speculator.load_draft_model = wrapped
+
+
 def register() -> None:
+    _register_gemma4_mtp()
     from vllm.v1.worker.gpu.spec_decode.dflash import utils as dflash
     from vllm.v1.worker.gpu.spec_decode.dspark import utils as dspark
 

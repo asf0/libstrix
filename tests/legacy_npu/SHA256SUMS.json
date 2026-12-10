@@ -1,0 +1,6 @@
+{
+ "npu.py": "0bca77f2f69c3dc7802ec8c56af4028ae06be6123db49bcc93be65cfcc3de98f",
+ "qwen3_5_npu.py": "327abb9e527cc2e5bb4f41cbd7497c9e5fb67c66d537c79e769ebff86ddf6d31",
+ "qwen4_exp_npu.py": "ab798fe1e25360543cb97da20a03d1d49cf233aa40454674345339dd2bf3bebb",
+ "raon1_npu.py": "942b6e67e47242b00562209324ea31b34c67f1b7f8d355df0ded3d0284496bfd"
+}

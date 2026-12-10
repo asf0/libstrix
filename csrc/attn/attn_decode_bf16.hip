@@ -22,6 +22,7 @@
 #include <ATen/hip/HIPContext.h>
 #include <torch/all.h>
 
+#include <cstdlib>
 #include <type_traits>
 
 #include "../strix_common.h"
@@ -72,7 +73,7 @@ __global__ __launch_bounds__(KT) void attn_decode_kernel(
     int64_t bt_stride, int block_size, int64_t sq_t, int64_t sq_h, int64_t so_t,
     int64_t so_h, int64_t sk_b, int64_t sk_s, int64_t sk_h, int64_t sv_b,
     int64_t sv_s, int64_t sv_h, int64_t ss_b, int64_t ss_s, int64_t ss_h,
-    float scale_log2, int win_left, int nseg,
+    float scale_log2, int win_left, int nseg, int split_keys,
     float* __restrict__ o_part, float* __restrict__ ml_part,
     const float* __restrict__ sinks) {
   constexpr int OPT = G * D / KT;   // output values per thread
@@ -108,11 +109,27 @@ __global__ __launch_bounds__(KT) void attn_decode_kernel(
   const int tid = threadIdx.x;
   const int kv_len = seq_lens[n], pos = kv_len - 1;
   const int k_lo = win_left >= 0 ? max(0, pos - win_left) : 0;
-  const int seg_len = ((kv_len - k_lo + nseg - 1) / nseg + KC - 1) / KC * KC;
+  const int keys = kv_len - k_lo;
+  const int base_blocks = gridDim.x * gridDim.y;
+  const int min_active = (80 + base_blocks - 1) / base_blocks;
+  const int active =
+      split_keys > 0
+          ? min(nseg, max(min_active, (keys + split_keys - 1) / split_keys))
+          : nseg;
+  const int h0 = kvh * G;
+  if (seg >= active) {
+    if (nseg > 1 && tid < G) {
+      const int hq = gridDim.y * G;
+      const int64_t r = (int64_t(n) * hq + h0 + tid) * nseg + seg;
+      ml_part[2 * r] = -INFINITY;
+      ml_part[2 * r + 1] = 0.f;
+    }
+    return;
+  }
+  const int seg_len = ((keys + active - 1) / active + KC - 1) / KC * KC;
   const int k_begin = k_lo + seg * seg_len;
   const int k_end = min(kv_len, k_begin + seg_len);
   const int32_t* bt = block_table + int64_t(n) * bt_stride;
-  const int h0 = kvh * G;
 
   const int grp = tid / TPS, lp = tid % TPS;
   const int sc_h = grp / (NG / G), sc_k0 = grp % (NG / G) * KPG;
@@ -163,13 +180,23 @@ __global__ __launch_bounds__(KT) void attn_decode_kernel(
   using raw_t = std::conditional_t<Q8, u32x2, u32x4>;
   raw_t rk[kChunkLoads], rv[kChunkLoads];
   float rks[kChunkLoads], rvs[kChunkLoads];
-  auto fetch = [&](int k0) {
+  // The chunk's block ids are read one chunk ahead (load_blks at the end of
+  // fetch): read and used right away, every load in flight would be waited
+  // for first, since vmcnt counts in order.
+  int blks_next[kSpan] = {};
+  auto load_blks = [&](int k0) {
+    if (k0 >= k_end) return;
     const int b0 = k0 / block_size, r0 = k0 - b0 * block_size;
     const int r_end = r0 + min(KC, k_end - k0);
-    int blks[kSpan];
 #pragma unroll
     for (int j = 0; j < kSpan; ++j)
-      blks[j] = bt[r_end > j * block_size ? b0 + j : b0];  // never past k_end
+      blks_next[j] = bt[r_end > j * block_size ? b0 + j : b0];  // never past k_end
+  };
+  auto fetch = [&](int k0) {
+    const int b0 = k0 / block_size, r0 = k0 - b0 * block_size;
+    int blks[kSpan];
+#pragma unroll
+    for (int j = 0; j < kSpan; ++j) blks[j] = blks_next[j];
 #pragma unroll
     for (int i = 0; i < kChunkLoads; ++i) {
       const int ch = tid + i * KT;
@@ -206,7 +233,9 @@ __global__ __launch_bounds__(KT) void attn_decode_kernel(
         rv[i] = *reinterpret_cast<const u32x4*>(vc + va + d8);
       }
     }
+    load_blks(k0 + KC);
   };
+  load_blks(k_begin);
   if (k_begin < k_end) fetch(k_begin);
   for (int k0 = k_begin; k0 < k_end; k0 += KC) {
     // Stage K and V rows k0 .. k0 + KC (rows past k_end are zeros).
@@ -381,8 +410,9 @@ __global__ __launch_bounds__(D / DW * kWave) void attn_decode_wmma_kernel(
     int64_t bt_stride, int block_size, int64_t sq_t, int64_t sq_h, int64_t so_t,
     int64_t so_h, int64_t sk_b, int64_t sk_s, int64_t sk_h, int64_t sv_b,
     int64_t sv_s, int64_t sv_h, int64_t ss_b, int64_t ss_s, int64_t ss_h,
-    float scale_log2, int win_left, int nseg, float* __restrict__ o_part,
-    float* __restrict__ ml_part, const float* __restrict__ sinks) {
+    float scale_log2, int win_left, int nseg, int split_keys,
+    float* __restrict__ o_part, float* __restrict__ ml_part,
+    const float* __restrict__ sinks) {
   constexpr int W = D / DW, NF = DW / 16, NS = BN / 16, PV = BN + 8;
   static_assert(W > 1 && G <= 16 && DW % 16 == 0 && BN % 16 == 0);
   __shared__ __attribute__((aligned(16))) uint16_t s_vt[W * DW * PV];
@@ -394,7 +424,23 @@ __global__ __launch_bounds__(D / DW * kWave) void attn_decode_wmma_kernel(
   const int lo = lane % 16, hi = lane / 16;
   const int kv_len = seq_lens[n], pos = kv_len - 1;
   const int k_lo = win_left >= 0 ? max(0, pos - win_left) : 0;
-  const int seg_len = ((kv_len - k_lo + nseg - 1) / nseg + BN - 1) / BN * BN;
+  const int keys = kv_len - k_lo;
+  const int base_blocks = gridDim.x * gridDim.y;
+  const int min_active = (80 + base_blocks - 1) / base_blocks;
+  const int active =
+      split_keys > 0
+          ? min(nseg, max(min_active, (keys + split_keys - 1) / split_keys))
+          : nseg;
+  if (seg >= active) {
+    if (nseg > 1 && wave == 0 && hi == 0 && lo < G) {
+      const int hq = gridDim.y * G;
+      const int64_t r = (int64_t(n) * hq + kvh * G + lo) * nseg + seg;
+      ml_part[2 * r] = -INFINITY;
+      ml_part[2 * r + 1] = 0.f;
+    }
+    return;
+  }
+  const int seg_len = ((keys + active - 1) / active + BN - 1) / BN * BN;
   const int k_begin = k_lo + seg * seg_len;
   const int k_end = min(kv_len, k_begin + seg_len);
   const int32_t* bt = block_table + int64_t(n) * bt_stride;
@@ -435,13 +481,23 @@ __global__ __launch_bounds__(D / DW * kWave) void attn_decode_wmma_kernel(
   // Paged index: see attn_decode_kernel.
   constexpr int kSpan = BN > 16 ? 3 : 2;
   const bool hoisted = BN <= (kSpan - 1) * block_size;
-  auto fetch = [&](int k0) {
+  // The chunk's block ids are read one chunk ahead (load_blks at the end of
+  // fetch): read and used right away, every load in flight would be waited
+  // for first, since vmcnt counts in order.
+  int blks_next[kSpan] = {};
+  auto load_blks = [&](int k0) {
+    if (k0 >= k_end) return;
     const int b0 = k0 / block_size, r0 = k0 - b0 * block_size;
     const int r_end = r0 + min(BN, k_end - k0);
-    int blks[kSpan];
 #pragma unroll
     for (int j = 0; j < kSpan; ++j)
-      blks[j] = bt[r_end > j * block_size ? b0 + j : b0];  // never past k_end
+      blks_next[j] = bt[r_end > j * block_size ? b0 + j : b0];  // never past k_end
+  };
+  auto fetch = [&](int k0) {
+    const int b0 = k0 / block_size, r0 = k0 - b0 * block_size;
+    int blks[kSpan];
+#pragma unroll
+    for (int j = 0; j < kSpan; ++j) blks[j] = blks_next[j];
 #pragma unroll
     for (int j = 0; j < NS; ++j) {
       const int key = 16 * j + lo;
@@ -474,7 +530,9 @@ __global__ __launch_bounds__(D / DW * kWave) void attn_decode_wmma_kernel(
       rks[j] = ksc[ca];
       rvs[j] = vsc[ca];
     }
+    load_blks(k0 + BN);
   };
+  load_blks(k_begin);
   if (k_begin < k_end) fetch(k_begin);
   int parity = 0;
   for (int k0 = k_begin; k0 < k_end; k0 += BN, parity ^= 1) {
@@ -686,6 +744,13 @@ void attn_decode_bf16(torch::Tensor& out, const torch::Tensor& q,
   }
   auto stream = at::hip::getCurrentHIPStream();
   const float scale_log2 = static_cast<float>(scale) * 1.4426950408889634f;
+  // STRIX_DECODE_SPLIT_KEYS >= 0 (default 0 = use all num_splits): device-side
+  // split clamping so CUDA graphs captured with large num_splits skip empty
+  // segments at short contexts (read per call for A/B timing).
+  const char* sk_env = std::getenv("STRIX_DECODE_SPLIT_KEYS");
+  const int split_keys = sk_env && *sk_env ? std::atoi(sk_env) : 0;
+  TORCH_CHECK(split_keys >= 0 && split_keys < (1 << 30),
+              "STRIX_DECODE_SPLIT_KEYS must be >= 0");
   const dim3 grid(nseq, hkv, num_splits);
 #define STRIX_DECODE(D, G, KC, Q8V, KT)                                          \
   attn_decode_kernel<D, G, KC, Q8V, KT><<<grid, KT, 0, stream>>>(              \
@@ -701,8 +766,8 @@ void attn_decode_bf16(torch::Tensor& out, const torch::Tensor& q,
       out.stride(1), key_cache.stride(0), key_cache.stride(1),               \
       key_cache.stride(2), value_cache.stride(0), value_cache.stride(1),     \
       value_cache.stride(2), sc_b, sc_s, sc_h, scale_log2,                   \
-      static_cast<int>(window_left), static_cast<int>(num_splits), op, mp,  \
-      sink_ptr)
+      static_cast<int>(window_left), static_cast<int>(num_splits),           \
+      split_keys, op, mp, sink_ptr)
 #define STRIX_DECODE_WMMA(D, G, BN, DW)                                          \
   attn_decode_wmma_kernel<D, G, BN, DW><<<grid, D / DW * kWave, 0, stream>>>( \
       reinterpret_cast<uint16_t*>(out.data_ptr()),                           \
@@ -715,8 +780,8 @@ void attn_decode_bf16(torch::Tensor& out, const torch::Tensor& q,
       out.stride(1), key_cache.stride(0), key_cache.stride(1),               \
       key_cache.stride(2), value_cache.stride(0), value_cache.stride(1),     \
       value_cache.stride(2), sc_b, sc_s, sc_h, scale_log2,                   \
-      static_cast<int>(window_left), static_cast<int>(num_splits), op, mp,  \
-      sink_ptr)
+      static_cast<int>(window_left), static_cast<int>(num_splits),           \
+      split_keys, op, mp, sink_ptr)
   // STRIX_DECODE(D, G, KC, q8, KT): KC keys per chunk, KT threads. KT is 256,
   // or 192 for GQA 6 (its factor of 3 must divide the threads); the softmax
   // phase needs G * KC <= KT, KC a power of two up to 32.

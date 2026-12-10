@@ -17,9 +17,9 @@ scales, activations, output) at 243 GB/s. "stream" is the op's own choice
 permlanex16 weight exchange instead of duplicate loads (rows > 32 only),
 "sp1".."sp4" the split-K count forced (--splits). "route" is what the plugin ran before
 the stream op (skinny <= 14 rows, else W4A8), "new" what it runs now
-(strix_vllm/linear.py: the stream op from W4_STREAM_MIN_ROWS[group] to
-W4_STREAM_MAX_ROWS for N >= W4_STREAM_MIN_N, else skinny <=
-W4_SKINNY_MAX_ROWS, else W4A8). The last table weights each shape by its
+(the kernel torch.ops.strix.linear_w4a16_choose names for the call:
+csrc/dispatch/linear_wna16.cpp, the stream op from 8 or 9 rows to 64 where
+w4a16_stream_ok takes the shape, else skinny up to 14 rows, else W4A8). The last table weights each shape by its
 calls per step and prints the per-step linear time (lm_head excluded) per
 row count; "skn/st" is skinny over stream (> 1: stream ahead).
 """
@@ -92,17 +92,14 @@ def graph_us(calls, reps: int) -> float:
 
 def pack_fn():
     try:
-        from vllm.model_executor.kernels.linear.mixed_precision.rdna_hybrid_w4a16 import (
-            pack_skinny_int4,
-        )
+        from strix_vllm.linear import pack_skinny_int4
     except Exception as e:  # noqa: BLE001
         raise SystemExit(f"needs vLLM in the image (pack_skinny_int4): {e}")
     return pack_skinny_int4
 
 
 def bench_model(name, group, shapes, rows, args, pack):
-    from strix_vllm import linear
-
+    ops = torch.ops.strix
     step = {}  # kernel -> rows -> per-step us
     for (n, k), calls_per_step in shapes.items():
         wbytes = n * k // 2 + n * (k // group) * 2
@@ -111,11 +108,13 @@ def bench_model(name, group, shapes, rows, args, pack):
         for _ in range(copies):
             w_u4 = torch.randint(0, 16, (n, k), dtype=torch.int32, device="cuda")
             s = (torch.rand(n, k // group, device="cuda") * 0.05 + 0.01).bfloat16()
-            # W4A8 takes fp32 scales [G, N] (strix_vllm.linear._w8a8_scales).
+            # W4A8 takes fp32 scales [G, N] (strix::w8a8_scales).
             sets.append((pack(w_u4), s, s.float().t().contiguous()))
         ref_w = (w_u4.float() - 8.0) * s.float().repeat_interleave(group, 1)
         del w_u4
-        stream_ok = n >= linear.W4_STREAM_MIN_N and k % 256 == 0
+        q0, s0, _ = sets[0]
+        stream_ok = bool(ops.w4a16_stream_ok(
+            torch.empty(1, k, dtype=torch.bfloat16, device=q0.device), q0, s0, group))
         print(f"\n=== {name} {n}x{k} g{group}  int4 {wbytes / 1e6:.1f} MB, "
               f"{copies} copies, {calls_per_step} calls/step")
         head = ["rows", "floor", "stream", "%floor", "nostag", "exch"]
@@ -145,7 +144,7 @@ def bench_model(name, group, shapes, rows, args, pack):
                 t["exch"] = t["stream"]
             t["skinny"] = (
                 graph_us([partial(torch.ops.strix.w4a16_skinny_gemm, x, q, s16, None,
-                                  group, linear._w4_skinny_cfg(m, n))
+                                  group, ops.w4_skinny_cfg(m, n))
                           for q, s16, _ in sets], args.reps)
                 if m <= 16 else float("nan")
             )
@@ -153,13 +152,10 @@ def bench_model(name, group, shapes, rows, args, pack):
                 [partial(torch.ops.strix.w4a8_wmma_gemm, q, x, s32) for q, _, s32 in sets],
                 args.reps)
             t["route"] = t["skinny"] if m <= 14 else t["w4a8"]
-            lo = linear.W4_STREAM_MIN_ROWS.get(group, linear.W4_STREAM_MAX_ROWS + 1)
-            if stream_ok and lo <= m <= linear.W4_STREAM_MAX_ROWS:
-                t["new"] = t["stream"]
-            elif m <= linear.W4_SKINNY_MAX_ROWS:
-                t["new"] = t["skinny"]
-            else:
-                t["new"] = t["w4a8"]
+            # What strix::linear_w4a16 runs at m rows (the serving op's choice).
+            chosen = ops.linear_w4a16_choose(x, q0, s0, None, 40, group)[0]
+            t["new"] = {"w4a16_stream_gemm": t["stream"],
+                        "w4a16_skinny_gemm": t["skinny"]}.get(chosen, t["w4a8"])
             line = [f"{m:8d}", f"{floor:8.1f}", f"{t['stream']:8.1f}",
                     f"{100 * floor / t['stream']:7.0f}%", f"{t['nostag']:8.1f}",
                     f"{t['exch']:8.1f}"]

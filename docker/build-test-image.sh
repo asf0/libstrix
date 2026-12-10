@@ -14,7 +14,16 @@
 # then compared with that commit, so compiled sources that were uncommitted at
 # build time show as changed. COMPILED_IN_BASE=1 states that BASE already holds
 # the compiled code of this checkout and copies only the Python files.
+#
+# STRIX_C_SO=/path/to/_C.so layers that library (built on the host with
+# ./build.sh, or in a container, against the base image's torch and ROCm)
+# and the _C.buildid next to it over the image's, for fast iteration on the
+# C++ dispatch layer without a full build: changes to csrc/, CMakeLists.txt
+# and build.sh are then taken as compiled into that library. The script warns
+# when the library's build id differs from this checkout's sources. Every
+# image built here is checked with `import strix` (no GPU needed).
 set -euo pipefail
+c_so=${STRIX_C_SO:+$(realpath -m "$STRIX_C_SO")}
 cd "$(dirname "$0")/.."
 BASE=${BASE:-ghcr.io/asf0/strix-vllm:latest}
 TAG=${TAG:-strix-vllm:test}
@@ -40,7 +49,19 @@ base_commit() { # repo name ref -> commit, or exit
   echo "$ref"
 }
 case "$vllm_ref $strix_ref" in *-dirty*) dirty_base=1 ;; *) dirty_base=0 ;; esac
-compiled() { # repo-name path -> refuse, unless COMPILED_IN_BASE=1
+if [ -n "$c_so" ]; then
+  c_id=$(dirname "$c_so")/_C.buildid
+  [ -f "$c_so" ] || { echo "STRIX_C_SO=$c_so: no such file" >&2; exit 1; }
+  [ -f "$c_id" ] || { echo "$c_id missing: STRIX_C_SO needs the _C.buildid built with it" >&2; exit 1; }
+  so_id=$(tr -d '[:space:]' < "$c_id")
+  grep -q "$so_id" "$c_so" || { echo "$c_id ($so_id) was not written by the build of $c_so" >&2; exit 1; }
+  here_id=$(python3 csrc/dispatch/buildid.py --root . --extra "arch=${STRIX_GPU_ARCH:-gfx1151}" --extra dispatch_only=0)
+  [ "$so_id" = "$here_id" ] || echo "note: $c_so was built from other C++ sources than this checkout (build id ${so_id:0:12}, checkout ${here_id:0:12})" >&2
+fi
+compiled() { # repo-name path -> refuse, unless COMPILED_IN_BASE=1 or STRIX_C_SO
+  if [ -n "$c_so" ] && [ "$1" = libstrix ]; then
+    return 0
+  fi
   if [ "${COMPILED_IN_BASE:-0}" = 1 ]; then
     echo "$1: $2 differs from the base commit; COMPILED_IN_BASE=1, taking the image's build" >&2
     return 0
@@ -83,22 +104,37 @@ trap 'rm -rf "$ctx"' EXIT
     n=$((n + 1))
   done <<< "$vllm_changed"
   [ -d "$ctx/vllm-src" ] && echo "COPY vllm-src/vllm/ $SP/vllm/"
+  rm_strix=()
   while read -r f; do
     [ -n "$f" ] || continue
     case $f in
       python/strix/*.py|python/strix_vllm/*.py)
-        mkdir -p "$ctx/strix-src/$(dirname "${f#python/}")"
-        cp "$f" "$ctx/strix-src/${f#python/}" ;;
+        if [ -e "$f" ]; then
+          mkdir -p "$ctx/strix-src/$(dirname "${f#python/}")"
+          cp "$f" "$ctx/strix-src/${f#python/}"
+        else
+          rm_strix+=("$SP/${f#python/}")
+        fi ;;
       docker/entrypoint.sh) cp "$f" "$ctx/entrypoint.sh" ;;
       csrc/*|CMakeLists.txt|build.sh|pyproject.toml)
         compiled libstrix "$f" ;;
     esac
   done <<< "$strix_changed"
+  if [ -n "$c_so" ]; then
+    mkdir -p "$ctx/strix-src/strix"
+    cp "$c_so" "$ctx/strix-src/strix/_C.so"
+    cp "$c_id" "$ctx/strix-src/strix/_C.buildid"
+  fi
   [ -d "$ctx/strix-src" ] && echo "COPY strix-src/ $SP/"
+  [ "${#rm_strix[@]}" -gt 0 ] && echo "RUN rm -f ${rm_strix[*]}"
   [ -f "$ctx/entrypoint.sh" ] && echo "COPY entrypoint.sh /opt/strix/entrypoint.sh"
   echo "LABEL org.opencontainers.image.description=\"test overlay on $BASE\""
 } > "$ctx/Dockerfile"
 echo "--- overlay on $BASE (strix-vllm ${vllm_ref:0:10}, libstrix ${strix_ref:0:10}):"
 (cd "$ctx" && find . -type f ! -name Dockerfile | sort | sed 's/^/    /')
 docker build -q -t "$TAG" "$ctx" > /dev/null
+# No GPU needed: catches Python on a _C.so of another ABI (a base from before
+# a C++ change, or STRIX_C_SO built from other sources).
+docker run --rm --entrypoint "" "$TAG" python -c "import strix" \
+  || { echo "$TAG: import strix fails in the new image" >&2; exit 1; }
 echo "built $TAG"

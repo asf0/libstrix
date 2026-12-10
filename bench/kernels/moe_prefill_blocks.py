@@ -2,7 +2,7 @@
 """Strix MoE expert pass at prefill sizes: tile sweep, padding, component times.
 
 One case is one MoE block at one token count, run the way the plugin's experts
-classes run it (python/strix_vllm/moe.py): vLLM's moe_align_block_size, the
+classes run it (python/strix_vllm/moe_*.py): vLLM's moe_align_block_size, the
 w13 GEMM with the gate-and-mul fused, the w2 GEMM with the routing weights,
 vLLM's moe_sum. Synthetic weights in the plugin's layout (bf16 rows padded by
 ROW_PAD, FP8 rows by FP8_ROW_PAD when K % 512 == 0, int4 as vLLM's Triton
@@ -132,26 +132,28 @@ def tile_ok(args, bm: int, bn: int) -> str | None:
 
 
 def plugin_tile(args, tokens: int) -> tuple[int, int] | None:
-    """The plugin's own (block_m, block_n) for this format and token count."""
+    """The plugin's own (block_m, block_n) for this format and token count:
+    the C++ tile policies its experts' plans call (torch.ops.strix.moe_*_blocks)."""
     try:
-        from strix_vllm import moe as pm
+        import strix  # noqa: F401  (loads _C.so)
+        import torch
     except Exception:  # noqa: BLE001 - plan-only on a host without the plugin
         return None
+    ops = torch.ops.strix
     n13, k13 = 2 * args.inter, args.hidden
     if args.fmt == "bf16":
-        if hasattr(pm, "bf16_blocks"):
-            return pm.bf16_blocks(tokens, args.topk, args.experts)
-        return pm.strix_blocks(tokens)
-    if args.fmt == "w8a8":
-        bm, bn = pm.rows_blocks(tokens, args.topk, args.experts)
-        return (bm, bn) if (bm, bn) in W8A8_TILES else (64, 128)
-    if args.fmt == "w4a8":
-        return pm.w4a8_blocks() if hasattr(pm, "w4a8_blocks") else (64, 256)
-    if args.fmt == "fp8":
-        return pm.fp8_blocks(tokens)
-    if args.fmt in ("fp8_raw", "fp8_mixed"):
-        return pm.fp8_raw_blocks(tokens, n13, k13)
-    return pm.wna16_blocks(tokens, n13, k13)
+        blocks = ops.moe_bf16_blocks(tokens, args.topk, args.experts)
+    elif args.fmt == "w8a8":
+        blocks = ops.moe_w8a8_blocks(tokens, args.topk, args.experts)
+    elif args.fmt == "w4a8":
+        blocks = ops.moe_w4a8_blocks()
+    elif args.fmt == "fp8":
+        blocks = ops.moe_fp8_blocks(tokens)
+    elif args.fmt in ("fp8_raw", "fp8_mixed"):
+        blocks = ops.moe_fp8_raw_blocks(tokens, n13, k13)
+    else:
+        blocks = ops.moe_wna16_blocks(tokens, n13, k13)
+    return tuple(blocks)
 
 
 # ---------------------------------------------------------------- padding
@@ -247,7 +249,7 @@ def plan_only(args) -> None:
 
 
 def run(args) -> None:
-    import strix  # noqa: F401  (registers torch.ops.strix)
+    import strix  # registers torch.ops.strix; strix._C
     import torch
     from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
         moe_align_block_size,
@@ -262,13 +264,8 @@ def run(args) -> None:
         def moe_sum(c3, out):
             torch.sum(c3, dim=1, out=out)
 
-    try:
-        from strix_vllm import moe as pm
-
-        row_pad, fp8_pad = pm.ROW_PAD, pm.FP8_ROW_PAD
-    except Exception:  # noqa: BLE001
-        row_pad, fp8_pad = 64, 16
-        print("strix_vllm not importable: plugin tile unknown, pads 64 el / 16 B")
+    # strix::moe_pad_rows / moe_pad_fp8_rows' row padding (elements / bytes).
+    row_pad, fp8_pad = strix._C.MOE_ROW_PAD, strix._C.MOE_FP8_ROW_PAD
 
     torch.cuda.set_per_process_memory_fraction(args.mem_fraction)
     torch.manual_seed(args.seed)
@@ -352,7 +349,7 @@ def run(args) -> None:
                                            False, "silu", args.group),
             )
         if fmt == "w4a8":
-            # strix_vllm/moe.py StrixTritonWNA16Experts._apply_w4a8: each
+            # strix_vllm/moe_wna16.py, route w4a8: each
             # GEMM's input quantization in its column.
             slots = tokens * top_k
             qa = torch.empty(tokens, hidden, device=dev, dtype=torch.int8)
@@ -372,7 +369,7 @@ def run(args) -> None:
 
             return w13, w2g
         if fmt == "w8a8":
-            # strix_vllm/moe.py StrixInt8Experts._apply_w8a8_prefill: the
+            # strix_vllm/moe_int8.py, the prefill route: the
             # per-token quantization of each GEMM's input is in its column.
             slots = tokens * top_k
             qa = torch.empty(tokens, hidden, device=dev, dtype=torch.int8)

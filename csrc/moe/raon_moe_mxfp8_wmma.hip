@@ -61,6 +61,7 @@
 #include <utility>
 
 #include "../strix_common.h"
+#include "inkling_moe_common.h"
 
 namespace strix {
 namespace {
@@ -125,9 +126,15 @@ constexpr int kKStride = 72;  // 64 + 8 fp16 pad: conflict-free b128 LDS reads
 #ifndef RAON_MOE_PF_S
 #define RAON_MOE_PF_S RAON_MOE_PF
 #endif
+#ifndef RAON_MOE_PF_L
+#define RAON_MOE_PF_L RAON_MOE_PF
+#endif
 // Weight register sets (default: as many as A's).
 #ifndef RAON_MOE_PFB
 #define RAON_MOE_PFB RAON_MOE_PF
+#endif
+#ifndef RAON_MOE_PFB_L
+#define RAON_MOE_PFB_L RAON_MOE_PF_L
 #endif
 // 1: the RAON_MOE_PFB weight sets are refilled together, after the last of
 // them is staged (rows read in RAON_MOE_PFB * 64-byte pieces); 0: each set
@@ -153,8 +160,9 @@ constexpr int kKStride = 72;  // 64 + 8 fp16 pad: conflict-free b128 LDS reads
 #define RAON_MOE_SCALE_WORD 0
 #endif
 static_assert(RAON_MOE_PF >= 1 && RAON_MOE_PF <= 4 && RAON_MOE_PF_X >= 1 && RAON_MOE_PF_X <= 4 &&
-                  RAON_MOE_PFB >= 1 && RAON_MOE_PFB <= 4,
-              "RAON_MOE_PF, RAON_MOE_PF_X, RAON_MOE_PFB: 1..4");
+                  RAON_MOE_PF_L >= 1 && RAON_MOE_PF_L <= 4 && RAON_MOE_PFB >= 1 &&
+                  RAON_MOE_PFB <= 4 && RAON_MOE_PFB_L >= 1 && RAON_MOE_PFB_L <= 4,
+              "RAON_MOE_PF, RAON_MOE_PF_X, RAON_MOE_PF_L, RAON_MOE_PFB, RAON_MOE_PFB_L: 1..4");
 
 // f(std::integral_constant<int, 0>) ... f(<N - 1>): a loop whose index is a
 // constant expression in the body.
@@ -283,15 +291,120 @@ __device__ __forceinline__ int spill_rows(const int32_t* __restrict__ tiles, int
   return rest > 0 && rest <= 64 ? rest : 0;
 }
 
-template <int M_TILE, int M_EXTRA, int W_M, int W_N, bool SWIGLU, bool A_F16, bool OUT_F16>
-__global__ __launch_bounds__(32 * W_M * W_N, 2) void raon_moe_mxfp8_wmma_kernel(
-    const uint16_t* __restrict__ act,      // bf16 or fp16 (A_F16) [rows, K]
-    const uint8_t* __restrict__ w8,        // e4m3 [E, N, K]
-    const uint8_t* __restrict__ s8,        // e8m0 [E, N, K/32]
-    const int32_t* __restrict__ tiles, uint16_t* __restrict__ out,  // bf16 / fp16
-    const float* __restrict__ gammas, float gate_cap, float up_cap,
-    const int32_t* __restrict__ row_token, int max_ctas, int tile_rows, int n, int k,
-    int ktile) {
+// Chunk `c` -> first row, valid rows and expert; false when it does not run.
+__device__ __forceinline__ bool chunk_rows(const int32_t* __restrict__ tiles, int max_ctas,
+                                           int tile_rows, int bm, int c, int& row0, int& valid,
+                                           int& expert) {
+  const int num_tiles = min(tiles[2 * max_ctas], max_ctas);
+  if (tile_rows >= bm) {
+    const int per = tile_rows / bm;
+    const int tile = c / per;
+    if (tile >= num_tiles) return false;
+    row0 = tile * tile_rows + (c % per) * bm;
+    valid = min(tiles[max_ctas + tile] - row0, bm);
+    expert = tiles[tile];
+    return valid > 0;
+  }
+  const int g = bm / tile_rows;
+  const int tile = c;
+  if (tile >= num_tiles) return false;
+  expert = tiles[tile];
+  int before = 0;
+  while (tile - before - 1 >= 0 && tiles[tile - before - 1] == expert) ++before;
+  if (before % g != 0) return false;
+  row0 = tile * tile_rows;
+  int end = row0;
+  for (int j = 0; j < g && tile + j < num_tiles && tiles[tile + j] == expert; ++j)
+    end = tiles[max_ctas + tile + j];
+  valid = min(end - row0, bm);
+  return valid > 0;
+}
+
+struct WmArgs {
+  const uint16_t* act;
+  const uint8_t* w8;
+  const uint8_t* s8;
+  const int32_t* tiles;
+  uint16_t* out;
+  const float* gammas;
+  const int32_t* row_token;
+  float* comb_acc;
+  const int32_t* comb_row_token;
+  int* comb_count;
+  const uint16_t* shared;
+  const void* steer;
+  int64_t shared_ld;
+  float gate_cap, up_cap, alpha;
+  int max_ctas, tile_rows, n, k, ktile, act_rows, t, chunks, steer_kind;
+};
+
+template <int THREADS>
+__device__ __forceinline__ void combine_tail(const WmArgs& p, int n_blk, int& last_flag,
+                                             bool did_write) {
+  if (did_write) inkling::release_block();
+  if (threadIdx.x == 0)
+    last_flag = inkling::atomic_add_agent(p.comb_count + n_blk, 1) == p.chunks - 1;
+  inkling::acquire_block();
+  if (!last_flag) return;
+  if (threadIdx.x == 0) inkling::store_relaxed_agent(p.comb_count + n_blk, 0);
+
+  auto add_bf16x2 = [](uint32_t a, uint32_t b) -> uint32_t {
+    return pack_bf16x2(bf16_lo(a) + bf16_lo(b), bf16_hi(a) + bf16_hi(b));
+  };
+  for (int i = threadIdx.x; i < p.t * 16; i += THREADS) {
+    const int tok = i >> 4;
+    const int col = n_blk * kNTile + ((i & 15) << 3);
+    const float4* src =
+        reinterpret_cast<const float4*>(p.comb_acc + int64_t(tok) * p.n + col);
+    const float4 v0 = src[0], v1 = src[1];
+    uint32_t w0 = pack_bf16x2(v0.x, v0.y);
+    uint32_t w1 = pack_bf16x2(v0.z, v0.w);
+    uint32_t w2 = pack_bf16x2(v1.x, v1.y);
+    uint32_t w3 = pack_bf16x2(v1.z, v1.w);
+    if (p.shared != nullptr) {
+      const uint4 sh =
+          *reinterpret_cast<const uint4*>(p.shared + int64_t(tok) * p.shared_ld + col);
+      w0 = add_bf16x2(w0, sh.x);
+      w1 = add_bf16x2(w1, sh.y);
+      w2 = add_bf16x2(w2, sh.z);
+      w3 = add_bf16x2(w3, sh.w);
+    }
+    if (p.steer_kind == 1) {
+      const uint4 st =
+          *reinterpret_cast<const uint4*>(static_cast<const uint16_t*>(p.steer) + col);
+      auto add_st = [&](uint32_t a, uint32_t b) -> uint32_t {
+        float q0 = p.alpha * bf16_lo(b);
+        float q1 = p.alpha * bf16_hi(b);
+        asm volatile("" : "+v"(q0), "+v"(q1));
+        return pack_bf16x2(bf16_lo(a) + q0, bf16_hi(a) + q1);
+      };
+      w0 = add_st(w0, st.x);
+      w1 = add_st(w1, st.y);
+      w2 = add_st(w2, st.z);
+      w3 = add_st(w3, st.w);
+    } else if (p.steer_kind == 2) {
+      const float4* sp =
+          reinterpret_cast<const float4*>(static_cast<const float*>(p.steer) + col);
+      const float4 s0 = sp[0], s1 = sp[1];
+      auto add_st2 = [&](uint32_t a, float b0, float b1) -> uint32_t {
+        float q0 = p.alpha * b0;
+        float q1 = p.alpha * b1;
+        asm volatile("" : "+v"(q0), "+v"(q1));
+        return pack_bf16x2(bf16_lo(a) + q0, bf16_hi(a) + q1);
+      };
+      w0 = add_st2(w0, s0.x, s0.y);
+      w1 = add_st2(w1, s0.z, s0.w);
+      w2 = add_st2(w2, s1.x, s1.y);
+      w3 = add_st2(w3, s1.z, s1.w);
+    }
+    *reinterpret_cast<uint4*>(p.out + int64_t(tok) * p.n + col) = make_uint4(w0, w1, w2, w3);
+  }
+}
+
+template <int M_TILE, int M_EXTRA, int W_M, int W_N, bool SWIGLU, bool A_F16, bool OUT_F16,
+          bool USE_CHUNK, bool COMBINE>
+__global__ __launch_bounds__(32 * W_M * W_N, M_TILE >= 256 ? 1 : 2) void raon_moe_mxfp8_wmma_kernel(
+    WmArgs p) {
   constexpr int kThreads = 32 * W_M * W_N;
   constexpr int kWmRows = M_TILE / W_M;
   constexpr int kWnCols = kNTile / W_N;
@@ -304,41 +417,53 @@ __global__ __launch_bounds__(32 * W_M * W_N, 2) void raon_moe_mxfp8_wmma_kernel(
   static_assert((kRows * 8) % kThreads == 0, "A staging: whole chunks per thread");
 
   // Blocks grouped by 4 along M per column sweep (CIRU's order).
-  const int n_tiles = n / kNTile;
+  const int n_tiles = p.n / kNTile;
   const int pid = blockIdx.x;
   const int block = (pid / (n_tiles * 4)) * 4 + (pid & 3);
   const int n_blk = (pid % (n_tiles * 4)) / 4;
 
-  const int block_rows = (M_TILE == 64 && tile_rows >= 128) ? 128 : M_TILE;
-  const int per_tile = M_EXTRA > 0 ? 1 : tile_rows / block_rows;
-  const int tile = block / per_tile;
-  const int b = block % per_tile;
-  const int num_tiles = min(tiles[2 * max_ctas], max_ctas);
-  if (tile >= num_tiles) return;
-  const int row0 = tile * tile_rows + b * block_rows;
-  int valid = min(tiles[max_ctas + tile] - row0, block_rows);
-  if (valid <= 0) return;
-  if (tile_rows >= 128) {
-    if constexpr (M_EXTRA > 0) {
-      const int rest = spill_rows(tiles, max_ctas, num_tiles, tile_rows, tile, b);
-      if (rest == 0) return;
-      valid = M_TILE + rest;
-    } else if constexpr (M_TILE == 128) {
-      if (valid <= 64 || spill_rows(tiles, max_ctas, num_tiles, tile_rows, tile, b) > 0)
-        return;
-    } else {
-      if (valid > 64) return;
-      const bool taken =
-          b > 0 ? spill_rows(tiles, max_ctas, num_tiles, tile_rows, tile, b - 1) > 0
-                : tile > 0 &&
-                      spill_rows(tiles, max_ctas, num_tiles, tile_rows, tile - 1, per_tile - 1) > 0;
-      if (taken) return;
-    }
-  }
-  const int expert = tiles[tile];
-
   __shared__ uint16_t smem_a[kRows * kKStride];
   __shared__ uint16_t smem_b[kNTile * kKStride];
+  __shared__ int last_flag;
+
+  int row0 = 0, valid = 0, expert = 0;
+  if constexpr (USE_CHUNK) {
+    if (block >= p.chunks) return;
+    if (!chunk_rows(p.tiles, p.max_ctas, p.tile_rows, M_TILE, block, row0, valid, expert)) {
+      if constexpr (COMBINE) combine_tail<kThreads>(p, n_blk, last_flag, false);
+      return;
+    }
+  } else {
+    const int block_rows = (M_TILE == 64 && p.tile_rows >= 128) ? 128 : M_TILE;
+    const int per_tile = M_EXTRA > 0 ? 1 : p.tile_rows / block_rows;
+    const int tile = block / per_tile;
+    const int b = block % per_tile;
+    const int num_tiles = min(p.tiles[2 * p.max_ctas], p.max_ctas);
+    if (tile >= num_tiles) return;
+    row0 = tile * p.tile_rows + b * block_rows;
+    valid = min(p.tiles[p.max_ctas + tile] - row0, block_rows);
+    if (valid <= 0) return;
+    if (p.tile_rows >= 128) {
+      if constexpr (M_EXTRA > 0) {
+        const int rest = spill_rows(p.tiles, p.max_ctas, num_tiles, p.tile_rows, tile, b);
+        if (rest == 0) return;
+        valid = M_TILE + rest;
+      } else if constexpr (M_TILE == 128) {
+        if (valid <= 64 ||
+            spill_rows(p.tiles, p.max_ctas, num_tiles, p.tile_rows, tile, b) > 0)
+          return;
+      } else {
+        if (valid > 64) return;
+        const bool taken =
+            b > 0
+                ? spill_rows(p.tiles, p.max_ctas, num_tiles, p.tile_rows, tile, b - 1) > 0
+                : tile > 0 && spill_rows(p.tiles, p.max_ctas, num_tiles, p.tile_rows, tile - 1,
+                                         per_tile - 1) > 0;
+        if (taken) return;
+      }
+    }
+    expert = p.tiles[tile];
+  }
 
   const int tid = threadIdx.x;
   const int lane = tid & 31;
@@ -361,6 +486,7 @@ __global__ __launch_bounds__(32 * W_M * W_N, 2) void raon_moe_mxfp8_wmma_kernel(
   uint32_t a_off[kAIters];
   int a_smem[kAIters];
   bool a_valid[kAIters];
+  bool a_zero[kAIters];
 #pragma unroll
   for (int it = 0; it < kAIters; ++it) {
     const int idx = it * kThreads + tid;
@@ -368,22 +494,27 @@ __global__ __launch_bounds__(32 * W_M * W_N, 2) void raon_moe_mxfp8_wmma_kernel(
     const int c = (idx % 8) * 8;
     a_valid[it] = r < valid;
     const int row = row0 + (a_valid[it] ? r : 0);
+    const int raw_tok = p.row_token ? p.row_token[row] : row;
+    const bool tok_ok = raw_tok >= 0 && raw_tok < p.act_rows;
+    a_zero[it] = a_valid[it] && !tok_ok;
+    const int tok = (a_valid[it] && tok_ok) ? raw_tok : 0;
     // Bytes (< 2^32: the op checks act's size).
-    a_off[it] = (uint32_t(row_token ? row_token[row] : row) * uint32_t(k) + c) * 2u;
+    a_off[it] = (uint32_t(tok) * uint32_t(p.k) + c) * 2u;
     a_smem[it] = r * kKStride + c;
   }
   // B: 4 x 16-column groups per weight row per K tile.
   constexpr int kBIters = (kNTile * 4) / kThreads;
-  const int k_tiles = k / kKTile;
-  const uint8_t* w8_e = w8 + (int64_t)expert * n * k;
-  const uint8_t* s8_e = s8 + (int64_t)expert * n * (k / 32);
+  const int k_tiles = p.k / kKTile;
+  const uint8_t* w8_e = p.w8 + (int64_t)expert * p.n * p.k;
+  const uint8_t* s8_e = p.s8 + (int64_t)expert * p.n * (p.k / 32);
 #if RAON_MOE_BUFFER
-  const __amdgpu_buffer_rsrc_t act_rs = raw_rsrc(act), w_rs = raw_rsrc(w8_e), s_rs = raw_rsrc(s8_e);
+  const __amdgpu_buffer_rsrc_t act_rs = raw_rsrc(p.act), w_rs = raw_rsrc(w8_e),
+                               s_rs = raw_rsrc(s8_e);
 #endif
   // Weight bytes from one K tile to the next: 64 (rows) or a whole 128 x 64
   // tile (ktile, where the block's tile kt is 8 KiB at (n_blk * k_tiles + kt)
   // * 8 KiB and thread idx's 16 bytes are bytes 16 idx of it).
-  const uint32_t kt_bytes = ktile ? uint32_t(kNTile * kKTile) : uint32_t(kKTile);
+  const uint32_t kt_bytes = p.ktile ? uint32_t(kNTile * kKTile) : uint32_t(kKTile);
   uint32_t b_off[kBIters];
   uint32_t s_off[kBIters];
   int b_smem[kBIters];
@@ -393,17 +524,23 @@ __global__ __launch_bounds__(32 * W_M * W_N, 2) void raon_moe_mxfp8_wmma_kernel(
     const int r = idx / 4;
     const int kk = idx % 4;
     const uint32_t wrow = n_blk * kNTile + r;
-    b_off[it] = ktile ? uint32_t(n_blk * k_tiles) * uint32_t(kNTile * kKTile) + idx * 16
-                      : wrow * uint32_t(k) + kk * 16;
-    s_off[it] = wrow * uint32_t(k / 32) + kk / 2;
+    b_off[it] = p.ktile ? uint32_t(n_blk * k_tiles) * uint32_t(kNTile * kKTile) + idx * 16
+                        : wrow * uint32_t(p.k) + kk * 16;
+    s_off[it] = wrow * uint32_t(p.k / 32) + kk / 2;
     b_smem[it] = r * kKStride + kk * 16;
   }
 
-  constexpr int kPa = M_EXTRA > 0 ? RAON_MOE_PF_X : M_TILE == 64 ? RAON_MOE_PF_S : RAON_MOE_PF;
-  constexpr int kPb = M_EXTRA > 0 ? RAON_MOE_PF_X : M_TILE == 64 ? RAON_MOE_PF_S : RAON_MOE_PFB;
-  constexpr int kFragPipe = M_TILE == 64 ? RAON_MOE_FRAG_PIPE_S : RAON_MOE_FRAG_PIPE;
+  constexpr int kPa = M_EXTRA > 0 ? RAON_MOE_PF_X
+                                  : (M_TILE >= 256 ? RAON_MOE_PF_L
+                                                   : (M_TILE <= 64 ? RAON_MOE_PF_S : RAON_MOE_PF));
+  constexpr int kPb =
+      M_EXTRA > 0 ? RAON_MOE_PF_X
+                  : (M_TILE >= 256 ? RAON_MOE_PFB_L
+                                   : (M_TILE <= 64 ? RAON_MOE_PF_S : RAON_MOE_PFB));
+  constexpr int kFragPipe = M_TILE <= 64 ? RAON_MOE_FRAG_PIPE_S : RAON_MOE_FRAG_PIPE;
   constexpr int kU = kPa > kPb ? kPa : kPb;  // K tiles per unrolled loop pass
-  static_assert(kU % kPa == 0 && kU % kPb == 0, "RAON_MOE_PF and RAON_MOE_PFB: one divides the other");
+  static_assert(kU % kPa == 0 && kU % kPb == 0,
+                "RAON_MOE_PF and RAON_MOE_PFB: one divides the other");
 
   // The K loop and epilogue for a wave with NL live 16-row tiles of the
   // M_TILE rows and NX of the extra rows (both compile-time: no per-tile
@@ -414,12 +551,17 @@ __global__ __launch_bounds__(32 * W_M * W_N, 2) void raon_moe_mxfp8_wmma_kernel(
   auto run = [&](auto nl_c, auto nx_c) __attribute__((always_inline)) {
     constexpr int NL = decltype(nl_c)::value;
     constexpr int NX = decltype(nx_c)::value;
+    constexpr int kNt = NL + NX;
+    constexpr int kAccM = kNt > 0 ? kNt : 1;
+    constexpr int kNlSafe = NL > 0 ? NL : 1;
     constexpr bool kDyn = !RAON_MOE_SPECIALIZE;  // the round-6 per-tile checks
-    float8 acc[NL + NX][kBn];
+    float8 acc[kAccM][kBn];
+    if constexpr (kNt > 0) {
 #pragma unroll
-    for (int im = 0; im < NL + NX; ++im)
+      for (int im = 0; im < kNt; ++im)
 #pragma unroll
-      for (int in = 0; in < kBn; ++in) acc[im][in] = float8{0, 0, 0, 0, 0, 0, 0, 0};
+        for (int in = 0; in < kBn; ++in) acc[im][in] = float8{0, 0, 0, 0, 0, 0, 0, 0};
+    }
 
     // One register set per K tile in flight: A in kPa sets, refilled right
     // after each is staged; weights in kPb sets, the same, or with
@@ -437,7 +579,7 @@ __global__ __launch_bounds__(32 * W_M * W_N, 2) void raon_moe_mxfp8_wmma_kernel(
         ra[P][it] = __builtin_bit_cast(
             uint4, __builtin_amdgcn_raw_buffer_load_b128(act_rs, a_off[it], kt * kKTile * 2, 0));
 #else
-      const uint8_t* a_k = reinterpret_cast<const uint8_t*>(act) + kt * kKTile * 2;
+      const uint8_t* a_k = reinterpret_cast<const uint8_t*>(p.act) + kt * kKTile * 2;
 #pragma unroll
       for (int it = 0; it < kAIters; ++it)
         ra[P][it] = *reinterpret_cast<const uint4*>(a_k + a_off[it]);
@@ -470,11 +612,14 @@ __global__ __launch_bounds__(32 * W_M * W_N, 2) void raon_moe_mxfp8_wmma_kernel(
 #endif
     };
     auto stage_lds = [&](auto P, auto Q, int kt) __attribute__((always_inline)) {
+      (void)kt;
 #pragma unroll
       for (int it = 0; it < kAIters; ++it)
         if (a_valid[it]) {
           uint4 av;
-          if constexpr (A_F16) {
+          if (a_zero[it]) {
+            av = make_uint4(0, 0, 0, 0);
+          } else if constexpr (A_F16) {
             // An empty asm keeps the value in registers: a plain copy becomes
             // a private-memory to LDS memcpy, which puts the set in scratch.
             av = ra[P][it];
@@ -498,11 +643,11 @@ __global__ __launch_bounds__(32 * W_M * W_N, 2) void raon_moe_mxfp8_wmma_kernel(
         sp[1] = o1;
       }
     };
-    // Fragments of one 16-wide K step: the NL + NX A tiles and kBn B tiles.
-    auto load_frags = [&](int kk, half16 (&fa)[NL + NX], half16 (&fb)[kBn])
+    // Fragments of one 16-wide K step: the kAccM A tiles and kBn B tiles.
+    auto load_frags = [&](int kk, half16 (&fa)[kAccM], half16 (&fb)[kBn])
                           __attribute__((always_inline)) {
 #pragma unroll
-      for (int im = 0; im < NL + NX; ++im) {
+      for (int im = 0; im < kNt; ++im) {
         const int row = (im < NL ? tile_row(im) : x_base(im - NL)) + lane16;
         const uint4* ap = reinterpret_cast<const uint4*>(smem_a + row * kKStride + kk);
         uint4 pair[2] = {ap[0], ap[1]};
@@ -517,14 +662,14 @@ __global__ __launch_bounds__(32 * W_M * W_N, 2) void raon_moe_mxfp8_wmma_kernel(
       }
     };
     auto mma_pipe = [&]() __attribute__((always_inline)) {
-      half16 fa[2][NL + NX], fb[2][kBn];
+      half16 fa[2][kAccM], fb[2][kBn];
       load_frags(0, fa[0], fb[0]);
       static_for<kKTile / 16>([&](auto KK) __attribute__((always_inline)) {
         constexpr int c = int(KK) & 1;
         if constexpr (int(KK) + 1 < kKTile / 16) load_frags((int(KK) + 1) * 16, fa[c ^ 1], fb[c ^ 1]);
         __builtin_amdgcn_sched_barrier(0);
 #pragma unroll
-        for (int im = 0; im < NL + NX; ++im)
+        for (int im = 0; im < kNt; ++im)
 #pragma unroll
           for (int in = 0; in < kBn; ++in)
             acc[im][in] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(fa[c][im], fb[c][in], acc[im][in]);
@@ -547,9 +692,9 @@ __global__ __launch_bounds__(32 * W_M * W_N, 2) void raon_moe_mxfp8_wmma_kernel(
       }
     };
     auto mma_halves = [&]() __attribute__((always_inline)) {
-      constexpr int kNt = NL + NX, kH1 = (kNt + 1) / 2;
+      constexpr int kH1 = (kNt + 1) / 2;
       constexpr int kSteps = kKTile / 16;
-      half16 fa[kNt], fb[2][kBn];
+      half16 fa[kAccM], fb[2][kBn];
 #pragma unroll
       for (int im = 0; im < kNt; ++im) load_a_frag(0, im, fa[im]);
       load_b_frags(0, fb[0]);
@@ -581,55 +726,59 @@ __global__ __launch_bounds__(32 * W_M * W_N, 2) void raon_moe_mxfp8_wmma_kernel(
       });
     };
     auto mma_tile = [&]() __attribute__((always_inline)) {
-      if constexpr (kFragPipe == 2 && !kDyn) {
-        mma_halves();
+      if constexpr (kNt == 0) {
         return;
-      }
-      if constexpr (kFragPipe == 1 && !kDyn) {
-        mma_pipe();
-        return;
-      }
+      } else {
+        if constexpr (kFragPipe == 2 && !kDyn) {
+          mma_halves();
+          return;
+        }
+        if constexpr (kFragPipe == 1 && !kDyn) {
+          mma_pipe();
+          return;
+        }
 #pragma unroll
-      for (int kk = 0; kk < kKTile; kk += 16) {
-        half16 a_frag[NL];
+        for (int kk = 0; kk < kKTile; kk += 16) {
+          half16 a_frag[kNlSafe];
 #pragma unroll
-        for (int im = 0; im < NL; ++im) {
-          if (!kDyn || live(im)) {
-            const int row = tile_row(im) + lane16;
-            const uint4* ap = reinterpret_cast<const uint4*>(smem_a + row * kKStride + kk);
-            uint4 pair[2] = {ap[0], ap[1]};
-            __builtin_memcpy(&a_frag[im], pair, sizeof(half16));
+          for (int im = 0; im < NL; ++im) {
+            if (!kDyn || live(im)) {
+              const int row = tile_row(im) + lane16;
+              const uint4* ap = reinterpret_cast<const uint4*>(smem_a + row * kKStride + kk);
+              uint4 pair[2] = {ap[0], ap[1]};
+              __builtin_memcpy(&a_frag[im], pair, sizeof(half16));
+            }
           }
-        }
-        half16 b_frag[kBn];
+          half16 b_frag[kBn];
 #pragma unroll
-        for (int in = 0; in < kBn; ++in) {
-          const int col = wn * kWnCols + in * 16 + lane16;
-          const uint4* bp = reinterpret_cast<const uint4*>(smem_b + col * kKStride + kk);
-          uint4 pair[2] = {bp[0], bp[1]};
-          __builtin_memcpy(&b_frag[in], pair, sizeof(half16));
-        }
-#pragma unroll
-        for (int im = 0; im < NL; ++im) {
-          if (!kDyn || live(im)) {
-#pragma unroll
-            for (int in = 0; in < kBn; ++in)
-              acc[im][in] =
-                  __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_frag[im], b_frag[in], acc[im][in]);
+          for (int in = 0; in < kBn; ++in) {
+            const int col = wn * kWnCols + in * 16 + lane16;
+            const uint4* bp = reinterpret_cast<const uint4*>(smem_b + col * kKStride + kk);
+            uint4 pair[2] = {bp[0], bp[1]};
+            __builtin_memcpy(&b_frag[in], pair, sizeof(half16));
           }
-        }
 #pragma unroll
-        for (int s = 0; s < NX; ++s) {
-          if (!kDyn || x_base(s) < valid) {
-            const uint4* ap =
-                reinterpret_cast<const uint4*>(smem_a + (x_base(s) + lane16) * kKStride + kk);
-            uint4 pair[2] = {ap[0], ap[1]};
-            half16 a_x;
-            __builtin_memcpy(&a_x, pair, sizeof(half16));
+          for (int im = 0; im < NL; ++im) {
+            if (!kDyn || live(im)) {
 #pragma unroll
-            for (int in = 0; in < kBn; ++in)
-              acc[NL + s][in] =
-                  __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_x, b_frag[in], acc[NL + s][in]);
+              for (int in = 0; in < kBn; ++in)
+                acc[im][in] = __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_frag[im], b_frag[in],
+                                                                         acc[im][in]);
+            }
+          }
+#pragma unroll
+          for (int s = 0; s < NX; ++s) {
+            if (!kDyn || x_base(s) < valid) {
+              const uint4* ap =
+                  reinterpret_cast<const uint4*>(smem_a + (x_base(s) + lane16) * kKStride + kk);
+              uint4 pair[2] = {ap[0], ap[1]};
+              half16 a_x;
+              __builtin_memcpy(&a_x, pair, sizeof(half16));
+#pragma unroll
+              for (int in = 0; in < kBn; ++in)
+                acc[NL + s][in] =
+                    __builtin_amdgcn_wmma_f32_16x16x16_f16_w32(a_x, b_frag[in], acc[NL + s][in]);
+            }
           }
         }
       }
@@ -659,12 +808,6 @@ __global__ __launch_bounds__(32 * W_M * W_N, 2) void raon_moe_mxfp8_wmma_kernel(
     static_for<kPb>([&](auto Q) __attribute__((always_inline)) { load_b(Q, min(int(Q), k_tiles - 1)); });
     static_for<kPa>([&](auto P) __attribute__((always_inline)) { load_a(P, min(int(P), k_tiles - 1)); });
 #if RAON_MOE_FULL_PASSES
-    // Whole passes of kU tiles with no guard, then the k_tiles % kU tiles
-    // left (w2: 17 tiles) after the loop. With a guarded step inside the
-    // loop, the compiler's wait counting merged the path that skips it into
-    // the loop head: every staging then waited for all loads in flight
-    // (vmcnt(0)), the next K tile's set included, so only one tile of loads
-    // was ever ahead.
     const int k_full = k_tiles - k_tiles % kU;
     for (int kt0 = 0; kt0 < k_full; kt0 += kU)
       static_for<kU>([&](auto U) __attribute__((always_inline)) { step(U, kt0 + int(U)); });
@@ -673,66 +816,91 @@ __global__ __launch_bounds__(32 * W_M * W_N, 2) void raon_moe_mxfp8_wmma_kernel(
         if (int(U) == 0 || k_full + int(U) < k_tiles) step(U, k_full + int(U));
       });
 #else
-    // One loop over every K tile (the last pass guarded per tile: a separate
-    // tail copy, scheduled on its own, set the register high-water mark).
     for (int kt0 = 0; kt0 < k_tiles; kt0 += kU)
       static_for<kU>([&](auto U) __attribute__((always_inline)) {
         if (int(U) == 0 || kt0 + int(U) < k_tiles) step(U, kt0 + int(U));  // wave-uniform
       });
 #endif
 
-    // WMMA C layout: element i of a lane is row half_lane + 2 i, column lane16.
-    const bool gate_lane = (lane16 & 1) == 0;
-    const float my_cap = gate_lane ? gate_cap : up_cap;
-    const float my_inv_cap = my_cap > 0.f ? 1.f / my_cap : 0.f;
-    const int col_base = n_blk * kNTile + wn * kWnCols;
+    // Epilogue: element i of a lane is row half_lane + 2 i, column lane16.
+    if constexpr (kNt > 0) {
+      const int col_base = n_blk * kNTile + wn * kWnCols;
+      if constexpr (COMBINE) {
+        const int col_off = col_base + lane16;
 #pragma unroll
-    for (int im = 0; im < NL + NX; ++im) {
-      const int m_base = im < NL ? tile_row(im) : x_base(im - NL);
-      if (m_base >= valid) continue;  // a tile without rows
+        for (int im = 0; im < kNt; ++im) {
+          const int m_base = im < NL ? tile_row(im) : x_base(im - NL);
+          if (m_base >= valid) continue;
 #pragma unroll
-      for (int i = 0; i < 8; ++i) {
-        const int r = m_base + half_lane + 2 * i;
-        if constexpr (SWIGLU) {
-          const float gamma = r < valid ? gammas[row0 + r] : 0.f;
+          for (int i = 0; i < 8; ++i) {
+            const int r = m_base + half_lane + 2 * i;
+            if (r < valid) {
+              const int tok = p.comb_row_token[row0 + r];
+              if (tok >= 0 && tok < p.t) {
+                const float gamma = p.gammas != nullptr ? p.gammas[row0 + r] : 1.f;
+                float* dst = p.comb_acc + int64_t(tok) * p.n + col_off;
 #pragma unroll
-          for (int in = 0; in < kBn; ++in) {
-            // Even lane: gate -> softcap(g) * sigmoid(g); odd lane: softcap(u).
-            const uint16_t v_bits = f32_to_bf16_rtne(acc[im][in][i]);
-            const float v = __uint_as_float((uint32_t)v_bits << 16);
-            const float sig = gate_lane ? sigmoid_fast(v) : 1.f;
-            const float part = softcap_fast(v, my_cap, my_inv_cap) * sig;
-            const float y = (part * xor_shuffle_f32(part, 1)) * gamma;
-            uint32_t h = f32_to_bf16_rtne(y);
-            if constexpr (OUT_F16) {
-              // Round toward zero, as the w2 staging of a bf16 input does.
-              uint32_t pk;
-              asm("v_cvt_pkrtz_f16_f32 %0, %1, %2"
-                  : "=v"(pk)
-                  : "v"(__uint_as_float(h << 16)), "v"(0.f));
-              h = pk & 0xFFFFu;
-            }
-            const uint32_t h_next = uint32_t(xor_shuffle_b32(int(h), 2));
-            if ((lane16 & 3) == 0 && r < valid) {
-              const int col = (col_base + in * 16 + lane16) >> 1;
-              *reinterpret_cast<uint32_t*>(out + (int64_t)(row0 + r) * (n / 2) + col) =
-                  h | (h_next << 16);
+                for (int in = 0; in < kBn; ++in) {
+                  atomicAdd(dst + in * 16, acc[im][in][i] * gamma);
+                }
+              }
             }
           }
-        } else {
+        }
+      } else {
+        const bool gate_lane = (lane16 & 1) == 0;
+        const float my_cap = gate_lane ? p.gate_cap : p.up_cap;
+        const float my_inv_cap = my_cap > 0.f ? 1.f / my_cap : 0.f;
 #pragma unroll
-          for (int in = 0; in < kBn; ++in) {
-            const uint16_t h0 = f32_to_bf16_rtne(acc[im][in][i]);
-            const uint32_t h1 = uint32_t(xor_shuffle_b32(int(h0), 1));
-            if ((lane16 & 1) == 0 && r < valid) {
-              const int col = col_base + in * 16 + lane16;
-              *reinterpret_cast<uint32_t*>(out + (int64_t)(row0 + r) * n + col) =
-                  (uint32_t)h0 | (h1 << 16);
+        for (int im = 0; im < kNt; ++im) {
+          const int m_base = im < NL ? tile_row(im) : x_base(im - NL);
+          if (m_base >= valid) continue;  // a tile without rows
+#pragma unroll
+          for (int i = 0; i < 8; ++i) {
+            const int r = m_base + half_lane + 2 * i;
+            if constexpr (SWIGLU) {
+              const float gamma = r < valid ? p.gammas[row0 + r] : 0.f;
+#pragma unroll
+              for (int in = 0; in < kBn; ++in) {
+                // Even lane: gate -> softcap(g) * sigmoid(g); odd lane: softcap(u).
+                const uint16_t v_bits = f32_to_bf16_rtne(acc[im][in][i]);
+                const float v = __uint_as_float((uint32_t)v_bits << 16);
+                const float sig = gate_lane ? sigmoid_fast(v) : 1.f;
+                const float part = softcap_fast(v, my_cap, my_inv_cap) * sig;
+                const float y = (part * xor_shuffle_f32(part, 1)) * gamma;
+                uint32_t h = f32_to_bf16_rtne(y);
+                if constexpr (OUT_F16) {
+                  // Round toward zero, as the w2 staging of a bf16 input does.
+                  uint32_t pk;
+                  asm("v_cvt_pkrtz_f16_f32 %0, %1, %2"
+                      : "=v"(pk)
+                      : "v"(__uint_as_float(h << 16)), "v"(0.f));
+                  h = pk & 0xFFFFu;
+                }
+                const uint32_t h_next = uint32_t(xor_shuffle_b32(int(h), 2));
+                if ((lane16 & 3) == 0 && r < valid) {
+                  const int col = (col_base + in * 16 + lane16) >> 1;
+                  *reinterpret_cast<uint32_t*>(p.out + (int64_t)(row0 + r) * (p.n / 2) + col) =
+                      h | (h_next << 16);
+                }
+              }
+            } else {
+#pragma unroll
+              for (int in = 0; in < kBn; ++in) {
+                const uint16_t h0 = f32_to_bf16_rtne(acc[im][in][i]);
+                const uint32_t h1 = uint32_t(xor_shuffle_b32(int(h0), 1));
+                if ((lane16 & 1) == 0 && r < valid) {
+                  const int col = col_base + in * 16 + lane16;
+                  *reinterpret_cast<uint32_t*>(p.out + (int64_t)(row0 + r) * p.n + col) =
+                      (uint32_t)h0 | (h1 << 16);
+                }
+              }
             }
           }
         }
       }
     }
+    if constexpr (COMBINE) combine_tail<kThreads>(p, n_blk, last_flag, true);
   };
 
   // Live tiles of this wave (wave-uniform: wm is), then the specialization
@@ -750,59 +918,106 @@ __global__ __launch_bounds__(32 * W_M * W_N, 2) void raon_moe_mxfp8_wmma_kernel(
       run(std::integral_constant<int, kBm>{}, nx_c);
     });
   } else {
-    // M128 blocks run with more than 64 rows: at least 2 tiles per warp row.
-    constexpr int kMinNl = M_TILE == 128 && W_M == 2 ? 2 : 1;
+    constexpr int kMinNl = (M_TILE == 128 && W_M == 2 && !USE_CHUNK) ? 2 : 0;
     dispatch_count<kMinNl, kBm>(nl, [&](auto nl_c) __attribute__((always_inline)) {
       run(nl_c, std::integral_constant<int, 0>{});
     });
   }
 }
 
-template <bool SWIGLU, bool A_F16, bool OUT_F16>
-void launch(torch::Tensor& out, const torch::Tensor& act, const torch::Tensor& weight,
-            const torch::Tensor& scales, const torch::Tensor& tiles, int64_t max_ctas,
-            int64_t tile_rows, const float* gamma_ptr, double gate_cap, double up_cap,
-            const int32_t* row_token_ptr, int n, int k, bool ktile) {
-  const int n_tiles = n / kNTile;
+template <bool SWIGLU, bool A_F16, bool OUT_F16, bool COMBINE>
+void launch(WmArgs p, int cfg) {
+  const int n_tiles = p.n / kNTile;
   auto stream = at::hip::getCurrentHIPStream();
-  auto run = [&](auto kernel, int blocks, int threads) {
+  auto run = [&](auto kernel, int blocks, int threads, int chunks) {
+    p.chunks = chunks;
     const int grid = ((blocks + 3) / 4) * 4 * n_tiles;
-    hipLaunchKernelGGL(kernel, dim3(grid), dim3(threads), 0, stream,
-                       reinterpret_cast<const uint16_t*>(act.data_ptr()),
-                       reinterpret_cast<const uint8_t*>(weight.data_ptr()),
-                       reinterpret_cast<const uint8_t*>(scales.data_ptr()),
-                       tiles.data_ptr<int32_t>(), reinterpret_cast<uint16_t*>(out.data_ptr()),
-                       gamma_ptr, float(gate_cap), float(up_cap), row_token_ptr,
-                       int(max_ctas), int(tile_rows), n, k, int(ktile));
+    hipLaunchKernelGGL(kernel, dim3(grid), dim3(threads), 0, stream, p);
   };
-  if (tile_rows >= 128) {
-    const int blocks = int(max_ctas * (tile_rows / 128));
-    run(raon_moe_mxfp8_wmma_kernel<128, 0, 2, 4, SWIGLU, A_F16, OUT_F16>, blocks, 256);
-    run(raon_moe_mxfp8_wmma_kernel<128, 64, 2, 4, SWIGLU, A_F16, OUT_F16>, int(max_ctas), 256);
-    run(raon_moe_mxfp8_wmma_kernel<64, 0, 1, 4, SWIGLU, A_F16, OUT_F16>, blocks, 128);
-  } else {
-    run(raon_moe_mxfp8_wmma_kernel<64, 0, 1, 4, SWIGLU, A_F16, OUT_F16>, int(max_ctas), 128);
+  if constexpr (!COMBINE) {
+    if (cfg == 0 && p.tile_rows == 128) {
+      const int blocks = p.max_ctas;
+      run(raon_moe_mxfp8_wmma_kernel<128, 0, 2, 4, SWIGLU, A_F16, OUT_F16, false, false>, blocks,
+          256, blocks);
+      run(raon_moe_mxfp8_wmma_kernel<128, 64, 2, 4, SWIGLU, A_F16, OUT_F16, false, false>, blocks,
+          256, blocks);
+      run(raon_moe_mxfp8_wmma_kernel<64, 0, 1, 4, SWIGLU, A_F16, OUT_F16, false, false>, blocks,
+          128, blocks);
+      return;
+    }
+    if (cfg == 0 && p.tile_rows > 128 && p.tile_rows % 256 != 0) {
+      const int blocks = p.max_ctas * (p.tile_rows / 128);
+      run(raon_moe_mxfp8_wmma_kernel<128, 0, 2, 4, SWIGLU, A_F16, OUT_F16, false, false>, blocks,
+          256, blocks);
+      run(raon_moe_mxfp8_wmma_kernel<128, 64, 2, 4, SWIGLU, A_F16, OUT_F16, false, false>,
+          p.max_ctas, 256, p.max_ctas);
+      run(raon_moe_mxfp8_wmma_kernel<64, 0, 1, 4, SWIGLU, A_F16, OUT_F16, false, false>, blocks,
+          128, blocks);
+      return;
+    }
+  }
+  int chosen = cfg;
+  if (chosen == 0) {
+    if (p.tile_rows <= 32) chosen = 1;
+    else if (p.tile_rows == 64) chosen = 4;
+    else if (p.tile_rows % 256 == 0) chosen = 3;
+    else chosen = 2;
+  }
+  auto chunks_for = [&](int bm) {
+    return p.tile_rows >= bm ? p.max_ctas * (p.tile_rows / bm) : p.max_ctas;
+  };
+  switch (chosen) {
+    case 1: {
+      const int ch = chunks_for(32);
+      run(raon_moe_mxfp8_wmma_kernel<32, 0, 1, 4, SWIGLU, A_F16, OUT_F16, true, COMBINE>, ch, 128,
+          ch);
+      break;
+    }
+    case 2: {
+      const int ch = chunks_for(128);
+      run(raon_moe_mxfp8_wmma_kernel<128, 0, 2, 4, SWIGLU, A_F16, OUT_F16, true, COMBINE>, ch,
+          256, ch);
+      break;
+    }
+    case 3: {
+      const int ch = chunks_for(256);
+      run(raon_moe_mxfp8_wmma_kernel<256, 0, 4, 4, SWIGLU, A_F16, OUT_F16, true, COMBINE>, ch,
+          512, ch);
+      break;
+    }
+    default: {
+      const int ch = chunks_for(64);
+      run(raon_moe_mxfp8_wmma_kernel<64, 0, 1, 4, SWIGLU, A_F16, OUT_F16, true, COMBINE>, ch, 128,
+          ch);
+      break;
+    }
   }
 }
 
 }  // namespace
 
-// out: bf16 [rows, N] (w2) or [rows, N / 2] (gammas given: w13 with the SiTU
-// epilogue; fp16 when out is fp16); act: bf16 (w13: always) or fp16 (w2)
-// [rows or tokens, K]
+// out: bf16 [rows, N] (w2) or [T, N] (combine) or [rows, N / 2] (w13 with
+// SiTU; fp16 when out is fp16); act: bf16 or fp16 [rows or tokens, K]
 // (contiguous; with row_token, layout row r reads act[row_token[r]]); weight:
 // e4m3 [E, N, K] (as uint8 or float8_e4m3fn), or K-tile-major as the 5-D view
-// [E, N / 128, K / 64, 128, 64] (strix_vllm/raon1_moe_layout.py: each 128-row
-// x 64-byte tile contiguous; the same staged values, the same result bits);
-// scales: e8m0 uint8 [E, N, K/32]
-// with every byte in [105, 134]; tiles: the routing layout, int32
-// [3 * max_ctas + ...]; tile_rows 64 or a multiple of 128. N % 128 == 0,
-// K % 64 == 0.
+// [E, N / 128, K / 64, 128, 64] (strix_vllm/raon1_moe_layout.py); scales:
+// e8m0 uint8 [E, N, K/32] with every byte in [105, 134]; tiles: int32
+// [2 * max_ctas + 3]; tile_rows 16, 32, 64 or a multiple of 128. N % 128 == 0,
+// K % 64 == 0. cfg: 0 auto, 1 BM=32, 2 BM=128, 3 BM=256, 4 BM=64.
+// With comb_acc (fp32 [T, N], zeroed), comb_row_token (int32 [rows]) and
+// ws (int32 [1024], zeroed and left zeroed), w2 scales each row by gammas
+// (when given), atomicAdds into comb_acc and converts to bf16 out [T, N]
+// (+ optional shared + optional alpha * steer).
 void raon_moe_mxfp8_wmma(torch::Tensor& out, const torch::Tensor& act,
                          const torch::Tensor& weight, const torch::Tensor& scales,
                          const torch::Tensor& tiles, int64_t max_ctas, int64_t tile_rows,
                          const std::optional<torch::Tensor>& gammas, double gate_cap,
-                         double up_cap, const std::optional<torch::Tensor>& row_token) {
+                         double up_cap, const std::optional<torch::Tensor>& row_token,
+                         int64_t cfg, const std::optional<torch::Tensor>& comb_acc,
+                         const std::optional<torch::Tensor>& comb_row_token,
+                         const std::optional<torch::Tensor>& ws,
+                         const std::optional<torch::Tensor>& shared,
+                         const std::optional<torch::Tensor>& steer, double alpha) {
   const bool ktile = weight.dim() == 5;
   TORCH_CHECK(weight.element_size() == 1 && (weight.dim() == 3 || ktile) &&
                   weight.is_contiguous() &&
@@ -827,12 +1042,62 @@ void raon_moe_mxfp8_wmma(torch::Tensor& out, const torch::Tensor& act,
   // global loads' unsigned offset) and into one expert's weights.
   TORCH_CHECK(act.numel() * 2 < (int64_t(1) << 32) && n * k < (int64_t(1) << 31),
               "act or one expert's weights too large for 32-bit offsets");
-  const bool swiglu = gammas.has_value();
+  const bool combine = comb_acc.has_value();
+  const bool swiglu = !combine && gammas.has_value();
   TORCH_CHECK(!out_f16 || swiglu, "fp16 out only with the SiTU epilogue");
   TORCH_CHECK(out.dim() == 2 && out.size(1) == (swiglu ? n / 2 : n), "out shape mismatch");
-  TORCH_CHECK(tile_rows == 64 || (tile_rows >= 128 && tile_rows % 128 == 0),
-              "tile_rows: 64 or a multiple of 128");
-  TORCH_CHECK(out.size(0) >= max_ctas * tile_rows, "out rows < max_ctas * tile_rows");
+  TORCH_CHECK(tile_rows == 16 || tile_rows == 32 || tile_rows == 64 ||
+                  (tile_rows >= 128 && tile_rows % 128 == 0),
+              "tile_rows: 16, 32, 64 or a multiple of 128");
+  TORCH_CHECK(cfg >= 0 && cfg <= 4, "cfg: 0 (auto), 1 (BM32), 2 (BM128), 3 (BM256) or 4 (BM64)");
+  if (cfg != 0) {
+    const int64_t chosen_bm = cfg == 1 ? 32 : (cfg == 2 ? 128 : (cfg == 3 ? 256 : 64));
+    TORCH_CHECK(tile_rows < chosen_bm ? (chosen_bm % tile_rows == 0) : (tile_rows % chosen_bm == 0),
+                "raon_moe_mxfp8_wmma: tile_rows=", tile_rows,
+                " incompatible with config BM=", chosen_bm);
+  } else if (!combine && tile_rows < 64) {
+    // 16 / 32-row tiles use BM32 (single-launch).
+  }
+  const uint16_t* sh_ptr = nullptr;
+  int64_t sh_ld = 0;
+  const void* st_ptr = nullptr;
+  int st_kind = 0;
+  if (combine) {
+    TORCH_CHECK(gate_cap == 0.0 && up_cap == 0.0, "the combine epilogue is w2's");
+    const int64_t t = out.size(0);
+    TORCH_CHECK(t >= 1 && t <= (int64_t(1) << 26), "combine: out rows (T) in 1..2^26");
+    TORCH_CHECK(max_ctas >= 1, "combine: max_ctas >= 1");
+    TORCH_CHECK(comb_row_token && ws, "combine: comb_row_token and the zeroed workspace");
+    TORCH_CHECK(comb_acc->scalar_type() == at::kFloat && comb_acc->is_contiguous() &&
+                    comb_acc->dim() == 2 && comb_acc->size(0) == t && comb_acc->size(1) == n,
+                "comb_acc: contiguous fp32 [T, N]");
+    TORCH_CHECK(comb_row_token->scalar_type() == at::kInt && comb_row_token->is_contiguous() &&
+                    comb_row_token->numel() >= max_ctas * tile_rows,
+                "comb_row_token: contiguous int32 [rows]");
+    TORCH_CHECK(ws->scalar_type() == at::kInt && ws->is_contiguous() &&
+                    ws->numel() >= inkling::kWsInts && n / kNTile <= inkling::kMaxNBlocks,
+                "ws: int32 [1024]");
+    if (shared.has_value()) {
+      TORCH_CHECK(shared->scalar_type() == at::kBFloat16 && shared->dim() == 2 &&
+                      shared->stride(1) == 1 && shared->stride(0) % 8 == 0 &&
+                      reinterpret_cast<uintptr_t>(shared->data_ptr()) % 16 == 0 &&
+                      shared->size(0) == t && shared->size(1) == n,
+                  "shared: bf16 [T, N], 16-byte aligned rows");
+      sh_ptr = reinterpret_cast<const uint16_t*>(shared->data_ptr());
+      sh_ld = shared->stride(0);
+    }
+    if (steer.has_value() && alpha != 0.0) {
+      TORCH_CHECK(steer->is_contiguous() && steer->numel() == n &&
+                      (steer->scalar_type() == at::kBFloat16 ||
+                       steer->scalar_type() == at::kFloat) &&
+                      reinterpret_cast<uintptr_t>(steer->data_ptr()) % 16 == 0,
+                  "steer: contiguous bf16 or fp32 [N], 16-byte aligned");
+      st_kind = steer->scalar_type() == at::kBFloat16 ? 1 : 2;
+      st_ptr = steer->data_ptr();
+    }
+  } else {
+    TORCH_CHECK(out.size(0) >= max_ctas * tile_rows, "out rows < max_ctas * tile_rows");
+  }
   if (row_token) {
     TORCH_CHECK(row_token->scalar_type() == at::kInt && row_token->is_contiguous() &&
                     row_token->numel() >= max_ctas * tile_rows,
@@ -840,26 +1105,55 @@ void raon_moe_mxfp8_wmma(torch::Tensor& out, const torch::Tensor& act,
   } else {
     TORCH_CHECK(act.size(0) >= max_ctas * tile_rows, "act rows < max_ctas * tile_rows");
   }
-  if (swiglu)
+  if (gammas) {
     TORCH_CHECK(gammas->scalar_type() == at::kFloat && gammas->is_contiguous() &&
                     gammas->numel() >= max_ctas * tile_rows,
                 "gammas: contiguous fp32 [rows]");
-  if (max_ctas <= 0) return;
-  const float* gp = swiglu ? gammas->data_ptr<float>() : nullptr;
-  const int32_t* rt = row_token ? row_token->data_ptr<int32_t>() : nullptr;
-#define STRIX_RAON_MOE(S, A, O) \
-  launch<S, A, O>(out, act, weight, scales, tiles, max_ctas, tile_rows, gp, gate_cap, up_cap, rt, \
-                  int(n), int(k), ktile)
-  if (swiglu) {
-    // w13 reads the bf16 token rows (or a bf16 routed copy).
-    TORCH_CHECK(!a_f16, "the SiTU epilogue takes bf16 activations");
-    if (out_f16) STRIX_RAON_MOE(true, false, true);
-    else STRIX_RAON_MOE(true, false, false);
-  } else {
-    if (a_f16) STRIX_RAON_MOE(false, true, false);
-    else STRIX_RAON_MOE(false, false, false);
   }
-#undef STRIX_RAON_MOE
+  if (max_ctas <= 0) return;
+
+  WmArgs p{};
+  p.act = reinterpret_cast<const uint16_t*>(act.data_ptr());
+  p.w8 = reinterpret_cast<const uint8_t*>(weight.data_ptr());
+  p.s8 = reinterpret_cast<const uint8_t*>(scales.data_ptr());
+  p.tiles = tiles.data_ptr<int32_t>();
+  p.out = reinterpret_cast<uint16_t*>(out.data_ptr());
+  p.gammas = gammas ? gammas->data_ptr<float>() : nullptr;
+  p.row_token = row_token ? row_token->data_ptr<int32_t>() : nullptr;
+  p.comb_acc = combine ? comb_acc->data_ptr<float>() : nullptr;
+  p.comb_row_token = combine ? comb_row_token->data_ptr<int32_t>() : nullptr;
+  p.comb_count = combine ? ws->data_ptr<int>() + inkling::kWsCombine : nullptr;
+  p.shared = sh_ptr;
+  p.steer = st_ptr;
+  p.shared_ld = sh_ld;
+  p.gate_cap = float(gate_cap);
+  p.up_cap = float(up_cap);
+  p.alpha = float(alpha);
+  p.max_ctas = int(max_ctas);
+  p.tile_rows = int(tile_rows);
+  p.n = int(n);
+  p.k = int(k);
+  p.ktile = int(ktile);
+  p.act_rows = int(act.size(0));
+  p.t = combine ? int(out.size(0)) : 0;
+  p.steer_kind = st_kind;
+
+  const int c = int(cfg);
+  if (swiglu) {
+    if (a_f16) {
+      if (out_f16) launch<true, true, true, false>(p, c);
+      else launch<true, true, false, false>(p, c);
+    } else {
+      if (out_f16) launch<true, false, true, false>(p, c);
+      else launch<true, false, false, false>(p, c);
+    }
+  } else if (combine) {
+    if (a_f16) launch<false, true, false, true>(p, c);
+    else launch<false, false, false, true>(p, c);
+  } else {
+    if (a_f16) launch<false, true, false, false>(p, c);
+    else launch<false, false, false, false>(p, c);
+  }
 }
 
 }  // namespace strix

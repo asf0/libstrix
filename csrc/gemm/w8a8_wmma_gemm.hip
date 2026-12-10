@@ -31,6 +31,13 @@
 // exactly one group):
 //   accf += (f32)accg * (s_w[n][g] * s_a[m][g]);   accg = 0
 //
+// Per-channel weights (sw_gstride == 0, [N] or [N, 1], as in compressed-tensors
+// W8A8 checkpoints) take a dedicated pure-int32 path (w8a8_gemm_perchan_kernel)
+// with per-token activation quantization (act_quant_tok_kernel): the K-loop
+// keeps only int32 accumulators (64 VGPRs instead of 128), zero inner-loop
+// float folds or scale loads, double-buffered BK=64 swizzled LDS (32 KiB at
+// 128x128 -> 4 CTAs/WGP), and a single float(acc) * s_a[m] * s_w[n] epilogue.
+//
 // The weights stay raw uint8b128 in global memory - every W8 path reads the
 // same buffer, so no path carries a converted copy - and the byte-center shift
 // is folded into the LDS commit: the 16 staged bytes of a block are XORed with
@@ -61,7 +68,10 @@
 #include <hip/hip_bf16.h>
 
 #include <climits>
+#include <cstdint>
 #include <string>
+
+#include "../strix_common.h"
 
 namespace strix {
 
@@ -223,8 +233,9 @@ __global__ void __launch_bounds__(WAVES * 32, 1) w8a8_gemm_group_kernel(
       accf[f][g] = v8f32{0, 0, 0, 0, 0, 0, 0, 0};
     }
 
-  // Register-staged pipeline: chunk c+1 is loaded into registers before the
-  // compute of chunk c and committed to LDS between two barriers after it.
+  // Register-staged double-buffered pipeline: chunk c+1 is loaded into
+  // registers before the compute of chunk c and committed to the idle LDS
+  // buffer (cur ^ 1) before the single barrier at the end of the step.
   static_assert(NBA <= 2 * WAVES * RA && NBB <= 2 * WAVES * RB, "staging");
   v4i32 sgA[RA], sgB[RB];
   auto load_stage = [&](int k0) {
@@ -300,7 +311,7 @@ __global__ void __launch_bounds__(WAVES * 32, 1) w8a8_gemm_group_kernel(
 
   load_stage(k_begin + ck * KBT);
   store_stage(0);
-  __syncthreads();
+  barrier();
   const v8i32 Z{0, 0, 0, 0, 0, 0, 0, 0};
   // Group scales are prefetched two groups ahead of the fold that consumes them
   // (three live buffers, rotated by BN moves at each fold).
@@ -406,9 +417,10 @@ __global__ void __launch_bounds__(WAVES * 32, 1) w8a8_gemm_group_kernel(
           swfB[g] = swfC[g];
         }
     }
-    __syncthreads();
-    if (c + 1 < nchunks) store_stage(cur ^ 1);
-    __syncthreads();
+    if (c + 1 < nchunks) {
+      store_stage(cur ^ 1);
+      barrier();
+    }
     cur ^= 1;
     ck = ck1;
     ck1 = ck2;
@@ -445,6 +457,328 @@ __global__ void __launch_bounds__(WAVES * 32, 1) w8a8_gemm_group_kernel(
 #endif
 }
 
+// ------------------------------- per-channel pure-int32 GEMM -------------
+// Specialized fast path when weights are per-channel (sw_gstride == 0, [N] or
+// [N, 1]) and activations are quantized per token:
+//   out[m, n] = float(sum_k q[m, k] * w[n, k]) * s_a[m] * s_w[n]
+// Accumulators stay pure int32 across the entire K loop (64 VGPRs at 4x2 / 2x4
+// fragments instead of 128 with accg + accf), with zero inner-loop float-fold
+// VALU and zero inner-loop scale loads. Double-buffered BK=64 LDS uses an XOR
+// swizzle (row ^ (t << 1)) for zero bank conflicts with zero padding: exactly
+// 32 KiB at 128x128, fitting 4 CTAs/WGP on gfx1151.
+constexpr int kPerChanBK = 64;
+
+template <int BM, int BN, int WAVES>
+constexpr int perchan_waves_per_eu() {
+  constexpr int kLds = 2 * (kPerChanBK / 16) * (BM + BN) * 16;
+  constexpr int kBlocks = 131072 / kLds;         // 128 KiB LDS per WGP
+  constexpr int kWaves = (kBlocks * WAVES) / 4;  // 4 SIMDs per WGP
+  return kWaves < 1 ? 1 : (kWaves > 12 ? 12 : kWaves);
+}
+
+template <typename scalar_t, int BMF, int BNF, int WAVES, int SWZ, int WM>
+__global__ __launch_bounds__(WAVES * 32)
+    __attribute__((amdgpu_waves_per_eu(
+        perchan_waves_per_eu<16 * BMF * WM, 16 * BNF * (WAVES / WM),
+                             WAVES>()))) void
+    w8a8_gemm_perchan_kernel(
+        const signed char* __restrict__ A,    // [M][K] int8 activations
+        const unsigned char* __restrict__ B,  // [N][B_row_stride] uint8b128 raw
+        const float* __restrict__ sa,         // [M] per-token fp32 scale
+        const float* __restrict__ s_w,        // [N] per-channel fp32 scale
+        scalar_t* __restrict__ Cout,          // [M][N]
+        float* __restrict__ partials,         // [k_split][M][N] fp32, or null
+        const int M, const int N, const int K, const int kper,
+        const int B_row_stride, const int sw_nstride) {
+#if defined(__HIP__GFX115X__)
+  constexpr int kBK = kPerChanBK;  // 64 K elements per double-buffered step
+  constexpr int kKT = kBK / 16;    // 4 x 16-wide WMMA k-tiles per step
+  static_assert(WAVES % WM == 0, "wave grid");
+  constexpr int WN = WAVES / WM;
+  constexpr int BM = 16 * BMF * WM;
+  constexpr int BN = 16 * BNF * WN;
+  constexpr int kThreads = WAVES * 32;
+  constexpr int kRowStep = kThreads >> 2;  // rows staged per load iteration
+  static_assert(kRowStep % 8 == 0, "swizzle invariance across load steps");
+  static_assert(BM % 16 == 0 && BN % 16 == 0, "16-row fragments");
+  constexpr int kStageA16 = kKT * BM;      // 16-byte chunks per A stage
+  constexpr int kStageB16 = kKT * BN;      // 16-byte chunks per B stage
+  constexpr int kStage16 = kStageA16 + kStageB16;
+  static_assert(2 * kStage16 * 16 <= 65536, "LDS exceeds 64 KiB per workgroup");
+  constexpr int kChunksA = BM * kKT;
+  constexpr int kChunksB = BN * kKT;
+  constexpr int kLoadsA = (kChunksA + kThreads - 1) / kThreads;
+  constexpr int kLoadsB = (kChunksB + kThreads - 1) / kThreads;
+  constexpr bool kExactA = (kChunksA % kThreads == 0);
+  constexpr bool kExactB = (kChunksB % kThreads == 0);
+
+  const int tid = threadIdx.x;
+  const int lane = tid & 31, wave = tid >> 5;
+  const int lo = lane & 15, hi = lane >> 4;
+  const int wm = wave / WN, wn = wave % WN;
+
+  int bid_m = blockIdx.y, bid_n = blockIdx.x;
+  if constexpr (SWZ > 0) {
+    const int pid = blockIdx.x + blockIdx.y * (int)gridDim.x;
+    const int per_group = SWZ * (int)gridDim.x;
+    const int group = pid / per_group;
+    const int first_m = group * SWZ;
+    const int gm = min((int)gridDim.y - first_m, SWZ);
+    const int rem = pid - group * per_group;
+    bid_m = first_m + rem % gm;
+    bid_n = rem / gm;
+  }
+  const int m_base = bid_m * BM;
+  const int n_base = bid_n * BN;
+  const int k_begin = (int)blockIdx.z * kper;
+  const int nchunks = kper / kBK;
+
+  // Double-buffered [stage][A/B][k-tile][row ^ (t << 1)] of 16-byte chunks:
+  // zero bank conflicts on both the 64-byte coalesced staging stores and the
+  // WMMA fragment loads, with zero padding bytes.
+  __shared__ v4i32 s_buf[2 * kStage16];
+
+  const int t_ld = tid & 3;
+  const int row0 = tid >> 2;
+  const int row0_swz = row0 ^ (t_ld << 1);
+  const int a_st_off = t_ld * BM + row0_swz;
+  const int b_st_off = kStageA16 + t_ld * BN + row0_swz;
+
+  // Precomputed 32-bit byte offsets relative to the CTA's tile base. Edge-CTA
+  // pad rows/cols alias row 0 of the CTA (guaranteed < M / < N); pure int32
+  // accumulation cannot produce NaN and the epilogue masks reads and writes on
+  // m < M and n < N.
+  uint32_t a_off[kLoadsA];
+  uint32_t b_off[kLoadsB];
+  #pragma unroll
+  for (int r = 0; r < kLoadsA; ++r) {
+    const int local_row = row0 + r * kRowStep;
+    const int safe_row =
+        (kExactA || tid + r * kThreads < kChunksA) && (m_base + local_row < M)
+            ? local_row
+            : 0;
+    a_off[r] = (uint32_t)((size_t)safe_row * K + t_ld * 16);
+  }
+  #pragma unroll
+  for (int r = 0; r < kLoadsB; ++r) {
+    const int local_row = row0 + r * kRowStep;
+    const int safe_row =
+        (kExactB || tid + r * kThreads < kChunksB) && (n_base + local_row < N)
+            ? local_row
+            : 0;
+    b_off[r] = (uint32_t)((size_t)safe_row * B_row_stride + t_ld * 16);
+  }
+
+  v8i32 acc[BMF][BNF];
+  #pragma unroll
+  for (int f = 0; f < BMF; ++f)
+  #pragma unroll
+    for (int g = 0; g < BNF; ++g) acc[f][g] = v8i32{0, 0, 0, 0, 0, 0, 0, 0};
+
+  v4i32 ra[kLoadsA], rb[kLoadsB];
+  auto load_stage = [&](const signed char* ap, const unsigned char* bp) {
+  #pragma unroll
+    for (int r = 0; r < kLoadsA; ++r)
+      if (kExactA || tid + r * kThreads < kChunksA)
+        ra[r] = *reinterpret_cast<const v4i32*>(ap + a_off[r]);
+  #pragma unroll
+    for (int r = 0; r < kLoadsB; ++r)
+      if (kExactB || tid + r * kThreads < kChunksB)
+        rb[r] = *reinterpret_cast<const v4i32*>(bp + b_off[r]);
+  };
+  auto store_stage = [&](int buf) {
+    v4i32* base = s_buf + buf * kStage16;
+  #pragma unroll
+    for (int r = 0; r < kLoadsA; ++r)
+      if (kExactA || tid + r * kThreads < kChunksA)
+        base[a_st_off + r * kRowStep] = ra[r];
+  #pragma unroll
+    for (int r = 0; r < kLoadsB; ++r)
+      if (kExactB || tid + r * kThreads < kChunksB) {
+        v4i32 v = rb[r];
+  #pragma unroll
+        for (int q = 0; q < 4; ++q) v[q] ^= (int)0x80808080;
+        base[b_st_off + r * kRowStep] = v;
+      }
+  };
+
+  const signed char* a_ptr = A + (size_t)m_base * K + k_begin;
+  const unsigned char* b_ptr = B + (size_t)n_base * B_row_stride + k_begin;
+
+  load_stage(a_ptr, b_ptr);
+  store_stage(0);
+  strix::barrier();
+
+  const int wm_off = wm * BMF * 16;
+  const int wn_off = wn * BNF * 16;
+
+  int cur = 0;
+  for (int c = 0; c < nchunks; ++c) {
+    const bool more = (c + 1 < nchunks);
+    if (more) {
+      a_ptr += kBK;
+      b_ptr += kBK;
+      load_stage(a_ptr, b_ptr);
+    }
+    const v4i32* sa_wave = s_buf + cur * kStage16 + wm_off;
+    const v4i32* sb_wave = s_buf + cur * kStage16 + kStageA16 + wn_off;
+  #pragma unroll
+    for (int t = 0; t < kKT; ++t) {
+      const int lo_swz = lo ^ (t << 1);
+      const v4i32* sa_t = sa_wave + t * BM + lo_swz;
+      const v4i32* sb_t = sb_wave + t * BN + lo_swz;
+      if constexpr (BNF >= BMF) {
+        v4i32 bf[BNF];
+  #pragma unroll
+        for (int g = 0; g < BNF; ++g) bf[g] = sb_t[g * 16];
+  #pragma unroll
+        for (int f = 0; f < BMF; ++f) {
+          const v4i32 af = sa_t[f * 16];
+  #pragma unroll
+          for (int g = 0; g < BNF; ++g)
+            acc[f][g] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(
+                true, af, true, bf[g], acc[f][g], false);
+        }
+      } else {
+        v4i32 af[BMF];
+  #pragma unroll
+        for (int f = 0; f < BMF; ++f) af[f] = sa_t[f * 16];
+  #pragma unroll
+        for (int g = 0; g < BNF; ++g) {
+          const v4i32 bf = sb_t[g * 16];
+  #pragma unroll
+          for (int f = 0; f < BMF; ++f)
+            acc[f][g] = __builtin_amdgcn_wmma_i32_16x16x16_iu8_w32(
+                true, af[f], true, bf, acc[f][g], false);
+        }
+      }
+    }
+    if (more) {
+      store_stage(cur ^ 1);
+      strix::barrier();
+    }
+    cur ^= 1;
+  }
+
+  // ---- epilogue: single float(acc) * sa[m] * s_w[n] ----------------------
+  float sw[BNF];
+  #pragma unroll
+  for (int g = 0; g < BNF; ++g) {
+    const int n = n_base + 16 * (wn * BNF + g) + lo;
+    sw[g] = (n < N) ? s_w[(size_t)n * sw_nstride] : 0.0f;
+  }
+  #pragma unroll
+  for (int f = 0; f < BMF; ++f) {
+  #pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const int m = m_base + 16 * (wm * BMF + f) + 2 * i + hi;
+      if (m < M) {
+        const float sa_m = sa[m];
+  #pragma unroll
+        for (int g = 0; g < BNF; ++g) {
+          const int n = n_base + 16 * (wn * BNF + g) + lo;
+          if (n < N) {
+            const float v = (float)acc[f][g][i] * sa_m * sw[g];
+            if (partials)
+              partials[((size_t)blockIdx.z * M + m) * N + n] = v;
+            else
+              Cout[(size_t)m * N + n] = w8a8_from_float<scalar_t>(v);
+          }
+        }
+      }
+    }
+  }
+#else
+  __builtin_trap();
+#endif
+}
+
+// ------------------------- per-token act-quant ---------------------------
+// One wave per row (T / 32 rows per CTA), zero LDS and zero barriers: pass 1
+// finds the row max via strix::group_max<32>, pass 2 (L1-hot) quantizes into
+// int8 [M, K] and writes one fp32 scale per token sa[m] = max(amax, 1e-10)/127.
+template <typename scalar_t>
+__device__ __forceinline__ void w8a8_load_x8(const scalar_t* p, float (&v)[8]);
+
+template <>
+__device__ __forceinline__ void w8a8_load_x8<__hip_bfloat16>(
+    const __hip_bfloat16* p, float (&v)[8]) {
+  const uint4 raw = *reinterpret_cast<const uint4*>(p);
+  v[0] = strix::bf16_lo(raw.x);
+  v[1] = strix::bf16_hi(raw.x);
+  v[2] = strix::bf16_lo(raw.y);
+  v[3] = strix::bf16_hi(raw.y);
+  v[4] = strix::bf16_lo(raw.z);
+  v[5] = strix::bf16_hi(raw.z);
+  v[6] = strix::bf16_lo(raw.w);
+  v[7] = strix::bf16_hi(raw.w);
+}
+
+template <>
+__device__ __forceinline__ void w8a8_load_x8<half>(const half* p,
+                                                   float (&v)[8]) {
+  const uint4 raw = *reinterpret_cast<const uint4*>(p);
+  const __half2* h = reinterpret_cast<const __half2*>(&raw);
+  const float2 f0 = __half22float2(h[0]);
+  const float2 f1 = __half22float2(h[1]);
+  const float2 f2 = __half22float2(h[2]);
+  const float2 f3 = __half22float2(h[3]);
+  v[0] = f0.x;
+  v[1] = f0.y;
+  v[2] = f1.x;
+  v[3] = f1.y;
+  v[4] = f2.x;
+  v[5] = f2.y;
+  v[6] = f3.x;
+  v[7] = f3.y;
+}
+
+__device__ __forceinline__ uint32_t w8a8_pack_q8x4(float f0, float f1, float f2,
+                                                   float f3, float inv) {
+  auto q1 = [&](float f) -> uint32_t {
+    const float r = fminf(fmaxf(rintf(f * inv), -127.0f), 127.0f);
+    return static_cast<uint32_t>(static_cast<int>(r)) & 0xFFu;
+  };
+  return q1(f0) | (q1(f1) << 8) | (q1(f2) << 16) | (q1(f3) << 24);
+}
+
+template <typename scalar_t, int T>
+__global__ void __launch_bounds__(T)
+    act_quant_tok_kernel(const scalar_t* __restrict__ x,
+                         signed char* __restrict__ q, float* __restrict__ sa,
+                         const int M, const int K) {
+#if defined(__HIP__GFX115X__)
+  constexpr int kWaves = T / kWave;
+  const int m = (int)blockIdx.x * kWaves + (threadIdx.x >> 5);
+  if (m >= M) return;  // whole wave exits together
+  const int lane = threadIdx.x & 31;
+  const int chunks = K >> 3;  // K % 128 == 0 -> multiple of 8
+  const scalar_t* xr = x + (size_t)m * K;
+
+  float amax = 0.0f;
+  for (int c = lane; c < chunks; c += kWave) {
+    float v[8];
+    w8a8_load_x8<scalar_t>(xr + c * 8, v);
+  #pragma unroll
+    for (int i = 0; i < 8; ++i) amax = fmaxf(amax, fabsf(v[i]));
+  }
+  amax = strix::group_max<kWave>(amax);
+  amax = fmaxf(amax, 1e-10f);
+  const float inv = __fdiv_rn(127.0f, amax);
+  if (lane == 0) sa[m] = __fdiv_rn(amax, 127.0f);
+
+  uint2* dst = reinterpret_cast<uint2*>(q + (size_t)m * K);
+  for (int c = lane; c < chunks; c += kWave) {
+    float v[8];
+    w8a8_load_x8<scalar_t>(xr + c * 8, v);
+    dst[c] = make_uint2(w8a8_pack_q8x4(v[0], v[1], v[2], v[3], inv),
+                        w8a8_pack_q8x4(v[4], v[5], v[6], v[7], inv));
+  }
+#else
+  __builtin_trap();
+#endif
+}
+
 // ------------------------------- act-quant -------------------------------
 // One CTA per row, T threads, CPT K-elements per thread-chunk (CPT/8 x 16 B
 // vectors, 16B aligned). Two passes over the row: chunk maxima (staged in
@@ -454,8 +788,9 @@ __global__ void __launch_bounds__(WAVES * 32, 1) w8a8_gemm_group_kernel(
 // The per-group scales go to the GEMM fold's permuted layout,
 //   sa_pg[(g * t16 + m/16) * 16 + hi * 8 + i],  hi = (m%16)&1, i = (m%16)>>1,
 // i.e. the 16 rows of a tile in C-fragment lane order, so a fold lane reads
-// one 32 B chunk per (m-fragment, group). t16 is the tile stride; slots for
-// rows >= M (and tiles past t16) must be zero - the caller zero-fills.
+// one 32 B chunk per (m-fragment, group). t16 is the tile stride; launched
+// with t16 * 16 CTAs so pad rows (M <= m < t16 * 16) zero their own sa_pg
+// slots in place without a separate zero-fill kernel.
 template <typename scalar_t, int T, int CPT>
 __global__ void __launch_bounds__(T)
     act_quant_kernel(const scalar_t* __restrict__ x,
@@ -465,11 +800,18 @@ __global__ void __launch_bounds__(T)
 #if defined(__HIP__GFX115X__)
   static_assert(kGroupK % CPT == 0, "a group is a whole number of chunks");
   constexpr int CPG = kGroupK / CPT;  // chunks per group
+  const int m = blockIdx.x;
+  const int t = threadIdx.x;
+  if (m >= M) {
+    const size_t slot =
+        (size_t)(m >> 4) * 16 + ((m & 15) & 1) * 8 + ((m & 15) >> 1);
+    for (int g = t; g < ngroups; g += T)
+      sa_pg[(size_t)g * t16 * 16 + slot] = 0.0f;
+    return;
+  }
   extern __shared__ float smem[];
   float* chunk_max = smem;          // [nchunk]
   float* inv_l = smem + nchunk;     // [ngroups]
-  const int m = blockIdx.x;
-  const int t = threadIdx.x;
   const scalar_t* xr = x + (size_t)m * K;
 
   for (int c = t; c < nchunk; c += T) {
@@ -495,7 +837,7 @@ __global__ void __launch_bounds__(T)
     }
     chunk_max[c] = mx;
   }
-  __syncthreads();
+  barrier();
 
   // One thread per group: the group scale is the max of its CPG chunk maxima.
   for (int g = t; g < ngroups; g += T) {
@@ -513,7 +855,7 @@ __global__ void __launch_bounds__(T)
     sa_pg[((size_t)g * t16 + (m >> 4)) * 16 + ((m & 15) & 1) * 8 +
           ((m & 15) >> 1)] = sc;
   }
-  __syncthreads();
+  barrier();
 
   for (int c = t; c < nchunk; c += T) {
     const int base = c * CPT;
@@ -693,6 +1035,121 @@ void launch_gemm_sized(const signed char* A, const unsigned char* B,
                                                 sw_nstride, sw_gstride, st);
 }
 #undef STRIX_W8A8_TILE
+#undef STRIX_W8A8_TILE_G
+#undef STRIX_W8A8_TILE_S
+
+// ----------------------- per-channel launchers ---------------------------
+template <typename scalar_t, int BMF, int BNF, int WAVES, int SWZ, int WM>
+void launch_perchan(const signed char* A, const unsigned char* B,
+                    const float* sa, const float* s_w, scalar_t* Cout,
+                    float* partials, const int M, const int N, const int K,
+                    const int k_split, const int B_row_stride,
+                    const int sw_nstride, hipStream_t st) {
+  constexpr int BM = 16 * BMF * WM, BN = 16 * BNF * (WAVES / WM);
+  dim3 grid((unsigned)((N + BN - 1) / BN), (unsigned)((M + BM - 1) / BM),
+            (unsigned)k_split);
+  const int kper = K / k_split;
+  w8a8_gemm_perchan_kernel<scalar_t, BMF, BNF, WAVES, SWZ, WM>
+      <<<grid, WAVES * 32, 0, st>>>(A, B, sa, s_w, Cout, partials, M, N, K,
+                                    kper, B_row_stride, sw_nstride);
+}
+
+#define STRIX_W8A8_PC(BMF, BNF, WAVES, SWZ, WM)                              \
+  launch_perchan<scalar_t, BMF, BNF, WAVES, SWZ, WM>(                        \
+      A, B, sa, s_w, Cout, partials, M, N, K, k_split, B_row_stride,         \
+      sw_nstride, st)
+template <typename scalar_t>
+void launch_perchan_sized(const signed char* A, const unsigned char* B,
+                          const float* sa, const float* s_w, scalar_t* Cout,
+                          float* partials, const int M, const int N,
+                          const int K, const int k_split,
+                          const int B_row_stride, const int sw_nstride,
+                          hipStream_t st, const int cfg) {
+  if (cfg >= 0) {
+    switch (cfg) {
+      case 0: STRIX_W8A8_PC(2, 4, 8, 8, 4); return;   // 128x128 8w 4x2 swz8
+      case 1: STRIX_W8A8_PC(4, 2, 8, 8, 2); return;   // 128x128 8w 2x4 swz8
+      case 2: STRIX_W8A8_PC(4, 4, 4, 8, 2); return;   // 128x128 4w 2x2 swz8
+      case 3: STRIX_W8A8_PC(2, 4, 8, 4, 4); return;   // 128x128 8w 4x2 swz4
+      case 4: STRIX_W8A8_PC(2, 4, 8, 0, 4); return;   // 128x128 8w 4x2 noswz
+      case 5: STRIX_W8A8_PC(4, 4, 4, 4, 2); return;   // 128x128 4w 2x2 swz4
+      case 6: STRIX_W8A8_PC(2, 2, 8, 8, 2); return;   //  64x128 8w 2x4 swz8
+      case 7: STRIX_W8A8_PC(2, 4, 4, 8, 2); return;   //  64x128 4w 2x2 swz8
+      case 8: STRIX_W8A8_PC(2, 2, 4, 8, 2); return;   //  64x64  4w 2x2 swz8
+      case 9: STRIX_W8A8_PC(2, 1, 8, 0, 1); return;   //  32x128 8w 1x8 noswz
+      case 10: STRIX_W8A8_PC(1, 1, 8, 0, 1); return;  //  16x128 8w 1x8 noswz
+      default: break;
+    }
+  }
+  if (M <= kBM16Boundary)
+    STRIX_W8A8_PC(1, 1, 8, 0, 1);
+  else if (M <= kBM32Boundary)
+    STRIX_W8A8_PC(2, 1, 8, 0, 1);
+  else if (M <= kBM64Boundary)
+    STRIX_W8A8_PC(2, 2, 8, 8, 2);
+  else if (M >= 2048 && N <= 2048)
+    // Smaller 64x128 4-wave tile (cfg 7) beats 128x128 8-wave (cfg 0) at large
+    // M and N <= 2048 (GDN out_proj 2048x4096, QSA o_proj 2048x4096, shared
+    // gate_up 1024x2048): 2x CTAs for wave balancing and tighter L2/MALL reuse.
+    STRIX_W8A8_PC(2, 4, 4, 8, 2);
+  else
+    STRIX_W8A8_PC(2, 4, 8, 8, 4);
+}
+#undef STRIX_W8A8_PC
+
+constexpr int kActQTokThreads = 128;  // 4 waves (4 rows) per CTA
+
+template <typename scalar_t>
+void launch_actq_tok(const scalar_t* x, signed char* q, float* sa, const int M,
+                     const int K, hipStream_t st) {
+  if (M <= 0) return;
+  constexpr int kRowsPerCta = kActQTokThreads / kWave;
+  const unsigned blocks = (unsigned)((M + kRowsPerCta - 1) / kRowsPerCta);
+  act_quant_tok_kernel<scalar_t, kActQTokThreads>
+      <<<blocks, kActQTokThreads, 0, st>>>(x, q, sa, M, K);
+}
+
+inline void w8a8_perchan_cfg_tile(const int M, const int N, int& bm, int& bn,
+                                  const int cfg = -1) {
+  if (cfg >= 0) {
+    switch (cfg) {
+      case 0: case 1: case 2: case 3: case 4: case 5:
+        bm = 128; bn = 128; return;
+      case 6: case 7:
+        bm = 64; bn = 128; return;
+      case 8:
+        bm = 64; bn = 64; return;
+      case 9:
+        bm = 32; bn = 128; return;
+      case 10:
+        bm = 16; bn = 128; return;
+      default:
+        break;
+    }
+  }
+  if (M <= kBM16Boundary)
+    bm = 16;
+  else if (M <= kBM32Boundary)
+    bm = 32;
+  else if (M <= kBM64Boundary || (M >= 2048 && N <= 2048))
+    bm = 64;
+  else
+    bm = 128;
+  bn = 128;
+}
+
+inline int w8a8_perchan_pick_ksplit(const int M, const int N, const int K,
+                                    const int target_ctas,
+                                    const int cfg = -1) {
+  int bm = 0, bn = 0;
+  w8a8_perchan_cfg_tile(M, N, bm, bn, cfg);
+  const long long nctas = (long long)((N + bn - 1) / bn) * ((M + bm - 1) / bm);
+  const int groups = K / kGroupK;  // >= 2 BK=64 steps per slice
+  int ks = 1;
+  while (nctas * ks < target_ctas && ks * 2 <= groups && groups % (ks * 2) == 0)
+    ks *= 2;
+  return ks;
+}
 
 constexpr int kActQThreads = 256;
 constexpr int kActQChunk = 32;
@@ -700,11 +1157,13 @@ constexpr int kActQChunk = 32;
 template <typename scalar_t>
 void launch_actq(const scalar_t* x, signed char* q, float* sa_pg, const int M,
                  const int K, const int t16, hipStream_t st) {
+  if (t16 <= 0) return;
   const int nchunk = (K + kActQChunk - 1) / kActQChunk;
   const int ngroups = (K + kGroupK - 1) / kGroupK;
   const int smem = (nchunk + ngroups) * (int)sizeof(float);
   act_quant_kernel<scalar_t, kActQThreads, kActQChunk>
-      <<<M, kActQThreads, smem, st>>>(x, q, sa_pg, M, K, nchunk, ngroups, t16);
+      <<<t16 * 16, kActQThreads, smem, st>>>(x, q, sa_pg, M, K, nchunk, ngroups,
+                                             t16);
 }
 
 template <typename scalar_t>
@@ -717,8 +1176,28 @@ void launch_reduce(const float* partials, scalar_t* Cout, const int M,
       partials, Cout, M, N, k_split);
 }
 
-// CTA tile of the config that launch_gemm_sized picks for this M.
-inline void w8a8_cfg_tile(const int M, int& bm, int& bn, const bool gsub = false) {
+// CTA tile of the config that launch_gemm_sized picks for this M (or the
+// bench-only cfg override when cfg >= 0).
+inline void w8a8_cfg_tile(const int M, int& bm, int& bn,
+                          const bool gsub = false, const int cfg = -1) {
+  if (cfg >= 0) {
+    switch (cfg) {
+      case 0: case 5: case 6: case 16: case 17: case 18:
+        bm = 128; bn = 128; return;
+      case 1: case 2: case 7: case 11: case 12: case 15:
+        bm = 64; bn = 128; return;
+      case 3: case 4: case 13:
+        bm = 32; bn = 128; return;
+      case 8: case 14:
+        bm = 16; bn = 128; return;
+      case 9:
+        bm = 16; bn = 64; return;
+      case 10:
+        bm = 32; bn = 64; return;
+      default:
+        break;
+    }
+  }
   if (M <= kBM16Boundary)
     bm = 16;
   else if (M <= kBM32Boundary)
@@ -729,11 +1208,12 @@ inline void w8a8_cfg_tile(const int M, int& bm, int& bn, const bool gsub = false
 }
 
 // 16-row tiles the GEMM of this M reads (grid m-blocks x BMF): the per-group
-// scale buffer's tile stride. Rows and tiles past M are pad slots and must
-// stay zero.
-inline int w8a8_t16_tiles(const int M, const bool gsub = false) {
+// scale buffer's tile stride. Rows past M within [0, t16 * 16) are pad slots
+// zeroed by act_quant_kernel.
+inline int w8a8_t16_tiles(const int M, const bool gsub = false,
+                          const int cfg = -1) {
   int bm = 0, bn = 0;
-  w8a8_cfg_tile(M, bm, bn, gsub);
+  w8a8_cfg_tile(M, bm, bn, gsub, cfg);
   return ((M + bm - 1) / bm) * (bm / 16);
 }
 
@@ -764,6 +1244,24 @@ static bool on_gfx115x_w8a8() {
     return arch.find("gfx115") != std::string::npos;
   }();
   return result;
+}
+
+template <typename scalar_t>
+static void w8a8_launch_perchan(const at::Tensor& in_act, const at::Tensor& out,
+                                const float* swptr, signed char* aptr,
+                                const unsigned char* wptr, float* saptr,
+                                float* ppart, const int Mi, const int Ni,
+                                const int Ki, const int k_split,
+                                const int b_stride, const int nstride,
+                                const hipStream_t stream, const int cfg) {
+  const scalar_t* xptr = reinterpret_cast<const scalar_t*>(in_act.data_ptr());
+  scalar_t* cptr = reinterpret_cast<scalar_t*>(out.data_ptr());
+  w8a8::launch_actq_tok<scalar_t>(xptr, aptr, saptr, Mi, Ki, stream);
+  w8a8::launch_perchan_sized<scalar_t>(aptr, wptr, saptr, swptr, cptr, ppart,
+                                       Mi, Ni, Ki, k_split, b_stride, nstride,
+                                       stream, cfg);
+  if (k_split > 1)
+    w8a8::launch_reduce<scalar_t>(ppart, cptr, Mi, Ni, k_split, stream);
 }
 
 // Launch the actq, GEMM and split-K reduce for one activation dtype; the
@@ -846,27 +1344,36 @@ static torch::Tensor wmma_gemm_impl(const at::Tensor& in_w8,
   const bool gsub = g32 || g64;
 
   // Grouped scales: [G, N] (group-major, coalesced loads) or [N, G] (checkpoint
-  // layout); per-channel scales ([N]) are the degenerate single group with a
-  // group stride of 0.
+  // layout); per-channel scales ([N] or [N, 1]) have a group stride of 0 and
+  // take the pure-int32 per-channel specialization (when !w4 && !gsub).
   int64_t sw_nstride = 1, sw_gstride = 0;
   if (in_scale.dim() == 1) {
     TORCH_CHECK(in_scale.numel() == N && in_scale.stride(0) == 1,
                 "Per-channel scale must be [N=", N, "] contiguous, got shape ",
                 in_scale.sizes());
   } else {
-    TORCH_CHECK(in_scale.dim() == 2, "Scale must be [G, N], [N, G] or [N]");
-    TORCH_CHECK(in_scale.stride(1) == 1, "Scale must be contiguous in dim 1");
+    TORCH_CHECK(in_scale.dim() == 2,
+                "Scale must be [G, N], [N, G], [N, 1] or [N]");
+    TORCH_CHECK(in_scale.size(1) == 1 || in_scale.stride(1) == 1,
+                "Scale must be contiguous in dim 1");
     if (gsub) {
       sw_nstride = 1;
       sw_gstride = in_scale.stride(0);
+    } else if (in_scale.size(0) == N && in_scale.size(1) == 1 &&
+               num_groups > 1) {
+      sw_nstride = in_scale.stride(0);
+      sw_gstride = 0;
     } else if (in_scale.size(0) == num_groups && in_scale.size(1) == N) {
       sw_nstride = 1;
-      sw_gstride = in_scale.stride(0);
+      sw_gstride = (num_groups == 1) ? 0 : in_scale.stride(0);
+    } else if (in_scale.size(0) == N && in_scale.size(1) == 1) {
+      sw_nstride = in_scale.stride(0);
+      sw_gstride = 0;
     } else {
       TORCH_CHECK(in_scale.size(0) == N && in_scale.size(1) == num_groups,
                   "Scale must be [G, N] = [", num_groups, ", ", N,
-                  "], [N, G] or [N=", N, "] but got [", in_scale.size(0), ", ",
-                  in_scale.size(1), "]");
+                  "], [N, G], [N, 1] or [N=", N, "] but got [",
+                  in_scale.size(0), ", ", in_scale.size(1), "]");
       sw_nstride = in_scale.stride(0);
       sw_gstride = 1;
     }
@@ -886,15 +1393,58 @@ static torch::Tensor wmma_gemm_impl(const at::Tensor& in_w8,
   // ~40 CTAs is 2 CTA slots per WGP.
   const int target_ctas =
       2 * at::cuda::getCurrentDeviceProperties()->multiProcessorCount;
+
+  // Pure-int32 per-channel fast path: K <= 131072 guarantees int32 accumulators
+  // cannot overflow (127 * 128 * 131072 < INT32_MAX), and 16-byte-aligned rows
+  // guarantee global_load_b128. cfg == 99 forces the legacy per-group path for
+  // A/B benchmarking.
+  const bool perchan =
+      !w4 && !gsub && sw_gstride == 0 && K <= 131072 &&
+      B_row_stride <= (1 << 24) && (B_row_stride % 16 == 0) &&
+      (reinterpret_cast<uintptr_t>(in_w8.data_ptr()) % 16 == 0) && cfg != 99;
+
+  if (perchan) {
+    const int k_split = w8a8::w8a8_perchan_pick_ksplit((int)M, (int)N, (int)K,
+                                                       target_ctas, cfg);
+    auto q = torch::empty({M, K}, in_act.options().dtype(at::kChar));
+    auto sa = torch::empty({M}, in_act.options().dtype(at::kFloat));
+    auto partials =
+        (k_split > 1)
+            ? torch::empty({k_split, M, N}, in_act.options().dtype(at::kFloat))
+            : at::Tensor();
+
+    signed char* aptr = reinterpret_cast<signed char*>(q.data_ptr());
+    const unsigned char* wptr =
+        reinterpret_cast<const unsigned char*>(in_w8.data_ptr());
+    float* saptr = sa.data_ptr<float>();
+    const float* swptr = in_scale.data_ptr<float>();
+    float* ppart = partials.defined() ? partials.data_ptr<float>() : nullptr;
+    const int Mi = (int)M, Ni = (int)N, Ki = (int)K;
+    const int b_stride = (int)B_row_stride;
+    const int nstride = (int)sw_nstride;
+
+    if (act_dtype == at::kHalf)
+      w8a8_launch_perchan<half>(in_act, out, swptr, aptr, wptr, saptr, ppart,
+                                Mi, Ni, Ki, k_split, b_stride, nstride, stream,
+                                cfg);
+    else
+      w8a8_launch_perchan<__hip_bfloat16>(in_act, out, swptr, aptr, wptr, saptr,
+                                          ppart, Mi, Ni, Ki, k_split, b_stride,
+                                          nstride, stream, cfg);
+    return out;
+  }
+
+  const int group_cfg = (cfg == 99) ? -1 : cfg;
   const int k_split =
       w8a8::w8a8_pick_ksplit((int)M, (int)N, (int)K, target_ctas, gsub);
 
-  const int t16 = w8a8::w8a8_t16_tiles((int)M, gsub);
+  const int t16 = w8a8::w8a8_t16_tiles((int)M, gsub, group_cfg);
   auto q = torch::empty({M, K}, in_act.options().dtype(at::kChar));
-  // Zero-filled so the rows past M (and the tiles past t16) hold a zero scale;
-  // a pad row's A operand is zero, so 0 * 0 keeps the fold at zero.
+  // act_quant_kernel launches t16 * 16 CTAs and zeros the pad rows (m >= M)
+  // in place, so sa_pg does not need a separate zero-fill kernel; a pad row's
+  // A operand is zero, so 0 * 0 keeps the fold at zero.
   auto sa_pg =
-      torch::zeros({num_groups, t16, 16}, in_act.options().dtype(at::kFloat));
+      torch::empty({num_groups, t16, 16}, in_act.options().dtype(at::kFloat));
   auto partials =
       (k_split > 1)
           ? torch::empty({k_split, M, N}, in_act.options().dtype(at::kFloat))
@@ -913,7 +1463,7 @@ static torch::Tensor wmma_gemm_impl(const at::Tensor& in_w8,
 #define STRIX_W8A8_LAUNCH(T, W4, WG)                                         \
   w8a8_launch_all<T, W4, WG>(in_act, out, swptr, aptr, wptr, sapgptr, ppart, Mi, \
                          Ni, Ki, k_split, t16, b_stride, nstride, gstride,   \
-                         stream, cfg)
+                         stream, group_cfg)
   if (act_dtype == at::kHalf) {
     if (g32) STRIX_W8A8_LAUNCH(half, true, 32);
     else if (w4) STRIX_W8A8_LAUNCH(half, true, 128);
@@ -934,10 +1484,9 @@ torch::Tensor w8a8_wmma_gemm(const at::Tensor& in_w8, const at::Tensor& in_act,
   return wmma_gemm_impl(in_w8, in_act, in_scale, false);
 }
 
-// Tile sweep entry point (bench/kernels/w8a8_gemm.py): same math and same
-// activation quantize, one of the fixed (BMF, BNF, WAVES) configs in
-// launch_gemm_sized. M must be a multiple of 128 so every config's 16-row tile
-// stride matches the shared scale buffer.
+// Tile sweep entry point (bench/kernels/w8a8_gemm.py, w8a16_decode.py): same
+// math and same activation quantize, one of the fixed (BMF, BNF, WAVES)
+// configs in launch_gemm_sized, with t16 sized to match the selected cfg's BM.
 torch::Tensor w8a8_wmma_gemm_cfg(const at::Tensor& in_w8,
                                  const at::Tensor& in_act,
                                  const at::Tensor& in_scale, int64_t cfg) {

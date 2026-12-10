@@ -1,0 +1,582 @@
+{
+ "doc": "Triton kernel census classification (P6 Phase 0). Rows are tried in order; the first whose match entry fits (module and name are fnmatch globs; a missing key matches anything) classifies a launch. Row ids refer to .py2cpp/p6-triton-inventory.md. A kernel no row matches is UNLISTED.",
+ "status": {
+  "allowed": "permanent allowlist: out of scope (C14 runner/sampler, C15 Inductor)",
+  "deferred": "allowed for 0.3.0 (Tier 3-4 rows); a smoke check passes it",
+  "todo": "Tier 1-2: must be gone from every shipped recipe's normal path for 0.3.0",
+  "fallback": "class a: Triton only behind a gate; a hit in a shipped recipe's normal path is a bug",
+  "unlisted": "not in the inventory: new finding, decide"
+ },
+ "rows": [
+  {
+   "id": "C5",
+   "title": "mrope position prepare (v1/worker/gpu/mm/rope.py)",
+   "tier": "T4",
+   "status": "deferred",
+   "note": "listed before C14: a C5 kernel that lives under v1.worker",
+   "match": [
+    {
+     "module": "vllm.v1.worker.gpu.mm.rope",
+     "name": "_prepare_rope_positions_kernel"
+    }
+   ]
+  },
+  {
+   "id": "C14",
+   "title": "runner / sampler / mamba-state kernels (vllm.v1.worker)",
+   "tier": "-",
+   "status": "allowed",
+   "note": "out of scope (about 130 @triton.jit in v1/worker)",
+   "match": [
+    {
+     "module": "vllm.v1.worker.*"
+    }
+   ]
+  },
+  {
+   "id": "C15",
+   "title": "Inductor-generated glue (torch.compile)",
+   "tier": "-",
+   "status": "allowed",
+   "note": "out of scope; only visible in runs without --enforce-eager",
+   "match": [
+    {
+     "name": "triton_poi_*"
+    },
+    {
+     "name": "triton_per_*"
+    },
+    {
+     "name": "triton_red_*"
+    },
+    {
+     "name": "triton_for_*"
+    },
+    {
+     "name": "triton_spl_*"
+    },
+    {
+     "name": "triton_tem_*"
+    }
+   ]
+  },
+  {
+   "id": "B1",
+   "title": "fork Triton gated RMSNorm bypasses HIP gdn_gated_rmsnorm_h128_bf16",
+   "tier": "T1",
+   "status": "todo",
+   "note": "Q36/Q38: rebind in gdn.py",
+   "match": [
+    {
+     "name": "_fused_gdn_gated_rms_norm_kernel"
+    }
+   ]
+  },
+  {
+   "id": "B2",
+   "title": "fork Triton MTP fused decode (HIP gdn_decode_mtp_bf16 exists)",
+   "tier": "T1",
+   "status": "todo",
+   "note": "MTP recipes without ReplaySSM (Q4, FN, MiniCPM)",
+   "match": [
+    {
+     "name": "_gdn_mtp_update_kernel"
+    },
+    {
+     "name": "_gdn_mtp_gated_rmsnorm_kernel"
+    }
+   ]
+  },
+  {
+   "id": "C1",
+   "title": "int8/fp8 KV write (reshape_and_cache)",
+   "tier": "T2",
+   "status": "todo",
+   "note": "22 TRITON_ATTN recipes; check whether fp8-KV recipes write through the same file",
+   "match": [
+    {
+     "module": "vllm.v1.attention.ops.triton_reshape_and_cache_flash",
+     "name": "_reshape_cache_per_token_head"
+    },
+    {
+     "module": "vllm.v1.attention.ops.triton_reshape_and_cache_flash",
+     "name": "reshape_and_cache_kernel_flash"
+    },
+    {
+     "module": "vllm.v1.attention.ops.triton_reshape_and_cache_flash",
+     "name": "reshape_and_cache_kernel_flash_diffkv"
+    }
+   ]
+  },
+  {
+   "id": "L3",
+   "title": "Triton unified attention (17-63 query tokens, fp8-KV drafts, mm-prefix, softcap)",
+   "tier": "T2",
+   "status": "todo",
+   "note": "see phase p2 for the 17-63 band",
+   "match": [
+    {
+     "module": "strix_vllm.triton_unified_attention",
+     "name": "kernel_unified_attention*"
+    },
+    {
+     "module": "strix_vllm.triton_unified_attention",
+     "name": "reduce_segments*"
+    },
+    {
+     "module": "vllm.v1.attention.ops.triton_unified_attention",
+     "name": "kernel_unified_attention*"
+    },
+    {
+     "module": "vllm.v1.attention.ops.triton_unified_attention",
+     "name": "reduce_segments*"
+    }
+   ]
+  },
+  {
+   "id": "C8",
+   "title": "hyper-connection chain where hc_dec_mix/hc_prefill_mix do not apply",
+   "tier": "T2",
+   "status": "todo",
+   "note": "FN, Q4 one site",
+   "match": [
+    {
+     "module": "vllm.models.qwen4_exp.amd.ops.hc",
+     "name": "_hc_combine_kernel"
+    },
+    {
+     "module": "vllm.models.qwen4_exp.amd.ops.hc",
+     "name": "_hc_silu_kernel"
+    },
+    {
+     "module": "vllm.models.qwen4_exp.amd.ops.hc",
+     "name": "_hc_gate_mix_kernel"
+    },
+    {
+     "module": "vllm.models.qwen4_exp.amd.ops.hc",
+     "name": "_hc_combine_norm_kernel"
+    },
+    {
+     "module": "vllm.models.qwen4_exp.amd.ops.hc",
+     "name": "_grouped_gemma_rmsnorm_kernel"
+    }
+   ]
+  },
+  {
+   "id": "C12",
+   "title": "gemma-4 MoE routing",
+   "tier": "T2",
+   "status": "todo",
+   "note": "only if the census shows it runs",
+   "match": [
+    {
+     "module": "vllm.model_executor.models.gemma4",
+     "name": "_gemma4_routing_kernel"
+    }
+   ]
+  },
+  {
+   "id": "C3",
+   "title": "Qwen3.5 fused qk-norm + RoPE + gate",
+   "tier": "T2",
+   "status": "todo",
+   "note": "only if the census shows it runs",
+   "match": [
+    {
+     "name": "_fused_qk_rmsnorm_rope_gate_kernel"
+    },
+    {
+     "name": "_fused_sigmoid_gate_mul_kernel"
+    }
+   ]
+  },
+  {
+   "id": "C2",
+   "title": "GDN conv update + q=1 recurrent step",
+   "tier": "T3",
+   "status": "deferred",
+   "note": "16 GDN recipes; the plan moves it into 0.3.0 if > 3 % of a decode/spec step",
+   "match": [
+    {
+     "name": "_causal_conv1d_update_kernel"
+    },
+    {
+     "name": "fused_sigmoid_gating_delta_rule_update_kernel"
+    },
+    {
+     "name": "fused_recurrent_gated_delta_rule_packed_decode_kernel"
+    },
+    {
+     "name": "fused_recurrent_gated_delta_rule_replayssm_kernel"
+    }
+   ]
+  },
+  {
+   "id": "L1",
+   "title": "ReplaySSM commit chain",
+   "tier": "T3",
+   "status": "deferred",
+   "note": "10 recipes, every spec step; same 3 % rule as C2",
+   "match": [
+    {
+     "module": "strix_vllm.gdn_recoverssm",
+     "name": "_commit_gdn_state_kernel"
+    },
+    {
+     "name": "_prepare_commit_plan_kernel"
+    },
+    {
+     "name": "_compact_conv_state_kernel"
+    }
+   ]
+  },
+  {
+   "id": "B3",
+   "title": "QSA indexer (decode, verify, short prefill)",
+   "tier": "T3",
+   "status": "deferred",
+   "note": "Q4, FN",
+   "match": [
+    {
+     "module": "vllm.models.qwen4_exp.amd.ops.qsa",
+     "name": "_qsa_mqa_paged_kernel"
+    },
+    {
+     "module": "vllm.models.qwen4_exp.amd.ops.qsa",
+     "name": "_qsa_mqa_paged_rows_kernel"
+    }
+   ]
+  },
+  {
+   "id": "C6",
+   "title": "QSA index preparation",
+   "tier": "T3",
+   "status": "deferred",
+   "note": "Q4, FN",
+   "match": [
+    {
+     "name": "_qsa_prepare_kernel"
+    },
+    {
+     "name": "_expand_qsa_indices_kernel"
+    },
+    {
+     "name": "_build_qsa_metadata_kernel"
+    }
+   ]
+  },
+  {
+   "id": "C7",
+   "title": "Qwen4 per-layer-embedding ngram conv, gate, lookups",
+   "tier": "T3",
+   "status": "deferred",
+   "note": "Q4",
+   "match": [
+    {
+     "module": "vllm.models.qwen4_exp.common.ops.ple",
+     "name": "*"
+    },
+    {
+     "module": "vllm.models.qwen4_exp.common.ngram_embedding",
+     "name": "*"
+    }
+   ]
+  },
+  {
+   "id": "B4",
+   "title": "int8 W8A8 MoE for 17-1023 tokens (also the A6 fallback for bf16/fp8/wna16)",
+   "tier": "T3",
+   "status": "deferred",
+   "recipes": [
+    "*-w8a8*"
+   ],
+   "note": "a hit on a non-W8A8 recipe is the A6 fallback and a bug",
+   "match": [
+    {
+     "name": "fused_moe_kernel"
+    },
+    {
+     "name": "_per_token_quant_int8"
+    },
+    {
+     "name": "_per_token_group_quant_int8"
+    }
+   ]
+  },
+  {
+   "id": "C11",
+   "title": "Raon MLA merge and int8 gather",
+   "tier": "T3",
+   "status": "deferred",
+   "note": "RA",
+   "match": [
+    {
+     "name": "merge_attn_states_kernel"
+    },
+    {
+     "name": "_gather_dequant_kernel"
+    }
+   ]
+  },
+  {
+   "id": "C9",
+   "title": "DFlash 2 draft conv and edge scores",
+   "tier": "T3",
+   "status": "deferred",
+   "note": "dflash2 drafts",
+   "match": [
+    {
+     "name": "_dflash2_grouped_conv_kernel"
+    },
+    {
+     "name": "_dflash2_score_edges_kernel"
+    }
+   ]
+  },
+  {
+   "id": "C10",
+   "title": "Inkling fork kernels (sconv, qr_rel, attn_res, prologue, ...)",
+   "tier": "T4",
+   "status": "deferred",
+   "note": "IN",
+   "match": [
+    {
+     "module": "vllm.models.inkling2.amd.ops.sconv",
+     "name": "*"
+    },
+    {
+     "module": "vllm.models.inkling2.amd.ops.attn_res",
+     "name": "*"
+    },
+    {
+     "module": "vllm.models.inkling2.amd.ops.attention",
+     "name": "*"
+    },
+    {
+     "module": "vllm.models.inkling2.amd.ops.linear",
+     "name": "*"
+    },
+    {
+     "module": "vllm.models.inkling2.amd.ops.dspark",
+     "name": "*"
+    },
+    {
+     "module": "vllm.models.inkling2.amd.ops.norm",
+     "name": "*"
+    }
+   ]
+  },
+  {
+   "id": "C4",
+   "title": "ViT attention (vision encoder)",
+   "tier": "T4",
+   "status": "deferred",
+   "note": "image requests only",
+   "match": [
+    {
+     "module": "vllm.v1.attention.ops.triton_prefill_attention",
+     "name": "_fwd_kernel"
+    }
+   ]
+  },
+  {
+   "id": "C5",
+   "title": "Qwen-VL image helpers",
+   "tier": "T4",
+   "status": "deferred",
+   "note": "image requests only",
+   "match": [
+    {
+     "name": "_bilinear_pos_embed_kernel"
+    },
+    {
+     "name": "_fused_mm_input_norm_kernel"
+    }
+   ]
+  },
+  {
+   "id": "C13",
+   "title": "Flint norms / SiLU-mul / qk-norm-rope",
+   "tier": "T4",
+   "status": "deferred",
+   "note": "flint-fp8",
+   "match": [
+    {
+     "module": "vllm.models.flint.ops.norm",
+     "name": "*"
+    },
+    {
+     "module": "vllm.models.flint.ops.qk_norm_rope",
+     "name": "*"
+    }
+   ]
+  },
+  {
+   "id": "A3",
+   "title": "KDA / GLA kernels (HIP kda_chunk_fwd, kda_decode)",
+   "tier": "-",
+   "status": "fallback",
+   "note": "Raon KDA",
+   "match": [
+    {
+     "module": "vllm.third_party.flash_linear_attention.ops.kda",
+     "name": "*"
+    },
+    {
+     "module": "vllm.models.kimi_k3.*",
+     "name": "*"
+    },
+    {
+     "module": "vllm.models.raon1_mini.amd.rda",
+     "name": "*"
+    },
+    {
+     "module": "vllm.models.glm5next.*",
+     "name": "*"
+    }
+   ]
+  },
+  {
+   "id": "A1",
+   "title": "FLA chunk prefill family, l2norm, layer_norm (HIP gdn_chunk_fwd)",
+   "tier": "-",
+   "status": "fallback",
+   "note": "Triton when the HIP gate refuses",
+   "match": [
+    {
+     "module": "vllm.third_party.flash_linear_attention.ops.*",
+     "name": "*"
+    }
+   ]
+  },
+  {
+   "id": "A2",
+   "title": "causal conv1d prefill and post-conv (HIP gdn_causal_conv1d / gdn_post_conv)",
+   "tier": "-",
+   "status": "fallback",
+   "note": "",
+   "match": [
+    {
+     "name": "_causal_conv1d_fwd_kernel"
+    },
+    {
+     "name": "_fused_post_conv_kernel"
+    },
+    {
+     "name": "_post_conv_gating_kernel"
+    }
+   ]
+  },
+  {
+   "id": "A4",
+   "title": "MLA prefill / decode Triton (HIP mla_prefill_bf16, mla_decode_bf16)",
+   "tier": "-",
+   "status": "fallback",
+   "note": "",
+   "match": [
+    {
+     "name": "_mla_prefill_fwd_kernel"
+    },
+    {
+     "name": "_fwd_grouped_kernel_stage1"
+    },
+    {
+     "name": "_fwd_kernel_stage1"
+    },
+    {
+     "name": "_fwd_kernel_stage2"
+    },
+    {
+     "name": "_fwd_verify_kernel_stage1"
+    },
+    {
+     "name": "_fwd_verify_kernel_stage2"
+    }
+   ]
+  },
+  {
+   "id": "A5",
+   "title": "QSA sparse decode split-k (HIP qsa_decode_fp8)",
+   "tier": "-",
+   "status": "fallback",
+   "note": "",
+   "match": [
+    {
+     "name": "_qsa_sparse_paged_gqa_splitk_kernel"
+    },
+    {
+     "name": "_qsa_merge_splitk_kernel"
+    }
+   ]
+  },
+  {
+   "id": "A6",
+   "title": "fused_moe wna16 (HIP moe_gemm_w4a16)",
+   "tier": "-",
+   "status": "fallback",
+   "note": "",
+   "match": [
+    {
+     "name": "fused_moe_kernel_gptq_awq"
+    }
+   ]
+  },
+  {
+   "id": "A7",
+   "title": "scaled_mm / w4a16 skinny Triton",
+   "tier": "-",
+   "status": "fallback",
+   "note": "",
+   "match": [
+    {
+     "name": "scaled_mm_kernel"
+    },
+    {
+     "name": "_triton_w4a16_skinny_fmt_kernel"
+    }
+   ]
+  },
+  {
+   "id": "A8",
+   "title": "Raon w8a16 BMM",
+   "tier": "-",
+   "status": "fallback",
+   "note": "",
+   "match": [
+    {
+     "name": "_w8a16_bmm_kernel"
+    }
+   ]
+  },
+  {
+   "id": "L8",
+   "title": "ReplaySSM verify (HIP gdn_recoverssm_verify_bf16)",
+   "tier": "-",
+   "status": "fallback",
+   "note": "",
+   "match": [
+    {
+     "module": "strix_vllm.gdn_recoverssm",
+     "name": "_gdn_recoverssm_verify_kernel"
+    }
+   ]
+  },
+  {
+   "id": "L10",
+   "title": "Inkling MoE fork Triton fallback (when HIP inkling2_moe_* off), fork A9",
+   "tier": "-",
+   "status": "fallback",
+   "note": "",
+   "match": [
+    {
+     "module": "vllm.models.inkling2.amd.ops.moe",
+     "name": "*"
+    },
+    {
+     "module": "vllm.models.inkling2.amd.ops.triton_bmm",
+     "name": "*"
+    }
+   ]
+  }
+ ]
+}

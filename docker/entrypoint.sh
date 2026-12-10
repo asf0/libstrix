@@ -17,6 +17,9 @@
 # the kernel OOM-kills the host while MemAvailable still looks healthy.
 # 0 disables either check.
 set -euo pipefail
+# Compose passes unset switches as empty strings; vLLM cannot parse an empty
+# VLLM_ENABLE_STARTUP_PLAN (the plugin then picks its default).
+[ -n "${VLLM_ENABLE_STARTUP_PLAN:-}" ] || unset VLLM_ENABLE_STARTUP_PLAN
 
 if [ $# -gt 0 ] && command -v "$1" >/dev/null 2>&1; then
   exec "$@"
@@ -54,13 +57,51 @@ setsid vllm serve "$model" --host 0.0.0.0 --port 8000 \
   --served-model-name "${SERVED_MODEL_NAME:-$(basename "$model")}" \
   "$@" "${spec[@]}" ${EXTRA_ARGS:-} &
 pid=$!
+
+# Read the checkpoint, then the draft's, into the page cache with one
+# sequential reader while vLLM imports, resolves its config and starts the
+# engine (15-30 s before its loader opens the first weight file); it stops
+# when the engine starts, if vLLM exits, or if MemAvailable drops low
+# (python/strix_vllm/prefetch.py). STRIX_PREFETCH=0 turns it off.
+prefetch_pid=
+if [ "${STRIX_PREFETCH:-1}" != 0 ]; then
+  prefetch_dirs=("$model")
+  next_is_spec=0
+  for arg in "$@" "${spec[@]}"; do
+    if [ "$next_is_spec" = 1 ]; then
+      next_is_spec=0
+      d=$(sed -n 's/.*"model": *"\([^"]*\)".*/\1/p' <<<"$arg")
+      [ -n "$d" ] && prefetch_dirs+=("$d")
+      continue
+    fi
+    case $arg in
+      --speculative-config) next_is_spec=1 ;;
+      --speculative-config=*)
+        d=$(sed -n 's/.*"model": *"\([^"]*\)".*/\1/p' <<<"$arg")
+        [ -n "$d" ] && prefetch_dirs+=("$d") ;;
+    esac
+  done
+  python3 -m strix_vllm.prefetch --vllm-pid "$pid" "${prefetch_dirs[@]}" &
+  prefetch_pid=$!
+fi
+
 # setsid makes vLLM its own process-group leader; wait until it has, so a
 # group kill reaches the API server and its EngineCore child.
 for _ in $(seq 50); do
   [ "$(cut -d' ' -f5 "/proc/$pid/stat" 2>/dev/null)" = "$pid" ] && break
   sleep 0.1
 done
-stop() { kill "-$1" -- "-$pid" 2>/dev/null || kill "-$1" "$pid" 2>/dev/null || true; }
+stop_prefetch() {
+  if [ -n "$prefetch_pid" ]; then
+    kill "-${1:-TERM}" "$prefetch_pid" 2>/dev/null || true
+    wait "$prefetch_pid" 2>/dev/null || true
+    prefetch_pid=
+  fi
+}
+stop() {
+  stop_prefetch "$1"
+  kill "-$1" -- "-$pid" 2>/dev/null || kill "-$1" "$pid" 2>/dev/null || true
+}
 trap 'stop TERM' TERM INT
 
 min_kb=$(( ${STRIX_MIN_AVAIL_GB:-9} * 1024 * 1024 ))
@@ -94,6 +135,11 @@ overcommit() { # $1 = reason
   exit 137
 }
 while kill -0 "$pid" 2>/dev/null; do
+  # Reap prefetch as soon as it finishes so PID 1 never leaves a zombie.
+  if [ -n "$prefetch_pid" ] && ! kill -0 "$prefetch_pid" 2>/dev/null; then
+    wait "$prefetch_pid" 2>/dev/null || true
+    prefetch_pid=
+  fi
   if (( gpu_min > 0 && gtt_total > 0 )); then
     read -r used < "$gtt/mem_info_gtt_used"
     if (( gtt_total - used < gpu_min )); then
@@ -110,4 +156,5 @@ while kill -0 "$pid" 2>/dev/null; do
   fi
   sleep 0.2
 done
+stop_prefetch TERM
 wait "$pid"

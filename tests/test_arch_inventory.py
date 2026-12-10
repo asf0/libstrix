@@ -633,7 +633,7 @@ def test_coverage_raon(tmp_path, coverage):
     pre = by(vs, "model.layers.N.moe.experts", "prefill")
     assert pre.op == "raon1_moe_prefill" and pre.kernel == "raon_moe_mxfp8_wmma"
     dec = by(vs, "model.layers.N.moe.experts", "decode")
-    assert dec.kernel == "raon_moe_mxfp8_decode" and dec.backend == schema.HIP
+    assert dec.op == "raon1_moe_sweep" and dec.kernel == "raon_moe_decode" and dec.backend == schema.HIP
 
 
 def test_coverage_raon_mla_and_disables(tmp_path, coverage, monkeypatch):
@@ -645,14 +645,14 @@ def test_coverage_raon_mla_and_disables(tmp_path, coverage, monkeypatch):
             layer.geometry.update(kv_lora_rank=512, qk_rope_head_dim=64, latent_dim=576)
     mla = by(coverage.verdicts(big), "model.layers.N.self_attn@mla", "decode")
     assert (mla.op, mla.kernel, mla.backend) == ("mla_decode", "mla_decode_bf16", schema.HIP)
-    monkeypatch.setenv("STRIX_DISABLE", "mla_decode,raon1_kda_decode,raon1_moe_hip")
+    monkeypatch.setenv("STRIX_DISABLE", "mla_decode,raon1_kda_decode,raon1_route")
     vs = coverage.verdicts(big)
     mla = by(vs, "model.layers.N.self_attn@mla", "decode")
     assert mla.kernel is None and "mla_decode off" in mla.reason
     kda = by(vs, "model.layers.N.self_attn@kda", "decode")
     assert kda.backend == schema.TRITON and "raon1_kda_decode off" in kda.reason
     dec = by(vs, "model.layers.N.moe.experts", "decode")
-    assert dec.op == "raon1_moe_hip" and dec.kernel == "raon_moe_mxfp8_decode"
+    assert dec.op == "raon1_moe" and dec.kernel is None and "raon1_route off" in dec.reason
 
 
 # ------------------------------------------------------- bench helpers (CPU)

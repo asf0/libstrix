@@ -4,9 +4,10 @@
 # leaves room for KV cache and the MTP head beside 71 GB of weights, at the
 # cost of piecewise CUDA graphs. '"disk_offload": false, "table_dtype": "int8"'
 # instead keeps the table in GPU memory as int8 rows (19.4 GiB, full graphs,
-# little KV left at GPU_UTIL=0.85). The docs/docker.md row (weights, KV cache,
-# KV tokens, 131k requests) comes from this recipe's smoke log at
-# GPU_UTIL=0.85.
+# little KV left at GPU_UTIL=0.85). Defaults to GPU_UTIL=0.80 so XDNA2 NPU
+# prefill turns on automatically where available (STRIX_DISABLE=npu to turn
+# off). The docs/docker.md row (weights, KV cache, KV tokens, 131k requests)
+# comes from this recipe's smoke log at GPU_UTIL=0.85.
 #
 #   docker compose -f qwen4-35b-a3b.yaml up -d
 #
@@ -27,7 +28,7 @@ services:
       - --mm-encoder-attn-backend=TRITON_ATTN
       - '--engram-config={"disk_offload": true}'
       - --kv-cache-dtype=fp8
-      - --gpu-memory-utilization=${GPU_UTIL:-0.85}
+      - --gpu-memory-utilization=${GPU_UTIL:-0.80}
       - --max-model-len=${MAX_MODEL_LEN:-131072}
       - --max-num-batched-tokens=${MAX_BATCHED_TOKENS:-16384}
       - --max-num-seqs=${MAX_NUM_SEQS:-8}

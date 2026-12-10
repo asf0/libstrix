@@ -79,7 +79,7 @@ def bits(t):
 # ------------------------------------------------------------------- w4
 def bench_w4():
     import vllm._custom_ops as ops
-    from strix_vllm.linear import _w4_skinny_cfg
+    _w4_skinny_cfg = torch.ops.strix.w4_skinny_cfg  # the skinny op's cfg policy
     from vllm.utils.platform_utils import num_compute_units
 
     print("== int4-g32 attention projections (1 token)", flush=True)

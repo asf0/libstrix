@@ -66,6 +66,12 @@ class BuiltinProvider final : public ProgramProvider {
     shift_[shape_index(shape)] = shift;
   }
 
+  void request_k(std::uint32_t k) override {
+    if (!valid_chain_k(k)) fail("k " + std::to_string(k) + " must be a multiple of 128 in 1536..3200");
+    std::lock_guard lock(mu_);
+    k_ = k;
+  }
+
   Program load(Shape shape, std::uint32_t rows) override {
     const gemm::Shape s = shape_of(shape, rows);
     aie::Program built;
@@ -76,11 +82,11 @@ class BuiltinProvider final : public ProgramProvider {
     }
     Program p;
     try {
-      p = aie::to_runtime_chain_program(built, shape, rows, s.shift);
+      p = aie::to_runtime_chain_program(built, shape, rows, s.shift, s.k);
     } catch (const aie::Error& e) {
       fail(std::string("built-in program: ") + e.what());
     }
-    validate_program(p, shape, rows);
+    validate_program(p, shape, rows, s.k);
     return p;
   }
 
@@ -88,15 +94,16 @@ class BuiltinProvider final : public ProgramProvider {
   gemm::Shape shape_of(Shape shape, std::uint32_t rows) {
     gemm::Shape s;
     s.rows = rows;
-    s.k = kProgramK;
     s.pitch = shape_pitch(shape);
     std::lock_guard lock(mu_);
+    s.k = k_;
     s.shift = shift_[shape_index(shape)];
     return s;
   }
 
   gemm::Elfs elfs_;
   std::mutex mu_;
+  std::uint32_t k_ = kProgramK;
   std::array<std::uint32_t, kShapes> shift_{};
 };
 

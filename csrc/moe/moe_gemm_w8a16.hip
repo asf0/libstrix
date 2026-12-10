@@ -134,10 +134,17 @@ __device__ __forceinline__ float moe_gate(float g) {
 }
 
 // Waves per SIMD the V2 kernel asks for: what its LDS allows, at most 6.
-template <int BM, int BN, int WM, int WN>
+template <int BM, int BN, int WM, int WN, int BK_STEP = kBK, bool DBUF = false>
 constexpr int w8_v2_waves() {
-  return moe_v2_waves<WM * WN * kWave>((BM + BN) * kPitch * 2 + BM * 12 +
+  constexpr int kStepPitch = BK_STEP + kPad;
+  constexpr int kBufBytes = (DBUF ? 2 : 1) * (BM + BN) * kStepPitch * 2;
+  return moe_v2_waves<WM * WN * kWave>(kBufBytes + BM * 12 +
                                        4 * ((BM + 31) / 32) + 16);
+}
+
+inline int moe_fp8_cfg() {
+  const char* e = std::getenv("STRIX_MOE_FP8_CFG");
+  return (e && e[0] == '1' && e[1] == '\0') ? 1 : 0;
 }
 
 template <int BM, int BN, int WAVES_M, int WAVES_N, int ACT, int WFMT>
@@ -189,7 +196,7 @@ __global__ __launch_bounds__(WAVES_M* WAVES_N* kWave) void moe_gemm_w8a16_kernel
     s_sid[i] = ok ? sid : -1;
     s_arow[i] = ok ? int64_t(sid / top_k) * lda : -1;
   }
-  __syncthreads();
+  barrier();
 
   const int64_t w_base = int64_t(expert) * w_expert_stride;
   const int64_t s_base = int64_t(expert) * s_expert_stride;
@@ -338,7 +345,7 @@ __global__ __launch_bounds__(WAVES_M* WAVES_N* kWave) void moe_gemm_w8a16_kernel
 
   load(0);
   store();
-  __syncthreads();
+  barrier();
   for (int k0 = 0; k0 < k_dim; k0 += kBK) {
     const bool more = k0 + kBK < k_dim;
     if (more) load(k0 + kBK);
@@ -379,9 +386,13 @@ __global__ __launch_bounds__(WAVES_M* WAVES_N* kWave) void moe_gemm_w8a16_kernel
           }
       }
     }
-    __syncthreads();
-    if (more) store();
-    __syncthreads();
+    if (more) {
+      barrier();
+      store();
+      barrier();
+    } else if constexpr (ACT != kActNone) {
+      barrier();
+    }
   }
 
   if constexpr (RAW && !BLOCK_RAW) {
@@ -424,7 +435,7 @@ __global__ __launch_bounds__(WAVES_M* WAVES_N* kWave) void moe_gemm_w8a16_kernel
             s_up[(wm * TM + i * 16 + acc_row(e, lane)) * kHalf + col0 + j * 16 +
                  acc_col(lane)] = acc[i][j][e];
     }
-    __syncthreads();
+    barrier();
     if (!up) {
 #pragma unroll
       for (int i = 0; i < FM; ++i) {
@@ -476,9 +487,11 @@ __global__ __launch_bounds__(WAVES_M* WAVES_N* kWave) void moe_gemm_w8a16_kernel
 // (w8_v2_waves): without that the scheduler took 254-256 VGPRs on the 128x128
 // instances whose K loop has no global scale load (5 waves, 2 workgroups per
 // WGP instead of 3); with it ~150 and no spills.
-template <int BM, int BN, int WAVES_M, int WAVES_N, int ACT, int WFMT>
+template <int BM, int BN, int WAVES_M, int WAVES_N, int ACT, int WFMT,
+          int BK_STEP = kBK, bool DBUF = false>
 __global__ __launch_bounds__(WAVES_M* WAVES_N* kWave)
-__attribute__((amdgpu_waves_per_eu(w8_v2_waves<BM, BN, WAVES_M, WAVES_N>())))
+__attribute__((amdgpu_waves_per_eu(
+    w8_v2_waves<BM, BN, WAVES_M, WAVES_N, BK_STEP, DBUF>())))
 void moe_gemm_w8a16_v2_kernel(
     uint16_t* __restrict__ c, const uint16_t* __restrict__ a,
     const int8_t* __restrict__ w, const uint16_t* __restrict__ scales,
@@ -498,22 +511,28 @@ void moe_gemm_w8a16_v2_kernel(
   constexpr int kThreads = WAVES_M * WAVES_N * kWave;
   constexpr int TM = BM / WAVES_M, TN = BN / WAVES_N;
   constexpr int FM = TM / 16, FN = TN / 16;
-  constexpr int kChunksA = BM * kBK / 8;   // 16-byte bf16 chunks of A
-  constexpr int kChunksB = BN * kBK / 16;  // 16-byte 8-bit chunks (16 k) of W
+  constexpr int kStepPitch = BK_STEP + kPad;
+  constexpr int kStageElems = (BM + BN) * kStepPitch;
+  constexpr int kBufElems = (DBUF ? 2 : 1) * kStageElems;
+  constexpr int kOutPitch = BN + 8;
+  constexpr int kChunksA = BM * BK_STEP / 8;   // 16-byte bf16 chunks of A
+  constexpr int kChunksB = BN * BK_STEP / 16;  // 16-byte 8-bit chunks (16 k) of W
   constexpr int kLoadsA = (kChunksA + kThreads - 1) / kThreads;
   constexpr int kLoadsB = (kChunksB + kThreads - 1) / kThreads;
   static_assert(FM >= 1 && FN >= 1 && TM % 16 == 0 && TN % 16 == 0);
+  static_assert(BK_STEP % 16 == 0 && kScaleBlock % BK_STEP == 0);
   static_assert(kThreads >= BM, "liveness: one thread per row");
   static_assert(ACT == kActNone ||
                     (WAVES_N % 2 == 0 &&
-                     BM * (BN / 2) * 4 <= (BM + BN) * kPitch * 2),
+                     BM * (BN / 2) * 4 <= kBufElems * 2),
                 "the fused and-mul epilogue needs an even wave split and LDS "
                 "for the up half");
-  // One buffer: s_a and s_b are carved from the front, and the fused epilogue
-  // reuses it for the up half once the main loop is done.
-  __shared__ __attribute__((aligned(16))) uint16_t s_buf[(BM + BN) * kPitch];
-  uint16_t* s_a = s_buf;
-  uint16_t* s_b = s_buf + BM * kPitch;
+  static_assert(ACT != kActNone || BM * kOutPitch <= kBufElems,
+                "the coalesced output epilogue needs LDS for the output tile");
+  // One buffer (or two stages when DBUF): s_a and s_b are carved from the
+  // front, and the epilogue reuses it (up half for fused activation, or s_c
+  // for coalesced w2 stores) once the main loop is done.
+  __shared__ __attribute__((aligned(16))) uint16_t s_buf[kBufElems];
   __shared__ int32_t s_sid[BM];
   __shared__ uint32_t s_live[(BM + 31) / 32];
 
@@ -543,12 +562,12 @@ void moe_gemm_w8a16_v2_kernel(
     const int ch = tid + i * kThreads;
     aoff[i] = 0;
     if (has_a(i)) {
-      const int32_t sid = blk[ch / (kBK / 8)];
+      const int32_t sid = blk[ch / (BK_STEP / 8)];
       const int64_t row = sid < num_valid ? sid / top_k : 0;
-      aoff[i] = uint32_t((row * lda + (ch % (kBK / 8)) * 8) * 2);
+      aoff[i] = uint32_t((row * lda + (ch % (BK_STEP / 8)) * 8) * 2);
     }
   }
-  __syncthreads();
+  barrier();
   // This wave row runs its fragments i < nl; fragment i is block rows
   // frow(i) ..+16, interleaved over the wave rows (moe_v2.h).
   const int nl = moe_live_frags_read<BM, WAVES_M, FM>(s_live, wm);
@@ -571,8 +590,8 @@ void moe_gemm_w8a16_v2_kernel(
 #pragma unroll
   for (int i = 0; i < kLoadsB; ++i) {
     const int ch = tid + i * kThreads;
-    const int64_t row = w_row(ch / (kBK / 16));
-    woff[i] = uint32_t(row * ldw + (ch % (kBK / 16)) * 16);
+    const int64_t row = w_row(ch / (BK_STEP / 16));
+    woff[i] = uint32_t(row * ldw + (ch % (BK_STEP / 16)) * 16);
     srow[i] = s_base + (row / kScaleBlock) * s_row_stride;
   }
   // One per-output-channel scale (fp32, fp16 or bf16) as a float.
@@ -595,7 +614,8 @@ void moe_gemm_w8a16_v2_kernel(
 #pragma unroll
     for (int i = 0; i < kLoadsB; ++i) {
       const int ch = tid + i * kThreads;
-      const float s = has_b(i) ? channel_scale_raw(s_base + w_row(ch / (kBK / 16))) : 0.f;
+      const float s =
+          has_b(i) ? channel_scale_raw(s_base + w_row(ch / (BK_STEP / 16))) : 0.f;
       rs[i] = s * 256.0f;
     }
   }
@@ -615,26 +635,30 @@ void moe_gemm_w8a16_v2_kernel(
       if (has_b(i)) {
         const uint4 v = *reinterpret_cast<const uint4*>(wk + woff[i]);
         if constexpr (WFMT == kWFp8Block) {
-          const int k16 = ((tid + i * kThreads) % (kBK / 16)) * 16;
+          const int k16 = ((tid + i * kThreads) % (BK_STEP / 16)) * 16;
           rs[i] = reinterpret_cast<const float*>(scales)[srow[i] + (k0 + k16) / kScaleBlock];
         }
         rb[4 * i] = v.x, rb[4 * i + 1] = v.y, rb[4 * i + 2] = v.z, rb[4 * i + 3] = v.w;
       }
     }
   };
-  auto store = [&]() {
+  auto store = [&]([[maybe_unused]] int st) {
+    uint16_t* sa = s_buf + (DBUF ? st * kStageElems : 0);
+    uint16_t* sb = sa + BM * kStepPitch;
 #pragma unroll
     for (int i = 0; i < kLoadsA; ++i) {
       const int ch = tid + i * kThreads;
       if (has_a(i))
-        *reinterpret_cast<uint4*>(s_a + (ch / (kBK / 8)) * kPitch + (ch % (kBK / 8)) * 8) =
+        *reinterpret_cast<uint4*>(sa + (ch / (BK_STEP / 8)) * kStepPitch +
+                                  (ch % (BK_STEP / 8)) * 8) =
             make_uint4(ra[4 * i], ra[4 * i + 1], ra[4 * i + 2], ra[4 * i + 3]);
     }
 #pragma unroll
     for (int i = 0; i < kLoadsB; ++i) {
       const int ch = tid + i * kThreads;
       if (!has_b(i)) continue;
-      uint16_t* dst = s_b + (ch / (kBK / 16)) * kPitch + (ch % (kBK / 16)) * 16;
+      uint16_t* dst =
+          sb + (ch / (BK_STEP / 16)) * kStepPitch + (ch % (BK_STEP / 16)) * 16;
       uint32_t o[8];
       {
         // 16 e4m3 bytes -> 8 fp16 pairs (value / 2^8), then as the format
@@ -682,24 +706,33 @@ void moe_gemm_w8a16_v2_kernel(
                 : nullptr;
 
   load(0);
-  store();
-  __syncthreads();
+  store(0);
+  barrier();
   // The K loop over this wave row's first NL fragments, one copy per NL
   // (moe_with_nl): a branch per fragment inside the K step made the
   // block-scaled instances spill.
   auto kloop = [&]<int NL>() {
-    for (int k0 = 0; k0 < k_dim; k0 += kBK) {
-      const bool more = k0 + kBK < k_dim;
-      if (more) load(k0 + kBK);
+    [[maybe_unused]] int stage = 0;
+    [[maybe_unused]] float cur_sc = 0.f;
+    for (int k0 = 0; k0 < k_dim; k0 += BK_STEP) {
+      if constexpr (BLOCK_RAW) {
+        if ((k0 % kScaleBlock) == 0) cur_sc = sblk[k0 / kScaleBlock];
+      }
+      const bool more = k0 + BK_STEP < k_dim;
+      if (more) load(k0 + BK_STEP);
+      const uint16_t* sa = s_buf + (DBUF ? stage * kStageElems : 0);
+      const uint16_t* sb = sa + BM * kStepPitch;
 #pragma unroll
-      for (int kk = 0; kk < kBK; kk += 16) {
+      for (int kk = 0; kk < BK_STEP; kk += 16) {
         bf16x16 fb[FN];
 #pragma unroll
         for (int j = 0; j < FN; ++j)
-          fb[j] = load_frag_v2(s_b + (wn * TN + j * 16) * kPitch + kk, kPitch, lane);
+          fb[j] = load_frag_v2(sb + (wn * TN + j * 16) * kStepPitch + kk,
+                               kStepPitch, lane);
 #pragma unroll
         for (int i = 0; i < NL; ++i) {
-          const bf16x16 fa = load_frag_v2(s_a + frow(i) * kPitch + kk, kPitch, lane);
+          const bf16x16 fa =
+              load_frag_v2(sa + frow(i) * kStepPitch + kk, kStepPitch, lane);
 #pragma unroll
           for (int j = 0; j < FN; ++j) {
             if constexpr (BLOCK_RAW)
@@ -712,8 +745,8 @@ void moe_gemm_w8a16_v2_kernel(
         }
       }
       if constexpr (BLOCK_RAW) {
-        if ((k0 + kBK) % kScaleBlock == 0) {
-          const float sc = sblk[k0 / kScaleBlock] * 256.0f;
+        if ((k0 + BK_STEP) % kScaleBlock == 0) {
+          const float sc = cur_sc * 256.0f;
 #pragma unroll
           for (int i = 0; i < NL; ++i)
 #pragma unroll
@@ -724,9 +757,19 @@ void moe_gemm_w8a16_v2_kernel(
             }
         }
       }
-      __syncthreads();
-      if (more) store();
-      __syncthreads();
+      if constexpr (DBUF) {
+        if (more) store(stage ^ 1);
+        barrier();
+        stage ^= 1;
+      } else {
+        if (more) {
+          barrier();
+          store(0);
+          barrier();
+        } else {
+          barrier();
+        }
+      }
     }
   };
   moe_with_nl<FM>(nl, kloop);
@@ -759,7 +802,7 @@ void moe_gemm_w8a16_v2_kernel(
             s_up[(frow(i) + acc_row(e, lane)) * kHalf + col0 + j * 16 + acc_col(lane)] =
                 acc[i][j][e];
     }
-    __syncthreads();
+    barrier();
     if (!up) {
 #pragma unroll
       for (int i = 0; i < FM; ++i) {
@@ -785,20 +828,33 @@ void moe_gemm_w8a16_v2_kernel(
       }
     }
   } else {
+    // Coalesced 16-byte bf16 row stores through LDS.
+    uint16_t* s_c = reinterpret_cast<uint16_t*>(s_buf);  // [BM][kOutPitch]
 #pragma unroll
     for (int i = 0; i < FM; ++i) {
+      if (i >= nl) break;
 #pragma unroll
       for (int e = 0; e < 8; ++e) {
-        const int32_t sid = s_sid[frow(i) + acc_row(e, lane)];
+        const int r = frow(i) + acc_row(e, lane);
+        const int32_t sid = s_sid[r];
         if (sid < 0) continue;
         const float scale = topk_w ? topk_w[sid] : 1.f;
-        uint16_t* crow = c + int64_t(sid) * ldc + n0 + wn * TN + acc_col(lane);
 #pragma unroll
         for (int j = 0; j < FN; ++j) {
           const uint32_t packed = pack_bf16x2(acc[i][j][e] * scale, 0.f);
-          crow[j * 16] = static_cast<uint16_t>(packed & 0xffffu);
+          s_c[r * kOutPitch + wn * TN + j * 16 + acc_col(lane)] =
+              static_cast<uint16_t>(packed & 0xffffu);
         }
       }
+    }
+    barrier();
+    constexpr int kPieces = BN / 8;  // 16-byte pieces per row
+    for (int p = tid; p < BM * kPieces; p += kThreads) {
+      const int r = p / kPieces, q = p % kPieces;
+      const int32_t sid = s_sid[r];
+      if (sid < 0) continue;
+      *reinterpret_cast<uint4*>(c + int64_t(sid) * ldc + n0 + q * 8) =
+          *reinterpret_cast<const uint4*>(s_c + r * kOutPitch + q * 8);
     }
   }
 }
@@ -824,10 +880,11 @@ struct MoeW8Launch {
   hipStream_t stream;
 };
 
-template <int BM, int BN, int WM, int WN, int ACT, int WFMT, bool V2>
+template <int BM, int BN, int WM, int WN, int ACT, int WFMT, bool V2,
+          int BK_STEP = kBK, bool DBUF = false>
 inline void launch_moe_w8(const MoeW8Launch& m) {
   if constexpr (V2) {
-    moe_gemm_w8a16_v2_kernel<BM, BN, WM, WN, ACT, WFMT>
+    moe_gemm_w8a16_v2_kernel<BM, BN, WM, WN, ACT, WFMT, BK_STEP, DBUF>
         <<<m.grid, WM * WN * kWave, 0, m.stream>>>(
             m.c, m.a, m.w, m.scales, m.sorted_ids, m.expert_ids,
             m.num_post_padded, m.topk_w, m.num_valid, m.top_k, m.k_dim, m.s_f16,
@@ -846,23 +903,31 @@ inline void launch_moe_w8(const MoeW8Launch& m) {
 struct W8Fmt {
   int act;
   bool raw, block, v2;
+  int fp8_cfg;
 };
 
-template <int BM, int BN, int WM, int WN, int WF, bool V2>
+template <int BM, int BN, int WM, int WN, int WF, bool V2,
+          int BK_STEP = kBK, bool DBUF = false>
 inline void launch_w8_act(const MoeW8Launch& m, int act) {
   if (act == kActNone)
-    launch_moe_w8<BM, BN, WM, WN, kActNone, WF, V2>(m);
+    launch_moe_w8<BM, BN, WM, WN, kActNone, WF, V2, BK_STEP, DBUF>(m);
   else if (act == kActSilu)
-    launch_moe_w8<BM, BN, WM, WN, kActSilu, WF, V2>(m);
+    launch_moe_w8<BM, BN, WM, WN, kActSilu, WF, V2, BK_STEP, DBUF>(m);
   else
-    launch_moe_w8<BM, BN, WM, WN, kActGeluTanh, WF, V2>(m);
+    launch_moe_w8<BM, BN, WM, WN, kActGeluTanh, WF, V2, BK_STEP, DBUF>(m);
 }
 
 template <int BM, int BN, int WM, int WN, bool V2>
 inline void dispatch_w8_fmt(const MoeW8Launch& m, const W8Fmt& f) {
-  if (f.raw && f.block)
+  if (f.raw && f.block) {
+    if constexpr (V2 && (BM == 64 || BM == 128) && BN == 128) {
+      if (f.fp8_cfg == 1) {
+        launch_w8_act<BM, BN, WM, WN, kWFp8BlockRaw, V2, 32, true>(m, f.act);
+        return;
+      }
+    }
     launch_w8_act<BM, BN, WM, WN, kWFp8BlockRaw, V2>(m, f.act);
-  else if (f.raw)
+  } else if (f.raw)
     launch_w8_act<BM, BN, WM, WN, kWFp8ChannelRaw, V2>(m, f.act);
   else if (f.block)
     launch_w8_act<BM, BN, WM, WN, kWFp8Block, V2>(m, f.act);
@@ -1002,8 +1067,11 @@ static void moe_gemm_impl(torch::Tensor& c, const torch::Tensor& a,
   // one K step); larger operands, never seen in practice, take V1.
   const bool v2 = moe_stage_v2_enabled() &&
                   (a.size(0) * a.stride(0) + 64) * 2 < (int64_t(1) << 32) &&
-                  n * w.stride(1) + 64 < (int64_t(1) << 32);
-  const W8Fmt f{act, raw, block, v2};
+                  n * w.stride(1) + 64 < (int64_t(1) << 32) &&
+                  (silu_mul ||
+                   (c.stride(0) % 8 == 0 &&
+                    reinterpret_cast<uintptr_t>(c.data_ptr()) % 16 == 0));
+  const W8Fmt f{act, raw, block, v2, moe_fp8_cfg()};
   if (block_m == 16 && block_n == 64) dispatch_w8<16, 64, 1, 4>(m, f);
   else if (block_m == 32 && block_n == 64) dispatch_w8<32, 64, 2, 2>(m, f);
   else if (block_m == 64 && block_n == 64) dispatch_w8<64, 64, 2, 2>(m, f);

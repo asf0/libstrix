@@ -1,7 +1,8 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """CPU-only: bench/model/hot_hip_build.py (schema and source lookup, build
 tags, the generated translation unit) and hot_candidates/_hip.py's
-redirection of torch.ops.strix.<op> (against a fake torch)."""
+dispatcher override of strix::<op> (against a fake torch whose ops consult
+the kernels registered through torch.library.Library)."""
 
 import json
 import re
@@ -85,13 +86,41 @@ def test_compile_cmd_hides_symbols():
 # -- _hip.make_patch -----------------------------------------------------------
 
 
+# (namespace, op, key) -> stack of Python kernels registered over the built-in.
+_KERNELS: dict = {}
+
+
 class _Packet:
     def __init__(self, qualname, sig):
         self.default = types.SimpleNamespace(_schema=f"{qualname}{sig}")
+        self.qualname = qualname
         self.calls = 0
 
-    def __call__(self, *a):
+    def __call__(self, *a, **kw):
+        ns, op = self.qualname.split("::")
+        stack = _KERNELS.get((ns, op, "CUDA"))
+        if stack:
+            return stack[-1](*a, **kw)
         self.calls += 1
+
+
+class _Library:
+    """torch.library.Library(ns, "IMPL"): impl() stacks a kernel, _destroy()
+    drops this library's."""
+
+    def __init__(self, ns, kind):
+        assert kind == "IMPL"
+        self.ns, self.mine = ns, []
+
+    def impl(self, op, fn, key, with_keyset=False):
+        assert not with_keyset
+        _KERNELS.setdefault((self.ns, op, key), []).append(fn)
+        self.mine.append(((self.ns, op, key), fn))
+
+    def _destroy(self):
+        for k, fn in self.mine:
+            _KERNELS[k].remove(fn)
+        self.mine = []
 
 
 def _fake_torch(monkeypatch, side_sig):
@@ -99,18 +128,21 @@ def _fake_torch(monkeypatch, side_sig):
     builtin = _Packet(f"strix::{DECODE}", sig)
     side = _Packet(f"strix_hot_t::{DECODE}", side_sig)
     loaded = []
+    _KERNELS.clear()
     torch = types.ModuleType("torch")
     torch.ops = types.SimpleNamespace(
         strix=types.SimpleNamespace(**{DECODE: builtin}),
         strix_hot_t=types.SimpleNamespace(**{DECODE: side}),
         load_library=loaded.append,
     )
+    torch.library = types.SimpleNamespace(Library=_Library)
     torch.accelerator = types.SimpleNamespace(synchronize=lambda: None)
     torch.cuda = types.SimpleNamespace(mem_get_info=lambda: (1 << 30, 2 << 30))
     counted_names = []
 
-    def counted(fn, name=None):
+    def counted(fn, name=None, optional=None):
         counted_names.append(name)
+        fn.strix_counter = name  # as the real one marks its wrappers
         return fn
 
     monkeypatch.setitem(sys.modules, "torch", torch)
@@ -144,8 +176,13 @@ def test_hip_patch_redirects_and_undoes(monkeypatch, tmp_path):
     getattr(torch.ops.strix, DECODE)("out")
     assert side.calls == 1 and builtin.calls == 0
     assert names == [f"strix_hot_t::{DECODE}"]
-    undo()
+    # at the dispatcher, not by attribute: the namespace object is untouched
     assert getattr(torch.ops.strix, DECODE) is builtin
+    assert len(_KERNELS[("strix", DECODE, "CUDA")]) == 1
+    undo()
+    getattr(torch.ops.strix, DECODE)("out")
+    assert builtin.calls == 1 and side.calls == 1
+    assert _KERNELS[("strix", DECODE, "CUDA")] == []
     _hip.make_patch(lib)()()  # same library again: not loaded twice
     assert loaded == [lib] and list(_hip.LOADED) == [lib]
 
@@ -155,7 +192,7 @@ def test_hip_patch_refuses_other_signature(monkeypatch, tmp_path):
     _hip = _hip_module(monkeypatch)
     with pytest.raises(TypeError, match="does not match"):
         _hip.make_patch(_lib(tmp_path))()
-    assert getattr(torch.ops.strix, DECODE) is builtin
+    assert getattr(torch.ops.strix, DECODE) is builtin and not _KERNELS
 
 
 SIG = "(Tensor(a!) out, int q_rows=1) -> ()"
@@ -218,6 +255,7 @@ def test_hip_same_namespace_other_file(monkeypatch, tmp_path, capsys):
     msg = str(e.value)
     assert other in msg and a in msg and "differ in defines" in msg and "abort" in msg
     assert loaded == [a] and getattr(torch.ops.strix, DECODE) is builtin
+    assert not _KERNELS.get(("strix", DECODE, "CUDA"))
     assert other not in _hip.LOADED
     assert sys.modules["hot_swap_ext"].HOT_HIP_LIBS["strix_hot_t"]["path"] == a
 
@@ -392,11 +430,32 @@ def test_spec_command_and_existing(tmp_path):
     assert hb.build(spec, tmp_path)["built"] is False
 
 
+def test_defines_op_complex_return_types():
+    src = (
+        "std::tuple<torch::Tensor, torch::Tensor> my_tuple_op(int x) {\n"
+        "  return {};\n"
+        "}\n"
+        "torch::Tensor* ptr_op(const torch::Tensor& a) { return nullptr; }\n"
+    )
+    assert hb.defines_op(src, "my_tuple_op")
+    assert hb.defines_op(src, "ptr_op")
+    assert not hb.defines_op("std::tuple<torch::Tensor, torch::Tensor> decl_only(int x);\n",
+                             "decl_only")
+
+
 def test_toolchain_errors(monkeypatch, tmp_path):
     monkeypatch.delenv("ROCM_PATH", raising=False)
+    td = tmp_path / "venv" / "torch"
+    td.mkdir(parents=True)
+    monkeypatch.setattr(hb, "_torch_dir", lambda: td)
     with pytest.raises(hb.ToolchainError, match="ROCM_PATH unset") as e:
         hb.toolchain()
     assert "rocm-10.0.sh" in str(e.value) and "_C.so" in str(e.value)
+    clang = td.parent / "_rocm_sdk_devel" / "lib" / "llvm" / "bin" / "clang++"
+    clang.parent.mkdir(parents=True)
+    clang.write_text("#!/bin/sh\n")
+    clang.chmod(0o755)
+    assert hb.toolchain() == (str(clang), td)
     monkeypatch.setenv("ROCM_PATH", str(tmp_path))
     with pytest.raises(hb.ToolchainError, match="no clang"):
         hb.toolchain()

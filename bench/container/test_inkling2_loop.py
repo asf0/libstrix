@@ -1,9 +1,8 @@
 """libstrix's Inkling 2 loop controller blend (`strix_vllm.inkling2_loop`)
-against the port's unfused blend (pair_rms_norm, two bmm, blend_rms_norm) on
-Inkling 2 Mini's shapes (D 2304, rank 64): the dispatch, the decode kernels
-(`blend_split`, up to 16 tokens, each power-of-2 row tile), the prefill
-kernel (`blend_fused`) and its configs, the per-stream counts and CUDA graph
-replay. Run inside the image:
+against its HIP unfused path (`inkling_pair_rms_norm`, two bmm,
+`inkling_blend_rms_norm`) on Inkling 2 Mini's shapes (D 2304, rank 64):
+dispatch across `inkling_loop_split`, `inkling_loop_blend`, `unfused`, and
+`inkling_loop_big`, workspace zeroing, and CUDA graph replay.
 
     python -m pytest -q bench/container/test_inkling2_loop.py
 """
@@ -31,7 +30,6 @@ def make_layer(tokens, streams, broadcast, seed=0):
             torch.bfloat16
         ),
     )
-    # The model: attention streams 0-3, the MLP stream 3.
     sl = slice(0, 3) if streams == 3 else slice(3, 4)
     if broadcast:  # local layers: one dest and norm weight for all streams
         dest = torch.randn(1, tokens, D, device=dev).expand(streams, -1, -1)
@@ -45,9 +43,6 @@ def make_layer(tokens, streams, broadcast, seed=0):
 
 
 def assert_blend_close(got, ref):
-    """bf16 outputs that went through two bf16 roundings (pair, hidden) by
-    different reductions: a rounding flip moves a few elements by more than
-    the output's own rounding, so the bar is on the mean and the tail."""
     got, ref = got.float(), ref.float()
     assert got.shape == ref.shape
     assert torch.isfinite(got).all()
@@ -62,46 +57,20 @@ LAYOUTS = [(1, False), (3, True), (3, False)]
 
 
 @pytest.mark.parametrize("streams,broadcast", LAYOUTS)
-@pytest.mark.parametrize("tokens", [1, 2, 3, 4, 5, 8, 16, 64, 300, 2048])
+@pytest.mark.parametrize("tokens", [1, 2, 3, 4, 5, 8, 16, 64, 128, 300, 2048])
 def test_blend_matches_unfused(tokens, streams, broadcast):
     owner, sl, dest, message, nw = make_layer(tokens, streams, broadcast)
     down, up = owner.controller_down[sl], owner.controller_gain_forget[sl]
-    # The new kernels take these shapes, not the fallback.
     assert p.fused_usable(dest, message, down, up, nw)
-    assert p.split_usable(message) == (tokens <= p.MAX_TOKENS)
     ref = p.blend_unfused(owner, sl, dest, message, nw, EPS)
     got = p.blend(owner, sl, dest, message, nw, EPS)
     assert_blend_close(got, ref)
 
 
-@pytest.mark.parametrize("streams,broadcast", LAYOUTS)
-@pytest.mark.parametrize("tokens", [1, 2, 3, 4, 8, 16])
-def test_split_matches_fused(tokens, streams, broadcast):
-    owner, sl, dest, message, nw = make_layer(tokens, streams, broadcast)
-    down, up = owner.controller_down[sl], owner.controller_gain_forget[sl]
-    counts = p._counts(dest.device)
-    split = p.blend_split(dest, message, down, up, nw, EPS, counts)
-    fused = p.blend_fused(dest, message, down, up, nw, EPS)
-    assert_blend_close(split, fused)
-
-
-@pytest.mark.parametrize(
-    "config", [(16, 128, 4, 1), (16, 64, 4, 1), (32, 128, 8, 1), (64, 64, 8, 1)]
-)
-@pytest.mark.parametrize("tokens", [17, 64, 300])
-def test_fused_configs(tokens, config):
-    owner, sl, dest, message, nw = make_layer(tokens, 3, True)
-    down, up = owner.controller_down[sl], owner.controller_gain_forget[sl]
-    ref = p.blend_unfused(owner, sl, dest, message, nw, EPS)
-    got = p.blend_fused(dest, message, down, up, nw, EPS, config)
-    assert_blend_close(got, ref)
-
-
-@pytest.mark.parametrize("tokens", [1, 3, 16])
-def test_split_counts_and_graph(tokens):
-    """The counts are back at 0 after every launch, the result does not
-    depend on which program finished last, and a CUDA graph replay of both
-    blends of a visit gives the eager bytes."""
+@pytest.mark.parametrize("tokens", [1, 3, 8, 16])
+def test_hip_ws_and_graph(tokens):
+    """The workspace stays zeroed and CUDA graph replay of both blends of a
+    visit gives the eager bytes."""
     attn = make_layer(tokens, 3, True, seed=1)
     mlp = make_layer(tokens, 1, False, seed=2)
 
@@ -109,13 +78,13 @@ def test_split_counts_and_graph(tokens):
         return [p.blend(o, sl, d, m, nw, EPS) for o, sl, d, m, nw in (attn, mlp)]
 
     eager = visit()
-    counts = p._counts(attn[2].device)
+    ws = p._hip_ws(attn[2].device)
     for _ in range(5):
         again = visit()
         for a, b in zip(eager, again):
             assert torch.equal(a, b)
     torch.cuda.synchronize()
-    assert int(counts.abs().sum()) == 0
+    assert int(ws.abs().sum()) == 0
 
     s = torch.cuda.Stream()
     s.wait_stream(torch.cuda.current_stream())
@@ -130,8 +99,7 @@ def test_split_counts_and_graph(tokens):
     torch.cuda.synchronize()
     for a, b in zip(eager, graphed):
         assert torch.equal(a, b)
-    assert int(counts.abs().sum()) == 0
-    # New inputs in the captured buffers.
+    assert int(ws.abs().sum()) == 0
     for o, sl, d, m, nw in (attn, mlp):
         m.copy_(torch.randn_like(m))
     g.replay()

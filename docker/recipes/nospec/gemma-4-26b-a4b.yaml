@@ -1,4 +1,4 @@
-# Draft-free overlay for gemma-4-26b-a4b: drops the recipe's DFlash
+# Draft-free overlay for gemma-4-26b-a4b: drops the recipe's draft
 # --speculative-config so a served step decodes one token per sequence and
 # reaches attn_decode, which is the only route the head-512 tile takes
 # (docs/kernel-audit.md step 1). Compose replaces `command` wholesale, so this

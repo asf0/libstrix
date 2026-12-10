@@ -431,18 +431,19 @@ def _controllers(rank: int, d: int, rows: int, opts: Options) -> Timing:
         return launch
 
     if disabled("inkling2_loop"):
-        t.backend = VLLM
-        notes.append("STRIX_DISABLE=inkling2_loop: the port's unfused blend")
+        t.backend = HIP
+        notes.append("STRIX_DISABLE=inkling2_loop: HIP unfused blend")
     else:
-        fast = rows <= p.MAX_TOKENS
-        if hasattr(p, "blend_split"):  # down + pair norm, up + blend + norm (2 launches a blend)
-            t.strix_kernel = "blend_split (down+rms, up+blend+norm)" if fast else "blend_fused (one launch a blend)"
+        choose = getattr(torch.ops.strix, "inkling2_loop_choose", None)
+        kind = choose(rows) if choose is not None else "unfused"
+        if kind == "unfused":
+            t.strix_kernel = "inkling_pair_rms_norm + 2 bmm + inkling_blend_rms_norm (HIP unfused)"
         else:
-            t.strix_kernel = "controllers (split-K down / up) + blend_rms_norm" if fast else "bmm + blend_up"
-        t.backend = TRITON
+            t.strix_kernel = f"{kind} (HIP)"
+        t.backend = HIP
         _timed(run(p.blend), rows, opts, copies, t, notes, "strix")
     if opts.stock or disabled("inkling2_loop"):
-        t.stock_kernel = "pair_rms_norm + 2 bmm + blend_rms_norm (the port's blend)"
+        t.stock_kernel = "inkling_pair_rms_norm + 2 bmm + inkling_blend_rms_norm (HIP unfused)"
         _timed(run(p.blend_unfused), rows, opts, copies, t, notes, "stock")
     t.note = "; ".join(notes)
     return t

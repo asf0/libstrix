@@ -58,6 +58,15 @@ needs_moe_op = pytest.mark.skipif(
 needs_kda_op = pytest.mark.skipif(
     not _has("kda_decode_bf16"), reason="_C.so without kda_decode_bf16"
 )
+needs_conv_update_op = pytest.mark.skipif(
+    not _has("causal_conv1d_update_bf16"), reason="_C.so without causal_conv1d_update_bf16"
+)
+
+
+def _kda_has_w_raw() -> bool:
+    if not _has("kda_decode_bf16"):
+        return False
+    return len(torch.ops.strix.kda_decode_bf16.default._schema.arguments) >= 14
 
 
 def _errors(out, ref, mask=None):
@@ -111,28 +120,17 @@ def _hip_routed(experts, gate, x, tb=None):
 
     tokens = x.shape[0]
     tb = K.expert_tb(tokens) if tb is None else tb
-    ids, w = K.route_decode(x, gate.weight, gate.e_score_correction_bias, TOPK, 1.0)
+    ids, w = K.route_hip(x, gate.weight, gate.e_score_correction_bias, TOPK, 1.0)
     act = K.expert_mxfp8(
         x, ids, experts.w13_weight, experts.w13_weight_scale, TOPK, tb, (4.0, 25.0)
     )
     down = K.expert_mxfp8(act, ids, experts.w2_weight, experts.w2_weight_scale, 1, tb)
-    return K.combine(down, ids, w, TOPK, True), ids, act, down
-
-
-def _triton_routed(experts, gate, x):
-    from strix_vllm import raon1_mini_kernels as K
-
-    ids, w = K.route_decode(x, gate.weight, gate.e_score_correction_bias, TOPK, 1.0)
-    act = K.expert_gemv(
-        x, ids, experts.w13_weight, experts.w13_weight_scale, TOPK, True, (4.0, 25.0)
-    )
-    down = K.expert_gemv(act, ids, experts.w2_weight, experts.w2_weight_scale, TOPK, False)
-    return K.combine(down, ids, w, TOPK, True)
+    return K.combine_hip(down, ids, w, TOPK, True), ids, act, down
 
 
 @pytest.mark.parametrize("tokens", [24, 33, 64])
 def test_route_decode_row_blocks(moe_weights, tokens):
-    """The route kernel past 16 tokens (16-token row blocks, a counter each)
+    """The HIP route kernel past 16 tokens (16-token row blocks, a counter each)
     against the fork's select_experts; repeated calls give the same bits."""
     import test_raon1_mini as T
     from strix_vllm import raon1_mini_kernels as K
@@ -143,7 +141,7 @@ def test_route_decode_row_blocks(moe_weights, tokens):
     top, weights = ops.select_experts(
         x, gate.weight_f32, gate.e_score_correction_bias, TOPK, True, 1.0
     )
-    ids, w = K.route_decode(x, gate.weight, gate.e_score_correction_bias, TOPK, 1.0)
+    ids, w = K.route_hip(x, gate.weight, gate.e_score_correction_bias, TOPK, 1.0)
     ids, w = ids.view(tokens, TOPK), w.view(tokens, TOPK)
     same = (ids.long() == top).all(1)
     keys = torch.sigmoid(x.float() @ gate.weight_f32.t()) + gate.e_score_correction_bias
@@ -151,7 +149,7 @@ def test_route_decode_row_blocks(moe_weights, tokens):
     gap = (sk[:, TOPK - 1] - sk[:, TOPK]).abs()
     assert bool((same | (gap < 1e-5)).all())
     torch.testing.assert_close(w[same], weights[same], rtol=1e-5, atol=1e-7)
-    ids2, w2 = K.route_decode(x, gate.weight, gate.e_score_correction_bias, TOPK, 1.0)
+    ids2, w2 = K.route_hip(x, gate.weight, gate.e_score_correction_bias, TOPK, 1.0)
     assert torch.equal(ids2.view(tokens, TOPK), ids) and torch.equal(w2.view(tokens, TOPK), w)
 
 
@@ -161,7 +159,7 @@ def test_route_decode_row_blocks(moe_weights, tokens):
 )
 def test_moe_hip_against_fp32(moe_weights, shape):
     """(requests, tokens per request): the HIP experts against the fork's
-    routed path, the Triton GEMVs (<= 16 tokens) and fp32."""
+    routed path and fp32."""
     import test_raon1_mini as T
 
     experts, gate, norm_w, real = moe_weights
@@ -178,8 +176,6 @@ def test_moe_hip_against_fp32(moe_weights, shape):
     keep = (ids.view(tokens, TOPK).long() == top).all(1)
     assert int(keep.sum()) >= tokens - max(1, tokens // 50), "routing differs"
     rows = {"hip": _errors(out[keep], ref[keep]), "stock": _errors(stock[keep], ref[keep])}
-    if tokens <= 16:
-        rows["triton"] = _errors(_triton_routed(experts, gate, x)[keep], ref[keep])
     distinct = int(ids[ids >= 0].unique().numel())
     _report(
         f"raon1_moe_hip T={tokens} ({requests} x {per}, {distinct} experts, "
@@ -203,7 +199,7 @@ def test_moe_hip_token_width_invariant(moe_weights, shape):
     outs = {tb: _hip_routed(experts, gate, x, tb)[0] for tb in (1, 2, 4, 8)}
     for tb in (2, 4, 8):
         assert torch.equal(outs[tb], outs[1]), f"tb {tb} differs from tb 1"
-    ids, _ = K.route_decode(x, gate.weight, gate.e_score_correction_bias, TOPK, 1.0)
+    ids, _ = K.route_hip(x, gate.weight, gate.e_score_correction_bias, TOPK, 1.0)
     shared = ids.view(-1, TOPK)[:per].unique().numel() < per * TOPK
     for t in (0, per - 1):
         alone = _hip_routed(experts, gate, x[t : t + 1].contiguous())[0]
@@ -219,7 +215,7 @@ def test_moe_hip_padding_slots(moe_weights):
 
     experts, gate, norm_w, _ = moe_weights
     x = _verify_input(2, 4, norm_w, seed=11)
-    ids, _ = K.route_decode(x, gate.weight, gate.e_score_correction_bias, TOPK, 1.0)
+    ids, _ = K.route_hip(x, gate.weight, gate.e_score_correction_bias, TOPK, 1.0)
     act = K.expert_mxfp8(
         x, ids, experts.w13_weight, experts.w13_weight_scale, TOPK, 8, (4.0, 25.0)
     )
@@ -249,9 +245,9 @@ def _kda_params(seed: int):
     return a_log, dt_bias
 
 
-def _kda_inputs(tokens: int, seed: int):
-    """Post-conv packed q | k | v (SiLU outputs), raw gate, raw beta / w and
-    the RDA v scale, as the decode path sees them (beta / w strided slices)."""
+def _kda_inputs_with_w(tokens: int, seed: int):
+    """Post-conv packed q | k | v (SiLU outputs), raw gate, raw beta, raw w
+    and the RDA v scale, as the decode path sees them (beta / w strided slices)."""
     from vllm.models.raon1_mini.amd import rda
 
     g = torch.Generator(device="cuda").manual_seed(seed)
@@ -262,7 +258,12 @@ def _kda_inputs(tokens: int, seed: int):
     proj = (torch.randn(tokens, 4 * HEADS, device="cuda", generator=g) * 2).bfloat16()
     beta, w = proj[:, :HEADS], proj[:, 2 * HEADS : 3 * HEADS]
     v_scale = rda.rda_value_scale(beta, w)
-    return qkv, raw_g.view(1, tokens, HEADS, DIM), beta.unsqueeze(0), v_scale
+    return qkv, raw_g.view(1, tokens, HEADS, DIM), beta.unsqueeze(0), w, v_scale
+
+
+def _kda_inputs(tokens: int, seed: int):
+    qkv, raw_g, beta, _, v_scale = _kda_inputs_with_w(tokens, seed)
+    return qkv, raw_g, beta, v_scale
 
 
 def _kda_reference(qkv, raw_g, raw_beta, v_scale, a_log, dt_bias, state0):
@@ -407,6 +408,303 @@ def test_kda_verify(requests, positions):
     _report(f"kda_verify {requests} x {positions} state", srows)
     _no_worse(rows["strix"], rows["fork"], "kda verify out")
     _no_worse(srows["strix"], srows["fork"], "kda verify state")
+
+
+@needs_kda_op
+@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
+@pytest.mark.parametrize("tokens", [1, 4])
+def test_kda_decode_fused_w_raw_and_unscaled(tokens, state_dtype):
+    """Fused w_raw matches precomputed v_scale bit-for-bit; omitting both
+    v_scale and w_raw runs unscaled KDA matching the fp64 reference."""
+    if not _kda_has_w_raw():
+        pytest.skip("_C.so without w_raw parameter on kda_decode_bf16")
+    a_log, dt_bias = _kda_params(300 + tokens)
+    qkv, raw_g, raw_beta, w_raw, _ = _kda_inputs_with_w(tokens, seed=310 + tokens)
+    v_scale = torch.empty(tokens, HEADS, device="cuda", dtype=torch.float32)
+    torch.ops.strix.raon_rda_value_scale(v_scale, raw_beta[0], w_raw)
+    slots = tokens + 2
+    g = torch.Generator(device="cuda").manual_seed(400 + tokens)
+    state = (torch.randn(slots, HEADS, DIM, DIM, device="cuda", generator=g) * 0.3).to(
+        state_dtype
+    )
+    idx = torch.arange(1, tokens + 1, dtype=torch.int32, device="cuda")
+
+    s_vs, s_wr = state.clone(), state.clone()
+    o_vs = torch.empty(tokens, HEADS, DIM, device="cuda", dtype=torch.bfloat16)
+    o_wr = torch.empty_like(o_vs)
+    torch.ops.strix.kda_decode_bf16(
+        o_vs, qkv, raw_g[0].reshape(tokens, -1), raw_beta[0], v_scale, a_log,
+        dt_bias, s_vs, idx, None, None, DIM**-0.5, LOWER_BOUND,
+    )
+    torch.ops.strix.kda_decode_bf16(
+        o_wr, qkv, raw_g[0].reshape(tokens, -1), raw_beta[0], None, a_log,
+        dt_bias, s_wr, idx, None, None, DIM**-0.5, LOWER_BOUND, w_raw,
+    )
+    assert torch.equal(o_wr, o_vs)
+    assert torch.equal(s_wr, s_vs)
+
+    # Unscaled KDA (v_scale=None, w_raw=None): equivalent to unit v_scale.
+    s_un = state.clone()
+    o_un = torch.empty_like(o_vs)
+    torch.ops.strix.kda_decode_bf16(
+        o_un, qkv, raw_g[0].reshape(tokens, -1), raw_beta[0], None, a_log,
+        dt_bias, s_un, idx, None, None, DIM**-0.5, LOWER_BOUND,
+    )
+    ones = torch.ones_like(v_scale)
+    ref_o, ref_s = [], []
+    for i in range(tokens):
+        o, s = _kda_reference(
+            qkv[i : i + 1], raw_g[:, i : i + 1], raw_beta[:, i : i + 1], ones[i : i + 1],
+            a_log, dt_bias, state[int(idx[i])],
+        )
+        ref_o.append(o[0])
+        ref_s.append(s[0])
+    assert _errors(o_un, torch.stack(ref_o))[2] < 1e-2
+    assert _errors(s_un[idx.long()], torch.stack(ref_s))[2] < 1e-2
+
+
+@needs_kda_op
+@pytest.mark.parametrize("requests,positions", [(1, 4), (4, 6)])
+def test_kda_verify_fused_w_raw(requests, positions):
+    if not _kda_has_w_raw():
+        pytest.skip("_C.so without w_raw parameter on kda_decode_bf16")
+    a_log, dt_bias = _kda_params(500 + requests)
+    lens = torch.full((requests,), positions, dtype=torch.int32)
+    cu = torch.zeros(requests + 1, dtype=torch.int32)
+    cu[1:] = lens.cumsum(0)
+    tokens = int(cu[-1])
+    qkv, raw_g, raw_beta, w_raw, _ = _kda_inputs_with_w(tokens, seed=510 + tokens)
+    v_scale = torch.empty(tokens, HEADS, device="cuda", dtype=torch.float32)
+    torch.ops.strix.raon_rda_value_scale(v_scale, raw_beta[0], w_raw)
+    slots = requests * positions + 2
+    g = torch.Generator(device="cuda").manual_seed(600 + tokens)
+    state = torch.randn(slots, HEADS, DIM, DIM, device="cuda", generator=g) * 0.3
+    idx = (torch.arange(requests * positions, dtype=torch.int32).view(requests, positions) + 1).cuda()
+    accepted = torch.full((requests,), 1, dtype=torch.int32, device="cuda")
+    cu_d = cu.cuda()
+
+    s_vs, s_wr = state.clone(), state.clone()
+    o_vs = torch.empty(tokens, HEADS, DIM, device="cuda", dtype=torch.bfloat16)
+    o_wr = torch.empty_like(o_vs)
+    torch.ops.strix.kda_decode_bf16(
+        o_vs, qkv, raw_g[0].reshape(tokens, -1), raw_beta[0], v_scale, a_log,
+        dt_bias, s_vs, idx, cu_d, accepted, DIM**-0.5, LOWER_BOUND,
+    )
+    torch.ops.strix.kda_decode_bf16(
+        o_wr, qkv, raw_g[0].reshape(tokens, -1), raw_beta[0], None, a_log,
+        dt_bias, s_wr, idx, cu_d, accepted, DIM**-0.5, LOWER_BOUND, w_raw,
+    )
+    assert torch.equal(o_wr, o_vs)
+    assert torch.equal(s_wr, s_vs)
+
+
+# ---------------------------------------------------- causal_conv1d_update
+
+CONV_DIM = 3 * HEADS * DIM  # 15360 (Raon-1-mini packed q | k | v)
+
+
+def _conv_update_ref(
+    x: torch.Tensor,
+    states: torch.Tensor,
+    w: torch.Tensor,
+    bias: torch.Tensor | None,
+    indices: torch.Tensor,
+    silu: bool,
+    nacc: torch.Tensor | None = None,
+    qsl: torch.Tensor | None = None,
+    null_block_id: int = 0,
+):
+    """fp64 reference matching vLLM's causal_conv1d_update state & output rules."""
+    width = w.shape[1]
+    ks = width - 1
+    npos = states.shape[2]
+    out = x.clone()
+    new_states = states.clone()
+    is_varlen = qsl is not None
+    is_spec = nacc is not None
+    batch = indices.shape[0]
+    wf = w.double()
+    bf = bias.double() if bias is not None else 0.0
+    for s in range(batch):
+        ci = int(indices[s])
+        if ci < 0 or ci == null_block_id:
+            continue
+        if is_varlen:
+            q0, q1 = int(qsl[s]), int(qsl[s + 1])
+            qlen = q1 - q0
+            if qlen <= 0:
+                continue
+            xs = x[q0:q1].double()
+        else:
+            qlen = 1
+            xs = x[s : s + 1].double()
+        off = max(0, min(int(nacc[s]) - 1, npos - ks)) if is_spec else 0
+        h = states[ci, :, off : off + ks].t().double()
+        full = torch.cat([h, xs], dim=0)
+        ys = []
+        for t in range(qlen):
+            acc = (full[t : t + width] * wf.t()).sum(0) + bf
+            if silu:
+                acc = torch.nn.functional.silu(acc)
+            ys.append(acc.bfloat16())
+        y_stack = torch.stack(ys, dim=0)
+        if is_varlen:
+            out[q0:q1] = y_stack
+        else:
+            out[s] = y_stack[0]
+        if is_spec:
+            keep = full[1 : ks + qlen][:npos]
+            new_states[ci, :, : keep.shape[0]] = keep.t().bfloat16()
+        else:
+            new_states[ci, :, :ks] = full[-ks:].t().bfloat16()
+    return out, new_states
+
+
+@needs_conv_update_op
+@pytest.mark.parametrize("batch", [1, 4, 16])
+@pytest.mark.parametrize("layout", ["SD", "DS"])
+@pytest.mark.parametrize("width,bias,silu", [(4, False, True), (3, True, True), (2, True, False)])
+def test_causal_conv1d_update_decode(batch, layout, width, bias, silu):
+    from vllm.model_executor.layers.mamba.ops.causal_conv1d import causal_conv1d_update
+
+    g = torch.Generator(device="cuda").manual_seed(batch * 17 + width)
+    dim = CONV_DIM if width == 4 else 1024
+    # Slice of a wider projection, as Raon-1-mini passes mixed_qkv.
+    proj = torch.randn(batch, dim + 5328, device="cuda", generator=g).bfloat16()
+    x = proj[:, :dim]
+    w = (torch.randn(dim, width, device="cuda", generator=g) * 0.5).bfloat16()
+    b = (torch.randn(dim, device="cuda", generator=g) * 0.1).bfloat16() if bias else None
+    lines = batch + 3
+    if layout == "SD":
+        states = torch.randn(lines, width - 1, dim, device="cuda", generator=g).bfloat16().transpose(1, 2)
+    else:
+        states = torch.randn(lines, dim, width - 1, device="cuda", generator=g).bfloat16()
+    idx = torch.randperm(lines - 1, device="cuda", generator=g)[:batch].int() + 1
+    if batch > 2:
+        idx[-1] = 0  # null block: untouched
+
+    ref_o, ref_s = _conv_update_ref(x, states, w, b, idx, silu)
+    s_vllm, s_strix = states.clone(), states.clone()
+    o_vllm = torch.empty(batch, dim, dtype=torch.bfloat16, device="cuda")
+    causal_conv1d_update(
+        x, s_vllm, w, b, activation="silu" if silu else None,
+        conv_state_indices=idx, validate_data=True, out=o_vllm,
+    )
+    o_strix = torch.empty(batch, dim, dtype=torch.bfloat16, device="cuda")
+    torch.ops.strix.causal_conv1d_update_bf16(
+        o_strix, x, w, b, s_strix, idx, None, None, 0, True, silu,
+    )
+    live = idx > 0
+    torch.testing.assert_close(o_strix[live].float(), ref_o[live].float(), atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(o_strix[live].float(), o_vllm[live].float(), atol=2e-2, rtol=2e-2)
+    assert torch.equal(s_strix, s_vllm)
+    torch.testing.assert_close(s_strix, ref_s, atol=0, rtol=0)
+
+
+@needs_conv_update_op
+def test_causal_conv1d_update_inplace():
+    g = torch.Generator(device="cuda").manual_seed(77)
+    batch, dim, width = 4, CONV_DIM, 4
+    x = torch.randn(batch, dim, device="cuda", generator=g).bfloat16()
+    w = (torch.randn(dim, width, device="cuda", generator=g) * 0.5).bfloat16()
+    states = torch.randn(batch + 1, width - 1, dim, device="cuda", generator=g).bfloat16().transpose(1, 2)
+    idx = torch.arange(1, batch + 1, dtype=torch.int32, device="cuda")
+
+    ref_o, ref_s = _conv_update_ref(x, states, w, None, idx, True)
+    s_strix = states.clone()
+    x_in = x.clone()
+    torch.ops.strix.causal_conv1d_update_bf16(
+        x_in, x_in, w, None, s_strix, idx, None, None, 0, True, True,
+    )
+    torch.testing.assert_close(x_in.float(), ref_o.float(), atol=2e-2, rtol=2e-2)
+    torch.testing.assert_close(s_strix, ref_s, atol=0, rtol=0)
+
+
+@needs_conv_update_op
+@pytest.mark.parametrize("qlens", [[4], [4, 1, 8, 2]])
+def test_causal_conv1d_update_spec_verify(qlens):
+    from vllm.model_executor.layers.mamba.ops.causal_conv1d import causal_conv1d_update
+
+    g = torch.Generator(device="cuda").manual_seed(sum(qlens) * 13)
+    dim, width = CONV_DIM, 4
+    reqs = len(qlens)
+    maxq = max(qlens)
+    qsl = torch.tensor([0, *torch.tensor(qlens).cumsum(0).tolist()], dtype=torch.int32, device="cuda")
+    ntok = int(qsl[-1])
+    x = torch.randn(ntok, dim, device="cuda", generator=g).bfloat16()
+    w = (torch.randn(dim, width, device="cuda", generator=g) * 0.5).bfloat16()
+    npos = width - 1 + maxq - 1
+    lines = reqs + 3
+    states = torch.randn(lines, npos, dim, device="cuda", generator=g).bfloat16().transpose(1, 2)
+    # Non-contiguous strided conv_state_indices, as Raon1MiniRDA passes from
+    # spec_state_indices_tensor[:, 0].
+    table = torch.zeros(reqs, maxq, dtype=torch.int32, device="cuda")
+    table[:, 0] = torch.arange(1, reqs + 1, dtype=torch.int32, device="cuda")
+    if reqs > 2:
+        table[1, 0] = 0  # null block
+    idx = table[:, 0]
+    nacc = torch.tensor([1 + (i % maxq) for i in range(reqs)], dtype=torch.int32, device="cuda")
+
+    ref_o, ref_s = _conv_update_ref(x, states, w, None, idx, True, nacc=nacc, qsl=qsl)
+    s_vllm, s_strix = states.clone(), states.clone()
+    o_vllm = torch.empty_like(x)
+    causal_conv1d_update(
+        x, s_vllm, w, None, activation="silu", conv_state_indices=idx,
+        num_accepted_tokens=nacc, query_start_loc=qsl, max_query_len=maxq,
+        validate_data=False, out=o_vllm,
+    )
+    o_strix = torch.empty_like(x)
+    torch.ops.strix.causal_conv1d_update_bf16(
+        o_strix, x, w, None, s_strix, idx, nacc, qsl, 0, True, True,
+    )
+    for r in range(reqs):
+        if int(idx[r]) == 0:
+            continue
+        b, e = int(qsl[r]), int(qsl[r + 1])
+        torch.testing.assert_close(o_strix[b:e].float(), ref_o[b:e].float(), atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(o_strix[b:e].float(), o_vllm[b:e].float(), atol=2e-2, rtol=2e-2)
+    assert torch.equal(s_strix, s_vllm)
+    torch.testing.assert_close(s_strix, ref_s, atol=0, rtol=0)
+
+
+@needs_conv_update_op
+def test_causal_conv1d_update_cuda_graph():
+    batch, maxq, dim, width = 4, 4, CONV_DIM, 4
+    ntok = batch * maxq
+    g = torch.Generator(device="cuda").manual_seed(99)
+    x = torch.randn(ntok, dim, device="cuda", generator=g).bfloat16()
+    w = (torch.randn(dim, width, device="cuda", generator=g) * 0.5).bfloat16()
+    npos = width - 1 + maxq - 1
+    states = torch.randn(batch + 1, npos, dim, device="cuda", generator=g).bfloat16().transpose(1, 2)
+    idx = torch.arange(1, batch + 1, dtype=torch.int32, device="cuda")
+    qsl = torch.arange(0, ntok + 1, maxq, dtype=torch.int32, device="cuda")
+    nacc = torch.ones(batch, dtype=torch.int32, device="cuda")
+    out = torch.empty_like(x)
+
+    def launch():
+        torch.ops.strix.causal_conv1d_update_bf16(
+            out, x, w, None, states, idx, nacc, qsl, 0, True, True,
+        )
+
+    snapshot = states.clone()
+    s = torch.cuda.Stream()
+    s.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s):
+        launch()
+    torch.cuda.current_stream().wait_stream(s)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        launch()
+    for step in range(3):
+        x.copy_(torch.randn(ntok, dim, device="cuda"))
+        if step == 0:
+            states.copy_(snapshot)
+        nacc.copy_(torch.tensor([1 + (i + step) % maxq for i in range(batch)], dtype=torch.int32, device="cuda"))
+        ref_o, ref_s = _conv_update_ref(x, states, w, None, idx, True, nacc=nacc, qsl=qsl)
+        graph.replay()
+        torch.cuda.synchronize()
+        torch.testing.assert_close(out.float(), ref_o.float(), atol=2e-2, rtol=2e-2)
+        torch.testing.assert_close(states, ref_s, atol=0, rtol=0)
 
 
 # ------------------------------------------------------------- MLA decode

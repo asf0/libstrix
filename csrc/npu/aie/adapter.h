@@ -24,7 +24,8 @@ inline void check_runtime_args(const Program& p, const char* who) {
 // stream is the recovery stream. Throws Error when the arguments are not the
 // chain geometry's (program.h) for `rows`.
 inline strix::npu::Program to_runtime_chain_program(const Program& p, strix::npu::Shape shape, std::uint32_t rows,
-                                                    std::uint32_t shift) {
+                                                    std::uint32_t shift,
+                                                    std::uint32_t k = strix::npu::kProgramK) {
   namespace rt = strix::npu;
   check_runtime_args(p, "to_runtime_chain_program");
   rt::Program r;
@@ -32,6 +33,7 @@ inline strix::npu::Program to_runtime_chain_program(const Program& p, strix::npu
   r.shape = shape;
   r.rows = rows;
   r.row_granularity = rt::kChainRows;
+  r.k = k;
   r.panel_n = rt::kChainPanelN;
   r.pitch = rt::shape_pitch(shape);
   r.panels = rt::shape_panels(shape);
@@ -48,9 +50,10 @@ inline strix::npu::Program to_runtime_chain_program(const Program& p, strix::npu
   r.c_bytes = std::uint64_t(rows) * r.pitch * 2;
   r.c_span = rows ? (std::uint64_t{rows - 1} * r.pitch + r.panel_n) * 2 : 0;
   for (std::uint32_t i = 0; i < r.panels; i++) r.c_offset.push_back(std::uint64_t(i) * r.panel_n * 2);
-  if (rows == 0 || rows % rt::kChainRows || r.a_bytes != rt::chain_a_bytes(rows) || r.b_bytes != rt::kChainBPanelBytes ||
-      p.args[2].bytes != r.c_span)
-    throw Error("to_runtime_chain_program: the arguments are not the chain geometry of " + std::to_string(rows) + " rows");
+  if (rows == 0 || rows % rt::kChainRows || !rt::valid_chain_k(k) || r.a_bytes != rt::chain_a_bytes(rows, k) ||
+      r.b_bytes != rt::chain_b_panel_bytes(k) || p.args[2].bytes != r.c_span)
+    throw Error("to_runtime_chain_program: the arguments are not the chain geometry of " + std::to_string(rows) +
+                " rows (K=" + std::to_string(k) + ")");
   return r;
 }
 

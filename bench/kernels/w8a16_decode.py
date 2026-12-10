@@ -42,7 +42,7 @@ CFGS = {8: 16, 4: 32, 11: 64, 0: 128, 14: 16, 13: 32, 12: 64, 15: 64}
 STAGGERED = {14, 13, 12, 15}
 BATCHES = [1, 5, 16, 32, 40, 64]
 GROUP = 128
-PAD = 128  # strix_vllm.linear._STRIDE_PAD_BYTES
+PAD = 128  # strix::pack_w8_rows row padding (bytes)
 
 
 def graph_us(launch, reps: int) -> float:

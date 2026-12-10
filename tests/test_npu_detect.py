@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """When the NPU path turns on: detection, GPU_UTIL, STRIX_ENABLE / STRIX_DISABLE,
-and the host-side choices of strix_vllm.npu (shift, row counts, library ABI).
-No NPU needed: the device path, the library and the vLLM config are faked."""
+and the host-side choices of strix_vllm.npu (shift, row counts, the runtime classes).
+No NPU needed: the device path and the vLLM config are faked."""
 
 import os
 import resource
@@ -14,13 +14,10 @@ from strix_vllm import npu, qwen3_5_npu, qwen4_exp_npu
 
 @pytest.fixture
 def device(tmp_path, monkeypatch):
-    """A readable, writable stand-in for /dev/accel/accel0 and libstrix_npu.so."""
+    """A readable, writable stand-in for /dev/accel/accel0."""
     dev = tmp_path / "accel0"
     dev.write_bytes(b"")
-    lib = tmp_path / "libstrix_npu.so"
-    lib.write_bytes(b"")
     monkeypatch.setattr(npu, "DEVICE", str(dev))
-    monkeypatch.setenv("STRIX_NPU_LIB", str(lib))
     monkeypatch.setattr(resource, "getrlimit", lambda _: (resource.RLIM_INFINITY,) * 2)
     monkeypatch.delenv("STRIX_ENABLE", raising=False)
     monkeypatch.delenv("STRIX_DISABLE", raising=False)
@@ -58,22 +55,21 @@ def test_disable_wins(device, monkeypatch, mod):
     assert not mod.enabled()
 
 
-def test_needs_the_library(device, monkeypatch):
-    def missing():
-        raise FileNotFoundError("no library")
+def test_needs_no_library(device, monkeypatch):
+    """The runtime is linked into strix._C: no libstrix_npu.so to find, and
+    STRIX_NPU_LIB no longer matters."""
+    monkeypatch.setenv("STRIX_NPU_LIB", "/nonexistent/libstrix_npu.so")
+    assert npu.unavailable() is None
 
-    monkeypatch.setattr(npu, "_lib_path", missing)
-    assert npu.unavailable() == "no library"
 
+def test_runtime_classes_are_in_strix_c():
+    """The NPU runtime classes ship in strix._C (ABI 6); a failed open reports
+    `strix-npu <what>: ...`, which the hooks log as `npu prefill off: ...`."""
+    import torch
 
-def test_open_refuses_a_library_without_abi_v2(device, monkeypatch):
-    """A library without the ABI version 2 functions fails at open with a
-    message, which the hooks log as `npu prefill off: ...`."""
-    monkeypatch.setenv("STRIX_NPU_LIB", "libc.so.6")
-    monkeypatch.setattr(npu, "_LIB", None)
-    with pytest.raises(RuntimeError, match="strix_npu_"):
-        npu.lib()
-    assert npu._LIB is None
+    assert hasattr(torch.classes.strix, "NpuBuilder") and hasattr(torch.classes.strix, "NpuRuntime")
+    with pytest.raises(RuntimeError, match=r"^strix-npu builder: rows_max 0 is not in 1\.\.65536$"):
+        npu.NpuRuntime.open(0, [], "0000:c6:00.0")
 
 
 def test_needs_unlimited_memlock(device, monkeypatch):
@@ -125,32 +121,6 @@ def test_hooks_the_class_the_registry_loads(device):
     module, name = entry.module_name, entry.class_name
     cls = getattr(importlib.import_module(module), name)
     assert getattr(cls, "_strix_npu", False), f"{module}.{name} is not hooked"
-
-
-def test_gemma4_is_opt_in(device, monkeypatch):
-    """The experimental gemma-4 path stays off under the NPU's auto-detection."""
-    from strix_vllm import gemma4_npu
-
-    assert not gemma4_npu.enabled()
-    monkeypatch.setenv("STRIX_ENABLE", "npu")
-    assert not gemma4_npu.enabled()
-    monkeypatch.setenv("STRIX_ENABLE", "npu_gemma")
-    assert gemma4_npu.enabled()
-
-
-def test_gemma4_hooks_the_classes_the_registry_loads(device, monkeypatch):
-    """gemma-4's NPU forward wraps the class vLLM runs for Gemma4ForConditionalGeneration."""
-    import importlib
-
-    from strix_vllm import gemma4_npu
-    from vllm.model_executor.models.registry import ModelRegistry
-
-    monkeypatch.setenv("STRIX_ENABLE", "npu_gemma")
-    gemma4_npu.register()
-    entry = ModelRegistry.models["Gemma4ForConditionalGeneration"]
-    module = entry.module_name if "." in entry.module_name else f"vllm.model_executor.models.{entry.module_name}"
-    cls = getattr(importlib.import_module(module), entry.class_name)
-    assert getattr(cls, "_strix_npu", False), f"{module}.{entry.class_name} is not hooked"
 
 
 def test_shift_request():

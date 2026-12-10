@@ -1,6 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Decode-sized expert GEMMs (<= 16 tokens: decode at 1-16 sequences, MTP /
-// DFlash verify steps) over float8_e4m3fn or int4 experts, routed from
+// Decode-sized expert GEMMs (<= 16 tokens, mode "w4" <= 128: decode at 1-16
+// sequences, MTP / DFlash verify steps) over float8_e4m3fn or int4 experts, routed from
 // topk_ids without moe_align_block_size. The same scheme as moe_w8a8_decode
 // (int8): every touched expert's weight rows are read once, for all of the
 // tokens routed to it, with fp32 sums (v_dot2_f32_f16 / v_dot2_f32_bf16 on
@@ -19,7 +19,8 @@
 //   w4       int4 experts in vLLM's Triton WNA16 layout (uint8 [E, N, K/2],
 //            byte j: k = 2j low nibble, 2j + 1 high, stored q + 8) with group
 //            128 scales [E, N, K/128] (bf16 / fp16), bf16 activations, at the
-//            Qwen3.8-Flash-Next shapes (w13 K = 2560 with silu, w2 K = 640).
+//            Qwen3.8-Flash-Next shapes (w13 K = 2560 with silu, w2 K = 640)
+//            and the Qwen4-35B-A3B ones (w13 K = 2048, w2 K = 512).
 //            A lane's 16-byte load is one 32-k slice of a row, inside one
 //            group; it decodes to exact (q - 8) bf16 pairs (sign-extended
 //            nibble -> fp32 -> high half, as w4a16_skinny_gemm),
@@ -66,6 +67,14 @@ namespace strix {
 namespace {
 
 constexpr int kDecMaxTokens = 16;
+// mode "w4": the streaming kernel routes any slot count (its grid is one
+// block row per slot and each block finds its expert's slots by ballot). At
+// the Qwen4-35B-A3B shapes it beats moe_align_block_size + moe_gemm_w4a16
+// (40 layers, random distinct top-8 routings, token width 4) at 24 tokens
+// 978.6 vs 2492.2 us per layer, 32: 1170.3 vs 2923.1, 64: 1694.2 vs 3885.2,
+// 128: 2645.7 vs 4377.2, 192: 3830.1 vs 4533.2
+// (bench/model/hot_candidates/moe_w4_dec_kbench.py gemm=1).
+constexpr int kW4DecMaxTokens = 128;
 constexpr int kChunkU4 = 32;     // uint4 per wave load (512 B)
 constexpr int kScaleBlock = 128;
 constexpr int kMaxKBlocks = 64;  // block scales: K <= 8192
@@ -464,7 +473,8 @@ __global__ __launch_bounds__(dec_waves<TB>() * kWave) void moe_decode_kernel(
 
 // ------------------------------------------------------- w4 streaming kernel
 // mode "w4" for the Qwen3.8-Flash-Next shapes (group 128, 16-bit scales, w13
-// K = 2560 with silu, w2 K = 640): the arithmetic of the kernel above (exact
+// K = 2560 with silu, w2 K = 640) and the Qwen4-35B-A3B ones (w13 K = 2048,
+// w2 K = 512; KU = 64 / 16 slices per row): the arithmetic of the kernel above (exact
 // (q - 8) bf16 pairs, v_dot2_f32_bf16 per 32-k slice from 0, the group scale
 // fma'd into an fp32 accumulator, the strix epilogue), with another lane
 // mapping and memory schedule. What the kernel above spends at one token
@@ -504,6 +514,19 @@ constexpr int kW4sRows = 16;  // weight rows per wave
 
 constexpr int w4s_gcd(int a, int b) { return b == 0 ? a : w4s_gcd(b, a % b); }
 
+// Slices per lane-row group of a period: the largest common divisor of KU and
+// 32 that still gives at least 4 loads per period, so two periods keep 8 or
+// more loads in flight per wave. Flash-Next's KU = 80 / 20 take gcd(KU, 32)
+// (5 loads); Qwen4-35B-A3B's KU = 64 / 16 would get 2 / 1 loads per period
+// from the gcd (w2 at one token: 54 us, 80 GB/s) and take 16 / 4 instead
+// (4 loads). A row's slices land on the same lanes in the same order either
+// way, so the outputs do not change.
+constexpr int w4s_kg(int ku) {
+  int g = w4s_gcd(ku, 32);
+  while (ku / g < 4 && g % 2 == 0) g /= 2;
+  return g;
+}
+
 template <int W, int N>
 __device__ __forceinline__ void reduce_stage_n(float (&a)[N], int lane) {
   const bool hi = lane & W;
@@ -531,7 +554,7 @@ __attribute__((amdgpu_waves_per_eu(w4s_waves_per_eu<TB>()))) void moe_w4_stream_
     int s_f16, int64_t s_es, const int32_t* __restrict__ topk_ids, int slots, int a_top_k,
     const float* __restrict__ topk_w, int half_n, int num_experts) {
   constexpr int G = KU / 4;  // group 128: four 32-k slices
-  constexpr int kG = w4s_gcd(KU, 32);
+  constexpr int kG = w4s_kg(KU);
   constexpr int PJ = KU / kG;   // loads per period
   constexpr int RPP = 32 / kG;  // rows per period
   constexpr bool SILU = ACT != kActNone;
@@ -1134,7 +1157,7 @@ void launch_w4_stream_tb(const DecodeArgs& a, int tb, hipStream_t stream) {
 }  // namespace
 
 // out[slot] = epilogue(act[slot / a_top_k] @ w[topk_ids[slot]]^T) for every
-// routed slot of <= 16 tokens. mode: "fp8_raw" or "w4" (see the top of the
+// routed slot of <= 16 tokens (mode "w4": <= 128). mode: "fp8_raw" or "w4" (see the top of the
 // file); activation: "silu" / "gelu_tanh" (w13: out is [slots, N/2]) or "none"
 // (w2: out is [slots, N], times topk_weights when given).
 void moe_decode(torch::Tensor& out, const torch::Tensor& act, const torch::Tensor& w,
@@ -1145,10 +1168,11 @@ void moe_decode(torch::Tensor& out, const torch::Tensor& act, const torch::Tenso
                   topk_ids.is_contiguous(),
               "topk_ids: contiguous int32 [T, top_k]");
   const int64_t tokens = topk_ids.size(0), slots = tokens * topk_ids.size(1);
-  TORCH_CHECK(tokens <= kDecMaxTokens, "moe_decode takes at most 16 tokens");
-  if (slots == 0) return;
   TORCH_CHECK(mode == "fp8_raw" || mode == "w4", "mode must be fp8_raw or w4, got ", mode);
   const bool w4 = mode == "w4";
+  TORCH_CHECK(tokens <= (w4 ? kW4DecMaxTokens : kDecMaxTokens), "moe_decode takes at most ",
+              w4 ? kW4DecMaxTokens : kDecMaxTokens, " tokens in mode ", mode);
+  if (slots == 0) return;
   const int ac = activation == "none"        ? kActNone
                  : activation == "silu"      ? kActSilu
                  : activation == "gelu_tanh" ? kActGeluTanh
@@ -1188,17 +1212,18 @@ void moe_decode(torch::Tensor& out, const torch::Tensor& act, const torch::Tenso
 
   if (w4) {
     // The streaming kernel's shapes: group 128, 16-bit scales, contiguous
-    // weight and scale rows, w13 K = 2560 with silu or w2 K = 640
-    // (Qwen3.8-Flash-Next).
-    const bool silu_shape = ac == kActSilu && k == 2560 && (n / 2) % (kW4sWaves * 8) == 0;
-    const bool none_shape = ac == kActNone && k == 640 && n % (kW4sWaves * 16) == 0;
+    // weight and scale rows, w13 K = 2560 / 2048 with silu or w2 K = 640 / 512
+    // (Qwen3.8-Flash-Next / Qwen4-35B-A3B).
+    const bool silu_shape =
+        ac == kActSilu && (k == 2560 || k == 2048) && (n / 2) % (kW4sWaves * 8) == 0;
+    const bool none_shape = ac == kActNone && (k == 640 || k == 512) && n % (kW4sWaves * 16) == 0;
     TORCH_CHECK((silu_shape || none_shape) &&
                     (s.scalar_type() == at::kBFloat16 || s.scalar_type() == at::kHalf) &&
                     s.dim() == 3 && s.size(0) == e && s.size(1) == n && s.size(2) == k / 128 &&
                     s.stride(2) == 1 && s.stride(1) == k / 128 && s.stride(0) % 2 == 0 &&
                     reinterpret_cast<uintptr_t>(s.data_ptr()) % 4 == 0 &&
                     w.stride(1) == k / 2,
-                "w4: w13 K = 2560 with silu or w2 K = 640, group 128, bf16 / fp16 scales "
+                "w4: w13 K = 2560 / 2048 with silu or w2 K = 640 / 512, group 128, bf16 / fp16 scales "
                 "[E, N, K / 128] with contiguous rows, contiguous weight rows");
     const DecodeArgs a{reinterpret_cast<uint16_t*>(out.data_ptr()),
                        out.stride(0),
@@ -1219,21 +1244,29 @@ void moe_decode(torch::Tensor& out, const torch::Tensor& act, const torch::Tenso
                        int(n),
                        int(k),
                        int(e)};
-    // Token width 1 at one token, else 2 (an expert named by more tokens than
-    // that streams once per two; rare at E = 512), or min(tokens rounded up,
-    // STRIX_MOE_W4_DECODE_TB, 4) when that cap is set (read per call; compose
-    // passes it empty when unset).
-    int tbs = tokens <= 1 ? 1 : 2;
+    // Token width 1 at one token, 2 up to 16 tokens (an expert named by more
+    // tokens than that streams once per two), 4 above (verify steps: a
+    // sequence's 3-4 tokens share experts; Qwen4-35B-A3B at 24 / 32 / 64
+    // tokens, half of each token's experts shared with the one before:
+    // 744.5 / 944.7 / 1560.4 us per layer against 782.4 / 1018.0 / 1851.7 at
+    // width 2), or min(tokens rounded up, STRIX_MOE_W4_DECODE_TB, 4) when that
+    // cap is set (read per call; compose passes it empty when unset). The
+    // width does not change a token's outputs.
+    int tbs = tokens <= 1 ? 1 : tokens <= 16 ? 2 : 4;
     const char* cap = std::getenv("STRIX_MOE_W4_DECODE_TB");
     if (cap && *cap) {
       const int c = std::atoi(cap);
       tbs = tokens <= 1 ? 1 : tokens <= 2 ? 2 : 4;
       while (tbs > 1 && c > 0 && tbs > c) tbs /= 2;
     }
-    if (silu_shape)
+    if (silu_shape && k == 2560)
       launch_w4_stream_tb<80, kActSilu>(a, tbs, stream);
-    else
+    else if (silu_shape)
+      launch_w4_stream_tb<64, kActSilu>(a, tbs, stream);
+    else if (k == 640)
       launch_w4_stream_tb<20, kActNone>(a, tbs, stream);
+    else
+      launch_w4_stream_tb<16, kActNone>(a, tbs, stream);
     return;
   }
 

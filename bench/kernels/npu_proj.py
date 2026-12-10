@@ -21,8 +21,8 @@ Then the time per chain (kick, wait, epilogue, retire) against the GPU's GEMM.
     python bench/kernels/npu_proj.py --model /models/Qwen3.8-Flash-Next-AWQ-W4A16 \\
         [--layer 0] [--rows 8192] [--shift auto|<n>|rms:<r>] [--outliers 8] [--indexer]
 
-Needs /dev/accel/accel0, unlimited memlock, libstrix_npu.so with the chain
-ELFs embedded (or STRIX_NPU_CHAIN_ELF_DIR) and strix._C with the npu_chain ops.
+Needs /dev/accel/accel0, unlimited memlock and strix._C (the NPU runtime with
+the chain ELFs embedded, or STRIX_NPU_CHAIN_ELF_DIR, and the npu_chain ops).
 Exit status 1 when a check fails.
 """
 
@@ -39,6 +39,22 @@ from safetensors import safe_open
 from strix_vllm import npu
 
 K = npu.K
+
+
+def igpu_pci() -> str | None:
+    """PCI address of the Radeon 8060S (Strix Halo iGPU, 1002:1586) from sysfs,
+    or None (the model hooks use the device torch runs on)."""
+    root = Path("/sys/bus/pci/devices")
+    try:
+        for d in sorted(root.iterdir()):
+            try:
+                if (d / "vendor").read_text().strip() == "0x1002" and (d / "device").read_text().strip() == "0x1586":
+                    return d.name
+            except OSError:
+                continue
+    except OSError:
+        return None
+    return None
 
 
 def check_rows(rows: int, n: int) -> np.ndarray:
@@ -143,7 +159,7 @@ def setup(a: argparse.Namespace) -> str:
     """Applies --shift and returns the PCI address to open the runtime with."""
     if a.shift is not None:
         os.environ["STRIX_NPU_SHIFT"] = a.shift
-    pci = a.pci or npu.igpu_pci()
+    pci = a.pci or igpu_pci()
     if not pci:
         sys.exit("no Radeon 8060S (1002:1586) in /sys/bus/pci/devices: pass --pci")
     return pci

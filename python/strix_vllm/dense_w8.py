@@ -36,37 +36,38 @@ picks a faster kernel than for F.linear's layout. No extra memory.
 
 import os
 
+import strix  # loads _C.so: torch.ops.strix.dense_w8* and strix._C
 import torch
 
-from strix_vllm import disabled, lm_head_w8, model_gate
-from strix_vllm.linear import _pack_w8_rows
+from strix_vllm import disabled, fp16_activations_ok, lm_head_w8, model_gate
 
-# Rows the int8 copies serve (strix::w8a16_skinny_gemm takes 1-8): decode and
-# MTP verify (up to 5) always; 6-8 (DFlash 2 verify with 5-7 draft tokens)
-# only on weights of at least _W8_LARGE_NUMEL elements. Past 5 rows vLLM's
-# bf16 GEMM switches kernels and wins on small weights (Qwen3.8-Flash-Next
-# shared expert 1280x2560 at 6 rows: 12.5 us bf16 against 16.3 us int8),
-# while the large ones keep 1.5-1.9x (LM head 248320x2560: 3.0 ms against
-# 5.5 ms; bench/kernels/dense_w8_rows.py). Larger batches read bf16.
-MAX_SKINNY_BATCH_SIZE = 8
-_W8_ALWAYS_ROWS = 5
-_W8_LARGE_NUMEL = 8 << 20
+# The per-forward routing, the row policies and the load-time quantization
+# and check live in csrc/dispatch/dense_w8.cpp (strix::dense_w8,
+# dense_w8_skinny_ok / dense_w8_stream_ok, dense_w8_convert), with the
+# measurements behind them. The constants below are aliases of its values.
+# skinny_ok, stream_ok, skinny_rows and stream_rows stay as Python copies for
+# callers that run them in traced code (inkling2, qwen4_exp, apply_head
+# below); tests/test_dispatch_dense_w8.py checks them against the ops.
+MAX_SKINNY_BATCH_SIZE = strix._C.DENSE_W8_MAX_SKINNY_BATCH_SIZE
+_W8_ALWAYS_ROWS = strix._C.DENSE_W8_ALWAYS_ROWS
+_W8_LARGE_NUMEL = strix._C.DENSE_W8_LARGE_NUMEL
+STREAM_MAX_ROWS = strix._C.DENSE_W8_STREAM_MAX_ROWS
+
+# A fresh import forgets STRIX_DENSE_W8_STREAM_MIN as the C++ op read it.
+torch.ops.strix.dispatch_init("dense_w8")
 
 
 def skinny_ok(rows: int, w_q: torch.Tensor) -> bool:
-    """Whether a matmul of `rows` rows should read the int8 copy `w_q`."""
+    """Whether a matmul of `rows` rows should read the int8 copy `w_q`
+    (strix::dense_w8_skinny_ok)."""
     return rows <= _W8_ALWAYS_ROWS or (
         rows <= MAX_SKINNY_BATCH_SIZE and w_q.numel() >= _W8_LARGE_NUMEL
     )
 
 
-# Rows past those (verify steps of speculative decoding: (1 + draft tokens) x
-# requests, up to 64) read the int8 copy through strix::w8a16_stream_gemm
-# (WMMA, weights streamed once for all rows) instead of the bf16 GEMM, on
-# the architectures in ARCH_GATED["dense_w8_verify"] (STRIX_ENABLE /
-# STRIX_DISABLE=dense_w8_verify). STRIX_DENSE_W8_STREAM_MIN moves the lower
-# bound (default: the first row count the skinny kernel does not take).
-STREAM_MAX_ROWS = 64
+# "on": ARCH_GATED["dense_w8_verify"] as convert() decided it at the first
+# layer; passed to strix::dense_w8 as stream_on. "min": the Python copy's
+# STRIX_DENSE_W8_STREAM_MIN.
 _STREAM: dict[str, object] = {"on": False, "min": None}
 
 
@@ -83,7 +84,7 @@ def _stream_min_rows() -> int:
 
 def stream_ok(rows: int, w_q: torch.Tensor, group: int) -> bool:
     """Whether a matmul of `rows` rows should read the int8 copy `w_q` through
-    strix::w8a16_stream_gemm (rows the skinny kernel does not take)."""
+    strix::w8a16_stream_gemm (strix::dense_w8_stream_ok)."""
     if not _STREAM["on"] or rows > STREAM_MAX_ROWS:
         return False
     lo = _stream_min_rows()
@@ -94,25 +95,20 @@ def stream_ok(rows: int, w_q: torch.Tensor, group: int) -> bool:
 
 
 def stream_rows(x_2d: torch.Tensor) -> torch.Tensor:
-    """`x_2d` as strix::w8a16_stream_gemm takes it: 16-byte aligned rows (any
-    row stride that keeps them so, e.g. a column slice of the RDA in_proj)."""
+    """`x_2d` as strix::w8a16_stream_gemm takes it: 16-byte aligned rows."""
     ok = (
         x_2d.stride(-1) == 1
         and x_2d.stride(0) % 8 == 0
         and x_2d.data_ptr() % 16 == 0
     )
-    return x_2d if ok else x_2d.contiguous()
+    return x_2d if ok else x_2d.clone(memory_format=torch.contiguous_format)
 
 
 def skinny_rows(x_2d: torch.Tensor) -> torch.Tensor:
-    """`x_2d` as strix::w8a16_skinny_gemm takes it: packed rows. A linear's
-    input can be a column slice of a wider projection (Raon-1-mini's RDA
-    `f_b_proj(f_a)`, a split of the merged in_proj), whose rows are strided;
-    at 1-8 rows the copy is one small launch."""
+    """`x_2d` as strix::w8a16_skinny_gemm takes it: packed rows."""
     return x_2d if x_2d.is_contiguous() else x_2d.contiguous()
 
 
-_GROUP = 128
 # Module-path parts of vision encoders (layer.prefix): no copies there.
 _VISION_PARTS = {"visual", "vision_tower", "vision_model", "vision_encoder"}
 _MAX_BYTES = float(os.environ.get("STRIX_DENSE_W8_MAX_GB", "12")) * 2**30
@@ -144,44 +140,15 @@ def lookup(weight: torch.Tensor) -> tuple | None:
     return _BY_WEIGHT.get(weight.data_ptr())
 
 
-def _quantize(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor, int]:
-    """bf16 [N, K] -> (uint8b128 [N, K] padded rows, bf16 scales, group)."""
-    n, k = w.shape
-    group = _GROUP if k % _GROUP == 0 else 0
-    wf = w.float()
-    if group:
-        amax = wf.view(n, k // group, group).abs().amax(-1)
-        s = (amax / 127.0).clamp_min(1e-12)
-        q = torch.round(wf.view(n, k // group, group) / s[..., None]).view(n, k)
-    else:
-        amax = wf.abs().amax(-1)
-        s = (amax / 127.0).clamp_min(1e-12)
-        q = torch.round(wf / s[:, None])
-    q = (q.clamp(-127, 127) + 128).to(torch.int32)
-    return _pack_w8_rows(q), s.to(w.dtype).contiguous(), group
+# Compatibility aliases (bench/ and the tests import these names).
+_quantize = torch.ops.strix.dense_w8_quantize
 
 
-def _impl(
-    x_2d: torch.Tensor,
-    weight: torch.Tensor,
-    w_q: torch.Tensor,
-    w_s: torch.Tensor,
-    bias: torch.Tensor | None,
-    cu_count: int,
-    group: int,
-) -> torch.Tensor:
-    rows = x_2d.size(0)
-    if skinny_ok(rows, w_q) and not (_stream_min_rows() and stream_ok(rows, w_q, group)):
-        return torch.ops.strix.w8a16_skinny_gemm(
-            w_q, skinny_rows(x_2d), w_s, bias, cu_count, group
-        )
-    if stream_ok(rows, w_q, group):
-        return torch.ops.strix.w8a16_stream_gemm(
-            stream_rows(x_2d), w_q, w_s, bias, group, -1
-        )
-    from vllm.model_executor.layers.utils import rocm_unquantized_gemm_impl
-
-    return rocm_unquantized_gemm_impl(x_2d, weight, bias)
+def _impl(x_2d, weight, w_q, w_s, bias, cu_count, group):
+    """strix::dense_w8 with the stream route as the process decided it."""
+    return torch.ops.strix.dense_w8(
+        x_2d, weight, w_q, w_s, bias, cu_count, group, bool(_STREAM["on"])
+    )
 
 
 def _has_stream_op() -> bool:
@@ -190,10 +157,6 @@ def _has_stream_op() -> bool:
     except (AttributeError, RuntimeError):
         return False
     return True
-
-
-def _fake(x_2d, weight, w_q, w_s, bias, cu_count, group):
-    return x_2d.new_empty((x_2d.size(0), weight.size(0)))
 
 
 def register() -> None:
@@ -206,15 +169,8 @@ def register() -> None:
         UnquantizedEmbeddingMethod,
     )
     from vllm.utils.platform_utils import num_compute_units
-    from vllm.utils.torch_utils import direct_register_custom_op
 
     logger = init_logger("vllm.strix")
-    direct_register_custom_op(
-        op_name="strix_dense_w8_apply",
-        op_func=_impl,
-        mutates_args=[],
-        fake_impl=_fake,
-    )
     stats = {"layers": 0, "bytes": 0}
     # Decided at the first layer, while vLLM's config names the model.
     gate: dict[str, bool] = {}
@@ -224,13 +180,21 @@ def register() -> None:
         if lm_head_w8.wants(layer):
             return
         if "on" not in gate:
-            gate["on"] = model_gate("dense_w8")
+            gate["on"] = model_gate("dense_w8") and fp16_activations_ok("dense_w8")
             _STREAM["on"] = gate["on"] and _has_stream_op() and model_gate("dense_w8_verify")
         if not gate["on"]:
             return
         # A vision encoder runs one row per patch, never a decode-sized
         # batch: a copy of its linears is memory nobody reads.
-        if _VISION_PARTS & set(str(getattr(layer, "prefix", "")).split(".")):
+        prefix_parts = set(str(getattr(layer, "prefix", "")).split("."))
+        if _VISION_PARTS & prefix_parts:
+            return
+        # Inkling 2 Mini's STRIX_INKLING2_W4=1 builds int4-g32 copies of
+        # qkvr/wo_ud; skip dead int8 copies of those weights.
+        if (
+            {"qkvr", "wo_ud"} & prefix_parts
+            and os.environ.get("STRIX_INKLING2_W4", "1") == "1"
+        ):
             return
         w = getattr(layer, "weight", None)
         if (
@@ -250,24 +214,18 @@ def register() -> None:
             )
             return
         cu = num_compute_units()
-        x = torch.randn(1, w.size(1), device=w.device, dtype=w.dtype)
-        want = x.float() @ w.data.float().t()
-        w_q, w_s, group = _quantize(w.data)
-        try:
-            got = torch.ops.strix.w8a16_skinny_gemm(
-                w_q, x, w_s, None, cu, group
-            ).float()
-        except RuntimeError:
+        # The copy, checked against the bf16 product on one random row.
+        w_q, w_s, group, status = torch.ops.strix.dense_w8_convert(w.data, cu)
+        if status == strix._C.DENSE_W8_CONVERT_REFUSED:
             return
-        err = (got - want).norm() / want.norm().clamp_min(1e-6)
-        if not torch.isfinite(err) or err > 0.05:
+        if status != strix._C.DENSE_W8_CONVERT_OK:
             logger.warning_once("dense_w8: a layer's int8 copy disagrees; kept bf16")
             return
         layer._strix_w8 = (w_q, w_s, group, cu)
         _kmajor(layer)
         _BY_WEIGHT[layer.weight.data_ptr()] = layer._strix_w8
         stats["layers"] += 1
-        stats["bytes"] += w_q.numel()
+        stats["bytes"] += w_q.untyped_storage().nbytes() + w_s.untyped_storage().nbytes()
 
     def apply_w8(layer, x, bias, orig_apply, method):
         w8 = getattr(layer, "_strix_w8", None)
@@ -275,8 +233,8 @@ def register() -> None:
             return orig_apply(method, layer, x, bias)
         w_q, w_s, group, cu = w8
         x_2d = x.reshape(-1, x.shape[-1])
-        out = torch.ops.vllm.strix_dense_w8_apply(
-            x_2d, layer.weight, w_q, w_s, bias, cu, group
+        out = torch.ops.strix.dense_w8(
+            x_2d, layer.weight, w_q, w_s, bias, cu, group, bool(_STREAM["on"])
         )
         return out.reshape(*x.shape[:-1], layer.weight.size(0))
 
@@ -323,6 +281,7 @@ def register() -> None:
         if (
             w8 is None
             or self.head_dtype != torch.float32
+            or (embedding_bias is not None and embedding_bias.dtype != hidden_states.dtype)
             or not (skinny_ok(rows, w8[0]) or stream_ok(rows, w8[0], w8[2]))
         ):
             return head_apply(self, lm_head, hidden_states, embedding_bias)

@@ -6,6 +6,9 @@ function AMD's Quark ships and the one that produced these checkpoints, so the
 LUT and the nibble order verified here are the checkpoint's, not an assumption.
 """
 
+import os
+from pathlib import Path
+
 import pytest
 import strix
 import torch
@@ -13,12 +16,23 @@ import torch
 pytestmark = pytest.mark.skipif(not strix.is_supported_device(), reason="needs gfx1151")
 
 MX_VALUES = (0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0)
+_QUARK_SKIP: str | None = None
 
 
 def dq(w_u8, s_u8):
-    from quark.torch.kernel.mx import dq_mxfp4
+    global _QUARK_SKIP
+    if _QUARK_SKIP is not None:
+        pytest.skip(_QUARK_SKIP)
+    try:
+        from quark.torch.kernel.mx import dq_mxfp4
 
-    return dq_mxfp4(w_u8, s_u8, torch.bfloat16)
+        return dq_mxfp4(w_u8, s_u8, torch.bfloat16)
+    except RuntimeError:
+        clang = Path(os.environ.get("ROCM_PATH", ""), "lib/llvm/bin/clang++")
+        if not clang.is_file():
+            _QUARK_SKIP = "quark JIT extension requires ROCm devel clang++ (not shipped in runtime image)"
+            pytest.skip(_QUARK_SKIP)
+        raise
 
 
 def reference(x, w_u8, s_u8):

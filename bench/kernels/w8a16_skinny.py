@@ -47,7 +47,7 @@ import torch
 
 READ_GBPS = 243.0
 CACHE_BYTES = 32 << 20
-_CLIFF, _PAD = 1024, 128  # strix_vllm.linear._pack_w8_rows
+_CLIFF, _PAD = 1024, 128  # strix::pack_w8_rows
 
 # model -> [(name, N, K, group (-1: dense_w8's rule), calls per step)]
 SHAPES: dict[str, list[tuple[str, int, int, int, int]]] = {

@@ -34,17 +34,23 @@ mixer reads; the rows of a bank past the NPU's program sizes are computed by
 the GPU into the same tensor. Splitting the MoE into two banks
 costs 4.4 ms per layer, measured on a 16,384-token step (W4A8 experts: 48.2 ms
 as one 16,384-token call, 52.6 ms as two of 8,192).
+
+The NPU calls of the loop (kicks, the assembly of a bank's projection, the
+warm-up, the per-chain stats) are torch.classes.strix.NpuGroup
+(csrc/dispatch/npu_qwen.cpp) with one chunk; the loop, the metadata and the
+mixers stay here.
 """
 
 from __future__ import annotations
 
 import dataclasses
 import json
+import math
 import os
 import time
 
+import strix
 import torch
-from torch import nn
 
 from strix_vllm import disabled, npu
 
@@ -74,21 +80,17 @@ def enabled() -> bool:
     return not disabled("npu") and (npu.forced() or npu.unavailable() is None)
 
 
-class _Given(nn.Module):
-    """Stand-in for a projection: returns the tensor set for this call."""
-
-    def __init__(self):
-        super().__init__()
-        self.out: torch.Tensor | None = None
-
-    def forward(self, x):  # noqa: ARG002
-        out, self.out = self.out, None
-        assert out is not None, "NPU stand-in called without a projection"
-        return out, None
+# One copy of the stand-in and the helpers in npu.py; the names stay for the
+# hooks that import them from here.
+_Given = npu.Given
+_pci = npu.pci
+_close_quietly = npu.close_quietly
 
 
 class _State:
     rt = None
+    group = None  # torch.classes.strix.NpuGroup on rt (one chunk)
+    k = npu.K     # native GEMM input width of the open runtime (2048 or 2560)
     failed = False
     layers: dict[int, int] = {}  # layer index -> npu shape
     wake_x: torch.Tensor | None = None
@@ -103,12 +105,50 @@ def _logger():
     return init_logger("vllm.strix_vllm.qwen4_exp_npu")
 
 
-def _pci() -> str:
-    env = os.environ.get("STRIX_NPU_PCI")
-    if env:
-        return env
-    p = torch.cuda.get_device_properties(torch.cuda.current_device())
-    return f"{p.pci_domain_id:04x}:{p.pci_bus_id:02x}:{p.pci_device_id:02x}.0"
+def _linear_spec(mod) -> tuple[int, int, str] | None:
+    """(n_out, k_in, kind) for a projection module the NPU can load, else None.
+    `kind` is 'bf16' (plain bf16 weight) or 'i8' (W8A8 per-channel symmetric
+    int8 or excess-128 uint8 weight + weight_scale, no zero point)."""
+    w = getattr(mod, "weight", None)
+    if w is None or w.dim() != 2:
+        return None
+    if w.dtype == torch.bfloat16:
+        return int(w.shape[0]), int(w.shape[1]), "bf16"
+    if w.dtype in (torch.uint8, torch.int8):
+        s = getattr(mod, "weight_scale", None)
+        if s is None or s.numel() != w.shape[0] or s.dim() > 2 or (s.dim() == 2 and s.shape[1] != 1):
+            return None
+        if getattr(mod, "weight_zero_point", None) is not None or getattr(mod, "qzeros", None) is not None:
+            return None
+        return int(w.shape[0]), int(w.shape[1]), "i8"
+    return None
+
+
+def _quantize_bf16_i8(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """Per-channel symmetric int8 (csrc/npu/pack.cpp rule): scale = absmax / 127,
+    codes = clamp(round_half_even(w / scale), -127, 127)."""
+    f = w.detach().float()
+    amax = f.abs().amax(dim=1)
+    scale = amax / 127.0
+    safe = torch.where(scale > 0, scale, torch.ones_like(scale))
+    q = torch.where(scale[:, None] > 0, (f / safe[:, None]).round().clamp(-127, 127), 0.0)
+    return q.to(torch.int8).contiguous(), scale.to(torch.float32).contiguous()
+
+
+def _module_i8(mod) -> tuple[torch.Tensor, torch.Tensor]:
+    """(codes [N, K] int8, scales [N] fp32) for a bf16 or W8A8 linear module."""
+    w = mod.weight.detach()
+    if w.dtype == torch.bfloat16:
+        return _quantize_bf16_i8(w)
+    if w.dtype == torch.uint8:
+        # strix::w8a8_prep stores excess-128 bytes (possibly row-padded).
+        codes = w.contiguous().bitwise_xor(0x80).view(torch.int8)
+    elif w.dtype == torch.int8:
+        codes = w.contiguous()
+    else:
+        raise TypeError(f"unsupported projection weight dtype {w.dtype}")
+    scales = mod.weight_scale.detach().to(torch.float32).reshape(-1).contiguous()
+    return codes, scales
 
 
 def _indexer_weight(layer) -> torch.Tensor | None:
@@ -120,25 +160,72 @@ def _indexer_weight(layer) -> torch.Tensor | None:
     idx = getattr(getattr(a, "indexer", None), "index_qk_proj", None)
     if idx is None:
         return None
-    w = idx.weight
-    if w.dtype != torch.bfloat16 or w.shape[1] != 2560:
+    qkv_spec = _linear_spec(getattr(a, "qkv_proj", None))
+    idx_spec = _linear_spec(idx)
+    if qkv_spec is None or idx_spec is None or idx_spec[2] != "bf16":
         return None
-    if a.qkv_proj.weight.shape[0] + w.shape[0] > npu.pitch(npu.QSA_IN):
+    if idx_spec[1] != qkv_spec[1]:
         return None
-    return w
+    if qkv_spec[0] + idx_spec[0] > npu.pitch(npu.QSA_IN):
+        return None
+    return idx.weight
 
 
-def _projection_weight(layer) -> tuple[int, torch.Tensor] | None:
+def _projection_modules(layer) -> tuple[int, tuple] | None:
     if layer.layer_type == "linear_attention":
         m = layer.linear_attn
-        return npu.GDN_IN, torch.cat([m.in_proj_qkvz.weight, m.in_proj_ba.weight])
+        qkvz = getattr(m, "in_proj_qkvz", None)
+        ba = getattr(m, "in_proj_ba", None)
+        if qkvz is None or ba is None:
+            return None
+        return npu.GDN_IN, (qkvz, ba)
     if hasattr(layer, "self_attn") and hasattr(layer.self_attn, "qkv_proj"):
-        w = layer.self_attn.qkv_proj.weight
-        idx = _indexer_weight(layer)
-        if idx is not None:
-            w = torch.cat([w, idx])
-        return npu.QSA_IN, w
+        a = layer.self_attn
+        if _indexer_weight(layer) is not None:
+            return npu.QSA_IN, (a.qkv_proj, a.indexer.index_qk_proj)
+        return npu.QSA_IN, (a.qkv_proj,)
     return None
+
+
+def _projection_spec(layer) -> tuple[int, int, int] | None:
+    """(shape, n_live, k_in) without allocating fused copies, or None if unsupported."""
+    got = _projection_modules(layer)
+    if got is None:
+        return None
+    shape, mods = got
+    specs = [_linear_spec(m) for m in mods]
+    if any(s is None for s in specs):
+        return None
+    k = specs[0][1]
+    if any(s[1] != k for s in specs):
+        return None
+    n_live = sum(s[0] for s in specs)
+    if n_live == 0 or n_live > npu.pitch(shape):
+        return None
+    return shape, n_live, k
+
+
+def _projection_weight(layer) -> tuple[int, torch.Tensor | tuple[torch.Tensor, torch.Tensor]] | None:
+    """(shape, weight) for the layer's fused input projection. Returns a plain
+    bf16 tensor when all constituent linears are bf16, or a pre-quantized
+    (codes_i8, scales_f32) pair when any linear is W8A8 (avoiding silent uint8
+    -> bf16 promotion and zero-loss loading onto the NPU)."""
+    got = _projection_modules(layer)
+    if got is None:
+        return None
+    shape, mods = got
+    specs = [_linear_spec(m) for m in mods]
+    if any(s is None for s in specs):
+        return None
+    if all(s[2] == "bf16" for s in specs):
+        w = mods[0].weight if len(mods) == 1 else torch.cat([m.weight for m in mods])
+        return shape, w
+    parts = [_module_i8(m) for m in mods]
+    if len(parts) == 1:
+        return shape, parts[0]
+    codes = torch.cat([c for c, _ in parts], dim=0)
+    scales = torch.cat([s for _, s in parts], dim=0)
+    return shape, (codes, scales)
 
 
 def _projection_weights(layer) -> tuple[torch.Tensor, ...]:
@@ -153,8 +240,8 @@ def _projection_weights(layer) -> tuple[torch.Tensor, ...]:
 
 def _runtime(model):
     """Opens the NPU runtime on first use, with layers 2.. resident, two banks.
-    Any failure (no /dev/accel/accel0, no amdxdna driver, no libstrix_npu.so or
-    its programs, no memlock) logs once and leaves every step on the GPU."""
+    Any failure (no /dev/accel/accel0, no amdxdna driver, no programs, no
+    memlock) logs once and leaves every step on the GPU."""
     if _State.rt is not None or _State.failed:
         return _State.rt
     log = _logger()
@@ -164,81 +251,105 @@ def _runtime(model):
         if why:
             raise RuntimeError(why)
         resident = []
+        model_k = None
         for idx, layer in enumerate(model.layers):
             if idx < 2 or layer.ple is not None:
                 continue
-            got = _projection_weight(layer)
-            if got is None:
+            spec = _projection_spec(layer)
+            if spec is None:
                 continue
-            shape, w = got
-            if w.dtype != torch.bfloat16 or w.shape[1] != npu.K:
+            shape, _n_live, k_in = spec
+            if k_in % 64 or (k_in > npu.K and not npu.valid_k(k_in)):
+                continue
+            if model_k is None:
+                model_k = k_in
+            elif k_in != model_k:
                 continue
             resident.append((idx, shape, layer))
             _State.layers[idx] = shape
-        got = w = None  # drop the last fused copy before the runtime opens
+
+        rt_k = model_k if (model_k is not None and npu.valid_k(model_k)) else npu.K
 
         def entries():
             # One fused weight at a time: the runtime opens in vLLM's profile
             # run, whose peak memory sizes the KV cache; holding every layer's
             # fused copy at once would take that much KV.
             for idx, shape, layer in resident:
-                yield idx, shape, _projection_weight(layer)[1]
+                _, w = _projection_weight(layer)
+                if isinstance(w, tuple):
+                    codes, scales = w
+                    yield idx, shape, (_pad_k(codes, rt_k), scales)
+                else:
+                    yield idx, shape, _pad_k(w, rt_k)
 
-        rt = npu.NpuRuntime.open(_ROWS_MAX, entries(), _pci(), banks=2)
+        rt = npu.NpuRuntime.open(_ROWS_MAX, entries(), npu.pci(), banks=2, k=rt_k)
+        _State.k = rt.k
+        _State.group = _group(rt)
         _warm(rt)
         npu.reserve_for_kv_sizing(rt.pinned_bytes)
         _State.wake_layer = min(_State.layers)
-        _State.wake_x = torch.zeros((_WAKE_ROWS, npu.K), dtype=torch.bfloat16, device="cuda")
+        _State.wake_x = torch.zeros((_WAKE_ROWS, _State.k), dtype=torch.bfloat16, device="cuda")
         _State.rt = rt
-        log.info(
-            "libstrix: npu prefill on: %d layers resident, two banks of <= %d rows, from %d tokens, "
-            "%.2f GiB pinned", len(resident), _ROWS_MAX, _MIN_TOKENS, rt.pinned_bytes / 2**30,
-        )
+        if _State.k == npu.K:
+            log.info(
+                "libstrix: npu prefill on: %d layers resident, two banks of <= %d rows, from %d tokens, "
+                "%.2f GiB pinned", len(resident), _ROWS_MAX, _MIN_TOKENS, rt.pinned_bytes / 2**30,
+            )
+        else:
+            log.info(
+                "libstrix: npu prefill on: %d layers resident (K=%d), two banks of <= %d rows, from %d tokens, "
+                "%.2f GiB pinned", len(resident), _State.k, _ROWS_MAX, _MIN_TOKENS, rt.pinned_bytes / 2**30,
+            )
     except Exception as e:  # noqa: BLE001
         _State.failed = True
+        _State.group = None
+        _State.k = npu.K
         log.warning("libstrix: npu prefill off: %s", e)
-        _close_quietly(rt)
+        npu.close_quietly(rt)
     return _State.rt
 
 
-def _close_quietly(*runtimes) -> None:
-    """Closes runtimes that opened but are not used (a failed warm-up)."""
-    for rt in runtimes:
-        if rt is None:
-            continue
-        try:
-            rt.close()
-        except Exception:  # noqa: BLE001, S110 - the runtime is abandoned either way
-            pass
+def _group(rt):
+    """The one-chunk NpuGroup of the runtime (the fused epilogue per npu.fused_epilogue)."""
+    group = torch.classes.strix.NpuGroup([rt.c_rt], [0], [1], [0], [0], "vllm.strix_vllm.qwen4_exp_npu", False,
+                                         _DEBUG)
+    group.set_fused(npu.fused_epilogue(), False)
+    return group
 
 
-def _warm(rt) -> None:
+def _warm(rt) -> None:  # noqa: ARG001 - the group holds rt
     """Runs every row-count program once per shape and bank, so their hardware
     contexts exist before a request (a variant's first chain takes ~180 ms)."""
     first = {}
     for idx, shape in _State.layers.items():
         first.setdefault(shape, idx)
-    x = torch.zeros((max(_SIZES), npu.K), dtype=torch.bfloat16, device="cuda")
-    for rows in _SIZES:
-        for shape, idx in first.items():
-            for bank in range(2):
-                seq = rt.kick(idx, shape, x[:rows], bank)
-                rt.wait(seq, bank)
-                rt.retire(seq, bank)
-    torch.cuda.synchronize()
-    rt.check()
+    _State.group.warm_rows_shape_bank(list(_SIZES), list(first), list(first.values()), 2)
 
 
 def _npu_rows(m: int) -> int:
     """Rows of an m-row bank the NPU projects (the rest go to the GPU)."""
-    if os.environ.get("STRIX_NPU_GPU_ONLY", "0") != "0":  # debug: banks without NPU rows
-        return 0
-    return max((r for r in _SIZES if r <= m), default=0)
+    # STRIX_NPU_GPU_ONLY (debug): banks without NPU rows
+    return strix._C.npu_qwen_rows(m, list(_SIZES), os.environ.get("STRIX_NPU_GPU_ONLY", "0") != "0")
 
 
 def _split(n: int) -> int:
     """Bank A's token count: about half the step, a multiple of 1024."""
-    return n // 2 // 1024 * 1024
+    return strix._C.npu_qwen_split4(n)
+
+
+def _pad_k(t: torch.Tensor, target_k: int | None = None) -> torch.Tensor:
+    """t [rows, K] with zero columns up to target_k (default _State.k).
+    Zero-copy when K already matches the runtime's native K (e.g. 2048 on
+    Qwen4-35B-A3B or 2560 on Flash-Next)."""
+    want = _State.k if target_k is None else target_k
+    k = t.shape[1]
+    return t if k == want else torch.nn.functional.pad(t, (0, want - k))
+
+
+def _kick(layer_idx: int, shape: int, x: torch.Tensor, bank: int) -> int:
+    """The chain of layer `layer_idx` over x on `bank` (a CUDA event with the stats);
+    zero-copy when x matches the runtime's native K."""
+    return _State.group.kick(layer_idx, shape, _pad_k(x), bank)[0]
 
 
 def _run_mixer(layer, block_input, positions, given: tuple[torch.Tensor, ...] | None):
@@ -272,46 +383,29 @@ def _run_mixer(layer, block_input, positions, given: tuple[torch.Tensor, ...] | 
             a.indexer.index_qk_proj = saved[1]
 
 
-def _assemble(layer, rt, shape, seq, bank, k, x, ev=None, stats=None):
+def _assemble(layer, rt, shape, seq, bank, k, x, ev=None, stats=None):  # noqa: ARG001
     """The projection of a bank's rows x, as new tensors (one per projection
     weight): the first k from the NPU chain of `bank` (the epilogue writes them
     in place, the QSA indexer as a second destination at its column offset),
     the rest computed by the GPU straight into the same tensors, enqueued before
-    the wait so it overlaps the chain's end. With `stats` (and `ev`, the event
-    recorded at the kick), records the chain's relay stats since the last call
-    and the event pair around the wait. The caller retires the bank after the
-    mixer is enqueued."""
-    ev2 = ev3 = None
-    m = x.shape[0]
+    the wait so it overlaps the chain's end. With the stats on (NpuGroup
+    set_stats), the group records the chain's relay stats and the events
+    around the wait. The caller retires the bank after the mixer is enqueued."""
     ws = _projection_weights(layer)
-    out = [torch.empty((m, w.shape[0]), dtype=x.dtype, device=x.device) for w in ws]
+    if all(w.dtype == torch.bfloat16 for w in ws):
+        return tuple(_State.group.assemble_qwen4(layer.layer_idx, shape, seq, bank, k, x, list(ws)))
+    # Quantized projections (e.g. W8A8 uint8/int8): run GPU tail rows through
+    # the linear modules themselves (not raw bf16 at::mm_out) before waiting on
+    # the NPU chain, then write the NPU epilogue into rows [:k] in place.
+    m = x.shape[0]
+    _, mods = _projection_modules(layer)
+    outs = [torch.empty((m, mod.weight.shape[0]), dtype=x.dtype, device=x.device) for mod in mods]
     if k < m:
-        for full, w in zip(out, ws):
-            torch.mm(x[k:], w.t(), out=full[k:])
-    dests, col = [], 0
-    for full, w in zip(out, ws):
-        dests.append((full[:k], col, w.shape[0]))
-        col += w.shape[0]
-    if ev is not None:
-        ev2 = torch.cuda.Event(enable_timing=True)
-        ev2.record()
-        rt.wait(seq, bank)
-        ev3 = torch.cuda.Event(enable_timing=True)
-        ev3.record()
-        rt.result_into(seq, dests, bank, wait=False)
-    else:
-        rt.result_into(seq, dests, bank)
-    if _DEBUG:
-        _logger().info("libstrix: npu layer %d bank %d rows %d: NPU %.1f ms", layer.layer_idx, bank, k, rt.busy_ms(seq, bank))
-    if stats is not None:
-        st = rt.take_stats()  # this chain's delta (chains != 1: see the wake)
-        i = 3 * shape
-        stats["chains"].append({
-            "layer": layer.layer_idx, "bank": bank, "rows": k,
-            "chains": st[i], "busy_ms": st[i + 1] / 1e6, "k2d_ms": st[i + 2] / 1e6,
-            "ev": ev, "ev2": ev2, "ev3": ev3,
-        })
-    return tuple(out)
+        tail_x = x[k:]
+        for out, mod in zip(outs, mods):
+            r = mod(tail_x)
+            out[k:].copy_(r[0] if isinstance(r, tuple) else r)
+    return tuple(_State.group.assemble_qwen4_into(layer.layer_idx, shape, seq, bank, k, outs))
 
 
 def _clone(obj, seen=None):
@@ -382,6 +476,7 @@ def _bank_contexts(a: int, n: int):
     if mamba_ctx is not None and getattr(mamba_ctx, "aligned_state_indices", None) is not None:
         full_slots = mamba_ctx.compute_aligned_state_indices(ib.seq_lens, r).clone()
     full_seq_lens = ib.seq_lens[:r].clone() if prefix_caching else None
+    full_ckpts = getattr(ib, "mamba_prefill_checkpoints", None) if prefix_caching else None
     slot_modules = _slot_modules() if prefix_caching else ()
     ctxs = []
     for b, sl in enumerate(slices):
@@ -392,6 +487,28 @@ def _bank_contexts(a: int, n: int):
             import dataclasses
 
             sub = dataclasses.replace(sub, max_query_len=int(sub.num_scheduled_tokens.max()))
+        if full_ckpts is not None:
+            import dataclasses
+
+            tok0 = sl.token_slice.start or 0
+            tok1 = sl.token_slice.stop
+            r0 = sl.request_slice.start or 0
+            r1 = sl.request_slice.stop
+            bank_ckpts = {}
+            for gid, row_map in full_ckpts.items():
+                sub_map = {}
+                for req_row, (ckpt_off, state_idx) in row_map.items():
+                    if r0 <= req_row < r1:
+                        rt0 = int(ib.query_start_loc_np[req_row])
+                        rt1 = int(ib.query_start_loc_np[req_row + 1])
+                        b_start = max(rt0, tok0)
+                        b_stop = min(rt1, tok1)
+                        local_off = ckpt_off - (b_start - rt0)
+                        if 0 < local_off <= (b_stop - b_start):
+                            sub_map[req_row - r0] = (local_off, state_idx)
+                if sub_map:
+                    bank_ckpts[gid] = sub_map
+            sub = dataclasses.replace(sub, mamba_prefill_checkpoints=bank_ckpts or None)
         slots = st["slot_mappings"][:, sl.token_slice]
         if full_slots is not None:
             # The context class has __slots__: swap the method on the class for
@@ -472,6 +589,7 @@ def forward(model, input_ids, positions, query_start_loc, ngram_context, inputs_
     stats = None
     if _STATS:
         stats = {"chains": [], "banks": [], "marks": [], "wake": None, "t0": time.perf_counter()}
+        _State.group.set_stats(True)
         m = torch.cuda.Event(enable_timing=True)
         m.record()
         stats["marks"].append((-2, -1, m))
@@ -528,15 +646,12 @@ def forward(model, input_ids, positions, query_start_loc, ngram_context, inputs_
         else:
             hs[b], bi, inj[b] = hc.mix(hs[b])
         bo[b] = None
-        seq, k, ev = None, 0, None
+        seq, k = None, 0
         if kick and layer.layer_idx in _State.layers:
             k = _npu_rows(bi.shape[0])
             if k:
-                seq = rt.kick(layer.layer_idx, _State.layers[layer.layer_idx], bi[:k], b)
-                if stats is not None:
-                    ev = torch.cuda.Event(enable_timing=True)
-                    ev.record()
-        pre[b] = (bi, seq, k, ev)
+                seq = _kick(layer.layer_idx, _State.layers[layer.layer_idx], bi[:k], b)
+        pre[b] = (bi, seq, k)
 
     # The wake chain ran during layers 0-1; retire it before bank 0 is reused.
     rt.wait(wake, 0)
@@ -562,11 +677,11 @@ def forward(model, input_ids, positions, query_start_loc, ngram_context, inputs_
         nxt = layers[idx + 1] if idx + 1 < len(layers) else None
         stack = ds[idx] if idx < len(ds) else None
         for b in (0, 1):
-            bi, seq, k, ev = pre[b]
+            bi, seq, k = pre[b]
             pre[b] = None
             given = None
             if seq is not None:
-                given = _assemble(layer, rt, _State.layers[idx], seq, b, k, bi, ev, stats)
+                given = _assemble(layer, rt, _State.layers[idx], seq, b, k, bi)
             try:
                 with nullcontext() if ctx[b] is None else override_forward_context(ctx[b]):
                     attn_out = _run_mixer(layer, bi, pos[b], given)
@@ -618,16 +733,17 @@ def forward(model, input_ids, positions, query_start_loc, ngram_context, inputs_
         rt.check()
     except RuntimeError as e:
         _State.failed = True
-        _State.rt = None
+        _State.rt = _State.group = None
         _logger().error("libstrix: npu prefill off after a failed NPU chain: %s", e)
         raise
     if stats is not None:
         # All events are complete now (the synchronize above); read them.
-        for c in stats["chains"]:
-            if c["ev"] is not None:
-                c["window_ms"] = c["ev"].elapsed_time(c["ev2"])
-                c["wait_ms"] = c["ev2"].elapsed_time(c["ev3"])
-            del c["ev"], c["ev2"], c["ev3"]
+        for layer_idx, b, k, chains, busy, k2d, window, wait in _State.group.take_chains():
+            c = {"layer": layer_idx, "bank": b, "rows": k, "chains": chains, "busy_ms": busy, "k2d_ms": k2d}
+            if not math.isnan(window):
+                c["window_ms"] = window  # GPU work between the kick and the wait
+                c["wait_ms"] = wait
+            stats["chains"].append(c)
         marks = stats.pop("marks")
         prev = None
         for idx, b, m in marks:
@@ -680,6 +796,21 @@ def install_step_capture(cls) -> None:
     cls.prepare_attn = prepare_attn
 
 
+_VALID_MODES = ("auto", "unsplit", "banks", "banks3")
+
+
+def mode(hidden_size: int | None = None) -> str:
+    """STRIX_NPU_QWEN4_MODE parsed: 'unsplit', 'banks', 'banks3', or 'auto'
+    (default: 'banks3' for hidden_size == 2048 such as Qwen4-35B-A3B, 'banks'
+    for hidden_size == 2560 such as Qwen3.8-Flash-Next)."""
+    raw = os.environ.get("STRIX_NPU_QWEN4_MODE", "auto").strip().lower() or "auto"
+    if raw not in _VALID_MODES:
+        raise ValueError(f"STRIX_NPU_QWEN4_MODE: unknown {raw!r}; use auto, unsplit, banks, or banks3")
+    if raw == "auto" and hidden_size is not None:
+        return "banks3" if hidden_size == 2048 else "banks"
+    return raw
+
+
 def register() -> None:
     if not enabled():
         return
@@ -690,6 +821,7 @@ def register() -> None:
         return
     from vllm.config import CUDAGraphMode
 
+    req_mode = mode()  # validate STRIX_NPU_QWEN4_MODE at startup
     install_step_capture(MambaHybridModelState)
 
     cls = qm.Qwen4ExpForConditionalGeneration
@@ -697,6 +829,19 @@ def register() -> None:
 
     def patched(self, input_ids, positions, intermediate_tensors=None, inputs_embeds=None, **kwargs):
         inner = self.language_model.model
+        m = mode(int(inner.config.hidden_size))
+        if m == "unsplit":
+            from strix_vllm import qwen4_unsplit_npu
+
+            return qwen4_unsplit_npu.maybe_forward(
+                self, inner, orig, input_ids, positions, intermediate_tensors, inputs_embeds, **kwargs
+            )
+        if m == "banks3":
+            from strix_vllm import qwen4_banks3_npu
+
+            return qwen4_banks3_npu.maybe_forward(
+                self, inner, orig, input_ids, positions, intermediate_tensors, inputs_embeds, **kwargs
+            )
         n = positions.shape[-1]
         st = _State.step
         from vllm.forward_context import get_forward_context, is_forward_context_available
@@ -751,4 +896,30 @@ def register() -> None:
         return orig(self, input_ids, positions, intermediate_tensors, inputs_embeds, **kwargs)
 
     cls.forward = npu.releases_kv_reserve(patched)
-    _logger().info("libstrix: npu prefill patch installed (%s)", "STRIX_ENABLE=npu" if npu.forced() else f"{npu.DEVICE} found")
+
+    causal_cls = qm.Qwen4ExpForCausalLM
+    causal_orig = causal_cls.forward
+
+    def patched_causal(self, input_ids, positions, intermediate_tensors=None, inputs_embeds=None, **kwargs):
+        inner = self.model
+        m = mode(int(inner.config.hidden_size))
+        if m == "unsplit":
+            from strix_vllm import qwen4_unsplit_npu
+
+            return qwen4_unsplit_npu.maybe_forward(
+                self, inner, causal_orig, input_ids, positions, intermediate_tensors, inputs_embeds, **kwargs
+            )
+        if m == "banks3":
+            from strix_vllm import qwen4_banks3_npu
+
+            return qwen4_banks3_npu.maybe_forward(
+                self, inner, causal_orig, input_ids, positions, intermediate_tensors, inputs_embeds, **kwargs
+            )
+        return causal_orig(self, input_ids, positions, intermediate_tensors, inputs_embeds, **kwargs)
+
+    causal_cls.forward = npu.releases_kv_reserve(patched_causal)
+    _logger().info(
+        "libstrix: npu prefill patch installed (%s, mode=%s)",
+        "STRIX_ENABLE=npu" if npu.forced() else f"{npu.DEVICE} found",
+        req_mode,
+    )

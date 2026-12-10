@@ -3,10 +3,7 @@
 must depend on host counts alone (graph-safe):
 
 - `raon1_decode`: the MLA decode split count, the query split and the
-  geometry gate of the forward_mqa swap (fork fallback for anything else);
-- `raon1_mini.moe_prefer_gemv`: Triton GEMVs for plain decode and small
-  multi-request verify batches, the HIP experts otherwise, from the forward
-  context's attention metadata.
+  geometry gate of the forward_mqa swap (fork fallback for anything else).
 """
 
 import sys
@@ -167,33 +164,13 @@ def _mla_md(decodes, tokens, prefills=0):
                            num_prefills=prefills, decode=object() if decodes else None)
 
 
-@pytest.mark.parametrize(
-    "reqs,qlen,gemv",
-    [
-        (1, 1, True), (2, 1, False), (4, 1, False), (8, 1, False), (16, 1, False),
-        (1, 4, False), (1, 6, False), (1, 8, False),  # one request's verify: HIP
-        (2, 4, True), (4, 2, True),  # several requests, <= 8 tokens: GEMV
-        (4, 4, False), (8, 4, False),
-    ],
-)
-def test_moe_prefer_gemv(forward_context, reqs, qlen, gemv):
-    gdn = SimpleNamespace(num_decodes=reqs, num_decode_tokens=reqs * qlen, num_prefills=0)
-    forward_context({"layers.0.self_attn": gdn, "layers.3.self_attn.attn": _mla_md(
-        reqs, reqs * qlen)})
-    assert raon1_mini.decode_shape() == (reqs, qlen)
-    assert raon1_mini.moe_prefer_gemv(reqs * qlen) is gemv
-
-
-def test_moe_prefer_gemv_unknown_shapes(forward_context):
+def test_decode_shape_unknown(forward_context):
     forward_context({"a": _mla_md(2, 2, prefills=1)})  # mixed batch
     assert raon1_mini.decode_shape() is None
-    assert not raon1_mini.moe_prefer_gemv(2)
     forward_context({"a": _mla_md(0, 0, prefills=1)})  # prefill only
-    assert not raon1_mini.moe_prefer_gemv(5)
+    assert raon1_mini.decode_shape() is None
     forward_context([{"a": _mla_md(1, 1)}])  # microbatches
-    assert not raon1_mini.moe_prefer_gemv(1)
-    forward_context({"a": _mla_md(4, 4)})
-    assert not raon1_mini.moe_prefer_gemv(3)  # token count disagrees
+    assert raon1_mini.decode_shape() is None
     forward_context(None)
     assert raon1_mini.decode_shape() is None
 

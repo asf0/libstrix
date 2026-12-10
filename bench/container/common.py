@@ -48,6 +48,26 @@ def recipe_command(recipe: str) -> list[str]:
     return [str(c) for c in svc.get("command", [])]
 
 
+def recipe_env(recipe: str) -> dict[str, str]:
+    """The recipe service's environment with `${VAR:-default}` at its default,
+    over the service it `extends` (a layered target: its base recipe)."""
+    import yaml
+
+    def service_env(path: Path, name: str | None) -> dict[str, str]:
+        services = yaml.safe_load(open(path))["services"]
+        svc = services[name] if name else next(iter(services.values()))
+        base = {}
+        if "extends" in svc:
+            ext = svc["extends"]
+            base = service_env(path.parent / ext.get("file", path.name), ext["service"])
+        env = svc.get("environment") or {}
+        if isinstance(env, list):
+            env = dict(e.split("=", 1) if "=" in e else (e, "") for e in env)
+        return {**base, **{k: re.sub(r"\$\{\w+:?-([^}]*)\}", r"\1", str(v)) for k, v in env.items()}}
+
+    return service_env(RECIPES / recipe.split("+")[0], None)
+
+
 def cache_tmpfs_override(recipe: str) -> Path:
     """Compose override that makes /cache a sized tmpfs for this recipe.
 
@@ -64,7 +84,7 @@ def cache_tmpfs_override(recipe: str) -> Path:
         "    volumes: !override\n"
         "      - ${MODELS:-./models}:/models:ro\n"
         "    tmpfs:\n"
-        "      - /cache:size=${CACHE_SIZE:-8g},mode=1777\n"
+        "      - /cache:size=${CACHE_SIZE:-8g},mode=1777,exec\n"
     )
     return path
 
@@ -184,7 +204,7 @@ class Server:
         out = {}
         for key, pat in (
             ("weights_gib", r"Model loading took ([\d.]+) GiB"),
-            ("kv_gib", r"Available KV cache memory: ([\d.]+) GiB"),
+            ("kv_gib", r"(?:Available KV cache memory: |KV cache size fixed \()([\d.]+) GiB"),
             ("kv_tokens", r"GPU KV cache size: ([\d,]+) tokens"),
             ("max_requests", r"Maximum concurrency for [\d,]+ tokens per request: ([\d.]+)x"),
         ):

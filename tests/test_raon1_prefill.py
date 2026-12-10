@@ -49,6 +49,7 @@ HEADS = 40
 MARGIN = 1.10
 SIDE_LIBS = {
     "raon_moe_mxfp8_wmma": "STRIX_MOE_PREFILL_LIB",
+    "raon_route_layout": "STRIX_RAON_ROUTE_LIB",
     "kda_chunk_fwd_k128_v128_c64_bf16": "STRIX_KDA_CHUNK_LIB",
 }
 _SIDE_OPS: dict[str, object] = {}
@@ -69,17 +70,23 @@ def _side_op(op: str):
     return _SIDE_OPS[op]
 
 
+_SENTINEL = object()
+
+
 @pytest.fixture(autouse=True)
 def _side_libs():
     swapped = []
     for op in SIDE_LIBS:
         side = _side_op(op)
         if side is not None:
-            swapped.append((op, getattr(torch.ops.strix, op)))
+            swapped.append((op, getattr(torch.ops.strix, op, _SENTINEL)))
             setattr(torch.ops.strix, op, side)
     yield
     for op, builtin in swapped:
-        setattr(torch.ops.strix, op, builtin)
+        if builtin is _SENTINEL:
+            delattr(torch.ops.strix, op)
+        else:
+            setattr(torch.ops.strix, op, builtin)
 LOWER_BOUND = -5.0
 
 
@@ -586,3 +593,448 @@ def test_raon_moe_prefill(tokens, experts, tile):
     e_r, e_i = _errors(down_r[rows], ref), _errors(down_i[rows], ref)
     _report(f"Raon MoE prefill T {tokens} E {experts} tile {tile}: w2 out", {"strix": e_r, "inkling": e_i})
     _no_worse(e_r, e_i, "raon moe", 1e-6)
+
+
+def _has_op(name: str) -> bool:
+    try:
+        getattr(torch.ops.strix, name)
+        return True
+    except (AttributeError, RuntimeError):
+        return False
+
+
+def _route_layout_call(
+    x: torch.Tensor,
+    router_bf16: torch.Tensor,
+    bias: torch.Tensor,
+    topk: int,
+    route_scale: float,
+    renormalize: bool,
+    tile: int,
+    max_ctas: int,
+    padding: torch.Tensor | None = None,
+    bounds: torch.Tensor | None = None,
+    with_x16: bool = False,
+):
+    tokens, hidden = x.shape
+    experts = router_bf16.shape[0]
+    num_local = int(bounds[1] - bounds[0]) if bounds is not None else experts
+    rows_n = tile * max_ctas
+    src2dst = torch.full((tokens * topk,), -7, dtype=torch.int32, device="cuda")
+    gammas = torch.zeros(rows_n, dtype=torch.float32, device="cuda")
+    rows = torch.full((tokens * topk,), -7, dtype=torch.int32, device="cuda")
+    tiles = torch.full((2 * max_ctas + 3,), -7, dtype=torch.int32, device="cuda")
+    row_token = torch.zeros(rows_n, dtype=torch.int32, device="cuda")
+    weights = torch.empty((tokens, topk), dtype=torch.float32, device="cuda")
+    ws = torch.zeros(1024, dtype=torch.int32, device="cuda")
+    counts = torch.zeros(num_local, dtype=torch.int32, device="cuda")
+    x16 = torch.empty((tokens, hidden), dtype=torch.float16, device="cuda") if with_x16 else None
+    torch.ops.strix.raon_route_layout(
+        src2dst,
+        gammas,
+        rows,
+        tiles,
+        row_token,
+        weights,
+        ws,
+        counts,
+        x,
+        router_bf16,
+        bias,
+        bounds,
+        padding,
+        x16,
+        None,
+        topk,
+        float(route_scale),
+        bool(renormalize),
+        tile,
+        max_ctas,
+    )
+    assert int(ws.abs().sum()) == 0, "ws left non-zero"
+    assert int(counts.abs().sum()) == 0, "counts left non-zero"
+    return types.SimpleNamespace(
+        src2dst=src2dst,
+        gammas=gammas,
+        rows=rows,
+        tiles=tiles,
+        row_token=row_token,
+        weights=weights,
+        x16=x16,
+    )
+
+
+@pytest.mark.parametrize(
+    "tokens,experts,tile,renormalize,route_scale,with_x16",
+    [
+        (1, 128, 64, True, 1.0, False),
+        (16, 128, 64, True, 2.5, True),
+        (64, 128, 64, True, 2.5, True),
+        (65, 128, 64, True, 2.5, True),
+        (256, 128, 128, True, 2.5, True),
+        (1024, 128, 128, True, 1.0, True),
+        (2048, 128, 256, True, 2.5, True),
+        (300, 32, 64, False, 1.5, False),
+    ],
+)
+def test_raon_route_layout(tokens, experts, tile, renormalize, route_scale, with_x16):
+    """`raon_route_layout` across small (<= 64) and large (> 64) token counts
+    against the fork's `select_experts` + `expert_layout` (and bitwise
+    against `raon_route_bf16` for T <= 64)."""
+    if not _has_op("raon_route_layout"):
+        pytest.skip("raon_route_layout not built")
+    from vllm.models.inkling2.amd.ops.triton_bmm import expert_plan
+    from vllm.models.raon1_mini.amd.ops.moe import expert_layout, select_experts
+
+    hidden, topk = 2560, 6
+    g = torch.Generator(device="cuda").manual_seed(tokens + experts + tile)
+    x = (torch.randn(tokens, hidden, device="cuda", generator=g) * 0.4).bfloat16()
+    router = (torch.randn(experts, hidden, device="cuda", generator=g) * 0.05).bfloat16()
+    bias = torch.randn(experts, device="cuda", generator=g) * 0.1
+    plan = expert_plan(tokens, topk, experts, tile)
+
+    top_ref, w_ref = select_experts(x, router.float(), bias, topk, renormalize, route_scale)
+    ref = expert_layout(top_ref, w_ref, experts, 0, plan.tile, plan.max_ctas)
+    got = _route_layout_call(
+        x, router, bias, topk, route_scale, renormalize, plan.tile, plan.max_ctas, with_x16=with_x16
+    )
+
+    # Tiles metadata, src2dst, gammas, row_token, weights.
+    nt_ref = int(ref.tiles[2 * plan.max_ctas])
+    nt_got = int(got.tiles[2 * plan.max_ctas])
+    assert nt_got == nt_ref
+    assert torch.equal(got.tiles[2 * plan.max_ctas : 2 * plan.max_ctas + 3], ref.tiles[2 * plan.max_ctas : 2 * plan.max_ctas + 3])
+    assert torch.equal(got.tiles[:nt_got], ref.tiles[:nt_ref])
+    assert torch.equal(
+        got.tiles[plan.max_ctas : plan.max_ctas + nt_got],
+        ref.tiles[plan.max_ctas : plan.max_ctas + nt_ref],
+    )
+    assert torch.equal(got.src2dst, ref.src2dst)
+    routed = int(got.tiles[2 * plan.max_ctas + 2])
+    assert torch.equal(got.rows[:routed], ref.rows[:routed])
+    ok = got.src2dst >= 0
+    got_dst = got.src2dst[ok].long()
+    assert torch.equal(got.row_token[got_dst], ref.row_token[got_dst])
+    torch.testing.assert_close(got.weights, ref.weights, atol=1e-5, rtol=1e-5)
+    torch.testing.assert_close(got.gammas[got_dst], ref.gammas[got_dst], atol=1e-5, rtol=1e-5)
+
+    if tokens <= 64 and renormalize and _has_op("raon_route_bf16"):
+        ids_d = torch.empty(tokens * topk, dtype=torch.int32, device="cuda")
+        wts_d = torch.empty(tokens * topk, dtype=torch.float32, device="cuda")
+        parts = torch.empty(
+            torch.ops.strix.raon_route_partials(tokens, hidden, experts),
+            dtype=torch.float32,
+            device="cuda",
+        )
+        ctrs = torch.zeros(64, dtype=torch.int32, device="cuda")
+        torch.ops.strix.raon_route_bf16(
+            ids_d, wts_d, parts, ctrs, x, router, bias, None, topk, float(route_scale)
+        )
+        assert torch.equal(
+            got.weights.reshape(-1).view(torch.int32), wts_d.view(torch.int32)
+        ), "T <= 64 weights differ bitwise from raon_route_bf16"
+
+    if with_x16:
+        assert got.x16 is not None
+        xf = x.float()
+        ref_x16 = torch.where(xf.abs() < 2.0**-14, torch.trunc(xf * 2.0**24) / 2.0**24, xf).half()
+        assert torch.equal(got.x16, ref_x16)
+
+
+@pytest.mark.parametrize("tokens", [40, 200])
+def test_raon_route_layout_padding_and_ties(tokens):
+    """Padding masks (partial and all-padded num_tiles == 0), EP bounds,
+    and deterministic tie-breaking toward lower expert indices."""
+    if not _has_op("raon_route_layout"):
+        pytest.skip("raon_route_layout not built")
+    from vllm.models.inkling2.amd.ops.triton_bmm import expert_plan
+    from vllm.models.raon1_mini.amd.ops.moe import expert_layout, select_experts
+
+    hidden, experts, topk, tile = 2560, 128, 6, 64
+    g = torch.Generator(device="cuda").manual_seed(99 + tokens)
+    x = (torch.randn(tokens, hidden, device="cuda", generator=g) * 0.4).bfloat16()
+    router = (torch.randn(experts, hidden, device="cuda", generator=g) * 0.05).bfloat16()
+    bias = torch.randn(experts, device="cuda", generator=g) * 0.1
+    plan = expert_plan(tokens, topk, experts, tile)
+
+    # Partial padding + local bounds [32, 96).
+    pad = torch.zeros(tokens, dtype=torch.bool, device="cuda")
+    pad[::4] = True
+    bounds = torch.tensor([32, 96], dtype=torch.int32, device="cuda")
+    top_ref, w_ref = select_experts(x, router.float(), bias, topk, True, 2.5)
+    ref = expert_layout(top_ref, w_ref, 64, 32, plan.tile, plan.max_ctas, is_padding=pad)
+    got = _route_layout_call(
+        x, router, bias, topk, 2.5, True, plan.tile, plan.max_ctas, padding=pad, bounds=bounds
+    )
+    assert torch.equal(got.src2dst, ref.src2dst)
+    assert bool((got.src2dst.view(tokens, topk)[pad] == -1).all())
+    assert torch.equal(
+        got.tiles[2 * plan.max_ctas : 2 * plan.max_ctas + 3],
+        ref.tiles[2 * plan.max_ctas : 2 * plan.max_ctas + 3],
+    )
+
+    # All-padded batch -> num_tiles == 0, routed == 0, all src2dst == -1.
+    all_pad = torch.ones(tokens, dtype=torch.bool, device="cuda")
+    got_empty = _route_layout_call(
+        x, router, bias, topk, 2.5, True, plan.tile, plan.max_ctas, padding=all_pad
+    )
+    assert int(got_empty.tiles[2 * plan.max_ctas]) == 0
+    assert int(got_empty.tiles[2 * plan.max_ctas + 1]) == 0
+    assert int(got_empty.tiles[2 * plan.max_ctas + 2]) == 0
+    assert bool((got_empty.src2dst == -1).all())
+
+    # Tie-breaking: zero logits and equal bias -> experts 0..topk-1 in ascending order.
+    zero_w = torch.zeros_like(router)
+    eq_bias = torch.zeros_like(bias)
+    got_tie = _route_layout_call(
+        x, zero_w, eq_bias, topk, 1.0, True, plan.tile, plan.max_ctas
+    )
+    tiles_per_expert = (tokens + plan.tile - 1) // plan.tile
+    nt = int(got_tie.tiles[2 * plan.max_ctas])
+    assert nt == topk * tiles_per_expert
+    expected_tiles = torch.arange(topk, dtype=torch.int32, device="cuda").repeat_interleave(
+        tiles_per_expert
+    )
+    assert torch.equal(got_tie.tiles[:nt], expected_tiles)
+
+
+@pytest.mark.parametrize("ktile", [False, True])
+@pytest.mark.parametrize("tokens,tile", [(400, 64), (1500, 128), (3000, 256)])
+def test_raon_moe_prefill_configs_and_x16(tokens, tile, ktile):
+    """`raon_moe_mxfp8_wmma` configs (BM=64/128/256), ktile 5-D weights, and
+    fp16 `x16` input for w13 match `mxfp8_moe_wmma` bit for bit."""
+    from strix_vllm import raon1_moe_layout as layout
+    from strix_vllm.raon1_prefill import _wmma_v2_ok
+    from vllm.models.inkling2.amd.ops.triton_bmm import expert_plan
+    from vllm.models.raon1_mini.amd.ops.moe import expert_layout, select_experts
+
+    if not _wmma_v2_ok():
+        pytest.skip("raon_moe_mxfp8_wmma v2 args not built")
+
+    experts, hidden, inter, topk = 16, 2560, 1088, 6
+    w13, s13 = _mxfp8_experts(experts, 2 * inter, hidden, seed=tokens + 10)
+    w2, s2 = _mxfp8_experts(experts, hidden, inter, seed=tokens + 11)
+    g = torch.Generator(device="cuda").manual_seed(tokens + 12)
+    x = (torch.randn(tokens, hidden, device="cuda", generator=g) * 0.3).bfloat16()
+    router = torch.randn(experts, hidden, device="cuda", generator=g) * 0.05
+    bias = torch.randn(experts, device="cuda", generator=g) * 0.1
+    plan = expert_plan(tokens, topk, experts, tile)
+    top, weights = select_experts(x, router, bias, topk, True, 1.0)
+    routing = expert_layout(top, weights, experts, 0, plan.tile, plan.max_ctas)
+    ones = torch.ones(plan.rows, device="cuda")
+    rows = routing.src2dst.long()
+
+    act_ref = torch.empty(plan.rows, inter, dtype=torch.bfloat16, device="cuda")
+    torch.ops.strix.mxfp8_moe_wmma(
+        act_ref, x, w13, s13, routing.tiles, plan.max_ctas, plan.tile, ones, GATE_CAP, UP_CAP,
+        routing.row_token,
+    )
+    down_ref = torch.empty(plan.rows, hidden, dtype=torch.bfloat16, device="cuda")
+    torch.ops.strix.mxfp8_moe_wmma(
+        down_ref, act_ref, w2, s2, routing.tiles, plan.max_ctas, plan.tile
+    )
+
+    if ktile:
+        w13_in, w2_in = w13.clone(), w2.clone()
+        layout.pack_(w13_in)
+        layout.pack_(w2_in)
+        w13_in = layout.ktile_view(w13_in)
+        w2_in = layout.ktile_view(w2_in)
+    else:
+        w13_in, w2_in = w13, w2
+
+    xf = x.float()
+    x16 = torch.where(xf.abs() < 2.0**-14, torch.trunc(xf * 2.0**24) / 2.0**24, xf).half()
+
+    cfgs = (0, 2, 3) if tile >= 128 else (0, 2, 3, 4)
+    for cfg in cfgs:
+        act_h = torch.empty(plan.rows, inter, dtype=torch.float16, device="cuda")
+        torch.ops.strix.raon_moe_mxfp8_wmma(
+            act_h, x16, w13_in, s13, routing.tiles, plan.max_ctas, plan.tile, ones, GATE_CAP,
+            UP_CAP, routing.row_token, cfg,
+        )
+        down_r = torch.empty(plan.rows, hidden, dtype=torch.bfloat16, device="cuda")
+        torch.ops.strix.raon_moe_mxfp8_wmma(
+            down_r, act_h, w2_in, s2, routing.tiles, plan.max_ctas, plan.tile, None, 0.0, 0.0,
+            None, cfg,
+        )
+        assert torch.equal(down_r[rows], down_ref[rows]), f"cfg={cfg} ktile={ktile} differs"
+
+
+@pytest.mark.parametrize("cfg", [0, 2, 3])
+@pytest.mark.parametrize("tokens,tile", [(400, 64), (1500, 128), (3000, 256)])
+def test_raon_moe_prefill_fused_combine(tokens, tile, cfg):
+    """Fused w2 combine epilogue (`comb_acc`, `comb_row_token`, `ws`, `shared`,
+    `steer`, `alpha`) against unfused w2 + `raon_combine_bf16` and fp32 ref."""
+    from strix_vllm.raon1_prefill import _wmma_v2_ok
+    from vllm.models.inkling2.amd.ops.triton_bmm import expert_plan
+    from vllm.models.raon1_mini.amd.ops.moe import expert_layout, select_experts
+
+    if not _wmma_v2_ok():
+        pytest.skip("raon_moe_mxfp8_wmma v2 args not built")
+
+    experts, hidden, inter, topk = 16, 2560, 1088, 6
+    w13, s13 = _mxfp8_experts(experts, 2 * inter, hidden, seed=tokens + 20)
+    w2, s2 = _mxfp8_experts(experts, hidden, inter, seed=tokens + 21)
+    g = torch.Generator(device="cuda").manual_seed(tokens + 22)
+    x = (torch.randn(tokens, hidden, device="cuda", generator=g) * 0.3).bfloat16()
+    router = torch.randn(experts, hidden, device="cuda", generator=g) * 0.05
+    bias = torch.randn(experts, device="cuda", generator=g) * 0.1
+    shared = (torch.randn(tokens, hidden, device="cuda", generator=g) * 0.2).bfloat16()
+    steer_f32 = torch.randn(hidden, device="cuda", generator=g) * 0.1
+    steer_bf16 = steer_f32.bfloat16()
+    alpha = 1.0
+
+    plan = expert_plan(tokens, topk, experts, tile)
+    top, weights = select_experts(x, router, bias, topk, True, 2.5)
+    routing = expert_layout(top, weights, experts, 0, plan.tile, plan.max_ctas)
+    ones = torch.ones(plan.rows, device="cuda")
+
+    act_h = torch.empty(plan.rows, inter, dtype=torch.float16, device="cuda")
+    torch.ops.strix.raon_moe_mxfp8_wmma(
+        act_h, x, w13, s13, routing.tiles, plan.max_ctas, plan.tile, ones, GATE_CAP, UP_CAP,
+        routing.row_token, cfg,
+    )
+    down = torch.empty(plan.rows, hidden, dtype=torch.bfloat16, device="cuda")
+    torch.ops.strix.raon_moe_mxfp8_wmma(
+        down, act_h, w2, s2, routing.tiles, plan.max_ctas, plan.tile, None, 0.0, 0.0, None, cfg
+    )
+
+    ws = torch.zeros(1024, dtype=torch.int32, device="cuda")
+    for steer in (None, steer_f32, steer_bf16):
+        ref = torch.empty(tokens, hidden, dtype=torch.bfloat16, device="cuda")
+        torch.ops.strix.raon_combine_bf16(
+            ref, down, routing.src2dst, weights.reshape(-1), shared, steer, topk, False, alpha
+        )
+        comb_acc = torch.zeros(tokens, hidden, dtype=torch.float32, device="cuda")
+        got = torch.empty(tokens, hidden, dtype=torch.bfloat16, device="cuda")
+        torch.ops.strix.raon_moe_mxfp8_wmma(
+            got,
+            act_h,
+            w2,
+            s2,
+            routing.tiles,
+            plan.max_ctas,
+            plan.tile,
+            routing.gammas,
+            0.0,
+            0.0,
+            None,
+            cfg,
+            comb_acc,
+            routing.row_token,
+            ws,
+            shared,
+            steer,
+            alpha,
+        )
+        assert int(ws.abs().sum()) == 0, "ws left non-zero after fused combine"
+        err = float((got.float() - ref.float()).norm() / ref.float().norm().clamp_min(1e-30))
+        assert err < 5e-3, f"fused combine err={err:.3e}"
+
+    # Empty routing (num_tiles == 0) + invalid row_token safety.
+    empty_tiles = torch.zeros(2 * plan.max_ctas + 3, dtype=torch.int32, device="cuda")
+    bad_rt = torch.full((plan.rows,), -1, dtype=torch.int32, device="cuda")
+    comb_acc = torch.zeros(tokens, hidden, dtype=torch.float32, device="cuda")
+    got_empty = torch.empty(tokens, hidden, dtype=torch.bfloat16, device="cuda")
+    torch.ops.strix.raon_moe_mxfp8_wmma(
+        got_empty,
+        act_h,
+        w2,
+        s2,
+        empty_tiles,
+        plan.max_ctas,
+        plan.tile,
+        routing.gammas,
+        0.0,
+        0.0,
+        None,
+        cfg,
+        comb_acc,
+        bad_rt,
+        ws,
+        shared,
+        steer_f32,
+        alpha,
+    )
+    assert int(ws.abs().sum()) == 0
+    ref_empty = (shared.float() + alpha * steer_f32).bfloat16()
+    assert torch.equal(got_empty, ref_empty)
+
+
+def test_raon_prefill_wrappers_and_optouts(monkeypatch):
+    """`raon1_prefill._route_prefill`, `routed_layout`, `moe_forward`, and
+    `STRIX_DISABLE=raon1_prefill_route` / opt-in `STRIX_ENABLE=raon1_moe_combine`."""
+    from strix_vllm import raon1_prefill
+    from vllm.models.inkling2.amd.ops.triton_bmm import expert_plan
+    from vllm.models.raon1_mini.amd.ops.moe import expert_layout, select_experts
+
+    tokens, experts, hidden, inter, topk = 128, 16, 2560, 1088, 6
+    w13, s13 = _mxfp8_experts(experts, 2 * inter, hidden, seed=71)
+    w2, s2 = _mxfp8_experts(experts, hidden, inter, seed=72)
+    g = torch.Generator(device="cuda").manual_seed(73)
+    x = (torch.randn(tokens, hidden, device="cuda", generator=g) * 0.3).bfloat16()
+    router = (torch.randn(experts, hidden, device="cuda", generator=g) * 0.05).bfloat16()
+    bias = torch.randn(experts, device="cuda", generator=g) * 0.1
+
+    route_calls = []
+
+    def fake_route(xx, tile, max_ctas):
+        route_calls.append((xx.shape[0], tile))
+        top, w = select_experts(xx, router.float(), bias, topk, True, 2.5)
+        return expert_layout(top, w, experts, 0, tile, max_ctas)
+
+    mod = types.SimpleNamespace(
+        gate=types.SimpleNamespace(
+            weight=router,
+            e_score_correction_bias=bias,
+            topk=topk,
+            route_scale=2.5,
+            renormalize=True,
+        ),
+        experts=types.SimpleNamespace(
+            w13_weight=w13,
+            w13_weight_scale=s13,
+            w2_weight=w2,
+            w2_weight_scale=s2,
+            gate_cap=GATE_CAP,
+            up_cap=UP_CAP,
+            topk=topk,
+            num_experts=experts,
+            counts=torch.zeros(experts, dtype=torch.int32, device="cuda"),
+            plan=lambda t: expert_plan(t, topk, experts, 64),
+        ),
+        shared_experts=None,
+        reasoning_effort_steering=None,
+        route=fake_route,
+    )
+
+    # With HIP routing on, self.route is NOT called.
+    if _has_op("raon_route_layout"):
+        down, src2dst, wts = raon1_prefill.routed_layout(mod, x)
+        assert not route_calls and down.shape[1] == hidden and src2dst.numel() == tokens * topk
+        assert wts.shape == (tokens, topk)
+
+    # With STRIX_DISABLE=raon1_prefill_route, self.route IS called.
+    monkeypatch.setenv("STRIX_DISABLE", "raon1_prefill_route")
+    down2, _, _ = raon1_prefill.routed_layout(mod, x)
+    assert len(route_calls) == 1 and down2.shape[1] == hidden
+
+    # moe_forward fused combine (opt-in STRIX_ENABLE=raon1_moe_combine) vs fallback.
+    if raon1_prefill._wmma_v2_ok():
+        fork_calls = []
+        monkeypatch.setitem(
+            raon1_prefill._FORK,
+            "moe_forward",
+            lambda self_, xx, a=0.0: (fork_calls.append(xx.shape[0]) or torch.zeros_like(xx)),
+        )
+        monkeypatch.delenv("STRIX_DISABLE", raising=False)
+        monkeypatch.delenv("STRIX_ENABLE", raising=False)
+        _ = raon1_prefill.moe_forward(mod, x)
+        assert len(fork_calls) == 1
+        monkeypatch.setenv("STRIX_ENABLE", "raon1_moe_combine")
+        out_fused = raon1_prefill.moe_forward(mod, x)
+        assert len(fork_calls) == 1 and out_fused.shape == (tokens, hidden)
+        monkeypatch.setenv("STRIX_DISABLE", "raon1_moe_combine")
+        _ = raon1_prefill.moe_forward(mod, x)
+        assert len(fork_calls) == 2

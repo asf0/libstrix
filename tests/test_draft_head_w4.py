@@ -173,6 +173,15 @@ def test_install_w4_head_gpu(group):
     w = (torch.randn(v, k, device="cuda") * 0.02).to(torch.bfloat16)
     head = types.SimpleNamespace(weight=w, tp_size=1)
     model = _fake_draft(w)
+    orig_cc = model.compute_candidates
+    orig_calls = 0
+
+    def spy_cc(h):
+        nonlocal orig_calls
+        orig_calls += 1
+        return orig_cc(h)
+
+    model.compute_candidates = spy_cc
     undo = dh.install_w4_head(model, head, group, 64)
     assert undo is not None
     packed, scales = model._strix_draft_head_w4
@@ -186,6 +195,7 @@ def test_install_w4_head_gpu(group):
     # Candidates: the bf16 head's top 16 (peaked logits, as a trained head's).
     h = (w[torch.randint(0, v, (3,), device="cuda")].float() * 40).to(torch.bfloat16)
     ids, vals = model.compute_candidates(h)
+    assert orig_calls == 0, "w4 draft head silently fell back to original compute_candidates"
     ref_vals, ref_ids = torch.topk(_exact(h, w), 16, dim=-1)
     # bf16 logits tie at the cut and two GEMM orders can round one ulp apart:
     # compare the sorted values to an ulp and most of the ids.
@@ -195,6 +205,7 @@ def test_install_w4_head_gpu(group):
     # More rows than the skinny op takes: the original path.
     big = torch.randn(dh.W4_MAX_ROWS + 1, k, device="cuda", dtype=torch.bfloat16)
     ids_big, _ = model.compute_candidates(big)
+    assert orig_calls == 1
     assert ids_big.shape == (dh.W4_MAX_ROWS + 1, 16)
     undo()
     assert "_strix_draft_head_w4" not in vars(model)

@@ -33,9 +33,9 @@ another one).
     cp .env.example .env          # set MODELS=/path/to/your/models
     docker compose -f qwen3.6-35b-a3b.yaml up -d
 
-The \`npu/\` files are overlays for the XDNA2 NPU prefill path, layered over
-the recipe of the same name. Host setup (GPU memory cap, BIOS), the recipe
-table and every override: https://github.com/asf0/libstrix/blob/v$version/docs/docker.md
+The \`nospec/\` files are overlays that turn off speculative decoding when
+layered over the recipe of the same name. Host setup (GPU memory cap, BIOS),
+the recipe table and every override: https://github.com/asf0/libstrix/blob/v$version/docs/docker.md
 What changed in this release: https://github.com/asf0/libstrix/blob/v$version/CHANGELOG.md
 EOF
 mkdir -p "$out"

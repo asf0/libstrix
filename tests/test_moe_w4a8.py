@@ -83,3 +83,88 @@ def test_matches_reference(tokens, block_m, block_n, gemm, activation, scale_dty
         act = F.silu(gate) if activation == "silu" else F.gelu(gate, approximate="tanh")
         ref = act * up
     torch.testing.assert_close(c.float(), ref, rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.parametrize("scale_dtype", [torch.bfloat16, torch.float16])
+# 300 tokens: 37 rows per expert (whole-line B loads); 1200: 150 (plain loads).
+@pytest.mark.parametrize("tokens", [1, 37, 300, 1200])
+@pytest.mark.parametrize("block_n", [256, 128])
+@pytest.mark.parametrize("activation", ["silu", "gelu_tanh"])
+@pytest.mark.parametrize("weighted", [True, False])
+def test_pair_bitwise(tokens, block_n, activation, weighted, scale_dtype):
+    """moe_w4a8_pair against the route it replaces (moe_act_quant_i8 +
+    moe_gemm_w4a8 for w13 with the gate fused, moe_act_quant_i8 +
+    moe_gemm_w4a8 for w2) at the 64x256 tile: the same bits. Qwen4-35B-A3B
+    shapes (hidden 2048, intermediate 512, top-8) on 64 experts."""
+    hidden, inter, top_k = 2048, 512, 8
+    torch.manual_seed(1)
+    w1 = torch.randint(0, 256, (E, 2 * inter, hidden // 2), device="cuda", dtype=torch.uint8)
+    w2 = torch.randint(0, 256, (E, hidden, inter // 2), device="cuda", dtype=torch.uint8)
+    s1 = (torch.rand(E, 2 * inter, hidden // GROUP, device="cuda") * 0.02 + 0.001).to(scale_dtype)
+    s2 = (torch.rand(E, hidden, inter // GROUP, device="cuda") * 0.02 + 0.001).to(scale_dtype)
+    x = torch.randn(tokens, hidden, device="cuda", dtype=torch.bfloat16)
+    x[0, :GROUP] = 0  # an all-zero group takes scale 1
+    topk_ids = torch.stack([torch.randperm(E, device="cuda")[:top_k] for _ in range(tokens)])
+    tw = torch.rand(tokens * top_k, device="cuda") if weighted else None
+    sorted_ids, expert_ids, num_post = align(topk_ids, 64, E)
+    slots = tokens * top_k
+    ops = torch.ops.strix
+    # The route moe_w4a8_pair replaces.
+    qa, sa = act_quant(x)
+    c2 = torch.empty(slots, inter, device="cuda", dtype=torch.bfloat16)
+    ops.moe_gemm_w4a8(c2, qa, sa, w1, s1, sorted_ids, expert_ids, num_post, None, top_k, 64,
+                      256, True, activation)
+    q2, sq2 = act_quant(c2)
+    ref = torch.empty(slots, hidden, device="cuda", dtype=torch.bfloat16)
+    ops.moe_gemm_w4a8(ref, q2, sq2, w2, s2, sorted_ids, expert_ids, num_post, tw, 1, 64, 256,
+                      False, "silu")
+    cache2 = torch.full((slots, inter), float("nan"), device="cuda", dtype=torch.bfloat16)
+    out = torch.full((slots, hidden), float("nan"), device="cuda", dtype=torch.bfloat16)
+    ops.moe_w4a8_pair(cache2, out, x, w1, w2, s1, s2, sorted_ids, expert_ids, num_post, tw,
+                      top_k, 64, block_n, activation)
+    assert torch.equal(out, ref)
+
+
+@pytest.mark.parametrize("tokens", [37, 1200])
+@pytest.mark.parametrize("activation", ["silu", "gelu_tanh"])
+def test_pair_cfgs_bitwise(monkeypatch, tokens, activation):
+    """Every STRIX_MOE_W4A8_CFG (0..9) matches moe_act_quant_i8 + moe_gemm_w4a8
+    bit for bit, and reduce_out=True matches fp32 top-k reduction."""
+    hidden, inter, top_k = 2048, 512, 8
+    torch.manual_seed(2)
+    w1 = torch.randint(0, 256, (E, 2 * inter, hidden // 2), device="cuda", dtype=torch.uint8)
+    w2 = torch.randint(0, 256, (E, hidden, inter // 2), device="cuda", dtype=torch.uint8)
+    s1 = (torch.rand(E, 2 * inter, hidden // GROUP, device="cuda") * 0.02 + 0.001).to(torch.bfloat16)
+    s2 = (torch.rand(E, hidden, inter // GROUP, device="cuda") * 0.02 + 0.001).to(torch.bfloat16)
+    x = torch.randn(tokens, hidden, device="cuda", dtype=torch.bfloat16)
+    x[0, :GROUP] = 0
+    topk_ids = torch.stack([torch.randperm(E, device="cuda")[:top_k] for _ in range(tokens)])
+    tw = torch.rand(tokens * top_k, device="cuda")
+    sorted_ids, expert_ids, num_post = align(topk_ids, 64, E)
+    slots = tokens * top_k
+    ops = torch.ops.strix
+    qa, sa = act_quant(x)
+    c2 = torch.empty(slots, inter, device="cuda", dtype=torch.bfloat16)
+    ops.moe_gemm_w4a8(c2, qa, sa, w1, s1, sorted_ids, expert_ids, num_post, None, top_k, 64,
+                      256, True, activation)
+    q2, sq2 = act_quant(c2)
+    ref = torch.empty(slots, hidden, device="cuda", dtype=torch.bfloat16)
+    ops.moe_gemm_w4a8(ref, q2, sq2, w2, s2, sorted_ids, expert_ids, num_post, tw, 1, 64, 256,
+                      False, "silu")
+    ref_reduced = ref.view(tokens, top_k, hidden).float().sum(dim=1).to(torch.bfloat16)
+    cache2 = torch.empty(slots, inter, device="cuda", dtype=torch.bfloat16)
+    out = torch.empty(slots, hidden, device="cuda", dtype=torch.bfloat16)
+    out_red = torch.empty(tokens, hidden, device="cuda", dtype=torch.bfloat16)
+    for cfg in range(10):
+        monkeypatch.setenv("STRIX_MOE_W4A8_CFG", str(cfg))
+        cache2.fill_(float("nan"))
+        out.fill_(float("nan"))
+        ops.moe_w4a8_pair(cache2, out, x, w1, w2, s1, s2, sorted_ids, expert_ids, num_post, tw,
+                          top_k, 64, 256, activation)
+        assert torch.equal(out, ref), f"cfg={cfg} tokens={tokens} act={activation}"
+        if cfg in (0, 1, 3, 5):
+            cache2.fill_(float("nan"))
+            out_red.fill_(float("nan"))
+            ops.moe_w4a8_pair(cache2, out_red, x, w1, w2, s1, s2, sorted_ids, expert_ids,
+                              num_post, tw, top_k, 64, 256, activation, True)
+            torch.testing.assert_close(out_red.float(), ref_reduced.float(), rtol=2e-2, atol=0.15)

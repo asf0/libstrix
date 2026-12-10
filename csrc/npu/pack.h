@@ -56,26 +56,35 @@ float quantize_row(const std::uint16_t* row, std::size_t k, std::int8_t* codes);
 // A layer's fused weight, quantized row by row (one row per output column).
 struct QuantizedWeight {
   std::size_t n_live = 0;
-  std::vector<std::int8_t> codes;  // [n_live][2560]
+  std::size_t k = kProgramK;
+  std::vector<std::int8_t> codes;  // [n_live][k]
   std::vector<float> scales;       // [n_live]
   // max over columns of sum_k |code|: |C32| <= 127 * this for any int8 activation codes in [-127, 127].
   std::uint64_t max_column_l1 = 0;
 };
-// Quantizes `[n_live, 2560]` bf16 (row-major, raw bits) on several threads.
-QuantizedWeight quantize_weight(const std::uint16_t* weight, std::size_t n_live);
+// Quantizes `[n_live, k]` bf16 (row-major, raw bits) on several threads.
+QuantizedWeight quantize_weight(const std::uint16_t* weight, std::size_t n_live,
+                                std::size_t k = kProgramK);
+// Adopts pre-quantized `[n_live, k]` signed int8 codes and `[n_live]` fp32
+// per-channel scales (zero re-quantization loss, e.g. W8A8 checkpoints).
+QuantizedWeight quantized_weight_from_i8(const std::int8_t* codes, const float* scales,
+                                         std::size_t n_live, std::size_t k = kProgramK);
 
 inline constexpr std::size_t kChainPanelCols = kChainPanelN;
-inline constexpr std::size_t kChainPanelBytes = kChainBPanelBytes;  // 3,072,000
+inline constexpr std::size_t kChainPanelBytes = kChainBPanelBytes;  // 3,072,000 at K = 2560
 // Packs chain panel `panel` (output columns panel * 1200 ...) from `codes`
-// ([n_live][2560]). `out` holds kChainPanelBytes.
-void pack_chain_panel(const std::int8_t* codes, std::size_t n_live, std::size_t panel, std::uint8_t* out);
+// ([n_live][k]). `out` holds chain_b_panel_bytes(k) bytes.
+void pack_chain_panel(const std::int8_t* codes, std::size_t n_live, std::size_t panel,
+                      std::uint8_t* out, std::size_t k = kProgramK);
 std::vector<std::vector<std::uint8_t>> pack_chain_layer(const QuantizedWeight& q, std::size_t panels);
-// Byte offset of A[r][k] in a chain program's A argument for `rows` rows (a
-// multiple of 16), k < 2560: the formula of c_api.cpp's header comment.
-std::uint64_t chain_a_offset(std::uint32_t rows, std::uint32_t r, std::uint32_t k);
-// The chain A argument from `a` ([rows][2560] int8 row-major): chain_a_bytes(rows)
+// Byte offset of A[r][k_idx] in a chain program's A argument for `rows` rows (a
+// multiple of 16), k_idx < k: the formula of c_api.cpp's header comment.
+std::uint64_t chain_a_offset(std::uint32_t rows, std::uint32_t r, std::uint32_t k_idx,
+                             std::uint32_t k = kProgramK);
+// The chain A argument from `a` ([rows][k] int8 row-major): chain_a_bytes(rows, k)
 // bytes, zero where no element lands.
-void pack_chain_a(const std::int8_t* a, std::uint32_t rows, std::uint8_t* out);
+void pack_chain_a(const std::int8_t* a, std::uint32_t rows, std::uint8_t* out,
+                  std::uint32_t k = kProgramK);
 // The chain epilogue: out[r * n + c] = bf16(((float(c16[r * pitch + c]) * 2^shift) * a_scale[r]) * b_scale[c])
 // in fp32, left to right, rounded to nearest even (raw bf16 bits). NaN stays NaN.
 void chain_epilogue(const std::int16_t* c16, std::uint32_t rows, std::uint32_t pitch, std::uint32_t n,

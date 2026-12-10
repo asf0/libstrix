@@ -6,13 +6,16 @@ synthetic experts of the checkpoint's E, hidden, intermediate, top-k and
 format, with random top-k routing (Options.seed). Three columns:
 
 - strix: what the plugin's experts class runs at that token count
-  (python/strix_vllm/moe.py: StrixTritonExperts, StrixTritonWNA16Experts,
-  StrixFp8Experts, StrixInt8Experts): moe_align_block_size, the w13 GEMM with
-  the gate-and-mul fused, the w2 GEMM with the routing weights, moe_sum; tiles
-  from the plugin's own pickers (strix_blocks, wna16_blocks, fp8_blocks,
-  fp8_raw_blocks), its strix_moe_ok floors and weight padding (_pad_rows,
-  _pad_fp8_rows). Where the plugin hands a batch back to Triton, this column
-  is Triton on the plugin's weights, with backend "triton".
+  (python/strix_vllm/moe_bf16.py, moe_wna16.py, moe_fp8.py, moe_int8.py;
+  their plan and run ops in csrc/dispatch/moe_*.cpp): moe_align_block_size,
+  the w13 GEMM with the gate-and-mul fused, the w2 GEMM with the routing
+  weights, moe_sum; tiles, floors, decode checks and weight padding from the
+  C++ policy ops the plans call (torch.ops.strix.moe_bf16_blocks,
+  moe_wna16_blocks, moe_fp8_blocks, moe_fp8_raw_blocks, moe_w8a8_blocks,
+  moe_min_rows_ok, moe_*_decode_geometry, moe_pad_rows, moe_pad_fp8_rows,
+  moe_pad_int8_rows), so a hot-A/B override of one shows here too. Where the
+  plugin hands a batch back to Triton, this column is Triton on the plugin's
+  weights, with backend "triton".
 - stock: vLLM's Triton fused_moe for the format (fused_experts_impl:
   activation quantize, both fused_moe_kernel launches, the separate
   activation kernel, moe_sum) on unpadded weights.
@@ -79,9 +82,6 @@ FAMILIES = (MOE,)
 _KERNEL_BENCHES = Path(__file__).resolve().parents[1] / "kernels"
 # Routings per timed launch at decode sizes (each touches a fresh expert set).
 _DECODE_ROUTINGS = 4
-# strix_vllm/moe.py StrixTritonWNA16Experts._apply_w4a8: w4a8_blocks()
-# (64x256 unless STRIX_MOE_W4A8_BLOCK says otherwise).
-_W4A8_BLOCK = (64, 256)
 # The gated activations the plugin's w13 epilogue fuses (moe.py `_FUSED`).
 _FUSED = ("silu", "gelu_tanh")
 # Config activation names -> vLLM MoEActivation values.
@@ -215,10 +215,33 @@ def _expert_bytes(s: _Spec) -> int:
 
 
 def _plugin():
+    """strix_vllm (its gates) and torch.ops.strix with _C.so loaded: the
+    shared MoE policies (tile tables, the measured floor, the decode checks,
+    the expert-row pads) are C++ ops (csrc/dispatch/moe_common.h,
+    moe_bf16_wna16.cpp, moe_fp8_int8.cpp), the same ones the experts classes
+    call."""
+    import strix  # noqa: F401  (loads _C.so)
     import strix_vllm
-    from strix_vllm import moe as p
 
-    return strix_vllm, p
+    return strix_vllm, torch.ops.strix
+
+
+def _snapshot() -> dict[str, int]:
+    """strix::moe_init: the STRIX_MOE_* token bounds, read from the
+    environment as the plugin reads them at import."""
+    _, ops = _plugin()
+    keys = ("bm64_rows", "w4a8_min", "w4_decode_max", "w8a8_decode_max", "w8a8_prefill_min",
+            "fp8_decode_max")
+    return dict(zip(keys, ops.moe_init()))
+
+
+def _act_quant_i8(x: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
+    """The w4a8 route's activation quantization as strix::moe_wna16_run does
+    it: int8 per (row, 128-element group) by strix::moe_act_quant_i8."""
+    q = torch.empty(x.shape, dtype=torch.int8, device=x.device)
+    sa = torch.empty((x.size(0), x.size(1) // 128), dtype=torch.float32, device=x.device)
+    torch.ops.strix.moe_act_quant_i8(x, q, sa)
+    return q, sa
 
 
 def _arch_gate(op: str, archs: tuple[str, ...]) -> bool:
@@ -287,9 +310,9 @@ def _int8_bad(s: _Spec) -> list[str]:
 
 
 def _rows_ok(s: _Spec, rows: int) -> bool:
-    """The plugin's performance floor for both GEMMs (strix_moe_ok)."""
-    _, p = _plugin()
-    return p.strix_moe_ok(rows, 2 * s.inter, s.hidden) and p.strix_moe_ok(
+    """The plugin's performance floor for both GEMMs (strix::moe_min_rows_ok)."""
+    _, ops = _plugin()
+    return ops.moe_min_rows_ok(rows, 2 * s.inter, s.hidden) and ops.moe_min_rows_ok(
         rows * s.top_k, s.hidden, s.inter
     )
 
@@ -298,17 +321,11 @@ def _rows_ok(s: _Spec, rows: int) -> bool:
 
 
 def _bf16_experts(e: int, n: int, k: int, pad: bool) -> torch.Tensor:
-    """bf16 [E, N, K]; with moe_pad, through the plugin's own _pad_rows on a
-    bare module (the row pitch UnquantizedFusedMoEMethod leaves)."""
-    _, p = _plugin()
-    m = torch.nn.Module()
-    m.w = torch.nn.Parameter(
-        torch.randn(e, n, k, device="cuda", dtype=torch.bfloat16).mul_(0.02),
-        requires_grad=False,
-    )
-    if pad:
-        p._pad_rows(m, "w")
-    return m.w.data
+    """bf16 [E, N, K]; with moe_pad, through strix::moe_pad_rows (the row
+    pitch StrixUnquantizedFusedMoEMethod leaves)."""
+    _, ops = _plugin()
+    w = torch.randn(e, n, k, device="cuda", dtype=torch.bfloat16).mul_(0.02)
+    return ops.moe_pad_rows(w) if pad else w
 
 
 def _fp8_experts(e: int, n: int, k: int) -> torch.Tensor:
@@ -475,21 +492,21 @@ def _triton_run(s: _Spec, sets: list, routes: list, b: _Bufs, why: str) -> _Run:
 
 def _decode_run(s: _Spec, sets: list, routes: list, b: _Bufs, rows: int,
                 group: int) -> _Run | None:
-    """strix_vllm/moe.py _run_decode (moe_fp8_decode, both GEMMs raw), when
-    its gates take this block: both GEMMs on moe_decode (routed from
-    topk_ids), then moe_sum. None when the plugin keeps the GEMM path (size
-    cap, geometry, layout, STRIX_DISABLE)."""
-    sv, p = _plugin()
+    """The decode route of moe_fp8_plan (moe_fp8_decode, both GEMMs raw, run
+    by strix::moe_decode_pair), when its gates take this block: both GEMMs on
+    moe_decode (routed from topk_ids), then moe_sum. None when the plugin
+    keeps the GEMM path (size cap, geometry, layout, STRIX_DISABLE)."""
+    sv, ops = _plugin()
     op_name = "moe_fp8_decode"
-    cap = getattr(p, "_FP8_DECODE_MAX_TOKENS", 0)
+    cap = _snapshot()["fp8_decode_max"]
     if (not hasattr(torch.ops.strix, "moe_decode") or sv.disabled(op_name)
             or not 0 < rows <= cap):
         return None
     n1, k1, n2, k2 = 2 * s.inter, s.hidden, s.hidden, s.inter
     w1, w2 = sets[0][0], sets[0][1]
-    if not (p._decode_geometry(True, group, s.act, rows, n1, k1)
-            and p._decode_geometry(False, group, s.act, rows, n2, k2)
-            and p._decode_aligned(b.x, w1, w2)):
+    if not (ops.moe_fp8_decode_geometry(True, group, s.act, rows, n1, k1)
+            and ops.moe_fp8_decode_geometry(False, group, s.act, rows, n2, k2)
+            and ops.moe_decode_aligned(b.x, w1, w2)):
         return None
     from vllm import _custom_ops as ops
 
@@ -518,7 +535,7 @@ def _decode_run(s: _Spec, sets: list, routes: list, b: _Bufs, rows: int,
 def _strix_bf16(s: _Spec, nsets: int) -> _Path:
     """moe_pad and moe_gemm are separate swaps: a block moe_gemm_bf16 does not
     take still runs Triton on the padded experts."""
-    sv, p = _plugin()
+    sv, ops = _plugin()
     pad = not sv.disabled("moe_pad")
     bad = ["STRIX_DISABLE=moe_gemm"] if sv.disabled("moe_gemm") else _bf16_bad(s)
     if bad and not pad:
@@ -537,11 +554,10 @@ def _strix_bf16(s: _Spec, nsets: int) -> _Path:
             return [_triton_run(s, sets, routes, b, why + " (padded experts)")]
         if not _rows_ok(s, rows):
             return [_triton_run(s, sets, routes, b, "below strix_moe_ok floor")]
-        bm, bn = (p.bf16_blocks(rows, s.top_k, s.e) if hasattr(p, "bf16_blocks")
-                  else p.strix_blocks(rows))
+        bm, bn = ops.moe_bf16_blocks(rows, s.top_k, s.e)
 
         def one(w1, w2, s1, s2, sid, eid, npost, twf, b):
-            # strix_vllm/moe.py StrixTritonExperts.apply
+            # strix::moe_bf16_run (StrixTritonExperts.apply)
             gemm(b.cache2, b.x, w1, sid, eid, npost, None, s.top_k, bm, bn, True, s.act)
             gemm(b.cache3, b.cache2, w2, sid, eid, npost, twf, 1, bm, bn)
 
@@ -552,7 +568,7 @@ def _strix_bf16(s: _Spec, nsets: int) -> _Path:
 
 
 def _strix_int4(s: _Spec, nsets: int) -> _Path:
-    sv, p = _plugin()
+    sv, ops = _plugin()
     if sv.disabled("moe_w4a16"):
         raise _NotTaken("STRIX_DISABLE=moe_w4a16")
     bad = _int4_bad(s)
@@ -570,15 +586,15 @@ def _strix_int4(s: _Spec, nsets: int) -> _Path:
             None,
         ))
     w4a8_on = _arch_gate("moe_w4a8", s.archs)
-    dec_on = _arch_gate("moe_w4a16_decode", s.archs) and hasattr(p, "_w4_decode_ok")
+    dec_on = _arch_gate("moe_w4a16_decode", s.archs)
     w4a16 = torch.ops.strix.moe_gemm_w4a16
     w4a8 = torch.ops.strix.moe_gemm_w4a8
 
     def decode_run(rows: int, routes: list, b) -> _Run | None:
-        """strix_vllm/moe.py StrixTritonWNA16Experts.apply's moe_w4a16_decode
-        route (_w4_decode_ok, then _run_decode with mode "w4"), or None."""
+        """moe_wna16_plan's moe_w4a16_decode route (strix::moe_w4_decode_ok,
+        then moe_decode_pair with mode "w4"), or None."""
         w1, w2, s1, s2 = sets[0][:4]
-        if not (dec_on and p._w4_decode_ok(rows, s.group, s.act, b.x, w1, w2, s1, s2)):
+        if not (dec_on and ops.moe_w4_decode_ok(rows, s.group, s.act, b.x, w1, w2, s1, s2)):
             return None
         from vllm import _custom_ops as ops
 
@@ -601,10 +617,10 @@ def _strix_int4(s: _Spec, nsets: int) -> _Path:
         b = _bufs(s, rows)
         if not _rows_ok(s, rows):
             return [_triton_run(s, sets, routes, b, "below strix_moe_ok floor")]
-        bm, bn = p.wna16_blocks(rows, 2 * s.inter, s.hidden)
+        bm, bn = ops.moe_wna16_blocks(rows, 2 * s.inter, s.hidden)
 
         def one16(w1, w2, s1, s2, sid, eid, npost, twf, b):
-            # strix_vllm/moe.py StrixTritonWNA16Experts.apply
+            # strix::moe_wna16_run, route w4a16
             w4a16(b.cache2, b.x, w1, s1, sid, eid, npost, None, s.top_k, bm, bn, True,
                   s.act, s.group)
             w4a16(b.cache3, b.cache2, w2, s2, sid, eid, npost, twf, 1, bm, bn, False,
@@ -615,16 +631,16 @@ def _strix_int4(s: _Spec, nsets: int) -> _Path:
         dec = decode_run(rows, routes, b)
         if dec is not None:
             return [dec, ("moe_w4a16_us", run16[1], HIP, {}, run16[4])]
-        if not p._w4a8_ok(rows, s.group, 2 * s.inter, s.hidden):
+        if not ops.moe_w4a8_ok(rows, s.group, 2 * s.inter, s.hidden):
             return [run16]
-        abm, abn = p.w4a8_blocks() if hasattr(p, "w4a8_blocks") else _W4A8_BLOCK
+        abm, abn = ops.moe_w4a8_blocks()
 
         def one8(w1, w2, s1, s2, sid, eid, npost, twf, b):
-            # strix_vllm/moe.py StrixTritonWNA16Experts._apply_w4a8
-            qa, sa = p._act_quant_i8(b.x)
+            # strix::moe_wna16_run, route w4a8
+            qa, sa = _act_quant_i8(b.x)
             w4a8(b.cache2, qa, sa, w1, s1, sid, eid, npost, None, s.top_k, abm, abn, True,
                  s.act)
-            qa, sa = p._act_quant_i8(b.cache2)
+            qa, sa = _act_quant_i8(b.cache2)
             w4a8(b.cache3, qa, sa, w2, s2, sid, eid, npost, twf, 1, abm, abn, False, "silu")
 
         calls8 = _strix_calls(s, sets, routes, b, abm, one8)
@@ -645,7 +661,7 @@ def _strix_int4(s: _Spec, nsets: int) -> _Path:
 
 
 def _strix_fp8(s: _Spec, nsets: int) -> _Path:
-    sv, p = _plugin()
+    sv, ops = _plugin()
     if sv.disabled("moe_fp8"):
         raise _NotTaken("STRIX_DISABLE=moe_fp8")
     bad = _fp8_bad(s)
@@ -659,8 +675,8 @@ def _strix_fp8(s: _Spec, nsets: int) -> _Path:
     for _ in range(nsets):
         n1, n2 = 2 * s.inter, s.hidden
         # The TRITON backend's weights after register()'s _convert hook.
-        w1 = p._pad_fp8_rows(_fp8_experts(s.e, n1, s.hidden))
-        w2 = p._pad_fp8_rows(_fp8_experts(s.e, n2, s.inter))
+        w1 = ops.moe_pad_fp8_rows(_fp8_experts(s.e, n1, s.hidden))
+        w2 = ops.moe_pad_fp8_rows(_fp8_experts(s.e, n2, s.inter))
         sets.append((w1, w2, _fp8_scales(s, n1, s.hidden), _fp8_scales(s, n2, s.inter),
                      None, None))
     g_raw, g_bf16 = torch.ops.strix.moe_gemm_fp8_raw, torch.ops.strix.moe_gemm_fp8
@@ -674,10 +690,11 @@ def _strix_fp8(s: _Spec, nsets: int) -> _Path:
         dec = _decode_run(s, sets, routes, b, rows, group) if raw_w2 else None
         if dec is not None:
             return [dec]
-        bm, bn = p.fp8_raw_blocks(rows, 2 * s.inter, s.hidden) if raw else p.fp8_blocks(rows)
+        bm, bn = (ops.moe_fp8_raw_blocks(rows, 2 * s.inter, s.hidden) if raw
+                  else ops.moe_fp8_blocks(rows))
 
         def one(w1, w2, s1, s2, sid, eid, npost, twf, b):
-            # strix_vllm/moe.py StrixFp8Experts.apply
+            # strix::moe_fp8_run (StrixFp8Experts.apply)
             x = b.x.to(torch.float16) if raw else b.x
             cache2 = b.cache2.view(torch.float16) if raw_w2 else b.cache2
             gemm1(cache2, x, w1, s1, sid, eid, npost, None, s.top_k, bm, bn, True, s.act)
@@ -701,32 +718,35 @@ def _strix_int8(s: _Spec, nsets: int) -> _Path:
     moe_gemm_w8a8); otherwise vLLM's Triton W8A8 path (strix_vllm/moe.py
     register). Weights padded by 16 B per row as register() pads
     them (STRIX_DISABLE=moe_pad keeps them packed)."""
-    sv, p = _plugin()
-    prefill_min = getattr(p, "_W8A8_PREFILL_MIN_TOKENS", 0)
+    sv, ops = _plugin()
+    snap = _snapshot()
+    prefill_min = snap["w8a8_prefill_min"]
     prefill_on = (prefill_min > 0 and not sv.disabled("moe_w8a8_prefill")
                   and hasattr(torch.ops.strix, "moe_gemm_w8a8"))
     bad = _int8_bad(s)
-    pad = hasattr(p, "_pad_int8_rows") and not sv.disabled("moe_pad")
+    pad = not sv.disabled("moe_pad")
     sets = []
     for _ in range(nsets):
         n1, n2 = 2 * s.inter, s.hidden
         w1, w2 = _int8_experts(s.e, n1, s.hidden), _int8_experts(s.e, n2, s.inter)
         if pad:
-            w1, w2 = p._pad_int8_rows(w1), p._pad_int8_rows(w2)
+            w1, w2 = ops.moe_pad_int8_rows(w1), ops.moe_pad_int8_rows(w2)
         sets.append((w1, w2, _int8_scales(s, n1), _int8_scales(s, n2), *_biases(s)))
 
-    decode_on = (hasattr(torch.ops.strix, "moe_w8a8_decode") and hasattr(p, "_W8A8_DECODE_MAX_TOKENS")
+    decode_max = snap["w8a8_decode_max"]
+    decode_on = (hasattr(torch.ops.strix, "moe_w8a8_decode") and decode_max > 0
                  and not sv.disabled("moe_w8a8_decode"))
 
     def decode_run(rows: int, routes: list, b) -> _Run | None:
-        """strix_vllm/moe.py _apply_decode (<= _W8A8_DECODE_MAX_TOKENS):
+        """moe_int8_plan's decode route, strix::moe_int8_decode_run (<=
+        STRIX_MOE_W8A8_DECODE_MAX_TOKENS):
         moe_w8a8_decode for w13 (+ SiLU-and-mul, bf16 rows quantized per token
         inside) and w2 (+ routing weights), then the per-token sum."""
-        if not decode_on or rows > p._W8A8_DECODE_MAX_TOKENS or bad:
+        if not decode_on or rows > decode_max or bad:
             return None
         n1, k1, n2, k2 = 2 * s.inter, s.hidden, s.hidden, s.inter
-        if not (p._w8a8_decode_geometry(True, "bf16", rows, n1, k1)
-                and p._w8a8_decode_geometry(False, "bf16", rows, n2, k2)):
+        if not (ops.moe_w8a8_decode_geometry(True, "bf16", rows, n1, k1)
+                and ops.moe_w8a8_decode_geometry(False, "bf16", rows, n2, k2)):
             return None
         op = torch.ops.strix.moe_w8a8_decode
         calls = []
@@ -743,10 +763,9 @@ def _strix_int8(s: _Spec, nsets: int) -> _Path:
         return (None, "moe_w8a8_decode (w13 + SiLU, w2) + sum", HIP, {}, calls)
 
     def w8a8_run(rows: int, routes: list, b) -> _Run:
-        """strix_vllm/moe.py StrixInt8Experts._apply_w8a8_prefill."""
-        bm, bn = p.rows_blocks(rows, s.top_k, s.e)
-        if (bm, bn) not in p._W8A8_TILES:
-            bm, bn = 64, 128
+        """moe_int8_plan's prefill route, strix::moe_int8_prefill_run, on the
+        tile of strix::moe_w8a8_blocks."""
+        bm, bn = ops.moe_w8a8_blocks(rows, s.top_k, s.e)
         slots = rows * s.top_k
         qa = torch.empty(rows, s.hidden, device="cuda", dtype=torch.int8)
         sa = torch.empty(rows, device="cuda")
@@ -979,34 +998,14 @@ def _inkling_gate(s: _Spec):
 
 
 def _inkling_label(s: _Spec, ex, rows: int) -> tuple[str, str]:
-    """The w13 / w2 kernels moe_forward picks at `rows` tokens (the branch
-    order of inkling2_moe.gemm_nvfp4 / gemm_mxfp8 / moe_forward)."""
+    """The HIP kernels inkling2_moe.moe_forward picks at `rows` tokens."""
     from strix_vllm import inkling2_moe as p
 
     plan = ex.plan(rows)
-
-    def one(name: str, k_dim: int) -> tuple[str, str]:
-        w = getattr(ex, f"{name}_weight")
-        if s.fmt == NVFP4:
-            if p._wmma_ok(w, plan):
-                return "nvfp4_moe_wmma", HIP
-            if p._hip_gemv_ok(plan):
-                return "nvfp4_moe_gemv", HIP
-            if plan.tile == 16 and plan.max_ctas <= p.NVFP4_TILE_GEMV_MAX_CTAS and k_dim % 128 == 0:
-                return "Triton _nvfp4_gemv_tile_kernel", TRITON
-            return "Triton _nvfp4_bmm_bf16_kernel", TRITON
-        n = w.shape[1]
-        if plan.tile >= 64 and n % 128 == 0 and k_dim % 64 == 0 and p._mxfp8_scales_ok(getattr(ex, f"{name}_weight_scale")):
-            return "mxfp8_moe_wmma", HIP
-        if p._gemv_launch(plan, k_dim):
-            return "Triton _mxfp8_gemv_kernel", TRITON
-        return "Triton _mxfp8_bmm_bf16_kernel", TRITON
-
-    (k13, b13), (k2, b2) = one("w13", s.hidden), one("w2", s.inter)
-    k = k13 if k13 == k2 else f"{k13} (w13) / {k2} (w2)"
-    b = HIP if HIP in (b13, b2) and b13 == b2 else (TRITON if TRITON in (b13, b2) and HIP not in (b13, b2) else b13)
-    fused = p.FUSED_SWIGLU and p._swiglu_wmma_ok(ex, plan)
-    return f"route_bf16 + {k}{' (SwiGLU fused)' if fused else ' + swiglu_bf16'} + combine (tile {plan.tile})", b
+    kind = p.hip_path(ex, plan, rows)
+    if kind != "triton":
+        return f"inkling2_moe.{kind} (HIP, tile {plan.tile})", HIP
+    return f"fork Inkling2MoE (tile {plan.tile})", VLLM
 
 
 def _strix_inkling(s: _Spec, nsets: int) -> _Path:
@@ -1028,34 +1027,46 @@ def _strix_inkling(s: _Spec, nsets: int) -> _Path:
         xs = []
         for ids, _ in routes:
             x = torch.zeros(rows, s.hidden, dtype=torch.bfloat16, device="cuda")
-            # descending scores keep the routing's order; any positive values pick the same set
             vals = torch.linspace(2.0, 1.0, s.top_k, device="cuda").to(torch.bfloat16).expand(rows, -1)
             x.scatter_(1, ids.long(), vals.contiguous())
             xs.append(x)
+        ex0 = mods[0].experts
+        pl = ex0.plan(rows)
+        if p.hip_path(ex0, pl, rows) == "triton":
+            return _host_routed(rows, routes, f"inkling2_moe_choose returned no HIP path at tile {pl.tile}")
         try:
             p.moe_forward(mods[0], xs[0])
             torch.cuda.synchronize()
-        except Exception as e:  # noqa: BLE001 - the port's route kernels refuse this block
+        except Exception as e:  # noqa: BLE001
             torch.cuda.synchronize()
-            why = err("route_bf16", e)
-            if s.top_k & (s.top_k - 1):
-                why = (f"route_bf16: the port's route kernels need a power-of-two top_k (tl.arange(0, TOPK)), "
-                       f"top_k is {s.top_k}")
-            return _host_routed(rows, routes, why)
+            return _host_routed(rows, routes, err("inkling2_moe", e))
         calls = [lambda m=m, x=x: p.moe_forward(m, x) for x in xs for m in mods]
-        kernel, backend = _inkling_label(s, mods[0].experts, rows)
-        runs = [(None, kernel, backend, {"inkling2_plan_tile": mods[0].experts.plan(rows).tile}, calls)]
+        kernel, backend = _inkling_label(s, ex0, rows)
+        runs = [(None, kernel, backend, {"inkling2_plan_tile": pl.tile}, calls)]
         return runs + _inkling_parts(mods[0], xs[0])
 
-    def _host_routed(rows: int, routes: list, why: str) -> list[_Run]:
-        """The experts and combine on the port's layout built on the host
-        (no route); a torch router (sigmoid, top-k, renormalize) timed on
-        the side as route_us."""
-        from vllm.models.inkling2.amd.ops.moe import combine
+    def _gemm_op(ex, act, name, tiles, pl, gam=None, row_token=None):
+        q = getattr(ex, f"{name}_weight")
+        sc = getattr(ex, f"{name}_weight_scale")
+        amax = getattr(ex, f"{name}_weight_amax", None)
+        den = getattr(ex, f"{name}_weight_outer_scale_denominator", None)
+        n = q.shape[1] // 2 if gam is not None else q.shape[1]
+        out = torch.empty(pl.rows, n, dtype=torch.bfloat16, device=act.device)
+        caps = (float(ex.gate_cap or 0.0), float(ex.up_cap or 0.0)) if gam is not None else (0.0, 0.0)
+        if ex.nvfp4 and pl.tile == 16 and pl.max_ctas <= 152:
+            torch.ops.strix.nvfp4_moe_gemv(
+                out, act, q, sc, amax, den, tiles, pl.max_ctas, pl.tile, gam, *caps, row_token
+            )
+        else:
+            torch.ops.strix.inkling_moe_gemm(
+                out, act, q, sc, amax, den, tiles, pl.max_ctas, pl.tile, gam, *caps, row_token, 0
+            )
+        return out
 
+    def _host_routed(rows: int, routes: list, why: str) -> list[_Run]:
+        """The HIP experts and combine on the port's layout built on the host."""
         ex0 = mods[0].experts
         pl = ex0.plan(rows)
-        fused = p.FUSED_SWIGLU and p._swiglu_wmma_ok(ex0, pl)
         x = torch.randn(rows, s.hidden, device="cuda").mul_(0.5).to(torch.bfloat16)
         lays = [_host_layout(s, ids, tw, pl) for ids, tw in routes]
         router_w = torch.randn(s.e, s.hidden, device="cuda").mul_(0.02).to(torch.bfloat16)
@@ -1068,86 +1079,68 @@ def _strix_inkling(s: _Spec, nsets: int) -> _Path:
             return top, w / w.sum(-1, keepdim=True)
 
         def experts(ex, lay):
-            src2dst, gammas, routed, tiles, row_token = lay
+            src2dst, gammas, _routed, tiles, row_token = lay
             if ex.nvfp4:
                 p._pretile_experts(ex)
-            if fused:
-                act = p.gemm_nvfp4_swiglu(x, ex, tiles, pl, gammas, row_token)
-            else:
-                gate_up = p._expert_gemm(ex, x.index_select(0, row_token), "w13", tiles, pl)
-                act = p.swiglu_bf16(gate_up, gammas, ex.gate_cap, ex.up_cap,
-                                    (routed, tiles[2 * pl.max_ctas + 2 :]), pl.tile)
-            down = p._expert_gemm(ex, act, "w2", tiles, pl)
-            return combine(down, src2dst, s.top_k, x.dtype)
+            act = _gemm_op(ex, x, "w13", tiles, pl, gammas, row_token)
+            down = _gemm_op(ex, act, "w2", tiles, pl)
+            out = torch.empty(rows, s.hidden, dtype=torch.bfloat16, device=x.device)
+            torch.ops.strix.inkling_moe_combine(out, down, src2dst, s.top_k)
+            return out
 
         calls = [lambda m=m, lay=lay: experts(m.experts, lay) for lay in lays for m in mods]
-        kernel, backend = _inkling_label(s, ex0, rows)
-        kernel = "(host layout) " + kernel.removeprefix("route_bf16 + ")
-        extra = {"inkling2_plan_tile": pl.tile, "route": "host layout",
-                 "note": f"{why}: the strix column is the experts and combine on the port's layout built on the "
-                         "host, no route (like the other formats' rows, whose routing comes precomputed); "
-                         "route_us is a torch router (sigmoid, top-k, renormalize) for scale"}
-        src2dst, gammas, routed, tiles, row_token = lays[0]
+        kernel = f"(host layout) inkling_moe_gemm + inkling_moe_combine (HIP, tile {pl.tile})"
+        extra = {"inkling2_plan_tile": pl.tile, "route": "host layout", "note": why}
+        src2dst, gammas, _routed, tiles, row_token = lays[0]
         experts(ex0, lays[0])
         torch.cuda.synchronize()
-
-        def w13():
-            if fused:
-                return p.gemm_nvfp4_swiglu(x, ex0, tiles, pl, gammas, row_token)
-            gate_up = p._expert_gemm(ex0, x.index_select(0, row_token), "w13", tiles, pl)
-            return p.swiglu_bf16(gate_up, gammas, ex0.gate_cap, ex0.up_cap,
-                                 (routed, tiles[2 * pl.max_ctas + 2 :]), pl.tile)
-
-        activated = w13()
-        down = p._expert_gemm(ex0, activated, "w2", tiles, pl)
+        act = _gemm_op(ex0, x, "w13", tiles, pl, gammas, row_token)
+        down = _gemm_op(ex0, act, "w2", tiles, pl)
         torch.cuda.synchronize()
+        comb_out = torch.empty(rows, s.hidden, dtype=torch.bfloat16, device=x.device)
         return [
-            (None, kernel, backend, extra, calls),
-            ("route_us", "torch router (sigmoid + top-k + renormalize), stand-in", TRITON, {}, [route_ref]),
-            ("w13_us", "w13" + (" + SwiGLU (fused)" if fused else " + swiglu_bf16"), backend_of(ex0, pl), {}, [w13]),
-            ("w2_us", "w2", backend_of(ex0, pl), {}, [lambda: p._expert_gemm(ex0, activated, "w2", tiles, pl)]),
-            ("combine_us", "combine", TRITON, {}, [lambda: combine(down, src2dst, s.top_k, x.dtype)]),
+            (None, kernel, HIP, extra, calls),
+            ("route_us", "torch router (sigmoid + top-k + renormalize), stand-in", VLLM, {}, [route_ref]),
+            ("w13_us", "w13 + SwiGLU (HIP)", HIP, {}, [lambda: _gemm_op(ex0, x, "w13", tiles, pl, gammas, row_token)]),
+            ("w2_us", "w2 (HIP)", HIP, {}, [lambda: _gemm_op(ex0, act, "w2", tiles, pl)]),
+            ("combine_us", "inkling_moe_combine (HIP)", HIP, {},
+             [lambda: torch.ops.strix.inkling_moe_combine(comb_out, down, src2dst, s.top_k)]),
         ]
 
     def _inkling_parts(m, x) -> list[_Run]:
-        """moe_forward's steps on one routing, each timed alone: routing and
-        scatter, w13 (+ SwiGLU), w2, combine."""
-        from vllm.models.inkling2.amd.ops.moe import combine
-
+        """moe_forward's steps on HIP routing, each timed alone: routing, w13, w2, combine."""
         g, ex = m.gate, m.experts
         pl = ex.plan(x.shape[0])
-        fused = p.FUSED_SWIGLU and p._swiglu_wmma_ok(ex, pl)
         if ex.nvfp4:
             p._pretile_experts(ex)
+        rows_n = pl.tile * pl.max_ctas
+        i32 = dict(dtype=torch.int32, device=x.device)
+        src2dst = torch.empty(x.shape[0] * g.topk, **i32)
+        rows = torch.empty_like(src2dst)
+        tiles = torch.empty(2 * pl.max_ctas + 3, **i32)
+        row_token = torch.empty(rows_n, **i32)
+        gammas = torch.empty(rows_n, dtype=torch.float32, device=x.device)
 
         def route():
-            return p.route_bf16(x, g.weight, g.bias, g.counters, ex.counts, g.topk, g.route_scale,
-                                ex.expert_bounds, pl, None, gather=fused)
+            torch.ops.strix.inkling_moe_route(
+                src2dst, gammas, rows, tiles, row_token, p.hip_workspace(x.device), ex.counts,
+                x, g.weight, g.bias, ex.expert_bounds, None, None, None, g.topk,
+                float(g.route_scale), pl.tile, pl.max_ctas,
+            )
 
-        (src2dst, gammas, rws, tiles), act = route()
+        route()
         torch.cuda.synchronize()
-
-        def w13():
-            if fused:
-                return p.gemm_nvfp4_swiglu(x, ex, tiles, pl, gammas, act, x.shape[0])
-            gate_up = p._expert_gemm(ex, act, "w13", tiles, pl, x.shape[0])
-            return p.swiglu_bf16(gate_up, gammas, ex.gate_cap, ex.up_cap,
-                                 (rws, tiles[2 * pl.max_ctas + 2 :]), pl.tile)
-
-        activated = w13()
-        down = p._expert_gemm(ex, activated, "w2", tiles, pl, x.shape[0])
+        act = _gemm_op(ex, x, "w13", tiles, pl, gammas, row_token)
+        down = _gemm_op(ex, act, "w2", tiles, pl)
+        comb_out = torch.empty(x.shape[0], s.hidden, dtype=torch.bfloat16, device=x.device)
         torch.cuda.synchronize()
         return [
-            ("route_us", "route_bf16 (router + scatter)", TRITON, {}, [route]),
-            ("w13_us", "w13" + (" + SwiGLU (fused)" if fused else " + swiglu_bf16"), backend_of(ex, pl), {}, [w13]),
-            ("w2_us", "w2", backend_of(ex, pl), {}, [lambda: p._expert_gemm(ex, activated, "w2", tiles, pl, x.shape[0])]),
-            ("combine_us", "combine", TRITON, {}, [lambda: combine(down, src2dst, ex.topk, x.dtype)]),
+            ("route_us", "inkling_moe_route (HIP)", HIP, {}, [route]),
+            ("w13_us", "w13 + SwiGLU (HIP)", HIP, {}, [lambda: _gemm_op(ex, x, "w13", tiles, pl, gammas, row_token)]),
+            ("w2_us", "w2 (HIP)", HIP, {}, [lambda: _gemm_op(ex, act, "w2", tiles, pl)]),
+            ("combine_us", "inkling_moe_combine (HIP)", HIP, {},
+             [lambda: torch.ops.strix.inkling_moe_combine(comb_out, down, src2dst, ex.topk)]),
         ]
-
-    def backend_of(ex, pl) -> str:
-        if ex.nvfp4:
-            return HIP if p._wmma_ok(ex.w13_weight, pl) or p._hip_gemv_ok(pl) else TRITON
-        return HIP if pl.tile >= 64 and p._mxfp8_scales_ok(ex.w13_weight_scale) else TRITON
 
     note = None
     if not any("Inkling2" in a for a in s.archs):

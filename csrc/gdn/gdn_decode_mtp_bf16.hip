@@ -15,6 +15,9 @@
 #include <torch/all.h>
 #include <torch/library.h>
 
+#include <cstdlib>
+#include <type_traits>
+
 #include "../strix_common.h"
 
 namespace strix {
@@ -41,7 +44,31 @@ __device__ __forceinline__ float softplus_fast(float x) {
   return x > 20.f ? x : log1pf(__expf(x));
 }
 
-template <typename StateT, int VPK, bool SigmoidGate>
+typedef float f32x4 __attribute__((ext_vector_type(4)));
+typedef uint32_t u32x2 __attribute__((ext_vector_type(2)));
+
+template <bool NT, typename StateT>
+__device__ __forceinline__ void store_state4_opt(StateT* s, float4 v) {
+  if constexpr (!NT) {
+    store_state4(s, v);
+  } else if constexpr (std::is_same_v<StateT, float>) {
+    const f32x4 vec = {v.x, v.y, v.z, v.w};
+    __builtin_nontemporal_store(vec, reinterpret_cast<f32x4*>(s));
+  } else {
+    const u32x2 vec = {pack_bf16x2(v.x, v.y), pack_bf16x2(v.z, v.w)};
+    __builtin_nontemporal_store(vec, reinterpret_cast<u32x2*>(s));
+  }
+}
+
+// InFlight: how many 32-row chunks of the state a block loads before it runs
+// the tokens over them (1, 2 or 4 = the whole 128 x 128 head). Rows are
+// independent, so every setting computes the same bits; more chunks put more
+// state reads in flight per block (the Triton port loads its whole 64-row
+// tile at once) for 16 more registers per chunk.
+// NT: nontemporal global stores for per-token state writes (each dst_slot is
+// never read again by this kernel, so bypassing L1/L2 allocation avoids RFO
+// and cache pollution).
+template <typename StateT, int VPK, bool SigmoidGate, int InFlight, bool NT>
 __global__ __launch_bounds__(kThreads, 2) void gdn_decode_mtp_kernel(
     const uint16_t* __restrict__ mixed_qkv, const uint16_t* __restrict__ a,
     const uint16_t* __restrict__ b, const float* __restrict__ a_log,
@@ -79,7 +106,11 @@ __global__ __launch_bounds__(kThreads, 2) void gdn_decode_mtp_kernel(
   // Each thread reads its 4 rows x 4 columns of a chunk straight from global
   // (a wave covers 512 contiguous bytes per row): staging the chunk in LDS,
   // as the CUDA version does with cp.async, cost occupancy (45 KB per block)
-  // and measured 11% slower at 16 requests.
+  // and measured 11% slower at 16 requests. With one chunk at a time each
+  // block waited on a 16 KB read four times; past ~128 (request, value head)
+  // blocks, where the step is bound by DRAM (a 64 KB state write per token
+  // and head), that lost to the Triton port (8 x 3 tokens, HV 32: 291 vs
+  // 233 us), so InFlight chunks are read before the token loop.
   const StateT* src = state + int64_t(source_slot) * st.state_slot + vh * kDimV * kDimK;
 
   if (warp < num_tokens) {
@@ -116,14 +147,16 @@ __global__ __launch_bounds__(kThreads, 2) void gdn_decode_mtp_kernel(
   barrier();
 
   const int k_base = lane * 4;
-  for (int chunk = 0; chunk < kNumChunks; ++chunk) {
-    float h[kRowsPerWarp][4];
+  for (int chunk0 = 0; chunk0 < kNumChunks; chunk0 += InFlight) {
+    float hs[InFlight][kRowsPerWarp][4];
 #pragma unroll
-    for (int r = 0; r < kRowsPerWarp; ++r) {
-      const int v = chunk * kChunkV + warp + r * kWarps;
-      const float4 sv = load_state4(src + v * kDimK + k_base);
-      h[r][0] = sv.x, h[r][1] = sv.y, h[r][2] = sv.z, h[r][3] = sv.w;
-    }
+    for (int c = 0; c < InFlight; ++c)
+#pragma unroll
+      for (int r = 0; r < kRowsPerWarp; ++r) {
+        const int v = (chunk0 + c) * kChunkV + warp + r * kWarps;
+        const float4 sv = load_state4(src + v * kDimK + k_base);
+        hs[c][r][0] = sv.x, hs[c][r][1] = sv.y, hs[c][r][2] = sv.z, hs[c][r][3] = sv.w;
+      }
 
     for (int t = 0; t < num_tokens; ++t) {
       const float4 q4 = *reinterpret_cast<const float4*>(&s_q[t][k_base]);
@@ -131,44 +164,50 @@ __global__ __launch_bounds__(kThreads, 2) void gdn_decode_mtp_kernel(
       const float qv[4] = {q4.x, q4.y, q4.z, q4.w};
       const float kv[4] = {k4.x, k4.y, k4.z, k4.w};
       const float decay = s_decay[t], beta = s_beta[t];
+      const int dst_slot = state_indices[request * si_width + t];
+      StateT* const dst =
+          dst_slot > 0 ? state + int64_t(dst_slot) * st.state_slot + vh * kDimV * kDimK : nullptr;
+#pragma unroll
+      for (int c = 0; c < InFlight; ++c) {
+        const int chunk = chunk0 + c;
+        float(&h)[kRowsPerWarp][4] = hs[c];
 
-      float hk[kRowsPerWarp] = {0.f, 0.f, 0.f, 0.f};
-#pragma unroll
-      for (int r = 0; r < kRowsPerWarp; ++r)
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-          h[r][i] *= decay;
-          hk[r] += h[r][i] * kv[i];
-        }
-#pragma unroll
-      for (int r = 0; r < kRowsPerWarp; ++r) hk[r] = group_sum<32>(hk[r]);
-
-      float hq[kRowsPerWarp] = {0.f, 0.f, 0.f, 0.f};
-#pragma unroll
-      for (int r = 0; r < kRowsPerWarp; ++r) {
-        const int v = chunk * kChunkV + warp + r * kWarps;
-        const float delta = (bf(s_v[t][v]) - hk[r]) * beta;
-#pragma unroll
-        for (int i = 0; i < 4; ++i) {
-          h[r][i] += kv[i] * delta;
-          hq[r] += h[r][i] * qv[i];
-        }
-      }
-#pragma unroll
-      for (int r = 0; r < kRowsPerWarp; ++r) hq[r] = group_sum<32>(hq[r]);
-      if (lane == 0)
+        float hk[kRowsPerWarp] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
         for (int r = 0; r < kRowsPerWarp; ++r)
-          s_out[t][chunk * kChunkV + warp + r * kWarps] = to_bf(hq[r]);
+#pragma unroll
+          for (int i = 0; i < 4; ++i) {
+            h[r][i] *= decay;
+            hk[r] += h[r][i] * kv[i];
+          }
+#pragma unroll
+        for (int r = 0; r < kRowsPerWarp; ++r) hk[r] = group_sum<32>(hk[r]);
 
-      const int dst_slot = state_indices[request * si_width + t];
-      if (dst_slot > 0) {
-        StateT* dst = state + int64_t(dst_slot) * st.state_slot + vh * kDimV * kDimK;
+        float hq[kRowsPerWarp] = {0.f, 0.f, 0.f, 0.f};
 #pragma unroll
         for (int r = 0; r < kRowsPerWarp; ++r) {
           const int v = chunk * kChunkV + warp + r * kWarps;
-          store_state4(dst + v * kDimK + k_base,
-                       make_float4(h[r][0], h[r][1], h[r][2], h[r][3]));
+          const float delta = (bf(s_v[t][v]) - hk[r]) * beta;
+#pragma unroll
+          for (int i = 0; i < 4; ++i) {
+            h[r][i] += kv[i] * delta;
+            hq[r] += h[r][i] * qv[i];
+          }
+        }
+#pragma unroll
+        for (int r = 0; r < kRowsPerWarp; ++r) hq[r] = group_sum<32>(hq[r]);
+        if (lane == 0)
+#pragma unroll
+          for (int r = 0; r < kRowsPerWarp; ++r)
+            s_out[t][chunk * kChunkV + warp + r * kWarps] = to_bf(hq[r]);
+
+        if (dst != nullptr) {
+#pragma unroll
+          for (int r = 0; r < kRowsPerWarp; ++r) {
+            const int v = chunk * kChunkV + warp + r * kWarps;
+            store_state4_opt<NT>(dst + v * kDimK + k_base,
+                                 make_float4(h[r][0], h[r][1], h[r][2], h[r][3]));
+          }
         }
       }
     }
@@ -263,8 +302,21 @@ void gdn_decode_mtp_bf16(
   const bool sig = output_gate_activation == "sigmoid";
   auto stream = at::hip::getCurrentHIPStream();
   const dim3 grid(n, hv);
-#define STRIX_GDN_MTP(ST, VPK, SIG)                                          \
-  gdn_decode_mtp_kernel<ST, VPK, SIG><<<grid, kThreads, 0, stream>>>(        \
+  // STRIX_GDN_MTP_CHUNKS = 1 | 2 | 4 (default 1): state chunks in flight per
+  // block (same bits for every setting; read per call for A/B timing).
+  const char* chunks_env = std::getenv("STRIX_GDN_MTP_CHUNKS");
+  const int chunks = chunks_env && *chunks_env ? std::atoi(chunks_env) : 1;
+  TORCH_CHECK(chunks == 1 || chunks == 2 || chunks == 4, "STRIX_GDN_MTP_CHUNKS must be 1, 2 or 4");
+  // STRIX_GDN_MTP_NT = 0 | 1 (default 0): nontemporal global state writes.
+  // Isolated microbenches with cold state pools favor NT=1 above 32 MiB, but
+  // served multi-request DFlash (e.g. Flash-Next x8: 122.9 vs 117.4 tok/s)
+  // and B=1 T=8 HV=64 (54.2 vs 144.9 us) are faster with cached stores (NT=0)
+  // because L2/MALL coalesces writes and keeps the accepted slot warm.
+  const char* nt_env = std::getenv("STRIX_GDN_MTP_NT");
+  const int nt = nt_env && *nt_env ? std::atoi(nt_env) : 0;
+  TORCH_CHECK(nt == 0 || nt == 1, "STRIX_GDN_MTP_NT must be 0 or 1");
+#define STRIX_GDN_MTP_IN(ST, VPK, SIG, IN, NT)                               \
+  gdn_decode_mtp_kernel<ST, VPK, SIG, IN, NT><<<grid, kThreads, 0, stream>>>(\
       reinterpret_cast<const uint16_t*>(mixed_qkv.data_ptr()),               \
       reinterpret_cast<const uint16_t*>(a.data_ptr()),                       \
       reinterpret_cast<const uint16_t*>(b.data_ptr()), a_log.data_ptr<float>(), \
@@ -274,6 +326,17 @@ void gdn_decode_mtp_bf16(
       norm_weight.data_ptr(), reinterpret_cast<uint16_t*>(out.data_ptr()), h, hv, \
       state_indices.size(1), dt_type, norm_weight.scalar_type() == ScalarType::BFloat16, \
       static_cast<float>(scale), static_cast<float>(norm_eps), st)
+#define STRIX_GDN_MTP_NT(ST, VPK, SIG, IN)                                   \
+  do {                                                                       \
+    if (nt) STRIX_GDN_MTP_IN(ST, VPK, SIG, IN, true);                        \
+    else STRIX_GDN_MTP_IN(ST, VPK, SIG, IN, false);                          \
+  } while (0)
+#define STRIX_GDN_MTP(ST, VPK, SIG)                                          \
+  switch (chunks) {                                                          \
+    case 1: STRIX_GDN_MTP_NT(ST, VPK, SIG, 1); break;                        \
+    case 2: STRIX_GDN_MTP_NT(ST, VPK, SIG, 2); break;                        \
+    default: STRIX_GDN_MTP_NT(ST, VPK, SIG, 4); break;                       \
+  }
 #define STRIX_GDN_MTP_VPK(ST, SIG)                                           \
   switch (vpk) {                                                             \
     case 1: STRIX_GDN_MTP(ST, 1, SIG); break;                                \
@@ -289,6 +352,8 @@ void gdn_decode_mtp_bf16(
   }
 #undef STRIX_GDN_MTP_VPK
 #undef STRIX_GDN_MTP
+#undef STRIX_GDN_MTP_NT
+#undef STRIX_GDN_MTP_IN
 }
 
 }  // namespace strix

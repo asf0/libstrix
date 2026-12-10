@@ -1,9 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """moe_decode mode "w4" (the moe_w4a16_decode route): int4 experts in vLLM's
-Triton WNA16 layout at decode sizes (<= 16 tokens), the Qwen3.8-Flash-Next
-shapes the streaming kernel is built for (top-10, w13 N=1280 K=2560, w2
-N=2560 K=640, group 128, 16-bit scales; 64 of the 512 experts: the expert
-count only offsets the weight pointer).
+Triton WNA16 layout at decode and verify sizes (up to 64 tokens here; the
+op takes 128), the shapes the streaming
+kernel is built for: Qwen3.8-Flash-Next (top-10, w13 N=1280 K=2560, w2
+N=2560 K=640) and Qwen4-35B-A3B (top-8, w13 N=1024 K=2048, w2 N=2048 K=512),
+group 128, 16-bit scales; 64 experts (the expert count only offsets the
+weight pointer).
 
 The kernel's arithmetic is the dequantized-weight GEMM with fp32 sums: exact
 (q - 8) bf16 weights, fp32 dot2 sums per 32-k slice, the group scale on each
@@ -19,7 +21,8 @@ slice sum, the strix act(g) * u epilogue (one rounding). Checks:
   and a speculative verify step agree on a shared token;
 - slots routed nowhere (ids -1 / >= E) are zero rows;
 - the plugin's gate (strix_vllm.moe._w4_decode_ok) takes the Flash-Next
-  shapes up to the token cap (16), and the op refuses other shapes.
+  shapes up to 16 tokens and the Qwen4-35B-A3B ones up to 128 (the kernel
+  table's rows), and the op refuses other shapes.
 """
 
 import gc
@@ -43,7 +46,11 @@ from test_moe_wna16 import align, pack
 pytestmark = pytest.mark.skipif(not strix.is_supported_device(), reason="needs gfx1151")
 
 QFN = {"e": 64, "top_k": 10, "h": 2560, "i": 640, "group": 128, "act": "silu"}
-TOKENS = [1, 2, 3, 4, 5, 8, 11, 16]
+Q4 = {"e": 64, "top_k": 8, "h": 2048, "i": 512, "group": 128, "act": "silu"}
+MODELS = pytest.mark.parametrize("m", [QFN, Q4], ids=["flash-next", "qwen4"])
+TOKENS = [1, 2, 3, 4, 5, 8, 11, 16, 24, 32, 64]
+# The kernel table's token range per shape (csrc/registry/kernels.py).
+GATE_TOKENS = {"flash-next": 16, "qwen4": 128}
 
 
 @pytest.fixture(autouse=True)
@@ -77,9 +84,9 @@ def run_w4(act, x, w, s, ids, tw, a_top_k):
     return out
 
 
+@MODELS
 @pytest.mark.parametrize("tokens", TOKENS)
-def test_w13_matches_reference(tokens):
-    m = QFN
+def test_w13_matches_reference(tokens, m):
     w, s, deq = w4_experts(m["e"], 2 * m["i"], m["h"], m["group"], seed=tokens)
     ids = routes(tokens, m["e"], m["top_k"], seed=tokens)
     x = randn((tokens, m["h"]), seed=100 + tokens)
@@ -92,8 +99,8 @@ def test_w13_matches_reference(tokens):
 @pytest.mark.parametrize("tokens", TOKENS)
 @pytest.mark.parametrize("weighted", [True, False])
 @pytest.mark.parametrize("scale_dtype", [torch.bfloat16, torch.float16])
-def test_w2_matches_reference(tokens, weighted, scale_dtype):
-    m = QFN
+@MODELS
+def test_w2_matches_reference(tokens, weighted, scale_dtype, m):
     w, s, deq = w4_experts(m["e"], m["h"], m["i"], m["group"], seed=200 + tokens,
                            scale_dtype=scale_dtype)
     ids = routes(tokens, m["e"], m["top_k"], seed=200 + tokens)
@@ -105,13 +112,13 @@ def test_w2_matches_reference(tokens, weighted, scale_dtype):
     assert_matches(out, gemm_ref(c, deq, m["e"], ids, 1, tw).to(torch.bfloat16), same_min=0.95)
 
 
+@MODELS
 @pytest.mark.parametrize("tokens", [1, 3, 4, 8, 16])
-def test_block_close_to_moe_gemm_w4a16(tokens):
+def test_block_close_to_moe_gemm_w4a16(tokens, m):
     """The whole expert pass (w13 + silu-and-mul, w2 with routing weights, the
     per-slot outputs) against moe_gemm_w4a16 on its 16x64 decode tile: the
     two agree to a bf16 ulp or two, and the decode kernel is no further from
     the exact reference than moe_gemm_w4a16."""
-    m = QFN
     e, top_k, h, i, group = m["e"], m["top_k"], m["h"], m["i"], m["group"]
     w1, s1, d1 = w4_experts(e, 2 * i, h, group, seed=51)
     w2, s2, d2 = w4_experts(e, h, i, group, seed=52)
@@ -148,17 +155,17 @@ def test_block_close_to_moe_gemm_w4a16(tokens):
     assert err_new <= 1.1 * err_old + 1e-7, (err_new.item(), err_old.item())
 
 
+@MODELS
 @pytest.mark.parametrize("gemm", ["w13", "w2"])
-def test_batch_invariant(gemm, monkeypatch):
-    """A token's rows are the same bits alone, in a batch of 8 or 16, and at
-    every token width the kernel may run (the speculative verify step and the
-    plain decode step must agree; the streaming kernel runs 1, 2 or 4, a cap
-    of 8 runs 4)."""
-    m = QFN
+def test_batch_invariant(gemm, monkeypatch, m):
+    """A token's rows are the same bits alone, in a batch of 8, 16, 24 or 32,
+    and at every token width the kernel may run (the speculative verify step
+    and the plain decode step must agree; the streaming kernel runs 1, 2 or
+    4, a cap of 8 runs 4)."""
     e, top_k, h, i, group = m["e"], m["top_k"], m["h"], m["i"], m["group"]
     n, k = (2 * i, h) if gemm == "w13" else (h, i)
     w, s, _ = w4_experts(e, n, k, group, seed=61)
-    tokens = 16
+    tokens = 32
     ids = routes(tokens, e, top_k, pool=24, seed=62)  # shared experts across tokens
     act = "silu" if gemm == "w13" else "none"
     if gemm == "w13":
@@ -173,7 +180,7 @@ def test_batch_invariant(gemm, monkeypatch):
         monkeypatch.setenv("STRIX_MOE_W4_DECODE_TB", cap)
         assert torch.equal(run_w4(act, x, w, s, ids, tw, a_top_k), full), f"TB cap {cap}"
     monkeypatch.delenv("STRIX_MOE_W4_DECODE_TB")
-    for lo, hi in ((0, 1), (3, 4), (0, 8), (8, 16)):
+    for lo, hi in ((0, 1), (3, 4), (0, 8), (8, 16), (0, 24), (8, 32)):
         sl = slice(lo * top_k, hi * top_k)
         xs = x[lo:hi] if gemm == "w13" else x[sl]
         part = run_w4(act, xs.contiguous(), w, s, ids[lo:hi].contiguous(),
@@ -205,30 +212,42 @@ def test_rejects_other_shapes():
         w, s, _ = w4_experts(4, 2 * m["i"], m["h"], group, seed=96, scale_dtype=sdt)
         with pytest.raises(RuntimeError, match="w4: w13 K = 2560"):
             run_w4("silu", x, w, s, ids, None, m["top_k"])
-    w, s, _ = w4_experts(4, 2 * m["i"], 2048, 128, seed=97)
+    w, s, _ = w4_experts(4, 2 * m["i"], 1024, 128, seed=97)
     with pytest.raises(RuntimeError, match="w4: w13 K = 2560"):
-        run_w4("silu", randn((1, 2048), seed=98), w, s, ids, None, m["top_k"])
+        run_w4("silu", randn((1, 1024), seed=98), w, s, ids, None, m["top_k"])
 
 
-def test_plugin_gate_takes_flash_next(monkeypatch):
-    """strix_vllm.moe._w4_decode_ok: the Flash-Next layout up to the cap
-    (16 by default), nothing past it or with STRIX_DISABLE=moe_w4a16_decode."""
+@MODELS
+def test_plugin_gate_token_range(monkeypatch, m):
+    """strix_vllm.moe._w4_decode_ok: each model's layout up to its kernel-table
+    token range (Flash-Next 16, Qwen4-35B-A3B 128) under the default cap (128),
+    nothing past it, past a lower cap or with STRIX_DISABLE=moe_w4a16_decode."""
     import os
 
     from strix_vllm import moe as pm
 
-    m = QFN
+    name = "flash-next" if m is QFN else "qwen4"
+    top = GATE_TOKENS[name]
     w1, s1, _ = w4_experts(4, 2 * m["i"], m["h"], m["group"], seed=81)
     w2, s2, _ = w4_experts(4, m["h"], m["i"], m["group"], seed=82)
     x = randn((1, m["h"]), seed=83)
     monkeypatch.delenv("STRIX_DISABLE", raising=False)
     if not os.environ.get("STRIX_MOE_W4_DECODE_MAX_TOKENS"):
-        assert pm._W4_DECODE_MAX_TOKENS == 16
-    monkeypatch.setattr(pm, "_W4_DECODE_MAX_TOKENS", 16)
-    cap = pm._W4_DECODE_MAX_TOKENS
-    for t in (1, cap):
-        assert pm._w4_decode_ok(t, 128, "silu", x, w1, w2, s1, s2)
-    assert not pm._w4_decode_ok(cap + 1, 128, "silu", x, w1, w2, s1, s2)
-    assert not pm._w4_decode_ok(1, 128, "silu", x, w1, w2, s1.float(), s2.float())
-    monkeypatch.setenv("STRIX_DISABLE", "moe_w4a16_decode")
-    assert not pm._w4_decode_ok(1, 128, "silu", x, w1, w2, s1, s2)
+        assert pm._W4_DECODE_MAX_TOKENS == 128
+    # The gate is C++ (moe_w4_decode_ok): the cap is moe_init()'s snapshot.
+    monkeypatch.setenv("STRIX_MOE_W4_DECODE_MAX_TOKENS", "")
+    try:
+        assert torch.ops.strix.moe_init()[2] == 128
+        for t in (1, 16, top):
+            assert pm._w4_decode_ok(t, 128, "silu", x, w1, w2, s1, s2), t
+        assert not pm._w4_decode_ok(top + 1, 128, "silu", x, w1, w2, s1, s2)
+        assert not pm._w4_decode_ok(1, 128, "silu", x, w1, w2, s1.float(), s2.float())
+        monkeypatch.setenv("STRIX_MOE_W4_DECODE_MAX_TOKENS", "8")
+        assert torch.ops.strix.moe_init()[2] == 8
+        assert pm._w4_decode_ok(8, 128, "silu", x, w1, w2, s1, s2)
+        assert not pm._w4_decode_ok(9, 128, "silu", x, w1, w2, s1, s2)
+        monkeypatch.setenv("STRIX_DISABLE", "moe_w4a16_decode")
+        assert not pm._w4_decode_ok(1, 128, "silu", x, w1, w2, s1, s2)
+    finally:
+        monkeypatch.undo()
+        torch.ops.strix.moe_init()

@@ -427,3 +427,56 @@ STRIX_NPU_API int strix_npu_counters(const void* rt, std::uint64_t* out, std::si
     for (std::size_t i = 0; i < n && i < 3; ++i) out[i] = v[i];
   });
 }
+
+// ---- Variable K (e.g. K = 2048) & pre-quantized int8 weight loading -----------
+
+// Starts a weight set for programs of up to `rows_max` rows (1..=65536) and
+// input width `k` (multiple of 128 in 1536..3200, e.g. 2048 or 2560).
+STRIX_NPU_API void* strix_npu_builder_new_k(std::size_t rows_max, std::size_t k) {
+  Builder* b = nullptr;
+  guarded([&] { b = new Builder(rows_max, k); });
+  return b;
+}
+
+// Adds layer `layer`'s pre-quantized weight for `shape`: `n_live` rows of `k`
+// signed int8 codes and `n_live` fp32 per-channel scales (zero re-quantization
+// loss for W8A8 checkpoints).
+STRIX_NPU_API int strix_npu_builder_add_layer_i8(void* b, std::size_t layer, int shape,
+                                                 const std::int8_t* codes, const float* scales,
+                                                 std::size_t n_live) {
+  return guarded([&] {
+    if (!b) fail("null builder");
+    if (!codes || !scales) fail("null weight codes or scales");
+    static_cast<Builder*>(b)->add_layer_i8(layer, shape_of(shape), codes, scales, n_live);
+  });
+}
+
+// Geometry of a chain program for `shape` at `rows` rows, `shift` and input width `k`.
+STRIX_NPU_API int strix_npu_geometry_k(int kind, int shape, std::size_t rows, std::uint32_t shift,
+                                       std::uint32_t k, struct strix_npu_program_info* out) {
+  return guarded([&] {
+    kind_of(kind);
+    if (rows == 0 || rows > 65536 || rows % kChainRows)
+      fail("rows " + std::to_string(rows) + " is not a positive multiple of 16");
+    if (shift > 31) fail("shift " + std::to_string(shift) + " is not in 0..31");
+    if (!valid_chain_k(k)) fail("k " + std::to_string(k) + " must be a multiple of 128 in 1536..3200");
+    Program p = program_geometry(shape_of(shape), static_cast<std::uint32_t>(rows), shift, k);
+    p.streams_lean = true;
+    fill_info(p, out);
+  });
+}
+
+// Reference A packer for arbitrary `k` (multiple of 64 in 64..4096): `a` is
+// [rows][k] int8 row-major, `out` gets chain_a_bytes(rows, k) bytes.
+STRIX_NPU_API int strix_npu_ref_pack_a_k(int kind, std::size_t rows, std::size_t k, const std::int8_t* a,
+                                         std::uint8_t* out, std::size_t out_len) {
+  return guarded([&] {
+    kind_of(kind);
+    if (!a || !out) fail("null buffer");
+    if (rows == 0 || rows > 65536 || rows % kChainRows) fail("rows must be a positive multiple of 16");
+    if (k == 0 || k > 4096 || k % 64) fail("k must be a multiple of 64 in 64..4096");
+    const auto ku = static_cast<std::uint32_t>(k);
+    if (out_len < chain_a_bytes(static_cast<std::uint32_t>(rows), ku)) fail("out_len below the A size");
+    pack_chain_a(a, static_cast<std::uint32_t>(rows), out, ku);
+  });
+}

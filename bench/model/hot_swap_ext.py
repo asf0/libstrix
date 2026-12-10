@@ -34,6 +34,16 @@ for an eager-only path (prefill kernels outside the decode graphs) sets
 `eager_only`, and hot_ab.py refuses the arm instead if no counted function
 ran in its correctness pass.
 
+No-op guard: each counted function (and each kernel an _override.Override
+registers, counted by itself) is one target; hot_ab.py rejects an arm when
+a target never ran in its qualification pass (hot_ab_util.reach_problems),
+unless it is optional (counted(..., optional=reason), REACH_OPTIONAL in the
+candidate). Around patch() the module attributes of the plugin, vLLM and
+the torch.ops namespaces are compared: a callable rebound to an uncounted
+function and a plugin constant no function reads are refused at swap (see
+the comment above _SCAN_ROOTS). After every undo, a patched attribute or an
+Override the candidate left is restored by the harness (`leftover`).
+
 Compiled models (vLLM's @support_torch_compile modules): Dynamo traces the
 model's Python into a graph once; afterwards the compiled code runs and the
 traced Python never does, so a recapture alone replays an old trace. A swap
@@ -80,24 +90,29 @@ logger = logging.getLogger("vllm.hot_swap_ext")
 
 class _Counter:
     """Calls of one counted function: all, during CUDA graph capture, while
-    torch.compile traces."""
+    torch.compile traces. `optional`: why this target may legitimately stay
+    at zero calls (the no-op guard skips it), or None."""
 
-    __slots__ = ("name", "total", "capture", "compiling", "code")
+    __slots__ = ("name", "total", "capture", "compiling", "code", "optional")
 
-    def __init__(self, name: str, code=None):
+    def __init__(self, name: str, code=None, optional: str | None = None):
         self.name = name
         self.total = 0
         self.capture = 0
         self.compiling = 0
         self.code = code  # code object of the wrapped function (traced check)
+        self.optional = optional
 
     def as_dict(self) -> dict:
-        return {
+        d = {
             "name": self.name,
             "total": self.total,
             "capture": self.capture,
             "compiling": self.compiling,
         }
+        if self.optional:
+            d["optional"] = self.optional
+        return d
 
 
 # Counters of the wrappers made since the last patch(); cleared before each.
@@ -124,7 +139,17 @@ def _code_of(fn):
         return None
 
 
-def counted(fn: Callable, name: str | None = None) -> Callable:
+def _capturing_fn() -> Callable[[], bool]:
+    """torch.cuda.is_current_stream_capturing, or a constant False in a
+    process without a GPU (where the query raises: CPU tests, host tools)."""
+    cuda = torch.cuda
+    available = getattr(cuda, "is_available", None)
+    if available is not None and not available():
+        return lambda: False
+    return cuda.is_current_stream_capturing
+
+
+def counted(fn: Callable, name: str | None = None, optional: str | None = None) -> Callable:
     """`fn` wrapped in a call counter (same signature, via __wrapped__).
 
     Counts every call (`total`), the calls made while the current stream
@@ -135,9 +160,16 @@ def counted(fn: Callable, name: str | None = None) -> Callable:
     compiles to the graph the original compiles to. Inside a captured graph
     the wrapper only runs at capture time; on eager paths it costs one call
     and a flag check per call.
+
+    Every counter is a target of the no-op guard: an arm whose counted
+    function never ran in the qualification pass is rejected (see
+    reach_problems in hot_ab_util.py). `optional="reason"` exempts this one,
+    for a target that a parameter or the model legitimately leaves unused
+    (the candidate-wide form is REACH_OPTIONAL, at module level).
     """
-    c = _Counter(name or getattr(fn, "__qualname__", None) or repr(fn), _code_of(fn))
-    capturing = torch.cuda.is_current_stream_capturing
+    c = _Counter(name or getattr(fn, "__qualname__", None) or repr(fn), _code_of(fn),
+                 optional)
+    capturing = _capturing_fn()
     comptime = _comptime()
 
     def traced(ctx) -> None:  # Dynamo, at trace time
@@ -199,6 +231,260 @@ def _install_trace_log() -> bool:
 
 def _counters() -> list[dict]:
     return [c.as_dict() for c in _COUNTERS]
+
+
+# -- no-op guard: what a patch() changed ----------------------------------
+#
+# A candidate that rebinds a Python name (setattr, `mod.f = ...`) reaches
+# only callers that look that name up at call time. Once a caller moves into
+# _C.so (the C++ dispatch layer calls kernels and policy ops through the
+# dispatcher), the rebound name is never called and the arm measures nothing
+# while looking like a valid "no difference". So around every patch() the
+# module attributes are compared (_attr_snapshot / _patched_attrs):
+#
+# - a callable replaced by an uncounted callable is refused: each patched
+#   target must count its calls (counted(), or an _override.Override, which
+#   counts by itself), so the guard can tell whether it was reached;
+# - a constant of strix / strix_vllm replaced where no function of those
+#   modules (or of its own module) reads that name is refused: it is read at
+#   import only, or from C++ (moved to csrc/dispatch), so the change is dead;
+# - anything listed in the candidate's REACH_OPTIONAL is exempt.
+#
+# Class attributes (`Cls.method = ...`) are not scanned: count them.
+# Overrides registered at the dispatcher are tracked by _override.Override
+# itself (_OVERRIDES below), so the harness can undo one a candidate left.
+
+_SCAN_ROOTS = ("strix", "strix_vllm", "vllm")
+_SCAN_EXACT = ("torch.nn.functional",)
+_OP_NAMESPACES = ("strix", "vllm", "_rocm_C", "_C")
+_DEAD_CHECKED = ("strix", "strix_vllm")  # roots whose dead constants are refused
+_MISSING = object()
+
+# Live _override.Override objects with registrations (they add and remove
+# themselves); the harness undoes what a candidate's undo() left.
+_OVERRIDES: list = []
+
+
+def _scan_modules(skip_dirs=()) -> dict[str, Any]:
+    """name -> module of the plugin, vLLM and torch.nn.functional; never the
+    candidates (strix_hot_*, modules of the candidate directories)."""
+    skip = {str(Path(d).resolve()) for d in skip_dirs}
+    out = {}
+    for name, mod in list(sys.modules.items()):
+        if mod is None or name.startswith("strix_hot_"):
+            continue
+        if name.split(".", 1)[0] not in _SCAN_ROOTS and name not in _SCAN_EXACT:
+            continue
+        f = getattr(mod, "__file__", None)
+        if f and skip:
+            try:
+                if str(Path(f).resolve().parent) in skip:
+                    continue
+            except (OSError, ValueError):
+                pass
+        out[name] = mod
+    return out
+
+
+def _op_namespaces() -> dict[str, Any]:
+    ops = getattr(torch, "ops", None)
+    out = {}
+    if ops is None:
+        return out
+    for ns in _OP_NAMESPACES:
+        try:
+            out[f"torch.ops.{ns}"] = getattr(ops, ns)
+        except (AttributeError, RuntimeError):
+            continue
+    return out
+
+
+def _attr_snapshot(skip_dirs=()) -> dict[tuple[str, str], Any]:
+    """(owner, attribute) -> value of every module attribute in scope and of
+    every entry of the torch.ops namespaces above."""
+    snap: dict[tuple[str, str], Any] = {}
+    for owner, obj in (*_scan_modules(skip_dirs).items(), *_op_namespaces().items()):
+        d = getattr(obj, "__dict__", None)
+        if not isinstance(d, dict):
+            continue
+        for k, v in list(d.items()):
+            if not (k.startswith("__") and k.endswith("__")):
+                snap[(owner, k)] = v
+    return snap
+
+
+def _is_packet(v) -> bool:
+    packet = getattr(getattr(torch, "_ops", None), "OpOverloadPacket", None)
+    return packet is not None and isinstance(v, packet)
+
+
+def _owner_obj(owner: str):
+    if owner.startswith("torch.ops."):
+        return getattr(torch.ops, owner.removeprefix("torch.ops."))
+    return sys.modules.get(owner)
+
+
+def _code_names(modules) -> set[str]:
+    """Every name any function (methods and nested functions included) of
+    `modules` loads as a global or attribute."""
+    names: set[str] = set()
+    seen: set[int] = set()
+
+    def code(c) -> None:
+        if id(c) in seen:
+            return
+        seen.add(id(c))
+        names.update(c.co_names)
+        for k in c.co_consts:
+            if hasattr(k, "co_names"):
+                code(k)
+
+    def obj(o, depth: int = 0) -> None:
+        f = getattr(o, "__func__", o)
+        f = inspect.unwrap(f) if callable(f) else f
+        c = getattr(f, "__code__", None)
+        if c is not None:
+            code(c)
+        elif isinstance(o, type) and depth < 2:
+            for v in list(vars(o).values()):
+                obj(v, depth + 1)
+        elif isinstance(o, property):
+            for g in (o.fget, o.fset):
+                if g is not None:
+                    obj(g, depth)
+
+    for m in modules:
+        for v in list(getattr(m, "__dict__", {}).values()):
+            if isinstance(v, type) and v.__module__ != getattr(m, "__name__", None):
+                continue
+            try:
+                obj(v)
+            except Exception:  # pragma: no cover - exotic objects
+                continue
+    return names
+
+
+def _patched_attrs(before: dict, after: dict) -> list[dict]:
+    """What patch() rebound, one record per attribute: `target`
+    ("module.attr"), `kind` ("counted", "callable": uncounted, "constant",
+    "op": an uncounted entry in a torch.ops namespace), `old` (the value to
+    restore, _MISSING for an entry patch() added). First assignments of a
+    module global that was None (a lazy cache filled while patch() ran) and
+    entries torch.ops added on first lookup are not patches."""
+    out = []
+    for key, new in after.items():
+        old = before.get(key, _MISSING)
+        if old is new:
+            continue
+        owner, attr = key
+        is_ns = owner.startswith("torch.ops.")
+        if old is _MISSING and not (is_ns and not _is_packet(new)):
+            continue  # a new attribute (an import, a first op lookup)
+        if old is None and not is_ns:
+            continue  # a lazy cache filled
+        if getattr(new, "strix_counter", None) is not None:
+            kind = "counted"
+        elif is_ns:
+            kind = "op"
+        elif callable(new) and not isinstance(new, type) and not inspect.ismodule(new):
+            kind = "callable"
+        else:
+            kind = "constant"
+        out.append({"target": f"{owner}.{attr}", "owner": owner, "attr": attr, "kind": kind,
+                    "old": old})
+    return out
+
+
+def _guard_patched(patched: list[dict], optional: dict[str, str], skip_dirs=()) -> list[str]:
+    """Refusals for the patched attributes (see the comment block above):
+    uncounted callables and ops, dead plugin constants; REACH_OPTIONAL
+    entries (by target name, or "*") exempt."""
+    if "*" in optional:
+        return []
+    problems = []
+    dead_check = [p for p in patched if p["kind"] == "constant"
+                  and p["owner"].split(".", 1)[0] in _DEAD_CHECKED
+                  and p["target"] not in optional]
+    names = None
+    if dead_check:
+        # The plugin's modules and the plugin copies candidates load from the
+        # checkout (_checkout.py: strix_hot_*), never the candidates.
+        skip = {str(Path(d).resolve()) for d in skip_dirs}
+        mods = [m for n, m in _scan_modules().items() if n.split(".", 1)[0] in _DEAD_CHECKED]
+        for n, m in list(sys.modules.items()):
+            f = getattr(m, "__file__", None)
+            if n.startswith("strix_hot_") and m is not None and not (
+                    f and str(Path(f).resolve().parent) in skip):
+                mods.append(m)
+        names = _code_names(mods)
+    for p in patched:
+        if p["target"] in optional:
+            continue
+        if p["kind"] in ("callable", "op"):
+            problems.append(
+                f"{p['target']} was replaced by an uncounted function: wrap it in "
+                "hot_swap_ext.counted() (or replace the kernel at the dispatcher with "
+                "_override.Override, which counts), so the guard can tell whether it is "
+                "reached; or list it in REACH_OPTIONAL with the reason")
+        elif p in dead_check and p["attr"] not in names:
+            problems.append(
+                f"{p['target']} was changed, but no plugin function reads that name at call "
+                "time (it is read at import, or from C++ in csrc/dispatch): the change has no "
+                "effect; patch the policy op at the dispatcher instead, or list it in "
+                "REACH_OPTIONAL with the reason")
+    return problems
+
+
+def _restore_attrs(patched: list[dict]) -> list[str]:
+    """Puts back every patched attribute an undo() left changed; returns
+    their names."""
+    left = []
+    for p in patched:
+        obj = _owner_obj(p["owner"])
+        if obj is None:
+            continue
+        cur = vars(obj).get(p["attr"], _MISSING)
+        if cur is p["old"]:
+            continue
+        left.append(p["target"])
+        if p["old"] is _MISSING:
+            try:
+                delattr(obj, p["attr"])
+            except AttributeError:
+                pass
+        else:
+            setattr(obj, p["attr"], p["old"])
+    return left
+
+
+def _undo_overrides() -> list[str]:
+    """Undoes every _override.Override still registered; returns the
+    `namespace::op@key` names it dropped."""
+    left = []
+    for ov in list(_OVERRIDES):
+        if getattr(ov, "ops", None):
+            left += [f"{ov.namespace}::{op}@{ov.key}" for op in ov.ops]
+        try:
+            ov.undo()
+        finally:
+            if ov in _OVERRIDES:
+                _OVERRIDES.remove(ov)
+    return left
+
+
+def _reach_optional(mod) -> dict[str, str]:
+    """The candidate's REACH_OPTIONAL as {target: reason}; a string means
+    every target ("*")."""
+    v = getattr(mod, "REACH_OPTIONAL", None)
+    if v is None:
+        return {}
+    if isinstance(v, str) and v.strip():
+        return {"*": v}
+    if isinstance(v, dict) and all(isinstance(k, str) and isinstance(r, str) and r.strip()
+                                   for k, r in v.items()):
+        return dict(v)
+    raise TypeError("REACH_OPTIONAL must be a reason string or a dict {target: reason} "
+                    f"with non-empty reasons, got {v!r}")
 
 
 def _call_patch(mod, p: Path, params: dict | None):
@@ -581,19 +867,37 @@ class StrixHotSwap:
     # -- candidates -------------------------------------------------------
 
     def _strix_undo(self) -> None:
+        """The candidate's undo(), then whatever it left: patched module
+        attributes are put back and dispatcher overrides dropped (each named
+        in st["leftover"] and logged), so the next arm starts from the
+        baseline's kernels."""
         st = self._strix_st()
         undo = st["undo"]
+        name = st["candidate"]
         st["undo"] = None
         st["candidate"], st["path"], st["params"] = "baseline", None, None
         st["eager_only"] = False
         st["recapture_only"] = False
-        if undo is not None:
-            undo()
+        st["reach_optional"] = {}
+        patched, st["patched"] = st.get("patched") or [], []
+        try:
+            if undo is not None:
+                undo()
+        finally:
+            left = _restore_attrs(patched) + _undo_overrides()
+            st["leftover"] = left
+            if left:
+                logger.warning("hot_swap_ext: undo of %s left %s changed; restored by the "
+                               "harness", name, ", ".join(left))
+                print(f"HOTAB WARNING undo of {name} left {', '.join(left)} changed; "
+                      "restored by the harness", flush=True)
 
     def _strix_patch(self, path: str, params: dict | None = None,
                      check: Callable | None = None) -> None:
         """Import the candidate and call its patch(); `check(module)` runs
-        between the two (refusals that depend on the candidate's flags)."""
+        between the two (refusals that depend on the candidate's flags).
+        Module attributes are compared around patch() (_patched_attrs); an
+        uncounted or dead patch is undone and refused (_guard_patched)."""
         st = self._strix_st()
         p = Path(path).resolve()
         if not p.is_file():
@@ -611,15 +915,29 @@ class StrixHotSwap:
             raise RuntimeError(f"strix_swap: {p} has no patch() function")
         if check is not None:
             check(mod)
+        optional = _reach_optional(mod)
         _COUNTERS.clear()
+        before = _attr_snapshot(st["dirs"])
         undo = _call_patch(mod, p, params)
         if not callable(undo):
             raise RuntimeError(f"strix_swap: {p}: patch() must return an undo function")
+        patched = _patched_attrs(before, _attr_snapshot(st["dirs"]))
+        del before
+        problems = _guard_patched(patched, optional, st["dirs"])
+        if problems:
+            try:
+                undo()
+            finally:
+                _restore_attrs(patched)
+                _undo_overrides()
+            raise RuntimeError(f"strix_swap: {p.stem}: " + "; ".join(problems))
         st["modules"].append(mod)
         st["undo"], st["candidate"], st["path"] = undo, p.stem, str(p)
         st["eager_only"] = bool(getattr(mod, "EAGER_ONLY", False))
         st["recapture_only"] = bool(getattr(mod, "RECAPTURE_ONLY", False))
         st["params"] = dict(params) if params else None
+        st["reach_optional"] = optional
+        st["patched"] = patched
 
     def _strix_check_idle(self, what: str) -> None:
         n = self.model_runner.req_states.num_reqs
@@ -762,8 +1080,23 @@ class StrixHotSwap:
             "recapture_only": bool(st.get("recapture_only")),
             "num_capture_descs": info["num_capture_descs"],
             "counters": _counters(),
+            **self._strix_guard_state(),
             "gpu_mem_before": mem0,
             "gpu_mem_after": _gpu_mem(),
+        }
+
+    def _strix_guard_state(self) -> dict:
+        """The no-op guard's view of the current candidate: REACH_OPTIONAL,
+        the module attributes patch() rebound, the dispatcher overrides
+        registered, and what the last undo left (restored by the harness)."""
+        st = self._strix_st()
+        return {
+            "reach_optional": dict(st.get("reach_optional") or {}),
+            "patched": [{"target": p["target"], "kind": p["kind"]}
+                        for p in st.get("patched") or []],
+            "overrides": [f"{ov.namespace}::{op}@{ov.key}" for ov in _OVERRIDES
+                          for op in getattr(ov, "ops", ())],
+            "leftover": list(st.get("leftover") or []),
         }
 
     # -- RPC entry points -------------------------------------------------
@@ -892,6 +1225,7 @@ class StrixHotSwap:
             "recapture_only": bool(st.get("recapture_only")),
             "num_reqs": self.model_runner.req_states.num_reqs,
             "counters": _counters(),
+            **self._strix_guard_state(),
             **self._strix_compile_info(),
         }
 

@@ -122,7 +122,7 @@ def op_names(torch_ops: str) -> list[str]:
 def defines_op(text: str, op: str) -> bool:
     """Whether `text` defines (not only declares) a function `op`: the
     parameter list closes on a body."""
-    head = re.compile(r"^[\w:<>]+(?:\s+[\w:<>]+)*\s+" + re.escape(op) + r"\s*\(", re.MULTILINE)
+    head = re.compile(r"^[\w:<>,*&]+(?:\s+[\w:<>,*&]+)*\s+" + re.escape(op) + r"\s*\(", re.MULTILINE)
     for m in head.finditer(text):
         depth, i = 1, m.end()
         while depth and i < len(text):
@@ -284,12 +284,20 @@ def toolchain() -> tuple[str, Path]:
     """(clang++, torch package directory) of the host build; ToolchainError
     naming what is missing."""
     rocm = os.environ.get("ROCM_PATH")
-    if not rocm:
-        raise ToolchainError(f"ROCM_PATH unset: {TOOLCHAIN_HINT}")
-    clang = Path(rocm) / "lib/llvm/bin/clang++"
-    if not os.access(clang, os.X_OK):
-        raise ToolchainError(f"no clang++ at {clang} (ROCM_PATH={rocm}): {TOOLCHAIN_HINT}")
-    return str(clang), _torch_dir()
+    if rocm:
+        clang = Path(rocm) / "lib/llvm/bin/clang++"
+        if not os.access(clang, os.X_OK):
+            raise ToolchainError(f"no clang++ at {clang} (ROCM_PATH={rocm}): {TOOLCHAIN_HINT}")
+        return str(clang), _torch_dir()
+    try:
+        torch_dir = _torch_dir()
+    except ToolchainError:
+        torch_dir = None
+    if torch_dir is not None:
+        clang = torch_dir.parent / "_rocm_sdk_devel" / "lib/llvm/bin/clang++"
+        if os.access(clang, os.X_OK):
+            return str(clang), torch_dir
+    raise ToolchainError(f"ROCM_PATH unset: {TOOLCHAIN_HINT}")
 
 
 def compile_cmd(clang: str, torch_dir: Path, srcs: list[Path], out: Path,

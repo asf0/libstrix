@@ -35,20 +35,28 @@ services:
       # automatic one) and the saturation counter over that many chains.
       STRIX_NPU_SHIFT: ${STRIX_NPU_SHIFT:-}
       STRIX_NPU_DIAG: ${STRIX_NPU_DIAG:-}
+      STRIX_NPU_QWEN4_MODE: ${STRIX_NPU_QWEN4_MODE:-}
+      STRIX_NPU_RAON: ${STRIX_NPU_RAON:-}
       # A/B switch: 0 runs the first version of the MoE weight-staging
       # kernels (csrc/moe/moe_v2.h).
       STRIX_MOE_STAGE_V2: ${STRIX_MOE_STAGE_V2:-}
-      # Qwen3.8-Flash-Next int4 experts (empty: the defaults): the
+      # Qwen3.8-Flash-Next / Qwen4 int4 experts (empty: the defaults): the
       # moe_gemm_w4a8 tile (64x256, 64x128, 128x128), and the
-      # moe_w4a16_decode token cap (default 16; 0 = off) and token width
+      # moe_w4a16_decode token cap (default 128; 0 = off) and token width
       # (1, 2, 4).
       STRIX_MOE_W4A8_BLOCK: ${STRIX_MOE_W4A8_BLOCK:-}
       STRIX_MOE_W4_DECODE_MAX_TOKENS: ${STRIX_MOE_W4_DECODE_MAX_TOKENS:-}
       STRIX_MOE_W4_DECODE_TB: ${STRIX_MOE_W4_DECODE_TB:-}
+      # Raon-1-mini sweep experts (raon1_moe_sweep, on by default): the w13 K
+      # chunk in 64-wide tiles (40, 20, 10, 8, 4, 2; empty: the built-in policy).
+      STRIX_RAON_SWEEP_K13: ${STRIX_RAON_SWEEP_K13:-}
       # int8 LM head (python/strix_vllm/lm_head_w8.py; empty: bf16): replace128,
-      # replace64 or rescore, and the logits rescore recomputes from bf16.
+      # replace64, rescore or w4rescore (int4), the logits rescore recomputes
+      # from bf16, and 1 to count the int4 top-K misses (diagnostics).
       STRIX_LM_HEAD_W8: ${STRIX_LM_HEAD_W8:-}
+      STRIX_DRAFT_HEAD_W4: ${STRIX_DRAFT_HEAD_W4:-}
       STRIX_LM_HEAD_RESCORE_K: ${STRIX_LM_HEAD_RESCORE_K:-}
+      STRIX_LM_HEAD_W4_MISS: ${STRIX_LM_HEAD_W4_MISS:-}
       # Defaults add per-request data to responses so llama-swap's Activity
       # view can show prefill/decode speeds (per-request metrics) and the
       # Cached column (prompt tokens details). Override by setting EXTRA_ARGS
@@ -61,6 +69,9 @@ services:
       # free GPU memory cap (0 = off); see entrypoint.sh.
       STRIX_MIN_AVAIL_GB: ${STRIX_MIN_AVAIL_GB:-9}
       STRIX_MIN_GPU_FREE_GB: ${STRIX_MIN_GPU_FREE_GB:-14}
+      # 0 turns off the page-cache prefetch of the weights at startup
+      # (docs/docker.md#startup).
+      STRIX_PREFETCH: ${STRIX_PREFETCH:-}
     healthcheck:
       test: ["CMD", "curl", "-sf", "http://localhost:8000/health"]
       interval: 30s

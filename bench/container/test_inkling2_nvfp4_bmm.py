@@ -5,9 +5,56 @@ reference that decodes the same bytes, and the MXFP8 port's bmm. Run inside the 
 """
 
 import pytest
+import strix  # noqa: F401
 import torch
-from strix_vllm.inkling2_moe import gemm_mxfp8, gemm_nvfp4, pretile_nvfp4
+from strix_vllm.inkling2_moe import pretile_nvfp4
 from vllm.models.inkling2.amd.ops.triton_bmm import ExpertPlan, bmm
+
+
+def _run_nvfp4(act, w, s, amax, den, tiles, plan, gammas=None, caps=(0.0, 0.0), row_token=None):
+    out = torch.empty(
+        (plan.rows, w.shape[1] // 2 if gammas is not None else w.shape[1]),
+        dtype=torch.bfloat16,
+        device=act.device,
+    )
+    if plan.tile == 16 and plan.max_ctas <= 152:
+        torch.ops.strix.nvfp4_moe_gemv(
+            out, act, w, s, amax, den, tiles, plan.max_ctas, plan.tile,
+            gammas, *caps, row_token,
+        )
+    elif plan.tile >= 64:
+        torch.ops.strix.nvfp4_moe_wmma(
+            out, act, w, s, amax, den, tiles, plan.max_ctas, plan.tile,
+            gammas, *caps, row_token,
+        )
+    else:
+        torch.ops.strix.inkling_moe_gemm(
+            out, act, w, s, amax, den, tiles, plan.max_ctas, plan.tile,
+            gammas, *caps, row_token, 0,
+        )
+    return out
+
+
+def _run_mxfp8(act, w, s, tiles, plan, gammas=None, caps=(0.0, 0.0), row_token=None):
+    out = torch.empty(
+        (plan.rows, w.shape[1] // 2 if gammas is not None else w.shape[1]),
+        dtype=torch.bfloat16,
+        device=act.device,
+    )
+    torch.ops.strix.inkling_moe_gemm(
+        out, act, w, s, None, None, tiles, plan.max_ctas, plan.tile,
+        gammas, *caps, row_token, 0,
+    )
+    return out
+
+
+def _situ_ref(gate_up, gammas, gate_cap, up_cap):
+    v = gate_up.float()
+    g, u = v[:, 0::2], v[:, 1::2]
+    sg = torch.sigmoid(g)
+    g_soft = gate_cap * torch.tanh(g / gate_cap)
+    u_soft = up_cap * torch.tanh(u / up_cap)
+    return ((g_soft * sg) * u_soft * gammas[:, None]).to(torch.bfloat16)
 
 E2M1 = torch.tensor([0.0, 0.5, 1.0, 1.5, 2.0, 3.0, 4.0, 6.0])
 
@@ -56,7 +103,7 @@ def test_gemm_nvfp4_matches_reference(tile, rows):
     dev = torch.device("cuda")
     gpu = [t.to(dev) for t in (weight, scale, amax, denominator, tiles)]
     gpu[0], gpu[1] = pretile_nvfp4(gpu[0], gpu[1])
-    out = gemm_nvfp4(act.to(torch.bfloat16).to(dev), *gpu, plan).float().cpu()
+    out = _run_nvfp4(act.to(torch.bfloat16).to(dev), *gpu, plan).float().cpu()
 
     w = decode(weight, scale, amax, denominator)
     for t, e in enumerate(experts):
@@ -88,11 +135,11 @@ def test_bmm_mxfp8_decode_matches_reference(tile, rows, bf16_act, scale_lo):
         tiles[max_ctas + t] = t * tile + rows
     tiles[2 * max_ctas] = max_ctas
     act = (torch.randn(plan.rows, k) * 2).to(torch.float8_e4m3fn)
-    act_scale = torch.full((plan.rows * k // 32,), 127, dtype=torch.uint8)
+    act_scale = torch.full((plan.rows, k // 32), 127, dtype=torch.uint8)
     dev = torch.device("cuda")
     gpu = [t.to(dev) for t in (weight, scale, tiles)]
     if bf16_act:
-        out = gemm_mxfp8(act.to(torch.bfloat16).to(dev), *gpu, plan)
+        out = _run_mxfp8(act.to(torch.bfloat16).to(dev), *gpu, plan)
     else:
         out = bmm(act.to(dev), act_scale.to(dev), *gpu, plan)
     out = out.float().cpu()
@@ -103,28 +150,10 @@ def test_bmm_mxfp8_decode_matches_reference(tile, rows, bf16_act, scale_lo):
         torch.testing.assert_close(out[sl], ref, rtol=2e-2, atol=2e-2 * ref.abs().max())
 
 
-@pytest.mark.parametrize("tokens", [1, 4, 8])
-@pytest.mark.parametrize("streams", [1, 3])
-def test_loop_controllers_match_bmm(tokens, streams):
-    from strix_vllm.inkling2_loop import controllers
-
-    torch.manual_seed(0)
-    dev = torch.device("cuda")
-    k, rank = 4608, 64
-    pair = torch.randn(streams, tokens, k, device=dev).to(torch.bfloat16)
-    down = (torch.randn(streams, rank, k, device=dev) * 0.02).to(torch.bfloat16)
-    up = (torch.randn(streams, k, rank, device=dev) * 0.05).to(torch.bfloat16)
-    hidden = torch.bmm(pair, down.transpose(1, 2))
-    ref = torch.bmm(hidden, up.transpose(1, 2), out_dtype=torch.float32)
-    got = controllers(pair, down, up)
-    torch.testing.assert_close(got, ref, rtol=2e-2, atol=2e-2 * ref.abs().max())
-
-
 @pytest.mark.parametrize("tokens", [17, 300])
 @pytest.mark.parametrize("streams,broadcast", [(1, False), (3, True), (3, False)])
-def test_blend_up_matches_blend_rms_norm(tokens, streams, broadcast):
-    from strix_vllm.inkling2_loop import blend_up
-    from strix_vllm.inkling2_loop_triton import blend_rms_norm
+def test_hip_loop_unfused_matches_pytorch(tokens, streams, broadcast):
+    from strix_vllm.inkling2_loop import blend_rms_norm, pair_rms_norm
 
     torch.manual_seed(0)
     dev = torch.device("cuda")
@@ -136,11 +165,17 @@ def test_blend_up_matches_blend_rms_norm(tokens, streams, broadcast):
         dest = torch.randn(streams, tokens, d, device=dev)
         norm_weight = torch.rand(streams, d, device=dev) + 0.5
     message = torch.randn(streams, tokens, d, device=dev)
-    hidden = torch.randn(streams, tokens, rank, device=dev).to(torch.bfloat16)
+    down = (torch.randn(streams, rank, 2 * d, device=dev) * 0.02).to(torch.bfloat16)
     up = (torch.randn(streams, 2 * d, rank, device=dev) * 0.1).to(torch.bfloat16)
+    pair = pair_rms_norm(dest, message)
+    hidden = torch.bmm(pair, down.transpose(1, 2))
     gain_forget = torch.bmm(hidden, up.transpose(1, 2), out_dtype=torch.float32)
-    ref = blend_rms_norm(dest, message, gain_forget, norm_weight, 1e-6)
-    got = blend_up(dest, message, hidden, up, norm_weight, 1e-6)
+    got = blend_rms_norm(dest, message, gain_forget, norm_weight, 1e-6)
+    gain = torch.tanh(gain_forget[..., :d])
+    forget = torch.tanh(gain_forget[..., d:])
+    x = (1.0 - forget) * dest + gain * message
+    rstd = torch.rsqrt(x.square().mean(-1, keepdim=True) + 1e-6)
+    ref = (x * rstd * norm_weight.float()[:, None, :]).to(torch.bfloat16)
     torch.testing.assert_close(got.float(), ref.float(), rtol=1.6e-2, atol=1e-2)
 
 
@@ -164,7 +199,7 @@ def test_nvfp4_tile_gemv_matches_reference(rows):
     dev = torch.device("cuda")
     gpu = [t.to(dev) for t in (weight, scale, amax, denominator, tiles)]
     gpu[0], gpu[1] = pretile_nvfp4(gpu[0], gpu[1])
-    out = gemm_nvfp4(act.to(dev), *gpu, plan).float().cpu()
+    out = _run_nvfp4(act.to(dev), *gpu, plan).float().cpu()
     w = decode(weight, scale, amax, denominator)
     for t, e in enumerate(experts):
         sl = slice(t * tile, t * tile + max(rows - t, 1))
@@ -173,8 +208,7 @@ def test_nvfp4_tile_gemv_matches_reference(rows):
 
 
 @pytest.mark.parametrize("gather", [False, True])
-# Tile 16: the HIP GEMV's epilogue; larger tiles: the WMMA kernel's.
-# Tile >= 128: M64 and M128 blocks, alone and together (several per tile).
+# Tile 16: the HIP GEMV's epilogue; tile 32: GEMM v2; larger tiles: WMMA.
 @pytest.mark.parametrize(
     "tile,rows",
     [(16, 5), (16, 16), (64, 40), (128, 20), (128, 80), (128, 100), (256, 150), (256, 250),
@@ -182,8 +216,6 @@ def test_nvfp4_tile_gemv_matches_reference(rows):
 )
 def test_wmma_swiglu_matches_gemm_then_swiglu(tile, rows, gather):
     from types import SimpleNamespace
-
-    from strix_vllm.inkling2_moe import gemm_nvfp4_swiglu, swiglu_bf16
 
     torch.manual_seed(0)
     dev = torch.device("cuda")
@@ -214,37 +246,35 @@ def test_wmma_swiglu_matches_gemm_then_swiglu(tile, rows, gather):
     act = torch.randn(plan.rows, k, device=dev).to(torch.bfloat16)
     gammas = torch.rand(plan.rows, device=dev) + 0.1
     routed = torch.tensor(routed, dtype=torch.int32, device=dev)
-    num_routed = torch.tensor([routed.numel()], dtype=torch.int32, device=dev)
 
-    gate_up = gemm_nvfp4(
-        act,
-        experts.w13_weight,
-        experts.w13_weight_scale,
-        experts.w13_weight_amax,
-        experts.w13_weight_outer_scale_denominator,
-        tiles,
-        plan,
-    )
-    ref = swiglu_bf16(gate_up, gammas, 4.0, 25.0, (routed, num_routed), tile)
     if gather:  # layout rows read token rows of a smaller x
         tokens = torch.randn(37, k, device=dev).to(torch.bfloat16)
         row_token = torch.randint(0, 37, (plan.rows,), dtype=torch.int32, device=dev)
         act.copy_(tokens[row_token.long()])
-        gate_up = gemm_nvfp4(
-            act,
-            experts.w13_weight,
-            experts.w13_weight_scale,
-            experts.w13_weight_amax,
-            experts.w13_weight_outer_scale_denominator,
-            tiles,
-            plan,
+        gate_up = _run_nvfp4(
+            act, experts.w13_weight, experts.w13_weight_scale,
+            experts.w13_weight_amax, experts.w13_weight_outer_scale_denominator,
+            tiles, plan,
         )
-        ref = swiglu_bf16(gate_up, gammas, 4.0, 25.0, (routed, num_routed), tile)
-        got = gemm_nvfp4_swiglu(tokens, experts, tiles, plan, gammas, row_token)
+        ref = _situ_ref(gate_up, gammas, 4.0, 25.0)
+        got = _run_nvfp4(
+            tokens, experts.w13_weight, experts.w13_weight_scale,
+            experts.w13_weight_amax, experts.w13_weight_outer_scale_denominator,
+            tiles, plan, gammas, (4.0, 25.0), row_token,
+        )
     else:
-        got = gemm_nvfp4_swiglu(act, experts, tiles, plan, gammas)
+        gate_up = _run_nvfp4(
+            act, experts.w13_weight, experts.w13_weight_scale,
+            experts.w13_weight_amax, experts.w13_weight_outer_scale_denominator,
+            tiles, plan,
+        )
+        ref = _situ_ref(gate_up, gammas, 4.0, 25.0)
+        got = _run_nvfp4(
+            act, experts.w13_weight, experts.w13_weight_scale,
+            experts.w13_weight_amax, experts.w13_weight_outer_scale_denominator,
+            tiles, plan, gammas, (4.0, 25.0),
+        )
     ref, got = ref[routed.long()].float(), got[routed.long()].float()
-    # Same bf16 GEMM outputs in; the activation may differ by a bf16 ulp.
     torch.testing.assert_close(got, ref, rtol=1.6e-2, atol=1e-3 * ref.abs().max())
 
 
@@ -369,8 +399,6 @@ def test_wmma_spill_rows_match_reference(fmt, tile, counts, gather):
 def test_wmma_spill_swiglu_matches_gemm_then_swiglu(fmt, tile, counts, gather):
     from types import SimpleNamespace
 
-    from strix_vllm.inkling2_moe import gemm_nvfp4_swiglu, swiglu_bf16
-
     torch.manual_seed(0)
     dev = torch.device("cuda")
     counts = SPILL_COUNTS[counts]
@@ -401,31 +429,37 @@ def test_wmma_spill_swiglu_matches_gemm_then_swiglu(fmt, tile, counts, gather):
     for e, c in enumerate(counts):
         routed += range(starts[e], starts[e] + c)
     routed = torch.tensor(routed, dtype=torch.int32, device=dev)
-    num_routed = torch.tensor([routed.numel()], dtype=torch.int32, device=dev)
     gammas = torch.rand(plan.rows, device=dev) + 0.1
 
     def gate_up(act):
         if fmt == "nvfp4":
-            return gemm_nvfp4(
-                act,
-                experts.w13_weight,
-                experts.w13_weight_scale,
-                experts.w13_weight_amax,
-                experts.w13_weight_outer_scale_denominator,
-                tiles,
-                plan,
+            return _run_nvfp4(
+                act, experts.w13_weight, experts.w13_weight_scale,
+                experts.w13_weight_amax, experts.w13_weight_outer_scale_denominator,
+                tiles, plan,
             )
-        return gemm_mxfp8(act, experts.w13_weight, experts.w13_weight_scale, tiles, plan)
+        return _run_mxfp8(act, experts.w13_weight, experts.w13_weight_scale, tiles, plan)
 
     act = torch.randn(plan.rows, k, device=dev).to(torch.bfloat16)
     if gather:
         tokens = torch.randn(37, k, device=dev).to(torch.bfloat16)
         row_token = torch.randint(0, 37, (plan.rows,), dtype=torch.int32, device=dev)
         act.copy_(tokens[row_token.long()])
-        got = gemm_nvfp4_swiglu(tokens, experts, tiles, plan, gammas, row_token)
+        a_in = tokens
     else:
-        got = gemm_nvfp4_swiglu(act, experts, tiles, plan, gammas)
-    ref = swiglu_bf16(gate_up(act), gammas, 4.0, 25.0, (routed, num_routed), tile)
+        row_token = None
+        a_in = act
+    if fmt == "nvfp4":
+        got = _run_nvfp4(
+            a_in, experts.w13_weight, experts.w13_weight_scale,
+            experts.w13_weight_amax, experts.w13_weight_outer_scale_denominator,
+            tiles, plan, gammas, (4.0, 25.0), row_token,
+        )
+    else:
+        got = _run_mxfp8(
+            a_in, experts.w13_weight, experts.w13_weight_scale,
+            tiles, plan, gammas, (4.0, 25.0), row_token,
+        )
+    ref = _situ_ref(gate_up(act), gammas, 4.0, 25.0)
     ref, got = ref[routed.long()].float(), got[routed.long()].float()
-    # Same bf16 GEMM outputs in; the activation may differ by a bf16 ulp.
     torch.testing.assert_close(got, ref, rtol=1.6e-2, atol=1e-3 * ref.abs().max())

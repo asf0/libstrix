@@ -6,8 +6,10 @@
 # Needs an image built from the strix-vllm raon1-mini branch or later (the
 # fork runs the model; libstrix takes its experts, conv and gated norm).
 #
-# KV cache: bf16 (auto). Only the 7 MLA layers keep KV, a 576-wide latent per
-# token and layer; vLLM's MLA backend has no int8_per_token_head path.
+# KV cache: int8_per_token_head. Only the 7 MLA layers keep KV, a 576-wide
+# latent per token and layer, stored as int8 with one fp32 scale for the
+# 512-wide latent and one for the 64-wide RoPE part (584 bytes against 1152 in
+# bf16).
 #
 # Reasoning effort: one level for every request, RAON_REASONING_EFFORT =
 # none | low | medium | high | xhigh | max (empty: the config's default,
@@ -28,7 +30,7 @@ services:
       RAON_REASONING_EFFORT: ${RAON_REASONING_EFFORT:-}
     command:
       - /models/Raon-1-mini
-      - --kv-cache-dtype=auto
+      - --kv-cache-dtype=int8_per_token_head
       - --gpu-memory-utilization=${GPU_UTIL:-0.85}
       - --max-model-len=${MAX_MODEL_LEN:-262144}
       - --max-num-batched-tokens=${MAX_BATCHED_TOKENS:-8192}

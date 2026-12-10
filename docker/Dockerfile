@@ -35,7 +35,7 @@ FROM scratch AS strix-vllm-local
 # generator's output: the touch keeps make from regenerating it whatever the
 # checkout's file times, and check-chain runs the generator's schedule through
 # its timing model and compares its output with the checked-in files.
-# libstrix_npu.so embeds the ELFs (builder stage, STRIX_NPU_CHAIN_ELF_DIR).
+# _C.so and libstrix_npu.so embed the ELFs (builder stage, STRIX_NPU_CHAIN_ELF_DIR).
 FROM python:3.13-slim-trixie AS aie
 ARG LLVM_AIE_VERSION=22.0.0.2026102001+4f5df13d
 ARG LLVM_AIE_SHA256=63c988f06bd7359737f881443b5166ade847efd1e5d27d57d8481ee406e62d41
@@ -111,7 +111,10 @@ FROM ${TOOLCHAIN} AS runtime-libs
 # runtime: static libraries, rpp (image processing; nothing links it), LLVM's
 # tools, headers and MLIR (comgr links only libLLVM and libclang-cpp; the clang
 # resource headers and device bitcode stay for hiprtc), hipify, rocgdb and its
-# per-Python bindings for versions other than 3.14.
+# per-Python bindings for versions other than 3.14. Triton's NVIDIA backend
+# keeps only its Python files (Triton discovers backends through package
+# metadata and imports each one); its CUDA binaries (ptxas, cuobjdump,
+# nvdisasm, CUPTI, headers, ~370 MB) never run on gfx1151.
 # This stage depends only on the toolchain, so its layers keep their digests
 # from one build to the next until the pins change. The big trees move to
 # /stage so the runtime stage copies each as its own layer (no layer near the
@@ -128,6 +131,8 @@ RUN mkdir -p /stage/rocm \
         _rocm_sdk_core/lib/llvm/lib/libLLVMOffload* \
         _rocm_sdk_core/bin/hipify-clang _rocm_sdk_core/bin/rocgdb* _rocm_sdk_core/bin/rocgcore* \
         _rocm_sdk_core/lib/python3.1[0-3] \
+    && rm -rf "$SP"/triton/backends/nvidia/bin "$SP"/triton/backends/nvidia/lib \
+        "$SP"/triton/backends/nvidia/include \
     && mv "$SP/torch" "$SP/triton" /stage/
 
 FROM ${TOOLCHAIN} AS builder
@@ -163,9 +168,9 @@ RUN --mount=type=cache,target=/root/.cache/ccache,id=strix-ccache \
        MAX_JOBS=$MAX_JOBS pip install --no-build-isolation --no-deps . \
     && ccache --show-stats | grep -E "Hits|Misses" || true
 # Kernels first, from only the files they compile from: an edit to the docs,
-# recipes, tests or Python does not recompile them. build.sh builds _C.so and
-# the NPU runtime libstrix_npu.so with the chain core ELFs embedded (the build
-# fails if CMake did not embed them).
+# recipes, tests or Python does not recompile them. build.sh builds _C.so (with
+# the NPU runtime linked in) and the runtime's C ABI build libstrix_npu.so, both
+# with the chain core ELFs embedded (the build fails if CMake did not embed them).
 COPY CMakeLists.txt build.sh /src/libstrix/
 COPY csrc /src/libstrix/csrc
 COPY --from=aie /stage/npu-kernels /src/npu-kernels
@@ -212,9 +217,15 @@ COPY --from=runtime-libs /opt/venv /opt/venv
 COPY docker/entrypoint.sh /opt/strix/entrypoint.sh
 COPY --from=builder /stage/vllm/ /
 COPY --from=builder /stage/libstrix/ /
-# The NPU runtime, where strix_vllm/npu.py looks for it.
+# The NPU runtime's C ABI build, for the frozen ctypes copy of npu.py
+# (tests/legacy_npu) that bench/kernels/npu_port_check.py compares strix._C's
+# runtime with on the device; strix_vllm uses the runtime linked into _C.so.
 COPY --from=builder /stage/strix-lib/libstrix_npu.so /opt/strix/lib/libstrix_npu.so
 COPY --from=builder /src/strix-vllm.ref /src/libstrix.ref /opt/strix/
+# libstrix's license and third-party notices (LICENSE covers strix, strix_vllm,
+# _C.so and libstrix_npu.so; vLLM, torch and ROCm keep their own).
+COPY --from=builder /src/libstrix/LICENSE /src/libstrix/NOTICE /opt/strix/
+COPY --from=builder /src/libstrix/LICENSES /opt/strix/LICENSES
 # Compile, Triton and HF caches go to /cache; the recipes mount a persistent
 # host directory there by default, or a tmpfs for local test runs.
 ENV XDG_CACHE_HOME=/cache \
@@ -222,11 +233,11 @@ ENV XDG_CACHE_HOME=/cache \
     TRITON_CACHE_DIR=/cache/triton \
     HF_HOME=/cache/huggingface
 # A check, not a layer of files: no bytecode written.
-RUN cd /tmp && PYTHONDONTWRITEBYTECODE=1 python -c "import ctypes, vllm, strix, strix_vllm; print('vllm', vllm.__version__, '| strix kernels', len(strix.kernels()), '| npu abi', ctypes.CDLL('/opt/strix/lib/libstrix_npu.so').strix_npu_abi_version())"
+RUN cd /tmp && PYTHONDONTWRITEBYTECODE=1 python -c "import ctypes, vllm, strix, strix_vllm; import torch; torch.classes.strix.NpuRuntime; print('vllm', vllm.__version__, '| strix kernels', len(strix.kernels()), '| npu abi', ctypes.CDLL('/opt/strix/lib/libstrix_npu.so').strix_npu_abi_version())"
 ARG BUILD_DATE
 LABEL org.opencontainers.image.source=https://github.com/asf0/libstrix \
       org.opencontainers.image.description="vLLM (asf0/strix-vllm) with the libstrix plugin for AMD Strix Halo (gfx1151)" \
-      org.opencontainers.image.licenses="Apache-2.0 AND GPL-3.0-only" \
+      org.opencontainers.image.licenses="GPL-3.0-only AND Apache-2.0 AND MIT" \
       org.opencontainers.image.created=${BUILD_DATE}
 EXPOSE 8000
 ENTRYPOINT ["/usr/bin/tini", "--", "/opt/strix/entrypoint.sh"]

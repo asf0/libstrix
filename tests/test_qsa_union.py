@@ -141,3 +141,27 @@ def test_wrapper_fp8_cache():
     out = swapped(q, k, v, indices, block_table, token_to_req)
     ref = reference(q, k.bfloat16(), v.bfloat16(), indices, block_table[0])
     torch.testing.assert_close(out.float(), ref, rtol=2e-2, atol=2e-2)
+
+
+@pytest.mark.parametrize("rows,ratio,topk", [(1, 16, 1024), (37, 16, 1024), (256, 64, 1024), (33, 6, 48)])
+def test_qsa_expand_indices_matches_vllm(rows, ratio, topk):
+    """strix::qsa_expand_indices matches vLLM's Triton _expand_qsa_indices bit for bit."""
+    qsa_ops = pytest.importorskip("vllm.models.qwen4_exp.amd.ops.qsa")
+    torch.manual_seed(13 + rows + ratio)
+    block_topk = topk // ratio
+    out_w = topk + ratio - 1
+    nreq = 3
+    seq_lens = torch.tensor([17, 1500, 4096], device="cuda", dtype=torch.int32)
+    tok_to_req = torch.randint(0, nreq, (rows,), device="cuda", dtype=torch.int32)
+    qpos = torch.tensor(
+        [int(torch.randint(0, int(seq_lens[r]), (1,))) for r in tok_to_req.tolist()],
+        device="cuda",
+        dtype=torch.int32,
+    )
+    block_idx = torch.randint(-1, 300, (rows, block_topk), device="cuda", dtype=torch.int32)
+    ref = qsa_ops.expand_qsa_block_indices_cuda(
+        block_idx, qpos, seq_lens, tok_to_req, ratio, topk
+    )
+    got = torch.empty((rows, out_w), device="cuda", dtype=torch.int32)
+    torch.ops.strix.qsa_expand_indices(got, block_idx, qpos, seq_lens, tok_to_req, ratio, topk)
+    assert torch.equal(got, ref)

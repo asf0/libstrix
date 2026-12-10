@@ -37,7 +37,7 @@ inline bool moe_stage_v2_enabled() {
 // landing on wave row 0. Returns how many of this wave row's FM fragments to
 // run: one past its last fragment holding a valid row (a scalar). `s_live`
 // is LDS for BM / 32 words, `rv` whether block row `tid` is valid (tid < BM);
-// the caller's __syncthreads after the call publishes the ballots, and
+// the caller's barrier() after the call publishes the ballots, and
 // moe_live_frags_read reads them back.
 template <int BM>
 __device__ __forceinline__ void moe_live_ballot(uint32_t* s_live, bool rv, int tid) {

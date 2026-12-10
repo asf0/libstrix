@@ -27,7 +27,7 @@ on the same projection or on independent halves of the same layer:
   routed experts (`raon1_mini.shared_late`); its SiTU and down projection
   follow on the GPU. It is a layer of the in_proj runtime (GdnIn, 2 of 14
   panels: the library runs only the panels holding live columns) and every
-  kick runs the step's in_proj program (`_State.prog` rows, the last kick
+  kick runs the step's in_proj program (NpuRaon.prog() rows, the last kick
   zero-padded): one array configuration per step, so no ~1.9 ms context
   switch between the two sites (the shift is 9 for both, see
   profiles/raon-1-mini/round12/shift_norms.log; one shape, one shift). Up to
@@ -48,6 +48,11 @@ side stream) and keeps the sites of the first layers, about STRIX_NPU_WAKE_MS
 (140) of GPU work at the step's row count, on the GPU: 7 layers at 2k, 2 at
 8k.
 
+The scheduling (the bank round robin, the split and program rows, the wake
+chain, the speed factor, the sites' kicks, waits, epilogues and retires) is
+torch.classes.strix.NpuRaon (csrc/dispatch/npu_raon.cpp); this module keeps the
+weight lookups, the streamed open, the hooks and the JSON stats line.
+
 Numerics: the NPU part is W8A8 with an int16 C (strix_vllm.npu): per-column
 int8 weights, per-row int8 activations, exact int32 sums, C16 shifted by the
 shape's shift, a bf16 epilogue on the GPU. Rows the GPU computes keep bf16.
@@ -65,7 +70,7 @@ shape's pitch over the GPU's per row and column, default 1.0) and
 STRIX_NPU_SPLIT_LAT (a chain's fixed cost in NPU rows, default 760) feed
 `split_rows`; both come from the in-model stats (GdnIn chain 1.6 ms + 2.03 us
 per row, GPU ~2.5 us per full in_proj row). Each step scales the ratio by the
-measured NPU time of the previous steps' chains against `_BUSY_MS` per panel
+measured NPU time of the previous steps' chains against a per-panel model
 (`_adapt`), so a throttled NPU gets fewer rows. STRIX_NPU_STATS=<path> appends one JSON line per NPU step:
 per site the rows on each side, the GPU's window before the wait, its stall
 at the wait and the epilogue, the runtimes' busy / kick-to-done totals, and
@@ -76,15 +81,14 @@ keeps on the GPU.
 from __future__ import annotations
 
 import json
-import math
 import os
 import time
 from typing import ClassVar
 
+import strix
 import torch
 
 from strix_vllm import disabled, npu
-from strix_vllm import qwen4_exp_npu as shared
 
 _MIN_TOKENS = int(os.environ.get("STRIX_NPU_MIN_TOKENS") or "1024")
 # Row-split runtime (in_proj, dense MLP): NPU row counts near the balance point
@@ -93,42 +97,22 @@ _MIN_TOKENS = int(os.environ.get("STRIX_NPU_MIN_TOKENS") or "1024")
 _SIZES_IN = npu.sizes("896,1664,2496,3968,4672")
 _RATIO = float(os.environ.get("STRIX_NPU_SPLIT_RATIO") or "1.0")
 _LAT = float(os.environ.get("STRIX_NPU_SPLIT_LAT") or "760")
-# Epilogue cost on the GPU per NPU row and column, relative to the GEMM's per
-# row and column (4 bytes at ~230 GB/s against 5,120 flops at ~38 TFLOPS).
-_EPILOGUE = 0.13
-_TARGET_NAMES = ("in_proj", "shared", "mlp")
 _STATS = os.environ.get("STRIX_NPU_STATS") or ""
 # A suspended NPU (runtime PM, after the driver's autosuspend delay of idle)
 # takes ~90-130 ms to run its first chain. A step that finds it idle that long
 # kicks a wake chain and keeps the first layers (about STRIX_NPU_WAKE_MS of GPU
-# work, at _LAYER_MS_PER_ROW per row and layer) on the GPU.
+# work) on the GPU (NpuRaon).
 _WAKE_MS = float(os.environ.get("STRIX_NPU_WAKE_MS") or "140")
 _KEEPALIVE_MS = int(os.environ.get("STRIX_NPU_KEEPALIVE_MS") or "2000")
-# A warm, unthrottled GdnIn chain's NPU time (submit to done) in ms: fixed +
-# per row (in-model fit at 896 and 4,672 rows), for its 14 panels. Each step
-# compares the chains' measured time with it (per panel: a chain of p panels
-# takes p / 14 of it) and scales the split ratio by the running factor, so an
-# NPU slowed by power or memory pressure (deep 32k chunks) gets fewer rows.
-_BUSY_MS = (1.62, 2.03e-3)
-_PANELS = 14
-_LAYER_MS_PER_ROW = 0.0093  # round-9 prefill: 0.49 s / 25 layers at 2,048 rows, 1.91 s at 8,192
 # Layer ids inside the runtime: RDA layer L is L, layer L's dense MLP gate_up
 # is _MLP_ID + L, its shared expert's gate_up _SHARED_ID + L.
 _MLP_ID = 1000
 _SHARED_ID = 2000
 
 
-_DEFAULT_TARGETS = "in_proj,shared"
-
-
 def targets(raw: str | None = None) -> frozenset[str]:
     """STRIX_NPU_RAON parsed (default in_proj,shared)."""
-    raw = os.environ.get("STRIX_NPU_RAON", "") if raw is None else raw
-    names = {s.strip() for s in (raw or _DEFAULT_TARGETS).split(",") if s.strip()}
-    bad = names - set(_TARGET_NAMES)
-    if bad:
-        raise ValueError(f"STRIX_NPU_RAON: unknown {sorted(bad)}; use {', '.join(_TARGET_NAMES)}")
-    return frozenset(names)
+    return frozenset(strix._C.npu_raon_targets(raw))
 
 
 def enabled() -> bool:
@@ -140,57 +124,27 @@ def split_rows(n: int, sizes, npu_cols: int, total_cols: int, pitch: int,
                ratio: float | None = None, lat: float | None = None) -> int:
     """NPU rows s (one of `sizes`, or 0 for none) of an n-row projection with
     `total_cols` output columns whose first `npu_cols` the NPU computes, with
-    a chain of `pitch` columns.
-
-    In GPU row-times of the whole projection: the GPU computes n - s full rows
-    plus the NPU rows' other columns, n - s * f with f = npu_cols / total_cols;
-    the NPU chain takes ratio * (pitch / total_cols) * (s + lat); the epilogue
-    then adds _EPILOGUE * s * f on the GPU. The s with the least
-    max(GPU, NPU) + epilogue wins, if it beats n (all on the GPU). `ratio`
+    a chain of `pitch` columns: the s with the least max(GPU, NPU) + epilogue
+    time, if it beats n rows on the GPU (csrc/dispatch/npu_raon.cpp). `ratio`
     and `lat` default to STRIX_NPU_SPLIT_RATIO / STRIX_NPU_SPLIT_LAT."""
-    ratio = _RATIO if ratio is None else ratio
-    lat = _LAT if lat is None else lat
-    f = npu_cols / total_cols
-    per_row = ratio * pitch / total_cols
-    best, best_t = 0, float(n)
-    for s in sorted(sizes):
-        if s > n:
-            break
-        t = max(n - s * f, per_row * (s + lat)) + _EPILOGUE * s * f
-        if t < best_t:
-            best, best_t = s, t
-    return best
+    return strix._C.npu_raon_split_rows(n, list(sizes), npu_cols, total_cols, pitch,
+                                       _RATIO if ratio is None else ratio, _LAT if lat is None else lat)
 
 
 def full_rows(n: int, sizes) -> int:
     """The largest of `sizes` that is at most n, or 0."""
-    return max((s for s in sizes if s <= n), default=0)
+    return strix._C.npu_raon_full_rows(n, list(sizes))
 
 
 class _State:
     opened = False
-    failed = False
+    failed = False  # the open failed
     rt_in = None  # the GdnIn runtime: RDA in_proj, dense MLP and shared-expert gate_up
-    rt_sh = None  # unused (round 11's separate QsaIn runtime); kept None
+    raon = None  # torch.classes.strix.NpuRaon on rt_in
     in_ids: ClassVar[dict[int, int]] = {}  # id(Raon1MiniRDA) -> layer id in rt_in
     mlp_ids: ClassVar[dict[int, int]] = {}  # id(Raon1MiniMLP, dense) -> layer id in rt_in
     sh_ids: ClassVar[dict[int, int]] = {}  # id(Raon1MiniMoE) -> layer id in rt_in
-    wake: ClassVar[dict] = {}  # runtime -> (layer id, shape, x)
-    keepalive = False  # the runtime keeps the NPU out of suspend
-    prog = 0  # this step's program rows: every kick runs it
-    split = 0  # this step's in_proj / dense MLP NPU rows (0: those sites stay on the GPU)
     active = False  # inside an NPU step
-    first_layer = 0  # sites of lower layer ids stay on the GPU this step (cold NPU)
-    check_rt: ClassVar[set] = set()  # runtimes whose wake chain is not yet checked
-    last = 0.0  # time.monotonic() at the end of the last NPU step
-    bank: ClassVar[dict] = {}  # runtime -> bank of its next kick
-    slow = 1.0  # running NPU time factor against _BUSY_MS (see _adapt)
-    rows = 0  # NPU rows of this step's row-split sites
-    sites = 0  # this step's row-split sites
-    kicks = 0  # this step's chains
-    want_ms = 0.0  # their NPU time at the _BUSY_MS model
-    side = None  # side stream of the wake waits
-    stats: list | None = None
 
 
 _ORIG: dict[str, object] = {}
@@ -202,8 +156,8 @@ def _logger():
     return init_logger("vllm.strix_vllm.raon1_npu")
 
 
-def _runtimes() -> list:
-    return [rt for rt in (_State.rt_in, _State.rt_sh) if rt is not None]
+def _failed() -> bool:
+    return _State.failed or (_State.raon is not None and _State.raon.failed())
 
 
 def _bf16_k(lin) -> torch.Tensor | None:
@@ -255,7 +209,7 @@ def _open(model) -> None:
         ins, shs = _plan(model, want)
         if not ins and not shs:
             raise RuntimeError(f"no bf16 K = {npu.K} projections for STRIX_NPU_RAON={','.join(sorted(want))}")
-        pci = shared._pci()
+        pci = npu.pci()
         banks = int(os.environ.get("STRIX_NPU_RAON_BANKS") or ("3" if shs else "1"))
         everything = ins + shs
         # One weight at a time (the open runs in the profile run, whose peak
@@ -265,31 +219,34 @@ def _open(model) -> None:
             keepalive_ms=_KEEPALIVE_MS,
         )
         opened.append(rt_in)
-        _State.keepalive = _KEEPALIVE_MS > 0 and rt_in.counters() != {}
+        keepalive = _KEEPALIVE_MS > 0 and rt_in.counters() != {}
         _warm(rt_in, npu.GDN_IN, [lid for lid, _, _ in everything], _SIZES_IN)
         pinned = rt_in.pinned_bytes
         # Held through the first step, vLLM's profile run (released when
         # model_forward returns).
         npu.reserve_for_kv_sizing(pinned)
-        _State.last = time.monotonic()
         _State.in_ids = {id(m): lid for lid, m, _ in ins if lid < _MLP_ID}
         _State.mlp_ids = {id(m): lid for lid, m, _ in ins if lid >= _MLP_ID}
         _State.sh_ids = {id(m): lid for lid, m, _ in shs}
         x = torch.zeros((_SIZES_IN[0], npu.K), dtype=torch.bfloat16, device="cuda")
-        _State.wake = {rt_in: (everything[0][0], npu.GDN_IN, x)}
-        _State.side = torch.cuda.Stream()
-        _State.rt_in, _State.rt_sh = rt_in, None
+        _State.raon = torch.classes.strix.NpuRaon(
+            rt_in.c_rt, list(_SIZES_IN), _RATIO, _LAT, _WAKE_MS, _COLD_AFTER, keepalive,
+            bool(_State.in_ids or _State.mlp_ids), everything[0][0], x, bool(_STATS),
+        )
+        _State.raon.set_fused(npu.fused_epilogue(), False)
+        _State.rt_in = rt_in
         log.info(
             "libstrix: npu prefill on (Raon-1-mini): %d RDA in_proj, %d dense MLP gate_up (row split over "
             "%s rows), %d shared experts (at the step's rows, %d banks), from %d tokens, %.2f GiB pinned, "
             "keep-alive %s",
             len(_State.in_ids), len(_State.mlp_ids), ",".join(map(str, _SIZES_IN)), len(_State.sh_ids),
-            banks, _MIN_TOKENS, pinned / 2**30, f"{_KEEPALIVE_MS} ms" if _State.keepalive else "off",
+            banks, _MIN_TOKENS, pinned / 2**30, f"{_KEEPALIVE_MS} ms" if keepalive else "off",
         )
     except Exception as e:  # noqa: BLE001
         _State.failed = True
         log.warning("libstrix: npu prefill off: %s", e)
-        shared._close_quietly(*opened)
+        _State.raon = _State.rt_in = None
+        npu.close_quietly(*opened)
 
 
 def _warm(rt, shape: int, ids: list[int], sizes) -> None:
@@ -304,11 +261,6 @@ def _warm(rt, shape: int, ids: list[int], sizes) -> None:
             rt.retire(seq, 0)
     torch.cuda.synchronize()
     rt.check()
-
-
-def _fail(e: Exception, what: str) -> None:
-    _State.failed = True
-    _logger().error("libstrix: npu prefill off after %s: %s", what, e)
 
 
 def _cold_after() -> float:
@@ -330,29 +282,9 @@ def _cold_after() -> float:
 _COLD_AFTER = _cold_after()
 
 
-def _wake(n: int) -> None:
-    """When the NPU has been idle long enough to be suspended: kicks each
-    runtime's wake chain on the current stream (a side stream waits for it
-    and retires it, so the GPU never waits) and keeps the sites of the first
-    layers, about _WAKE_MS of GPU work at n rows, on the GPU."""
-    _State.first_layer = 0
-    _State.check_rt = set()
-    if _State.keepalive or time.monotonic() - _State.last < _COLD_AFTER:
-        return
-    for rt, (lid, shape, x) in _State.wake.items():
-        bank = _State.bank.get(rt, 0)
-        seq = rt.kick(lid, shape, x, bank)
-        _State.bank[rt] = (bank + 1) % rt.banks
-        with torch.cuda.stream(_State.side):
-            rt.wait(seq, bank)
-            rt.retire(seq, bank)
-        _State.check_rt.add(rt)
-    _State.first_layer = math.ceil(_WAKE_MS / (_LAYER_MS_PER_ROW * n))
-
-
-def _ready(rt, lid: int) -> bool:
-    """Whether a site of layer `lid` may use `rt` this step."""
-    return rt is not None and not _State.failed and lid >= _State.first_layer
+def _ready(lid: int) -> bool:
+    """Whether a site of layer `lid` may use the NPU this step."""
+    return _State.raon is not None and _State.raon.ready(lid)
 
 
 def _rows_ok(x: torch.Tensor) -> bool:
@@ -362,94 +294,6 @@ def _rows_ok(x: torch.Tensor) -> bool:
     )
 
 
-def _event():
-    ev = torch.cuda.Event(enable_timing=True)
-    ev.record()
-    return ev
-
-
-def _checked(rt, seq: int, bank: int) -> bool:
-    """After the first kick on `rt` that follows a wake chain: False, with the
-    kick retired and the NPU off, when the wake chain has already failed (a
-    later failure is caught by the end-of-step check)."""
-    if rt not in _State.check_rt:
-        return True
-    _State.check_rt.discard(rt)
-    try:
-        rt.check()
-        return True
-    except RuntimeError as e:
-        _fail(e, "a failed wake chain")
-        rt.retire(seq, bank)
-        return False
-
-
-def _kick(rt, lid: int, shape: int, x: torch.Tensor, rows: int | None = None) -> tuple[int, int] | None:
-    """rt.kick on the runtime's next bank (round robin: with two banks a kick
-    does not wait for the previous site's chain on the host), as a `rows`-row
-    program when given: (seq, bank), or None (NPU off from now on) when the
-    runtime refuses: a chain failed earlier (the end-of-step check then
-    raises) or a bank was left unretired."""
-    bank = _State.bank.get(rt, 0)
-    try:
-        seq = rt.kick(lid, shape, x, bank) if rows is None else rt.kick(lid, shape, x, bank, rows=rows)
-    except RuntimeError as e:
-        _fail(e, "a refused kick")
-        return None
-    _State.bank[rt] = (bank + 1) % getattr(rt, "banks", 1)
-    if not _checked(rt, seq, bank):
-        return None
-    _count(rt, lid, shape, rows or x.shape[0])
-    return seq, bank
-
-
-def _count(rt, lid: int, shape: int, rows: int) -> None:
-    """Adds a kick's chain to the step's expected NPU time (`_adapt`)."""
-    panels = getattr(rt, "panels", {}).get((lid, shape), _PANELS)
-    rows = -(-rows // npu.ROW_GRANULARITY) * npu.ROW_GRANULARITY
-    _State.kicks += 1
-    _State.want_ms += panels / _PANELS * (_BUSY_MS[0] + _BUSY_MS[1] * rows)
-
-
-def split_project(rt, shape: int, lid: int, x: torch.Tensor, w: torch.Tensor, sizes,
-                  kind: str = "in", s: int | None = None) -> torch.Tensor | None:
-    """x @ w.T for x [n, 2560], w [total, 2560] bf16, the last s rows' first
-    min(pitch, total) columns on the NPU chain of layer `lid` and everything
-    else on the GPU at the same time (s from `split_rows` unless given); None
-    when the NPU would not help (s = 0)."""
-    n, total = x.shape[0], w.shape[0]
-    pitch = rt.pitch(shape)
-    c_npu = min(pitch, total)
-    if s is None:
-        s = split_rows(n, sizes, c_npu, total, pitch, ratio=_RATIO * _State.slow)
-    if s == 0:
-        return None
-    r = n - s
-    kicked = _kick(rt, lid, shape, x[r:])
-    if kicked is None:
-        return None
-    seq, bank = kicked
-    _State.rows += s
-    _State.sites += 1
-    out = torch.empty((n, total), dtype=x.dtype, device=x.device)
-    stats = _State.stats
-    try:
-        ev0 = _event() if stats is not None else None
-        if r:
-            torch.mm(x[:r], w.t(), out=out[:r])
-        if c_npu < total:
-            torch.mm(x[r:], w[c_npu:].t(), out=out[r:, c_npu:])
-        ev1 = _event() if stats is not None else None
-        rt.wait(seq, bank)
-        ev2 = _event() if stats is not None else None
-        rt.result_into(seq, [(out[r:], 0, c_npu)], bank, wait=False)
-    finally:
-        rt.retire(seq, bank)
-    if stats is not None:
-        stats.append({"kind": kind, "layer": lid, "n": n, "npu_rows": s, "ev": (ev0, ev1, ev2, _event())})
-    return out
-
-
 def shared_late(moe, x: torch.Tensor):
     """raon1_mini.shared_late: kicks the shared expert's gate_up for the first
     rows of x on the NPU and returns the function that finishes the expert
@@ -457,49 +301,24 @@ def shared_late(moe, x: torch.Tensor):
     if not _State.active:
         return None
     lid = _State.sh_ids.get(id(moe))
-    rt = _State.rt_in
-    if lid is None or not _rows_ok(x) or not _ready(rt, lid - _SHARED_ID) or _State.prog <= 0:
+    raon = _State.raon
+    if lid is None or not _rows_ok(x) or not _ready(lid - _SHARED_ID) or raon.prog() <= 0:
         return None
-    return shared_start(rt, lid, moe.shared_experts, x, _State.prog, getattr(rt, "banks", 1))
+    return shared_start(raon, lid, moe.shared_experts, x, raon.prog(), raon.banks())
 
 
-def shared_start(rt, lid: int, mlp, x: torch.Tensor, rows: int, kicks: int):
-    """Kicks `mlp`'s gate_up for x's rows in chunks of `rows` (each a
-    `rows`-row program, the last zero-padded; at most `kicks` of them, one per
-    bank) on `rt` (layer `lid`, GdnIn) and returns the function that finishes
-    the SiTU-GLU MLP: the rows past the chunks' gate_up on the GPU, the waits,
-    the epilogues, act and down_proj. None when nothing was kicked."""
+def shared_start(raon, lid: int, mlp, x: torch.Tensor, rows: int, kicks: int):
+    """Kicks `mlp`'s gate_up for x's rows in chunks of `rows` (at most `kicks`
+    of them, one per bank) and returns the function that finishes the SiTU-GLU
+    MLP (the rest of gate_up, the waits and epilogues, act and down_proj).
+    None when nothing was kicked."""
     w = mlp.gate_up_proj.weight
-    n = x.shape[0]
-    chunks = []
-    for c in range(min(kicks, -(-n // rows))):
-        lo, hi = c * rows, min(n, (c + 1) * rows)
-        kicked = _kick(rt, lid, npu.GDN_IN, x[lo:hi], rows=rows)
-        if kicked is None:
-            break
-        chunks.append((lo, hi, *kicked))
-    if not chunks:
+    h = raon.shared_start(lid, x, w, rows, kicks)
+    if h < 0:
         return None
-    done = chunks[-1][1]
-    stats = _State.stats
-    ev0 = _event() if stats is not None else None
 
     def finish() -> torch.Tensor:
-        gate_up = torch.empty((n, w.shape[0]), dtype=x.dtype, device=x.device)
-        try:
-            if done < n:
-                torch.mm(x[done:], w.t(), out=gate_up[done:])
-            ev1 = _event() if stats is not None else None
-            for lo, hi, seq, bank in chunks:
-                rt.wait(seq, bank)
-                ev2 = _event() if stats is not None else None
-                rt.result_into(seq, [(gate_up[lo:hi], 0, w.shape[0])], bank, wait=False)
-        finally:
-            for _, _, seq, bank in chunks:
-                rt.retire(seq, bank)
-        if stats is not None:
-            stats.append({"kind": "shared", "layer": lid, "n": n, "npu_rows": done, "ev": (ev0, ev1, ev2, _event())})
-        return mlp.down_proj(mlp.act_fn(gate_up))[0]
+        return mlp.down_proj(mlp.act_fn(raon.shared_gate_up(h, x, w)))[0]
 
     return finish
 
@@ -507,21 +326,17 @@ def shared_start(rt, lid: int, mlp, x: torch.Tensor, rows: int, kicks: int):
 def rda_forward(self, hidden_states, positions):
     """Raon1MiniRDA.forward with the in_proj row split (NPU steps only)."""
     if _State.active:
+        raon = _State.raon
         lid = _State.in_ids.get(id(self))
-        if lid is not None and _State.stats is not None and lid < _State.first_layer:
+        if lid is not None and raon.stats_active() and lid < raon.first_layer():
             # stats only: the GPU projection a site of this step replaces, timed
-            ev0 = _event()
-            proj = torch.mm(hidden_states, self.in_proj.weight.t())
-            ev1 = _event()
-            _State.stats.append({"kind": "gpu", "layer": lid, "n": hidden_states.shape[0], "npu_rows": 0,
-                                 "ev": (ev0, ev1, ev1, ev1)})
-            del proj
-        if lid is not None and _rows_ok(hidden_states) and _ready(_State.rt_in, lid):
+            raon.time_gpu(lid, hidden_states, self.in_proj.weight)
+        if lid is not None and _rows_ok(hidden_states) and _ready(lid):
             lin = self.in_proj
-            proj = split_project(_State.rt_in, npu.GDN_IN, lid, hidden_states, lin.weight, _SIZES_IN,
-                                 s=_State.split)
+            proj = raon.split_project(npu.GDN_IN, lid, hidden_states, lin.weight, list(_SIZES_IN), "in",
+                                      raon.split())
             if proj is not None:
-                given = shared._Given()
+                given = npu.Given()
                 given.out = proj
                 self.in_proj = given
                 try:
@@ -536,9 +351,10 @@ def mlp_forward(self, x):
     steps only; the shared experts go through shared_late)."""
     if _State.active:
         lid = _State.mlp_ids.get(id(self))
-        if lid is not None and _rows_ok(x) and _ready(_State.rt_in, lid - _MLP_ID):
-            gate_up = split_project(_State.rt_in, npu.GDN_IN, lid, x, self.gate_up_proj.weight, _SIZES_IN, "mlp",
-                                    s=_State.split)
+        if lid is not None and _rows_ok(x) and _ready(lid - _MLP_ID):
+            raon = _State.raon
+            gate_up = raon.split_project(npu.GDN_IN, lid, x, self.gate_up_proj.weight, list(_SIZES_IN), "mlp",
+                                         raon.split())
             if gate_up is not None:
                 return self.down_proj(self.act_fn(gate_up))[0]
     return _ORIG["mlp"](self, x)
@@ -550,106 +366,58 @@ def model_forward(self, input_ids, positions, inputs_embeds=None):
     n = positions.shape[-1]
     if (
         n >= _MIN_TOKENS
-        and not _State.failed
+        and not _failed()
         and not _State.active
         and not torch.cuda.is_current_stream_capturing()
     ):
         _open(self)
-        if _runtimes() and not _State.failed:
+        if _State.raon is not None and not _failed():
             return _npu_step(self, input_ids, positions, inputs_embeds)
     return _ORIG["model"](self, input_ids, positions, inputs_embeds)
 
 
 def _npu_step(model, input_ids, positions, inputs_embeds):
     t0 = time.perf_counter()
-    if _STATS:
-        _State.stats = []
-    for rt in _runtimes():
-        rt.take_stats()  # reset the relay counters
-    _State.rows = _State.sites = _State.kicks = 0
-    _State.want_ms = 0.0
+    raon = _State.raon
     n = int(positions.shape[-1])
-    _State.split, _State.prog = _program_rows(n)
-    try:
-        _wake(n)
-    except RuntimeError as e:
-        _fail(e, "a failed wake kick")
-        _State.stats = None
+    if not raon.step_begin(n):  # the wake kick failed (logged): this step on the GPU
         return _ORIG["model"](model, input_ids, positions, inputs_embeds)
     _State.active = True
     try:
         out = _ORIG["model"](model, input_ids, positions, inputs_embeds)
     except BaseException:
-        _State.stats = None
+        raon.drop_stats()
         raise
     finally:
         _State.active = False
     # A failed chain still releases the GPU's wait, so its C rows may be
-    # garbage: check once the step's work is done and never return such an
-    # output (the RDA states of this step have already moved).
-    torch.cuda.synchronize()
-    for rt in _runtimes():
-        try:
-            rt.check()
-        except RuntimeError as e:
-            _fail(e, "a failed NPU chain")
-            _State.rt_in = _State.rt_sh = None
-            _State.stats = None
-            raise
-    _State.last = time.monotonic()
-    counters = {rt: rt.take_stats() for rt in _runtimes()}
-    _adapt(counters.get(_State.rt_in))
-    if _State.stats is not None:
-        _write_stats(int(positions.shape[-1]), (time.perf_counter() - t0) * 1e3, counters)
+    # garbage: step_end checks once the step's work is done and raises (never
+    # returning such an output; the RDA states of this step have already moved).
+    try:
+        counters = raon.step_end()
+    except RuntimeError:
+        _State.failed = True
+        _State.raon = _State.rt_in = None
+        raise
+    if raon.stats_active():
+        _write_stats(raon, n, (time.perf_counter() - t0) * 1e3, counters)
     return out
 
 
-def _program_rows(n: int) -> tuple[int, int]:
-    """(split, program) of an n-row step: the in_proj split rows
-    (`split_rows` at the current speed factor; the dense MLP uses them too, so
-    the step keeps one program), and the program every kick runs: those rows,
-    else the largest size that fits (shared expert alone), else 0."""
-    s = 0
-    if _State.in_ids or _State.mlp_ids:
-        pitch = npu.pitch(npu.GDN_IN)
-        s = split_rows(n, _SIZES_IN, pitch, 20688, pitch, ratio=_RATIO * _State.slow)
-    return s, s or full_rows(n, _SIZES_IN)
-
-
-def _adapt(v) -> None:
-    """Updates _State.slow from the runtime's counters of a step without a
-    wake chain: its chains' NPU time over their _BUSY_MS model time (per panel
-    and padded row), averaged with the previous factor, in [0.7, 2]."""
-    if v is None or _State.kicks == 0 or _State.first_layer:
-        return
-    i = 3 * npu.GDN_IN
-    chains, busy = v[i], v[i + 1] / 1e6
-    if chains != _State.kicks or _State.want_ms <= 0:
-        return
-    f = busy / _State.want_ms
-    _State.slow = min(2.0, max(0.7, 0.5 * _State.slow + 0.5 * f))
-
-
-def _write_stats(n: int, wall_ms: float, counters: dict) -> None:
+def _write_stats(raon, n: int, wall_ms: float, v: list[int]) -> None:
     sites = []
-    for st in _State.stats:
-        ev = st.pop("ev")
-        st["window_ms"] = round(ev[0].elapsed_time(ev[1]), 3)  # GPU work between the kick and the wait
-        st["stall_ms"] = round(ev[1].elapsed_time(ev[2]), 3)  # GPU waiting for the chain
-        if len(ev) > 3:
-            st["epilogue_ms"] = round(ev[2].elapsed_time(ev[3]), 3)
-        sites.append(st)
-    rts = {"first_layer": _State.first_layer, "slow": round(_State.slow, 3), "prog": _State.prog,
-           "want_ms": round(_State.want_ms, 2)}
-    rt = _State.rt_in
-    if rt is not None:
-        v = counters[rt]
-        i = 3 * npu.GDN_IN
-        rts["in"] = {"chains": v[i], "busy_ms": v[i + 1] / 1e6, "k2d_ms": v[i + 2] / 1e6}
-        rts["counters"] = rt.counters()
+    for kind, layer, rows, npu_rows, window, stall, epilogue in raon.take_sites():
+        sites.append({"kind": kind, "layer": layer, "n": rows, "npu_rows": npu_rows,
+                      "window_ms": round(window, 3),  # GPU work between the kick and the wait
+                      "stall_ms": round(stall, 3),  # GPU waiting for the chain
+                      "epilogue_ms": round(epilogue, 3)})
+    rts = {"first_layer": raon.first_layer(), "slow": round(raon.slow(), 3), "prog": raon.prog(),
+           "want_ms": round(raon.want_ms(), 2)}
+    i = 3 * npu.GDN_IN
+    rts["in"] = {"chains": v[i], "busy_ms": v[i + 1] / 1e6, "k2d_ms": v[i + 2] / 1e6}
+    rts["counters"] = _State.rt_in.counters()
     with open(_STATS, "a") as f:
         f.write(json.dumps({"n": n, "wall_ms": round(wall_ms, 2), "runtimes": rts, "sites": sites}) + "\n")
-    _State.stats = None
 
 
 def register() -> None:

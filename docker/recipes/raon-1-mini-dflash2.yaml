@@ -12,9 +12,9 @@
 #
 # Needs an image built from the strix-vllm raon1-mini branch or later.
 #
-# KV cache: bf16 (auto), as raon-1-mini.yaml (vLLM's MLA backend has no
-# int8_per_token_head path). Reasoning effort: RAON_REASONING_EFFORT, as
-# raon-1-mini.yaml.
+# KV cache: int8_per_token_head, as raon-1-mini.yaml (the draft's
+# sliding-window layers share the int8 page).
+# Reasoning effort: RAON_REASONING_EFFORT, as raon-1-mini.yaml.
 #
 #   docker compose -f raon-1-mini-dflash2.yaml up -d
 #
@@ -35,7 +35,7 @@ services:
     command:
       - /models/Raon-1-mini
       - '--speculative-config={"method": "dflash", "model": "/models/Raon-1-mini-dflash2", "num_speculative_tokens": ${SPEC_TOKENS:-3}}'
-      - --kv-cache-dtype=auto
+      - --kv-cache-dtype=int8_per_token_head
       - --gpu-memory-utilization=${GPU_UTIL:-0.85}
       - --max-model-len=${MAX_MODEL_LEN:-262144}
       - --max-num-batched-tokens=${MAX_BATCHED_TOKENS:-8192}

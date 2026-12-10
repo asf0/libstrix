@@ -2,15 +2,18 @@
 """Inventory -> Verdict rows: which path each layer takes with the plugin on,
 per row regime, and why no HIP kernel takes it where none does (CPU).
 
-The kernel table (python/strix/registry.py) is loaded on its own, without
-`import strix`, so the HIP library is never loaded here; `strix.explain` gives
-the failing constraint where the table has rows for an op. Gates that live
-only in the plugin (row thresholds, K multiples, architecture lists) come from
-the plugin modules in python/strix_vllm/, imported for their constants; none
-of them imports vLLM at module level. Gates written inside vLLM-bound
-closures cannot be imported; each is copied once, in one small function that
-names the plugin line it mirrors. `strix.select` is never called (it records
-into the selection log).
+The kernel table (csrc/registry/kernels.py) is loaded on its own, from its
+data source, not through `strix`; `Kernel.check` gives the failing constraint
+where the table has rows for an op. The per-call routing of the linears (row
+thresholds, the FP8 shape table, the dequant crossovers) is C++
+(csrc/dispatch/): it comes from the `*_choose` ops on meta tensors
+(bench/arch/dispatch.py), which load _C.so but run nothing, and their
+constants from strix._C. Architecture lists and the other gates that live in
+the plugin's Python come from the modules in python/strix_vllm/, none of
+which imports vLLM at module level. Gates written inside vLLM-bound closures
+cannot be imported; each is copied once, in one small function that names the
+plugin line it mirrors. `strix.select` is never called (it records into the
+selection log).
 
 Regimes: "decode" is a decode step (one query per sequence, <= 16 rows),
 "prefill" a prefill chunk (thousands of rows), "any" when both take the same
@@ -77,29 +80,18 @@ DEFAULT_KV = "int8"
 
 
 def _load_registry() -> tuple[Any, str | None]:
-    """strix.registry, without loading the HIP library: the module already
-    imported when strix is loaded, else a private copy of registry.py."""
-    loaded = sys.modules.get("strix.registry")
-    if loaded is not None:
-        return loaded, None
+    """The kernel table's data source (csrc/registry/kernels.py), loaded on its
+    own: no torch, no _C.so, so the HIP library is never loaded here."""
+    f = _REPO / "csrc" / "registry" / "kernels.py"
+    if not f.exists():
+        return None, "kernel table not found (csrc/registry/kernels.py)"
+    s = importlib.util.spec_from_file_location("_arch_strix_registry", f)
+    mod = importlib.util.module_from_spec(s)
     try:
-        import torch  # noqa: F401
-    except ImportError as e:
-        return None, f"kernel table not importable (torch: {e})"
-    spec = importlib.util.find_spec("strix")
-    paths = list(spec.submodule_search_locations or []) if spec else []
-    paths.append(str(_REPO / "python" / "strix"))
-    for p in paths:
-        f = Path(p) / "registry.py"
-        if f.exists():
-            s = importlib.util.spec_from_file_location("_arch_strix_registry", f)
-            mod = importlib.util.module_from_spec(s)
-            try:
-                s.loader.exec_module(mod)
-            except Exception as e:  # a broken table is reported, not raised
-                return None, f"kernel table {f} failed to load: {e!r}"
-            return mod, None
-    return None, "kernel table not found (python/strix/registry.py)"
+        s.loader.exec_module(mod)
+    except Exception as e:  # a broken table is reported, not raised
+        return None, f"kernel table {f} failed to load: {e!r}"
+    return mod, None
 
 
 def _load_plugin() -> tuple[Any, str | None]:
@@ -148,6 +140,22 @@ class _Env:
 
     def disabled(self, op: str) -> bool:
         return self.sv.disabled(op)
+
+    def dispatch(self) -> Any:
+        """bench/arch/dispatch.py with _C.so loaded (the `*_choose` ops and
+        strix._C); raises _Missing when strix does not import."""
+        if "_dispatch" not in self._mods:
+            try:
+                from . import dispatch
+
+                dispatch.ops()
+                self._mods["_dispatch"] = dispatch
+            except ImportError as e:
+                self._mods["_dispatch"] = _Missing(f"strix (_C.so) not importable, the routing is C++: {e}")
+        m = self._mods["_dispatch"]
+        if isinstance(m, _Missing):
+            raise m
+        return m
 
     def gate(self, op: str) -> bool:
         """An ARCH_GATED swap, decided as strix_vllm.model_gate decides it."""
@@ -214,8 +222,20 @@ def _dense_w8_takes(n: int, k: int) -> str | None:
     return None
 
 
+def _segments(choose, limit: int = 128) -> str:
+    """'1-7 a, 8-64 b, 65-128 c': the kernel a `*_choose` op picks per row
+    count, as runs of rows."""
+    runs: list[list] = []
+    for r in range(1, limit + 1):
+        kernel = choose(r)[0]
+        if runs and runs[-1][0] == kernel:
+            runs[-1][2] = r
+        else:
+            runs.append([kernel, r, r])
+    return ", ".join(f"{lo}-{hi} {kernel}" if lo != hi else f"{lo} {kernel}" for kernel, lo, hi in runs)
+
+
 def _bf16_decode(layer: Layer, env: _Env, n: int, k: int) -> Verdict:
-    dw = env.mod("dense_w8")
     if not env.gate("dense_w8"):
         why = (
             "dense_w8 disabled" if env.disabled("dense_w8")
@@ -225,16 +245,19 @@ def _bf16_decode(layer: Layer, env: _Env, n: int, k: int) -> Verdict:
     bad = _dense_w8_takes(n, k)
     if bad:
         return _v(layer, "decode", "dense_w8", None, VLLM, f"{bad}: vLLM's wvSplitK skinny GEMM (<= 5 rows), hipBLASLt above")
-    group = dw._GROUP if k % dw._GROUP == 0 else 0
+    d = env.dispatch()
+    c = d.consts()
+    group = c.DENSE_W8_GROUP if k % c.DENSE_W8_GROUP == 0 else 0
     kern, why = env.explain("w8a16", weight_bits=8, group_size=group, rows=1, dtype="bf16")
     if kern is None:
         return _v(layer, "decode", "dense_w8", None, VLLM, why)
-    big = n * k >= dw._W8_LARGE_NUMEL
+    stream = env.gate("dense_w8_verify")
+    rows = _segments(lambda r: d.dense_w8(r, n, k, stream), 64)
     return _v(
         layer, "decode", "dense_w8", kern, HIP,
-        f"int8 copy (group {group}) for <= {dw._W8_ALWAYS_ROWS} rows"
-        + (f" and up to {dw.MAX_SKINNY_BATCH_SIZE} (N*K >= {dw._W8_LARGE_NUMEL})" if big else "")
-        + "; larger batches hipBLASLt on bf16; copies stop at STRIX_DENSE_W8_MAX_GB",
+        f"int8 copy (group {group}), strix::dense_w8 by rows: {rows} (bf16 weight)"
+        + ("" if stream else "; dense_w8_verify off (no stream route)")
+        + "; copies stop at STRIX_DENSE_W8_MAX_GB",
     )
 
 
@@ -285,31 +308,32 @@ def _linear(layer: Layer, env: _Env) -> list[Verdict]:
 
 
 def _fp8_linear(layer: Layer, env: _Env, n: int, k: int, block: bool) -> list[Verdict]:
-    fp8 = env.mod("fp8")
     stock = "vLLM's Triton block-scaled FP8 GEMM" if block else "vLLM's FP8 scaled_mm kernel list"
     if env.disabled("fp8") or (not block and env.disabled("fp8_channel")):
         return [_off(layer, "fp8" if block else "fp8_channel", VLLM, stock)]
-    mult = fp8._BLOCK if block else fp8._CH_K
+    d = env.dispatch()
+    c = d.consts()
+    mult = c.FP8_BLOCK if block else c.FP8_CH_K
     if k % mult:
         return [_v(layer, "any", "fp8", None, VLLM, f"K={k}, needs K % {mult} == 0 (fp8.py can_implement): {stock}")]
     group = 128 if block else 0
     raw = not env.disabled("fp8_raw") and env.fp16_ok()
     mid = "fp8_wmma_gemm_raw" if raw else "fp8_wmma_gemm"
     kern, why = env.explain("fp8", weight_bits=8, weight_dtype="fp8_e4m3", group_size=group, rows=1, dtype="bf16")
+    choose = lambda r: d.fp8(r, n, k, block, raw)  # noqa: E731
     dec = _v(
         layer, "decode", "fp8", kern, HIP if kern else VLLM,
-        why or (f"rows <= {fp8.skinny_max_rows(n, k, block, raw)} (fp8.py SKINNY_TABLE)"
-                + (f"; then {mid}" if fp8.skinny_max_rows(n, k, block, raw) < 16 else ""))
+        why or (f"strix::linear_fp8 by rows (linear_fp8.cpp shape table): {_segments(choose, 16)}")
         + ("" if raw else f" ({'fp8_raw disabled' if env.disabled('fp8_raw') else 'activations exceed fp16 (FP16_ACT_UNSAFE)'})"),
     )
-    if kern and fp8.skinny_cfg(1, n, k, block, raw) is None:
+    if kern and choose(1)[0] != "fp8_skinny_gemm":
         dec = _v(layer, "decode", "fp8", mid, HIP,
-                 f"{n}x{k}: {mid} measured faster than fp8_skinny_gemm from 1 row (fp8.py SKINNY_TABLE)")
+                 f"{n}x{k}: {mid} measured faster than fp8_skinny_gemm from 1 row (linear_fp8.cpp shape table)")
     kern, why = env.explain("fp8_dequant", weight_bits=8, weight_dtype="fp8_e4m3", group_size=group, dtype="bf16")
-    sliced = f", in {fp8.SLICE_ROWS}-row slices" if k >= fp8.SLICE_MIN_K else ""
+    sliced = f", in {c.FP8_SLICE_ROWS}-row slices" if k >= c.FP8_SLICE_MIN_K else ""
     pre = _v(
         layer, "prefill", "fp8", kern, HIPBLASLT if kern else VLLM,
-        why or f"M >= {fp8.DEQUANT_MIN_M}: fp8_dequant to bf16, then hipBLASLt{sliced}; {mid} below",
+        why or f"M >= {c.FP8_DEQUANT_MIN_M}: fp8_dequant to bf16, then hipBLASLt{sliced}; {mid} below",
     )
     return [dec, pre]
 
@@ -334,13 +358,13 @@ def _int8_linear(layer: Layer, env: _Env, k: int) -> list[Verdict]:
         bad = _w8a16_gate(group, k)
         if bad:
             return [_v(layer, "any", "w8a16", None, VLLM, f"{bad} (linear.py can_implement)")]
-        lin = env.mod("linear")
+        d, n = env.dispatch(), g.get("n")
         out = []
         for regime, rows in (("decode", 1), ("prefill", max(PREFILL_ROWS))):
             kern, why = env.explain("w8a16", weight_bits=8, group_size=group, rows=rows, dtype="bf16")
             out.append(_v(layer, regime, "w8a16", kern, HIP if kern else VLLM,
-                          why or (f"rows <= {lin.MAX_SKINNY_BATCH_SIZE}; larger batches w8a8_wmma_gemm" if rows == 1 else
-                                  "activations quantized per 128-group inside the op")))
+                          why or (f"strix::linear_w8a16 by rows: {_segments(lambda r: d.w8a16(r, n, k, group), 64)}"
+                                  if rows == 1 else "activations quantized per 128-group inside the op")))
         return out
     if scheme == "w8a8":
         if env.disabled("w8a8"):
@@ -348,8 +372,9 @@ def _int8_linear(layer: Layer, env: _Env, k: int) -> list[Verdict]:
         if group:
             return [_v(layer, "any", "w8a8", None, VLLM, f"group {group}: strix W8A8 takes per-channel scales (int8.py can_implement)")]
         kern, why = env.explain("w8a16", weight_bits=8, group_size=0, rows=max(PREFILL_ROWS), dtype="bf16")
+        skinny, stream = env.dispatch().ops().w8a8_row_bounds(k)
         note = ("w8a8_wmma_gemm at every row count, or with w8a8_decode (ARCH_GATED: Qwen4) "
-                "w8a16_skinny_gemm / w8a16_stream_gemm up to 8 / 32 rows (int8.py _apply_impl)")
+                f"w8a16_skinny_gemm / w8a16_stream_gemm up to {skinny} / {stream} rows (strix::w8a8_row_bounds)")
         if kern and k % 128:
             note += f"; K={k} is not a multiple of 128, which the kernel needs and can_implement does not check"
         return [_v(layer, "any", "w8a8", kern, HIP if kern else VLLM, why or note)]
@@ -375,21 +400,27 @@ def _int4_linear(layer: Layer, env: _Env, k: int) -> list[Verdict]:
     bad = _w4a16_gate(group, k, bool(g.get("zero_point")))
     if bad:
         return [_v(layer, "any", "w4a16", None, VLLM, f"{bad}: vLLM's W4A16 kernel")]
-    lin, mx = env.mod("linear"), env.mod("mxfp4")
+    import torch
+
+    d, n = env.dispatch(), g.get("n")
+    sdt = {"fp16": torch.float16, "f16": torch.float16, "fp32": torch.float32}.get(g.get("scale_dtype"), torch.bfloat16)
+    choose = lambda r: d.w4a16(r, n, k, group, sdt)  # noqa: E731
     if g.get("scale_dtype") in (None, "bf16"):
         kern, why = env.explain("w4a16", weight_bits=4, group_size=group, rows=1, dtype="bf16")
         dec = _v(layer, "decode", "w4a16", kern, HIP if kern else VLLM,
-                 why or f"rows <= {lin.W4_SKINNY_MAX_ROWS} (speculative verify included); larger batches w4a8_wmma_gemm")
+                 why or f"strix::linear_w4a16 by rows (speculative verify included): {_segments(choose, 128)}")
     else:
         dec = _v(layer, "decode", "w4a16", None, VLLM,
-                 f"rows <= {lin.MAX_SKINNY_BATCH_SIZE}: vLLM's wvSplitK_int4_g (linear.py _w4_apply_impl)")
+                 f"{g.get('scale_dtype')} scales, strix::linear_w4a16 by rows: {_segments(choose, 16)} "
+                 "(wvSplitK_int4_g is vLLM's)")
     paths = []
     for m in PREFILL_ROWS:
-        if group == 32 and m > lin.W4A16_MIN_M and g.get("scale_dtype") == "bf16":
-            if mx.use_dequant(m, k):
-                kern, _ = env.explain("w4a16_dequant", weight_bits=4, group_size=32, dtype="bf16")
-                paths.append((m, kern, HIPBLASLT, "w4a16_dequant + hipBLASLt"))
-                continue
+        chosen = choose(m)[0]
+        if chosen == "w4a16_dequant":
+            kern, _ = env.explain("w4a16_dequant", weight_bits=4, group_size=32, dtype="bf16")
+            paths.append((m, kern, HIPBLASLT, "w4a16_dequant + hipBLASLt"))
+            continue
+        if chosen == "w4a16_wmma_gemm":
             kern, why = env.explain("w4a16", weight_bits=4, group_size=32, rows=m, dtype="bf16", scale_dtype="bf16")
         else:
             kern, why = env.explain("w4a16", weight_bits=4, group_size=group, rows=m, dtype="bf16", scale_dtype=g.get("scale_dtype"))
@@ -412,14 +443,15 @@ def _mxfp4_linear(layer: Layer, env: _Env, k: int) -> list[Verdict]:
     if k % 128:
         return [_v(layer, "any", "mxfp4", None, NONE,
                    f"K={k}: strix MXFP4 needs K % 128 == 0 and raises at load (mxfp4.py process_weights_after_loading)")]
-    mx = env.mod("mxfp4")
+    d, n = env.dispatch(), layer.geometry.get("n")
     gemv, why_g = env.explain("mxfp4_gemv", weight_bits=4, group_size=32, dtype="bf16", m_max=8)
     tile, why_t = env.explain("mxfp4", weight_bits=4, group_size=32, dtype="bf16", scale_dtype="e8m0")
+    bias = bool(layer.geometry.get("bias"))
     dec = _v(layer, "decode", "mxfp4", gemv or tile, HIP if (gemv or tile) else VLLM,
-             (why_g or why_t) or f"M <= 2 on {gemv}, 3-16 rows on {tile}")
+             (why_g or why_t) or f"strix::linear_mxfp4 by rows: {_segments(lambda r: d.mxfp4(r, n, k, bias), 16)}")
     paths = []
     for m in PREFILL_ROWS:
-        if mx.use_dequant(m, k):
+        if d.mxfp4(m, n, k, bias)[0] == "mxfp4_dequant":
             kern, _ = env.explain("mxfp4_dequant", weight_bits=4, group_size=32, dtype="bf16")
             paths.append((m, kern, HIPBLASLT, "mxfp4_dequant + hipBLASLt"))
         else:
@@ -443,13 +475,14 @@ def _inkling_linear(layer: Layer, env: _Env, n: int, k: int) -> list[Verdict]:
     (python/strix_vllm/inkling2.py _register_linear): int4-g32 copy for
     <= _W4_MAX_ROWS rows, then dense_w8's int8 copy of the whole merged weight
     while skinny_ok, then the port's bf16 GEMM."""
-    ink, dw = env.mod("inkling2"), env.mod("dense_w8")
+    ink, d = env.mod("inkling2"), env.dispatch()
     pre = _bf16_prefill(layer, env, k)
     if env.disabled("inkling2_linear") or not env.gate("dense_w8"):
         return [_v(layer, "decode", "inkling2_linear", None, VLLM, "inkling2_linear needs dense_w8 (off or disabled): the port's bf16 GEMM"), pre]
     base = (layer.geometry.get("inkling_base_n") or n) * k
-    w8 = f"<= {dw.MAX_SKINNY_BATCH_SIZE}" if base >= dw._W8_LARGE_NUMEL else f"<= {dw._W8_ALWAYS_ROWS}"
-    kern, why = env.explain("w8a16", weight_bits=8, group_size=dw._GROUP if k % dw._GROUP == 0 else 0, rows=1, dtype="bf16")
+    w8 = f"<= {d.max_rows(lambda r: ('ok' if d.dense_w8_rows_ok(r, base) else '', 0), 'ok')}"
+    group = d.consts().DENSE_W8_GROUP
+    kern, why = env.explain("w8a16", weight_bits=8, group_size=group if k % group == 0 else 0, rows=1, dtype="bf16")
     if ink._W4 and k % ink._W4_GROUP == 0:
         strix4 = not env.disabled("inkling2_w4_skinny")
         dec = _v(layer, "decode", "inkling2_w4_skinny" if strix4 else "inkling2_linear",
@@ -468,14 +501,21 @@ def _inkling_linear(layer: Layer, env: _Env, n: int, k: int) -> list[Verdict]:
 
 def _moe_shape_gate(n13: int, k13: int, n2: int, k2: int, kmult: int = 64) -> str | None:
     """The expert GEMMs' N % 128 and K multiple, as checked in the plugin's
-    experts classes (python/strix_vllm/moe.py: StrixTritonExperts._strix_ok
-    210-217, StrixInt8Experts 692-694, StrixFp8Experts 886-888)."""
+    experts' plans (csrc/dispatch/moe_bf16_wna16.cpp moe_bf16_plan,
+    moe_fp8_int8.cpp moe_fp8_plan / moe_int8_plan)."""
     for name, n, k in (("w13", n13, k13), ("w2", n2, k2)):
         if n % 128:
             return f"{name} N={n}, needs N % 128 == 0"
         if k % kmult:
             return f"{name} K={k}, needs K % {kmult} == 0"
     return None
+
+
+def _moe_snapshot(env: _Env) -> dict[str, int]:
+    """strix::moe_init: the STRIX_MOE_* token bounds, read from the
+    environment as the plugin reads them at import."""
+    keys = ("bm64_rows", "w4a8_min", "w4_decode_max", "w8a8_decode_max", "w8a8_prefill_min", "fp8_decode_max")
+    return dict(zip(keys, env.dispatch().ops().moe_init()))
 
 
 def _moe(layer: Layer, env: _Env) -> list[Verdict]:
@@ -507,9 +547,10 @@ def _moe(layer: Layer, env: _Env) -> list[Verdict]:
         if g.get("zero_point"):
             return [_v(layer, "any", op, None, VLLM, f"zero points (moe.py moe_w4a16 _strix_ok): {stock}")]
     elif fmt == INT8:
-        # strix_vllm/moe.py StrixInt8Experts: moe_w8a8_decode (<= 16 tokens),
-        # moe_w8a8_prefill (from 1024), vLLM's Triton int8 path between.
-        moe = env.mod("moe")
+        # strix_vllm/moe_int8.py StrixInt8Experts: moe_w8a8_decode (<= 16
+        # tokens), moe_w8a8_prefill (from 1024), vLLM's Triton int8 path
+        # between; the token bounds are strix::moe_init's STRIX_MOE_* snapshot.
+        snap = _moe_snapshot(env)
         geo = dict(dtype="bf16", weight_dtype="int8", weight_bits=8, quant="int8", group_size=0,
                    activation=act)
         kd, wd = env.explain("moe_w8a8_decode", silu_mul=True, activation_dtype="bf16", tokens=1,
@@ -517,10 +558,10 @@ def _moe(layer: Layer, env: _Env) -> list[Verdict]:
         kp, wp = env.explain("moe_w8a8_prefill", silu_mul=True, activation_dtype="int8", **geo)
         dec = (_off(layer, "moe_w8a8_decode", VLLM, stock) if env.disabled("moe_w8a8_decode")
                else _v(layer, "decode", "moe_w8a8_decode", kd, HIP if kd else VLLM,
-                       wd or f"<= {moe._W8A8_DECODE_MAX_TOKENS} tokens; {stock} above"))
+                       wd or f"<= {snap['w8a8_decode_max']} tokens; {stock} above"))
         pre = (_off(layer, "moe_w8a8_prefill", VLLM, stock) if env.disabled("moe_w8a8_prefill")
                else _v(layer, "prefill", "moe_w8a8_prefill", kp, HIP if kp else VLLM,
-                       wp or f"from {moe._W8A8_PREFILL_MIN_TOKENS} tokens; {stock} below"))
+                       wp or f"from {snap['w8a8_prefill_min']} tokens; {stock} below"))
         return [dec, pre]
     elif fmt in (FP8_BLOCK, FP8_CHANNEL):
         op, rop = "moe_fp8", "moe_gemm_fp8"
@@ -544,13 +585,13 @@ def _moe(layer: Layer, env: _Env) -> list[Verdict]:
         if w2 != kern:
             why = _cat(why, f"w2 on {w2}")
         return [_v(layer, "any", op, kern, HIP, _cat(why, "no row floor; needs vLLM's TRITON fp8 MoE backend"))]
-    moe = env.mod("moe")
-    first = next((t for t in range(1, 4097) if moe.strix_moe_ok(t, n13, k13) and moe.strix_moe_ok(t * top_k, n2, k2)), None)
+    ops = env.dispatch().ops()
+    first = next((t for t in range(1, 4097) if ops.moe_min_rows_ok(t, n13, k13) and ops.moe_min_rows_ok(t * top_k, n2, k2)), None)
     dec_ok = first == 1
     dec = _v(layer, "decode", op, kern if dec_ok else None, HIP if dec_ok else VLLM,
-             None if dec_ok else f"below the measured floor (moe.py _MIN_ROWS): {stock} up to {first - 1 if first else 'all'} tokens")
+             None if dec_ok else f"below the measured floor (strix::moe_min_rows_ok): {stock} up to {first - 1 if first else 'all'} tokens")
     if fmt == INT4 and dec_ok and not env.disabled("moe_w4a16_decode"):
-        cap = getattr(moe, "_W4_DECODE_MAX_TOKENS", 0)
+        cap = _moe_snapshot(env)["w4_decode_max"]
         geo4 = {"dtype": "bf16", "weight_dtype": "uint8", "weight_bits": 4, "quant": "wna16",
                 "group_size": g.get("group_size"), "activation": act, "tokens": 1}
         k4, _ = env.explain("moe_w4a16_decode", silu_mul=True, k=k13, n=n13, **geo4)
@@ -564,11 +605,11 @@ def _moe(layer: Layer, env: _Env) -> list[Verdict]:
             dec = _v(layer, "decode", op, kern, HIP,
                      "moe_w4a16_decode token cap 0 (STRIX_MOE_W4_DECODE_MAX_TOKENS)")
     pre_kern, pre_why = kern, None
-    if fmt == INT4 and env.gate("moe_w4a8") and moe._w4a8_ok(max(PREFILL_ROWS), g.get("group_size") or 0, n13, k13):
+    if fmt == INT4 and env.gate("moe_w4a8") and ops.moe_w4a8_ok(max(PREFILL_ROWS), g.get("group_size") or 0, n13, k13):
         k8, w8 = env.explain("moe_gemm_w4a8", silu_mul=True, dtype="bf16", activation_dtype="int8", weight_dtype="uint8",
                              weight_bits=4, quant="wna16", group_size=g.get("group_size"), activation=act)
         if k8:
-            pre_kern, pre_why = k8, f"from {moe._W4A8_MIN_TOKENS} tokens (moe_w4a8 on for {env.arch}); {kern} below"
+            pre_kern, pre_why = k8, f"from {_moe_snapshot(env)['w4a8_min']} tokens (moe_w4a8 on for {env.arch}); {kern} below"
     elif fmt == INT4:
         pre_why = None if env.gate("moe_w4a8") else f"moe_w4a8 off for {env.arch} (ARCH_GATED)"
     if first is None or first > max(PREFILL_ROWS):
@@ -582,15 +623,14 @@ def _raon_moe(layer: Layer, env: _Env) -> list[Verdict]:
     if env.disabled("raon1_moe"):
         return [_off(layer, "raon1_moe", VLLM, "the fork's W8A16 grouped GEMM (Triton)")]
     if env.disabled("raon1_route"):
-        dec = _v(layer, "decode", "raon1_moe", None, TRITON,
-                 "raon1_route off: the fork's routing and layout on the Inkling 2 kernels")
+        dec = _v(layer, "decode", "raon1_moe", None, HIP,
+                 "raon1_route off: the fork's routing and layout on raon1_prefill")
     else:
-        dec = _v(layer, "decode", "raon1_moe_hip", "raon_moe_mxfp8_decode", HIP,
-                 "raon1_route + raon_moe_mxfp8_decode up to 64 tokens (the Triton GEMVs for decode-only "
-                 "batches the plugin measured faster on them, raon1_mini.moe_prefer_gemv)")
+        dec = _v(layer, "decode", "raon1_moe_sweep", "raon_moe_decode", HIP,
+                 "raon1_route + raon_moe_decode sweep up to 64 tokens (raon_moe_mxfp8_decode fallback)")
     if env.disabled("raon1_moe_prefill"):
-        pre = _v(layer, "prefill", "raon1_moe", None, TRITON,
-                 "raon1_moe_prefill off: the fork's routing on the Inkling 2 mxfp8_moe_wmma")
+        pre = _v(layer, "prefill", "raon1_moe", None, VLLM,
+                 "raon1_moe_prefill off: the fork's W8A16 grouped GEMM")
     else:
         pre = _v(layer, "prefill", "raon1_moe_prefill", "raon_moe_mxfp8_wmma", HIP,
                  "the fork's routing and layout, then raon_moe_mxfp8_wmma (w13 + SiTU into fp16, w2); "
@@ -609,7 +649,7 @@ def _inkling_moe(layer: Layer, env: _Env, n13: int, k13: int, n2: int, k2: int) 
     pre_kern, pre_why = env.explain(op, tile_rows=128, **geo)
     if bad:
         pre_kern, pre_why = None, bad
-    pre = _v(layer, "prefill", op, pre_kern, HIP if pre_kern else TRITON,
+    pre = _v(layer, "prefill", op, pre_kern, HIP if pre_kern else VLLM,
              pre_why if not pre_kern else (None if nv else "exact while every e8m0 scale byte is in 105..134 (checked at run time)"))
     if nv:
         hip_gemv = os.environ.get("STRIX_INKLING2_HIP_GEMV", "1") == "1"  # inkling2_moe.py:42
@@ -932,11 +972,15 @@ def _inkling(layer: Layer, env: _Env) -> list[Verdict]:
     if role == "loop_controllers":
         rank, hidden = g.get("rank") or 0, g.get("hidden") or 0
         if env.disabled("inkling2_loop"):
-            return [_off(layer, "inkling2_loop", VLLM, "the port's unfused blend")]
-        if not (16 <= rank <= 128 and hidden % 128 == 0):  # docs/kernels.md inkling2_loop row
-            return [_v(layer, "any", "inkling2_loop", None, VLLM, f"rank {rank} / hidden {hidden}: needs rank 16-128, hidden % 128")]
-        return [_v(layer, "any", "inkling2_loop", None, TRITON,
-                   "the plugin's Triton controllers (strix_vllm/inkling2_loop.py): split-K down/up for decode, fused blend for prefill")]
+            return [_off(layer, "inkling2_loop", HIP, "HIP unfused blend")]
+        if not (16 <= rank <= 128 and hidden % 64 == 0):
+            return [_v(layer, "any", "inkling2_loop", None, VLLM, f"rank {rank} / hidden {hidden}: needs rank 16-128, hidden % 64")]
+        return [
+            _v(layer, "decode", "inkling2_loop", "inkling_loop_split / blend", HIP,
+               "HIP controllers (split 1-4, blend 5-64 tokens)"),
+            _v(layer, "prefill", "inkling2_loop", "inkling_loop_big / HIP unfused", HIP,
+               "HIP unfused (65-192 tokens) and inkling_loop_big (193+ tokens)"),
+        ]
     return [_v(layer, "any", None, None, VLLM, f"no strix op for Inkling {role}")]
 
 
@@ -947,10 +991,12 @@ def _norm(layer: Layer, env: _Env) -> list[Verdict]:
     if layer.key.endswith("hc_norm") and env.inv.by_family(QSA):
         q = env.mod("qwen4_exp")
         if not env.disabled("hc_combine_norm"):
+            hip = not env.disabled("hc_combine_norm_hip")
             return [
                 _v(layer, "decode", None, None, VLLM, f"hc_combine_norm takes >= {q._HC_MIN_ROWS} rows only"),
-                _v(layer, "prefill", "hc_combine_norm", None, TRITON,
-                   f"the plugin's Triton hc_combine_norm (strix_vllm/qwen4_exp_triton.py), >= {q._HC_MIN_ROWS} rows"),
+                _v(layer, "prefill", "hc_combine_norm", "hc_combine_norm_bf16" if hip else None,
+                   HIP if hip else VLLM,
+                   f"{'HIP hc_combine_norm_bf16' if hip else 'vLLM hc._hc_combine_norm (HIP disabled)'}, >= {q._HC_MIN_ROWS} rows"),
             ]
     return [_v(layer, "any", None, None, VLLM, "norms and scalars stay on vLLM (the GDN gated norm is in the GDN row)")]
 

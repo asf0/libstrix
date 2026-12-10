@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""strix::hc_dec_mix: Qwen4-35B-A3B's hyper-connection combine_and_mix for
-decode (1-8 rows; stage A combines in every block to 6 rows, after a
+"""strix::hc_dec_mix: Qwen4-35B-A3B's and Qwen3.8-Flash-Next's
+hyper-connection combine_and_mix for decode (1-8 rows; stage A combines in every block to 6 rows, after a
 separate combine-norm kernel at 7-8) on int8 copies of the HC weights, against
 
   - the unfused chain in torch with the same bf16 rounding points (combine,
@@ -10,7 +10,8 @@ separate combine-norm kernel at 7-8) on int8 copies of the HC weights, against
 
 The injection comes in as a column slice of a [rows, ND] buffer, as the
 previous layer's down projection hands it over; weight rows are padded as
-dense_w8 pads them.
+dense_w8 pads them. Flash-Next's low rank 320 has dense_w8's per-channel Wu
+(one scale per row); a final mixer (use_combine=False) has ND = L down rows.
 
     bench/container/run.sh python -m pytest tests/test_hc_dec_mix.py -q
     STRIX_HC_DEC_LIB=/work/profiles/hot-ab/hip/hc_dec_mix_<tag>.so \\
@@ -42,18 +43,23 @@ def _op():
 
 def _quantize(w: torch.Tensor, pad: int):
     """dense_w8's layout: uint8b128 [N, K] (rows padded by `pad` bytes), bf16
-    scales per 128 columns."""
+    scales per 128 columns, or one per row ([N]) when K % 128 != 0."""
     n, k = w.shape
-    wf = w.float().view(n, k // 128, 128)
+    g = 128 if k % 128 == 0 else k
+    wf = w.float().view(n, k // g, g)
     s = (wf.abs().amax(-1) / 127.0).clamp_min(1e-12)
     q = (torch.round(wf / s[..., None]).clamp(-127, 127) + 128).to(torch.uint8).view(n, k)
     buf = torch.empty((n, k + pad), dtype=torch.uint8, device=w.device)
     buf[:, :k] = q
+    if g == k:
+        s = s.view(n)
     return buf[:, :k], s.to(torch.bfloat16).contiguous()
 
 
 def _deq(q: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
     n, k = q.shape
+    if s.dim() == 1:
+        return (q.float() - 128.0) * s.float()[:, None]
     return ((q.float() - 128.0).view(n, k // 128, 128) * s.float()[..., None]).view(n, k)
 
 
@@ -99,7 +105,7 @@ def _case(rows, c, low, nd, pad, seed=0):
     d = HC * c
     res = torch.randn(rows, d, device=dev, dtype=torch.bfloat16) * 4
     blk = torch.randn(rows, c, device=dev, dtype=torch.bfloat16)
-    prev = torch.randn(rows, nd, device=dev, dtype=torch.bfloat16)
+    prev = torch.randn(rows, max(nd, low + 16), device=dev, dtype=torch.bfloat16)
     inj = prev[:, low:low + HC]
     nw = (torch.randn(d, device=dev) * 0.2).to(torch.bfloat16)
     wd = _quantize(torch.randn(nd, d, device=dev) * d**-0.5, pad)
@@ -108,7 +114,17 @@ def _case(rows, c, low, nd, pad, seed=0):
 
 
 @pytest.mark.parametrize("rows", [1, 2, 3, 4, 5, 6, 7, 8])
-@pytest.mark.parametrize("c,low,nd,pad", [(2048, 256, 272, 128), (512, 128, 144, 0), (1024, 512, 528, 16)])
+@pytest.mark.parametrize(
+    "c,low,nd,pad",
+    [
+        (2048, 256, 272, 128),  # Qwen4-35B-A3B
+        (512, 128, 144, 0),
+        (1024, 512, 528, 16),
+        (2048, 256, 256, 128),  # Qwen4-35B-A3B final mixer
+        (2560, 320, 336, 0),  # Flash-Next (per-channel Wu)
+        (2560, 320, 320, 0),  # Flash-Next final mixer
+    ],
+)
 def test_matches_chain_and_fp32(rows, c, low, nd, pad):
     res, blk, inj, nw, wd, wu = _case(rows, c, low, nd, pad)
     eps = 1e-6
@@ -141,3 +157,10 @@ def test_rejects_bad_shapes():
         _op()(out, torch.empty_like(res), res.new_empty(9, 144), res.new_empty(9, 512),
               torch.empty(HC * 9 * 144, device="cuda"), res, blk, inj, nw, wd[0], wd[1],
               wu[0], wu[1], 1e-6)
+    # Per-row Wu scales of the wrong count.
+    res, blk, inj, nw, wd, wu = _case(2, 2560, 320, 336, 0)
+    out = torch.empty_like(res)
+    with pytest.raises(RuntimeError):
+        _op()(out, torch.empty_like(res), res.new_empty(2, 336), res.new_empty(2, 2560),
+              torch.empty(HC * 2 * 336, device="cuda"), res, blk, inj, nw, wd[0], wd[1],
+              wu[0], wu[1][:-1], 1e-6)

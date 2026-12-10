@@ -4,8 +4,12 @@ post-conv prep in front of it.
 
 The conv and post-conv are plain functions that qwen_gdn_linear_attn calls
 from inside its custom op (no CustomOp hook), so the plugin rebinds those
-module globals to wrappers that fall back to the originals off-geometry.
+module globals to wrappers that fall back to the originals off-geometry. The
+same goes for the spec-decode kernel choice (`fused_mtp_decode_impl`, the
+Triton port on ROCm): strix::gdn_decode_mtp_bf16 where it takes the batch.
 """
+
+import os
 
 import torch
 
@@ -167,6 +171,183 @@ def _wrap_post_conv(orig):
     return fused_post_conv_prep
 
 
+def _make_prefill_conv_supported():
+    def gdn_prefill_conv_supported(
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        conv_states: torch.Tensor,
+        head_k_dim: int,
+        head_v_dim: int,
+    ) -> bool:
+        return (
+            x.is_cuda
+            and _aligned_rows(x)
+            and head_k_dim == 128
+            and head_v_dim == 128
+            and x.size(1) % 128 == 0
+            and weight.dtype == torch.bfloat16
+            and weight.is_contiguous()
+            and weight.shape == (x.size(1), 4)
+            and conv_states is not None
+            and conv_states.dtype == torch.bfloat16
+            and conv_states.dim() == 3
+            and conv_states.size(1) == x.size(1)
+            and conv_states.size(2) >= 3
+        )
+
+    return gdn_prefill_conv_supported
+
+
+def _make_prefill_conv(gdn_layer):
+    def gdn_prefill_conv(
+        x: torch.Tensor,
+        weight: torch.Tensor,
+        conv_states: torch.Tensor,
+        query_start_loc: torch.Tensor,
+        cache_indices: torch.Tensor,
+        has_initial_state: torch.Tensor | None,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        A_log: torch.Tensor,
+        dt_bias: torch.Tensor,
+        num_k_heads: int,
+        head_dim: int,
+        output_g_exp: bool = False,
+        beta_scale: float = 1.0,
+        null_block_id: int | None = 0,
+    ):
+        num_tokens = x.size(0)
+        hk = num_k_heads
+        hv = A_log.numel()
+        ci = (
+            cache_indices[:, 0]
+            if cache_indices is not None and cache_indices.dim() == 2
+            else cache_indices
+        )
+        supported = (
+            not output_g_exp
+            and beta_scale == 1.0
+            and head_dim == 128
+            and hk >= 0
+            and hv > 0
+            and _aligned_rows(x)
+            and x.size(1) == (2 * hk + hv) * 128
+            and weight.dtype == torch.bfloat16
+            and weight.is_contiguous()
+            and weight.shape == (x.size(1), 4)
+            and conv_states is not None
+            and conv_states.dtype == torch.bfloat16
+            and conv_states.dim() == 3
+            and conv_states.size(1) == x.size(1)
+            and conv_states.size(2) >= 3
+            and query_start_loc is not None
+            and query_start_loc.dtype == torch.int32
+            and query_start_loc.dim() == 1
+            and query_start_loc.numel() >= 1
+            and ci is not None
+            and ci.dtype == torch.int32
+            and ci.dim() == 1
+            and ci.numel() >= query_start_loc.numel() - 1
+            and (
+                has_initial_state is None
+                or (
+                    has_initial_state.dtype == torch.bool
+                    and has_initial_state.numel() >= query_start_loc.numel() - 1
+                )
+            )
+            and null_block_id == 0
+            and all(
+                t.dtype == torch.bfloat16
+                and t.dim() == 2
+                and t.stride(1) == 1
+                and t.shape == (num_tokens, hv)
+                for t in (a, b)
+            )
+            and A_log.dtype == torch.float32
+            and dt_bias.numel() == hv
+        )
+        if not supported:
+            _log_once(
+                "libstrix: gdn_prefill_conv -> fallback (x %s %s %s, a %s %s, "
+                "g_exp %s, beta_scale %s, null_block %s)",
+                tuple(x.shape),
+                x.stride(),
+                x.dtype,
+                a.dtype,
+                a.stride(),
+                output_g_exp,
+                beta_scale,
+                null_block_id,
+            )
+            conv_out = gdn_layer.causal_conv1d_fn(
+                x.transpose(0, 1),
+                weight,
+                None,
+                conv_states,
+                query_start_loc,
+                cache_indices=ci,
+                has_initial_state=has_initial_state,
+                activation="silu",
+                null_block_id=-1 if null_block_id is None else null_block_id,
+            ).transpose(0, 1)
+            extra = {"beta_scale": beta_scale} if beta_scale != 1.0 else {}
+            return gdn_layer.fused_post_conv_prep(
+                conv_out,
+                a,
+                b,
+                A_log,
+                dt_bias,
+                num_k_heads,
+                head_dim,
+                head_dim,
+                apply_l2norm=True,
+                output_g_exp=output_g_exp,
+                **extra,
+            )
+
+        _log_once("libstrix: gdn_prefill_conv -> strix (fused conv+post)")
+        q = torch.empty((num_tokens, hk, 128), dtype=torch.bfloat16, device=x.device)
+        k = torch.empty((num_tokens, hk, 128), dtype=torch.bfloat16, device=x.device)
+        v = torch.empty((num_tokens, hv, 128), dtype=torch.bfloat16, device=x.device)
+        g = torch.empty((num_tokens, hv), dtype=torch.float32, device=x.device)
+        beta = torch.empty((num_tokens, hv), dtype=torch.float32, device=x.device)
+        num_seqs = query_start_loc.size(0) - 1
+        if num_tokens == 0 or num_seqs == 0:
+            return q, k, v, g, beta
+        qsl = query_start_loc.contiguous()
+        ci_c = ci.contiguous()
+        his_c = has_initial_state.contiguous() if has_initial_state is not None else None
+        a_log_c = A_log.contiguous()
+        dt_bias_c = (
+            dt_bias.contiguous()
+            if dt_bias.dtype in (torch.float32, torch.bfloat16)
+            else dt_bias.to(torch.float32).contiguous()
+        )
+        torch.ops.strix.gdn_conv_post_fused_bf16(
+            q,
+            k,
+            v,
+            g,
+            beta,
+            x,
+            weight,
+            None,
+            conv_states,
+            qsl,
+            ci_c,
+            his_c,
+            a,
+            b,
+            a_log_c,
+            dt_bias_c,
+            1e-6,
+            True,
+        )
+        return q, k, v, g, beta
+
+    return gdn_prefill_conv
+
+
 _MTP_OP = "fused_gdn_decode_post_conv_mtp"
 _MTP_SCHEMA = (
     "Tensor mixed_qkv, Tensor a, Tensor b, Tensor A_log, Tensor dt_bias, "
@@ -182,9 +363,10 @@ _mtp_lib = None
 
 def _register_mtp_decode() -> None:
     """Expose strix's port of vLLM's fused GDN MTP decode kernel under vLLM's
-    CUDA-only op name and schema. QwenGatedDeltaNetAttention on ROCm calls
-    the Triton port (`fused_mtp_decode_impl`) without probing for the op, so
-    this does not take MTP decode there."""
+    CUDA-only op name and schema. QwenGatedDeltaNetAttention on ROCm picks
+    its kernel through `fused_mtp_decode_impl` (the Triton port) without
+    probing for the op; `_wrap_mtp_decode_impl` points that at the strix
+    kernel."""
     global _mtp_lib
     if hasattr(torch.ops._C, _MTP_OP):
         return
@@ -197,6 +379,187 @@ def _register_mtp_decode() -> None:
 
     _mtp_lib.impl(_MTP_OP, impl, "CUDA")
     _mtp_lib._register_fake(_MTP_OP, lambda *args, **kwargs: None)
+
+
+# Tokens per request strix::gdn_decode_mtp_bf16 takes (kMaxMtpTokens in
+# csrc/gdn/gdn_decode_mtp_bf16.hip); the fork's Triton port takes 16.
+MTP_HIP_MAX_TOKENS = 8
+_MTP_STATE_DTYPES = (torch.float32, torch.bfloat16)
+
+
+# (request, value head) blocks up to which the HIP kernel beats the Triton
+# port; past it the call goes to the port. On Flash-Next DFlash x8 (HV=64,
+# 512 head-blocks), HIP with default cached stores (NT=0) beats the Triton
+# port on served throughput (122.9 vs 119.5 tok/s, +2.8%; 1-req 54.2 vs 52.7).
+# STRIX_GDN_MTP_NT=1 opts into nontemporal stores for cold-state workloads.
+#
+# STRIX_GDN_MTP_HIP_MAX_HEADS moves it (0: always the port; a large value:
+# always HIP) for re-timing after kernel changes.
+MTP_HIP_MAX_HEADS = 1024
+
+
+def mtp_hip_max_heads() -> int:
+    raw = os.environ.get("STRIX_GDN_MTP_HIP_MAX_HEADS", "")
+    try:
+        return int(raw) if raw.strip() else MTP_HIP_MAX_HEADS
+    except ValueError:
+        return MTP_HIP_MAX_HEADS
+
+
+def mtp_decode_prefers_triton(num_requests: int, num_value_heads: int) -> str | None:
+    """Why the Triton port is the faster choice for a batch the HIP kernel
+    can take (None: HIP), from the table above."""
+    blocks, limit = num_requests * num_value_heads, mtp_hip_max_heads()
+    if blocks > limit:
+        # One wording per bound: the line is logged once, not per batch size.
+        return f"more than {limit} request x value head blocks, faster on Triton"
+    return None
+
+
+def mtp_decode_choice(state_indices: torch.Tensor, state: torch.Tensor, why: str | None) -> str:
+    """"strix" or "triton" for a call (why: mtp_decode_unsupported's answer)."""
+    if why is not None:
+        return "triton"
+    return "triton" if mtp_decode_prefers_triton(state_indices.shape[0], state.shape[1]) else "strix"
+
+
+def _int32_rows(t: torch.Tensor) -> bool:
+    """int32 with contiguous rows: the wrapper passes a contiguous copy (the
+    eager path's state indices are a column slice of the block table; under
+    CUDA graphs they come from the backend's own contiguous buffer)."""
+    return t.dtype == torch.int32 and t.dim() >= 1 and t.stride(-1) == 1
+
+
+def mtp_decode_unsupported(
+    mixed_qkv, a, b, A_log, dt_bias, state_indices, cu_seqlens,
+    num_accepted_tokens, state, output_gate, norm_weight, out,
+    output_gate_activation,
+) -> str | None:
+    """Why strix::gdn_decode_mtp_bf16 cannot serve a call of the fork's
+    fused GDN MTP decode (None: it can): every TORCH_CHECK of the kernel,
+    checked here so that a refused shape falls back instead of raising."""
+    if state.dtype not in _MTP_STATE_DTYPES or state.dim() != 4:
+        return f"state {state.dtype} {tuple(state.shape)}"
+    hv = state.shape[1]
+    if state.shape[2:] != (128, 128) or state.stride()[1:] != (128 * 128, 128, 1):
+        return f"state {tuple(state.shape)} {state.stride()} (needs K = V = 128)"
+    if state.data_ptr() % 16 or state.stride(0) % (4 if state.dtype == torch.float32 else 8):
+        return "state slots not 16-byte aligned"
+    if state_indices.dim() != 2:
+        return f"state_indices rank {state_indices.dim()} (needs 2)"
+    if not (1 <= state_indices.shape[1] <= MTP_HIP_MAX_TOKENS):
+        return f"{state_indices.shape[1]} tokens per request (> {MTP_HIP_MAX_TOKENS})"
+    if not all(_int32_rows(t) for t in (state_indices, cu_seqlens, num_accepted_tokens)):
+        return (
+            f"metadata {state_indices.dtype} {cu_seqlens.dtype} "
+            f"{num_accepted_tokens.dtype} (needs int32)"
+        )
+    n = state_indices.shape[0]
+    if cu_seqlens.numel() != n + 1 or num_accepted_tokens.numel() != n:
+        return "request counts differ"
+    tokens = mixed_qkv.shape[0] if mixed_qkv.dim() == 2 else 0
+    if tokens == 0:
+        return "no tokens"
+    if not (mixed_qkv.dtype == torch.bfloat16 and mixed_qkv.stride(1) == 1):
+        return f"mixed_qkv {mixed_qkv.dtype} {mixed_qkv.stride()}"
+    key_width = mixed_qkv.shape[1] - hv * 128
+    h = key_width // 256 if key_width > 0 and key_width % 256 == 0 else 0
+    if not h or hv % h or not (1 <= hv // h <= 4 or hv // h == 8):
+        return f"heads: mixed_qkv width {mixed_qkv.shape[1]}, {hv} value heads"
+    if not all(
+        t.dtype == torch.bfloat16 and t.dim() == 2 and t.stride(1) == 1
+        and tuple(t.shape) == (tokens, hv)
+        for t in (a, b)
+    ):
+        return f"a {a.dtype} {tuple(a.shape)} b {b.dtype} {tuple(b.shape)}"
+    if not (A_log.dtype == torch.float32 and A_log.is_contiguous() and A_log.numel() == hv):
+        return f"A_log {A_log.dtype}"
+    if not (
+        dt_bias.dtype in (torch.float32, torch.bfloat16, torch.float16)
+        and dt_bias.is_contiguous()
+        and dt_bias.numel() == hv
+    ):
+        return f"dt_bias {dt_bias.dtype}"
+    if not (
+        output_gate.dtype == torch.bfloat16
+        and output_gate.dim() == 3
+        and tuple(output_gate.shape) == (tokens, hv, 128)
+        and output_gate.stride()[1:] == (128, 1)
+    ):
+        return f"output_gate {output_gate.dtype} {output_gate.stride()}"
+    if not (
+        norm_weight.dtype in (torch.float32, torch.bfloat16)
+        and norm_weight.is_contiguous()
+        and norm_weight.numel() == 128
+    ):
+        return f"norm_weight {norm_weight.dtype}"
+    if not (
+        out.dtype == torch.bfloat16
+        and out.is_contiguous()
+        and tuple(out.shape) == (tokens, hv, 128)
+    ):
+        return f"out {out.dtype} {tuple(out.shape)}"
+    if output_gate_activation not in ("silu", "sigmoid"):
+        return f"activation {output_gate_activation}"
+    return None
+
+
+def _wrap_mtp_decode_impl(triton_impl):
+    """`fused_mtp_decode_impl()` for ROCm: the fork's fused GDN MTP decode
+    (spec decode batches without ReplaySSM) on strix::gdn_decode_mtp_bf16
+    where it takes the call, else on `triton_impl` (the fork's Triton port)."""
+
+    def fused_gdn_decode_post_conv_mtp(
+        mixed_qkv, a, b, A_log, dt_bias, state_indices, cu_seqlens,
+        num_accepted_tokens, state, output_gate, norm_weight, out, scale,
+        norm_eps=1e-5, output_gate_activation="silu", enable_pdl=False,
+    ):
+        why = mtp_decode_unsupported(
+            mixed_qkv, a, b, A_log, dt_bias, state_indices, cu_seqlens,
+            num_accepted_tokens, state, output_gate, norm_weight, out,
+            output_gate_activation,
+        )
+        if why is None:
+            why = mtp_decode_prefers_triton(state_indices.shape[0], state.shape[1])
+        if why is not None:
+            _log_once("libstrix: GDN spec decode kernel: vLLM Triton port (%s)", why)
+            return triton_impl(
+                mixed_qkv=mixed_qkv, a=a, b=b, A_log=A_log, dt_bias=dt_bias,
+                state_indices=state_indices, cu_seqlens=cu_seqlens,
+                num_accepted_tokens=num_accepted_tokens, state=state,
+                output_gate=output_gate, norm_weight=norm_weight, out=out,
+                scale=scale, norm_eps=norm_eps,
+                output_gate_activation=output_gate_activation,
+            )
+        _log_once(
+            "libstrix: GDN spec decode kernel: strix gdn_decode_mtp_bf16 (HIP, up to "
+            "%d tokens per request and %d request x value head blocks)",
+            MTP_HIP_MAX_TOKENS, mtp_hip_max_heads(),
+        )
+        torch.ops.strix.gdn_decode_mtp_bf16(
+            mixed_qkv, a, b, A_log, dt_bias, state_indices.contiguous(),
+            cu_seqlens.contiguous(), num_accepted_tokens.contiguous(), state,
+            output_gate, norm_weight, out, scale, norm_eps, output_gate_activation,
+        )
+        return out
+
+    fused_gdn_decode_post_conv_mtp._strix = True
+
+    def fused_mtp_decode_impl():
+        return fused_gdn_decode_post_conv_mtp
+
+    fused_mtp_decode_impl._strix = True
+    return fused_mtp_decode_impl
+
+
+def _register_mtp_decode_impl(gdn_layer) -> None:
+    """Point the GDN layer module's `fused_mtp_decode_impl` at the strix
+    kernel (with the fork's Triton port as the fallback), once."""
+    triton_impl = getattr(gdn_layer, "fused_gdn_decode_post_conv_mtp_triton", None)
+    impl = getattr(gdn_layer, "fused_mtp_decode_impl", None)
+    if triton_impl is None or impl is None or getattr(impl, "_strix", False):
+        return
+    gdn_layer.fused_mtp_decode_impl = _wrap_mtp_decode_impl(triton_impl)
 
 
 def _wrap_recoverssm_verify(verify):
@@ -263,6 +626,7 @@ def register() -> None:
         import vllm._custom_ops  # noqa: F401  (defines torch.ops._C first)
 
         _register_mtp_decode()
+        _register_mtp_decode_impl(gdn_layer)
     from vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn import (
         ChunkGatedDeltaRule,
     )
@@ -275,9 +639,256 @@ def register() -> None:
     if not disabled("gdn_conv"):
         gdn_layer.causal_conv1d_fn = _wrap_conv(gdn_layer.causal_conv1d_fn)
         gdn_layer.fused_post_conv_prep = _wrap_post_conv(gdn_layer.fused_post_conv_prep)
+        if (
+            not disabled("gdn_conv_post_fused")
+            and hasattr(torch.ops.strix, "gdn_conv_post_fused_bf16")
+            and hasattr(gdn_layer, "gdn_prefill_conv_supported")
+            and hasattr(gdn_layer, "gdn_prefill_conv")
+        ):
+            supported_fn = _make_prefill_conv_supported()
+            fused_fn = _make_prefill_conv(gdn_layer)
+            gdn_layer.gdn_prefill_conv_supported = supported_fn
+            gdn_layer.gdn_prefill_conv = fused_fn
+            try:
+                import vllm.model_executor.layers.mamba.ops.gdn_prefill_conv as prefill_conv_mod
+            except ImportError:
+                prefill_conv_mod = None
+            if prefill_conv_mod is not None:
+                prefill_conv_mod.gdn_prefill_conv_supported = supported_fn
+                prefill_conv_mod.gdn_prefill_conv = fused_fn
 
     if disabled("gdn_chunk"):
         return
+
+    _gdn_cls = getattr(gdn_layer, "QwenGatedDeltaNetAttention", None)
+    if (
+        _gdn_cls is not None
+        and not disabled("gdn_prefill_ckpt")
+        and hasattr(torch.ops.strix, "gdn_chunk_fwd_ckpt_k128_v128_c64_bf16")
+        and hasattr(_gdn_cls, "_forward_triton_prefill_with_checkpoints")
+        and hasattr(gdn_layer, "MambaPrefillCheckpointExporter")
+        and not getattr(_gdn_cls.__init__, "_strix_ckpt_init", False)
+    ):
+        _orig_init = _gdn_cls.__init__
+        _orig_ckpt_fwd = _gdn_cls._forward_triton_prefill_with_checkpoints
+        _orig_warmup = getattr(_gdn_cls, "_warmup_prefill_kernels", None)
+
+        def _init_with_ckpt(self, *args, **kwargs):
+            _orig_init(self, *args, **kwargs)
+            vc = getattr(self, "vllm_config", None)
+            cc = getattr(vc, "cache_config", None)
+            if (
+                getattr(self, "_checkpoint_alignment", None) is None
+                and cc is not None
+                and cc.enable_prefix_caching
+                and getattr(self, "gdn_prefill_backend", None) == "hip"
+                and getattr(self, "head_k_dim", 0) == 128
+                and getattr(self, "head_v_dim", 0) == 128
+                and getattr(self, "beta_scale", 1.0) == 1.0
+            ):
+                self._checkpoint_alignment = gdn_layer.FLA_CHUNK_SIZE
+                self._max_num_batched_tokens = (
+                    vc.scheduler_config.max_num_batched_tokens
+                )
+                self._checkpoint_exporter = gdn_layer.MambaPrefillCheckpointExporter(
+                    state_len=self.conv_kernel_size - 1
+                )
+                self._strix_ckpt_enabled = True
+                _log_once(
+                    "libstrix: GDN internal prefill checkpoints -> strix HIP (chunk=64)"
+                )
+
+        _init_with_ckpt._strix_ckpt_init = True
+        _gdn_cls.__init__ = _init_with_ckpt
+
+        def _forward_strix_prefill_with_checkpoints(
+            self,
+            q,
+            k,
+            v,
+            g,
+            beta,
+            attn_metadata,
+            *,
+            ssm_state,
+            conv_state,
+            conv_input,
+        ):
+            checkpoint = attn_metadata.checkpoint
+            cu_seqlens = attn_metadata.prefill_query_start_loc
+            supported = (
+                checkpoint is not None
+                and cu_seqlens is not None
+                and conv_input is not None
+                and q.dim() == 4
+                and q.size(0) == 1
+                and q.size(-1) == 128
+                and v.size(-1) == 128
+                and q.dtype == torch.bfloat16
+                and v.size(2) % q.size(2) == 0
+                and all(t.stride(-1) == 1 for t in (q, k, v))
+            )
+            if not supported:
+                return _orig_ckpt_fwd(
+                    self,
+                    q,
+                    k,
+                    v,
+                    g,
+                    beta,
+                    attn_metadata,
+                    ssm_state=ssm_state,
+                    conv_state=conv_state,
+                    conv_input=conv_input,
+                )
+            initial_state = gdn_layer.gather_initial_states(
+                ssm_state,
+                attn_metadata.prefill_state_indices,
+                attn_metadata.prefill_has_initial_state,
+            )
+            num_rows = checkpoint.checkpoint_offsets.shape[0]
+            (checkpoint_state,) = gdn_layer.current_workspace_manager().get_simultaneous(
+                self._checkpoint_buffer_spec
+            )
+            checkpoint_state = checkpoint_state[:num_rows]
+            first = num_rows - initial_state.shape[0]
+            q0, k0, v0 = q[0], k[0], v[0]
+            g32 = g[0].to(torch.float32).contiguous()
+            beta32 = beta[0].to(torch.float32).contiguous()
+            cu = cu_seqlens.to(torch.int32).contiguous()
+            lens = cu[1:] - cu[:-1]
+            chunk_offsets = torch.empty_like(cu)
+            chunk_offsets[0] = 0
+            torch.cumsum((lens + 63) // 64, 0, out=chunk_offsets[1:])
+            max_chunks = (q0.size(0) + 63) // 64 + cu.numel() - 1
+            hv = v0.size(1)
+            o = torch.empty_like(v0)
+            final_state = torch.empty_like(initial_state)
+            ws_a = v0.new_empty((max_chunks, hv, 64, 64))
+            ws_p = v0.new_empty((max_chunks, hv, 64, 64))
+            ws_gc = v0.new_empty((max_chunks, hv, 64), dtype=torch.float32)
+            ckpt_st = checkpoint_state[first:].contiguous()
+            ckpt_offs = (
+                checkpoint.checkpoint_offsets[first:].to(torch.int32).contiguous()
+            )
+            torch.ops.strix.gdn_chunk_fwd_ckpt_k128_v128_c64_bf16(
+                o,
+                final_state,
+                ckpt_st,
+                ckpt_offs,
+                ws_a,
+                ws_p,
+                ws_gc,
+                q0,
+                k0,
+                v0,
+                g32,
+                beta32,
+                initial_state,
+                cu,
+                chunk_offsets,
+                max_chunks,
+                q0.size(-1) ** -0.5,
+            )
+            if ckpt_st.data_ptr() != checkpoint_state[first:].data_ptr():
+                checkpoint_state[first:].copy_(ckpt_st)
+            self._checkpoint_exporter.export(
+                checkpoint,
+                raw_qkv=conv_input,
+                conv_state=conv_state,
+                recurrent_checkpoint=checkpoint_state,
+                recurrent_state=ssm_state,
+                cu_seqlens=attn_metadata.non_spec_query_start_loc,
+            )
+            return o[None], final_state
+
+        _forward_strix_prefill_with_checkpoints._strix_ckpt_fwd = True
+        _gdn_cls._forward_triton_prefill_with_checkpoints = (
+            _forward_strix_prefill_with_checkpoints
+        )
+
+        if _orig_warmup is not None and not getattr(
+            _orig_warmup, "_strix_ckpt_warmup", False
+        ):
+            _ckpt_exporter_warmed = False
+
+            def _warmup_with_ckpt(self, qkv_or_qkvz, v_dim):
+                nonlocal _ckpt_exporter_warmed
+                if not getattr(self, "_strix_ckpt_enabled", False):
+                    return _orig_warmup(self, qkv_or_qkvz, v_dim)
+                # Avoid compiling Triton fla_chunk_gated_delta_rule during
+                # startup warmup when Strix HIP handles checkpoint prefill.
+                saved_fla = getattr(gdn_layer, "fla_chunk_gated_delta_rule", None)
+                if saved_fla is not None:
+                    gdn_layer.fla_chunk_gated_delta_rule = lambda *a, **kw: (None, None)
+                try:
+                    _orig_warmup(self, qkv_or_qkvz, v_dim)
+                finally:
+                    if saved_fla is not None:
+                        gdn_layer.fla_chunk_gated_delta_rule = saved_fla
+                if not _ckpt_exporter_warmed and self._exports_checkpoints:
+                    _ckpt_exporter_warmed = True
+                    try:
+                        from vllm.model_executor.layers.mamba.checkpoint import (
+                            MambaPrefillCheckpointMetadata,
+                        )
+                        dev = qkv_or_qkvz.device
+                        conv_dim = self.conv1d.weight.shape[0]
+                        st_len = self.conv_kernel_size - 1
+                        raw = torch.zeros((64, conv_dim), dtype=qkv_or_qkvz.dtype, device=dev)
+                        if gdn_layer.is_conv_state_dim_first():
+                            cst = torch.zeros((2, conv_dim, st_len), dtype=qkv_or_qkvz.dtype, device=dev)
+                        else:
+                            cst = torch.zeros((2, st_len, conv_dim), dtype=qkv_or_qkvz.dtype, device=dev).transpose(-1, -2)
+                        state_dtype = self.get_state_dtype()[1]
+                        hv = self.num_v_heads // self.tp_size
+                        rst = torch.zeros((2, hv, self.head_v_dim, self.head_k_dim), dtype=state_dtype, device=dev)
+                        rck = torch.zeros((1, hv, self.head_v_dim, self.head_k_dim), dtype=state_dtype, device=dev)
+                        meta = MambaPrefillCheckpointMetadata(
+                            checkpoint_offsets=torch.tensor([64], dtype=torch.int32, device=dev),
+                            state_indices=torch.tensor([1], dtype=torch.int32, device=dev),
+                            offsets=[64],
+                            query_lens=[64],
+                        )
+                        cu = torch.tensor([0, 64], dtype=torch.int32, device=dev)
+                        self._checkpoint_exporter.export(
+                            meta, raw_qkv=raw, conv_state=cst,
+                            recurrent_checkpoint=rck, recurrent_state=rst, cu_seqlens=cu,
+                        )
+                    except Exception:
+                        pass
+
+            _warmup_with_ckpt._strix_ckpt_warmup = True
+            _gdn_cls._warmup_prefill_kernels = _warmup_with_ckpt
+
+    if not disabled("gdn_inplace_out"):
+        _gdn_cls = getattr(gdn_layer, "QwenGatedDeltaNetAttention", None)
+        _orig_fc = getattr(_gdn_cls, "_forward_core", None) if _gdn_cls is not None else None
+        _aiter_fn = getattr(gdn_layer, "_aiter_gdn_fused_prefill_fn", None)
+        if _orig_fc is not None and not getattr(_orig_fc, "_strix_inplace", False):
+
+            def _forward_core_inplace(self, *args, **kwargs):
+                # vLLM gates in-place prefill writes into core_attn_out on
+                # gdn_prefill_backend == "aiter_flydsl", even though Strix's
+                # chunk_gated_delta_rule (and vLLM's hip/triton fallbacks) write
+                # straight into core_attn_out when passed. Enable it on gfx1151
+                # (where AITER is absent) to eliminate the 33.6 MB/layer copy.
+                prev = getattr(self, "gdn_prefill_backend", None)
+                if (
+                    prev in ("hip", "triton")
+                    and getattr(self, "_prefill_kernels_warmed_up", False)
+                    and (_aiter_fn is None or _aiter_fn() is None)
+                ):
+                    self.gdn_prefill_backend = "aiter_flydsl"
+                    try:
+                        return _orig_fc(self, *args, **kwargs)
+                    finally:
+                        self.gdn_prefill_backend = prev
+                return _orig_fc(self, *args, **kwargs)
+
+            _forward_core_inplace._strix_inplace = True
+            _forward_core_inplace._strix_orig = _orig_fc
+            _gdn_cls._forward_core = _forward_core_inplace
 
     @ChunkGatedDeltaRule.register_oot
     class StrixChunkGatedDeltaRule(ChunkGatedDeltaRule):

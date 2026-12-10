@@ -23,7 +23,8 @@ _PLUGIN_ONLY = {
 def test_every_registered_op_is_in_the_table():
     # Read the C++ registrations rather than the dispatcher: a new m.def that
     # never reaches the table is exactly the drift this guards against.
-    source = (Path(__file__).parents[1] / "csrc" / "torch_ops.cpp").read_text()
+    root = Path(__file__).parents[1] / "csrc"
+    source = (root / "torch_ops.cpp").read_text() + "\n" + (root / "dispatch" / "npu_epilogue.cpp").read_text()
     registered = set(re.findall(r'm\.def\(\s*"(\w+)\(', source))
     assert registered, "no m.def found in csrc/torch_ops.cpp"
     described = {k["name"] for k in strix.kernels()} | _PLUGIN_ONLY

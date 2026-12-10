@@ -4,12 +4,14 @@
 One case is one distinct linear (format, N, K, bias, scale group) at one row
 count, on synthetic weights of that shape and format. Three columns:
 
-- strix: the plugin's own apply function for the format, on weights laid out
-  as its `process_weights_after_loading` leaves them (`_apply_impl` in
-  python/strix_vllm/fp8.py, linear.py, int8.py, mxfp4.py; the gemm_rows
-  wrapper and vLLM's ROCm GEMM for bf16). The kernel it picks at that row
-  count is named from the constants the dispatch itself reads. A layer the
-  plugin does not take shows vLLM's path in this column, with a note.
+- strix: the C++ op the plugin's `apply_weights` calls for the format
+  (torch.ops.strix.linear_fp8, linear_w8a16, linear_w4a16, linear_w8a8,
+  linear_mxfp4; dense_w8, and the gemm_rows wrapper and vLLM's ROCm GEMM for
+  bf16), on weights laid out as its `process_weights_after_loading` leaves
+  them. The kernel it picks at that row count is named by the op's
+  `*_choose` twin on meta copies of the same tensors (csrc/dispatch/: the
+  same C++ decision, nothing runs). A layer the plugin does not take shows
+  vLLM's path in this column, with a note.
 - stock: what vLLM runs for the format with STRIX_DISABLE=all.
 - floor: up to DECODE_MAX_ROWS rows, the bytes the plugin's path stores
   (weight plus its scales) read once at READ_GBPS; above, hipBLASLt on a bf16
@@ -18,12 +20,13 @@ count, on synthetic weights of that shape and format. Three columns:
 bf16 linears: where dense_w8 is on for the checkpoint's architecture
 (strix_vllm.ARCH_GATED, STRIX_ENABLE / STRIX_DISABLE honoured as model_gate
 does) its int8 copy is the strix column at the rows it serves
-(dense_w8.skinny_ok), the bf16 GEMM above, with the bf16 time in
+(strix::dense_w8 decides: dense_w8_skinny_ok, and with dense_w8_verify the
+stream route), the bf16 GEMM above, with the bf16 time in
 `extra["bf16_us"]`; where it is off, the int8 copy is a second number,
 `extra["dense_w8_us"]`. Inkling 2 attention projections (geometry
 `inkling_linear`: the merged qkvr GEMMs and wo_ud) take the plugin's
 inkling2_linear: an int4-g32 copy up to inkling2._W4_MAX_ROWS rows, dense_w8's
-int8 copy of the whole merged weight while skinny_ok, the port's bf16
+int8 copy of the whole merged weight while dense_w8_skinny_ok, the port's bf16
 F.linear above. The decode floor reads the bytes of the copy that runs at
 that row count. Rows that are part of a merged GEMM (geometry `merged_into`)
 are not timed.
@@ -40,7 +43,7 @@ from typing import Any
 
 import torch
 
-from . import timing
+from . import dispatch, timing
 from .schema import (
     BF16,
     DECODE_MAX_ROWS,
@@ -70,14 +73,11 @@ _FILL_ROWS = 4096
 # Transient bytes per weight element while one copy is built (staging
 # tensors of the generators and of the plugin's own repack functions).
 _BUILD_BYTES = {BF16: 4, FP8_BLOCK: 1, FP8_CHANNEL: 1, INT8: 5, INT4: 9, MXFP4: 1}
-# dense_w8._quantize stages the weight in fp32 three times over.
+# strix::dense_w8_quantize stages the weight in fp32 three times over.
 _DENSE_W8_BUILD_BYTES = 14
 # vllm/model_executor/layers/utils.py rocm_unquantized_gemm_impl: wvSplitK
 # takes `0 < n <= 5` activation rows (no named constant there).
 _VLLM_SKINNY_MAX_ROWS = 5
-# strix_vllm/mxfp4.py _apply_impl: mxfp4_gemv takes `x_2d.size(0) <= 2`
-# (no named constant there).
-_MXFP4_GEMV_MAX_ROWS = 2
 
 
 class _NotTaken(Exception):
@@ -102,6 +102,7 @@ class _Spec:
     zero_point: bool  # int4 only: asymmetric uint4
     fp16_unsafe: bool  # strix_vllm.FP16_ACT_UNSAFE: no fp16-activation FP8 tile
     w8: bool = False  # bf16: dense_w8 on for this architecture
+    w8_stream: bool = False  # bf16: dense_w8_verify on too (verify rows on w8a16_stream_gemm)
     inkling_base_n: int = 0  # bf16: N of the merged weight inkling2_linear slices (0 = not Inkling)
     plain: bool = False  # a bare-parameter F.linear in the model code: no plugin path
 
@@ -196,24 +197,26 @@ def _int8_scheme(layer: Layer) -> str:
     return "w8a8" if layer.tensors else "w8a16"
 
 
-def _dense_w8_on(layer: Layer) -> bool:
-    """strix_vllm.model_gate("dense_w8") for the checkpoint's architectures."""
+def _gate_on(layer: Layer, op: str) -> bool:
+    """strix_vllm.model_gate(op) for the checkpoint's architectures."""
     try:
         import strix_vllm as sv
     except Exception:  # noqa: BLE001
         return False
-    if sv.disabled("dense_w8"):
+    if sv.disabled(op):
         return False
-    if "dense_w8" in sv._env_names("STRIX_ENABLE"):
+    if op in sv._env_names("STRIX_ENABLE"):
         return True
-    return any(a in sv.ARCH_GATED["dense_w8"] for a in _archs(layer))
+    return any(a in sv.ARCH_GATED[op] for a in _archs(layer))
+
+
+def _dense_w8_on(layer: Layer) -> bool:
+    return _gate_on(layer, "dense_w8")
 
 
 def _w8_rows_ok(rows: int, numel: int) -> bool:
-    """dense_w8.skinny_ok on a copy of `numel` elements."""
-    from strix_vllm import dense_w8 as p
-
-    return rows <= p._W8_ALWAYS_ROWS or (rows <= p.MAX_SKINNY_BATCH_SIZE and numel >= p._W8_LARGE_NUMEL)
+    """strix::dense_w8_skinny_ok on a copy of `numel` elements."""
+    return dispatch.dense_w8_rows_ok(rows, numel)
 
 
 def _w4_rows_ok(rows: int, k: int) -> bool:
@@ -248,6 +251,7 @@ def _spec(layer: Layer) -> tuple[_Spec | None, str | None]:
             zero_point=bool(g.get("zero_point")) if layer.fmt == INT4 else False,
             fp16_unsafe=unsafe,
             w8=layer.fmt == BF16 and _dense_w8_on(layer) and not g.get("plain_linear"),
+            w8_stream=layer.fmt == BF16 and _gate_on(layer, "dense_w8_verify"),
             plain=bool(g.get("plain_linear")),
             inkling_base_n=int(g.get("inkling_base_n") or n) if g.get("inkling_linear") else 0,
         ),
@@ -359,13 +363,37 @@ def _bf16_label(k: int, slice_rows: int | None) -> Callable[[int], tuple[str, st
 # ---------------------------------------------------------------- strix paths
 
 
+def _meta(t: torch.Tensor) -> torch.Tensor:
+    """A meta tensor with t's shape, strides and dtype: what the `*_choose`
+    ops read of a weight (nothing runs on it)."""
+    return torch.empty_strided(t.shape, t.stride(), dtype=t.dtype, device="meta")
+
+
+def _meta_x(rows: int, k: int) -> torch.Tensor:
+    return torch.empty(rows, k, dtype=torch.bfloat16, device="meta")
+
+
+# Kernel names the `*_choose` ops return for paths that run hipBLASLt or vLLM.
+_CHOSEN = {
+    "dequant_linear": ("w8a16 dequant + hipBLASLt (32-element groups)", HIPBLASLT),
+    "w4a16_dequant": ("w4a16_dequant + hipBLASLt", HIPBLASLT),
+    "mxfp4_dequant": ("mxfp4_dequant + hipBLASLt", HIPBLASLT),
+    "wvSplitK_int4_g": ("wvSplitK_int4_g (vLLM skinny int4)", VLLM),
+}
+
+
+def _chosen(kernel: str) -> tuple[str, str]:
+    if kernel == "error":
+        raise _NotTaken("the plugin's op has no kernel for this layout (it raises)")
+    return _CHOSEN.get(kernel, (kernel, HIP))
+
+
 def _strix_bf16(s: _Spec, copies: int, cu: int, opts: Options) -> _Path:
     """vLLM's rocm_unquantized_gemm as the plugin rebinds it
     (strix_vllm/gemm.py register: K >= MIN_K goes to _sliced_impl), behind
-    dense_w8's apply (strix_vllm/dense_w8.py register) where it is on."""
+    strix::dense_w8 (strix_vllm/dense_w8.py register) where it is on."""
     from vllm.model_executor.layers.utils import rocm_unquantized_gemm_impl
 
-    from strix_vllm import dense_w8 as p_dw8
     from strix_vllm import gemm as p_gemm
 
     if s.inkling_base_n:
@@ -394,8 +422,8 @@ def _strix_bf16(s: _Spec, copies: int, cu: int, opts: Options) -> _Path:
     if s.n * s.k * _DENSE_W8_BUILD_BYTES > free_bytes(opts):
         path.note = "dense_w8 copy not built: over the memory cap"
         return path
-    quant = [(w, *p_dw8._quantize(w)) for w in ws]
-    w_q0, w_s0 = quant[0][1], quant[0][2]
+    quant = [(w, *torch.ops.strix.dense_w8_quantize(w)) for w in ws]
+    w_q0, w_s0, group0 = quant[0][1], quant[0][2], quant[0][3]
     w8_kernel = "w8a16_skinny_gemm (dense_w8 copy)"
     w8_calls = [
         lambda x, w=w, q=q, sc=sc, gr=gr: torch.ops.strix.w8a16_skinny_gemm(q, x, sc, bias, cu, gr)
@@ -404,25 +432,27 @@ def _strix_bf16(s: _Spec, copies: int, cu: int, opts: Options) -> _Path:
     nbytes8 = s.n * s.k + w_s0.numel() * w_s0.element_size()
     if not s.w8:
         path.note = "dense_w8 off for this architecture (ARCH_GATED): the int8 copy's time is in extra"
-        path.second = _Second(w8_calls, lambda rows: p_dw8.skinny_ok(rows, w_q0), w8_kernel, nbytes8)
+        path.second = _Second(w8_calls, lambda rows: _w8_rows_ok(rows, w_q0.numel()), w8_kernel, nbytes8)
         return path
 
-    # dense_w8's apply replaces UnquantizedLinearMethod.apply, and its _impl
-    # falls back to rocm_unquantized_gemm_impl itself: gemm_rows' rebind of
-    # rocm_unquantized_gemm does not reach converted layers.
-    plain = [lambda x, w=w: rocm_unquantized_gemm_impl(x, w, bias) for w in ws]
+    # A converted layer's apply is strix::dense_w8: the int8 copy at the rows
+    # its policies take, else vLLM's rocm_unquantized_gemm on the bf16 weight
+    # (gemm_rows' rebind of rocm_unquantized_gemm does not reach it).
+    stream_on = s.w8_stream and hasattr(torch.ops.strix, "w8a16_stream_gemm")
+    calls = [
+        lambda x, w=w, q=q, sc=sc, gr=gr: torch.ops.strix.dense_w8(x, w, q, sc, bias, cu, gr, stream_on)
+        for w, q, sc, gr in quant
+    ]
     plain_label = _bf16_label(s.k, None)
-
-    def call(i: int, x: torch.Tensor):
-        if p_dw8.skinny_ok(x.size(0), w_q0):
-            return w8_calls[i](x)
-        return plain[i](x)
+    metas = (_meta(quant[0][0]), _meta(w_q0), _meta(w_s0))
+    names = {"w8a16_skinny_gemm": w8_kernel, "w8a16_stream_gemm": "w8a16_stream_gemm (dense_w8 copy)"}
 
     def label(rows: int) -> tuple[str, str]:
-        return (w8_kernel, HIP) if p_dw8.skinny_ok(rows, w_q0) else plain_label(rows)
+        kernel, _ = torch.ops.strix.dense_w8_choose(_meta_x(rows, s.k), *metas, None, cu, group0, stream_on)
+        return (names[kernel], HIP) if kernel in names else plain_label(rows)
 
-    path = _Path([lambda x, i=i: call(i, x) for i in range(len(ws))], label)
-    path.second = _Second(bf16_calls, lambda rows: p_dw8.skinny_ok(rows, w_q0), bf16_label(1)[0], 2 * s.n * s.k, "bf16")
+    path = _Path(calls, label)
+    path.second = _Second(bf16_calls, lambda rows: label(rows)[1] == HIP, bf16_label(1)[0], 2 * s.n * s.k, "bf16")
     return path
 
 
@@ -431,9 +461,8 @@ def _strix_inkling(s: _Spec, copies: int, cu: int, opts: Options) -> _Path:
     on a row slice of the merged weight [inkling_base_n, K]: int4-g32 copy
     (inkling2._w4_gemm: w4a16_skinny_gemm, or vLLM's wvSplitK_int4_g with
     STRIX_DISABLE=inkling2_w4_skinny) up to _W4_MAX_ROWS rows, dense_w8's
-    int8 copy while skinny_ok on the whole merged copy, else the port's bf16
-    F.linear."""
-    from strix_vllm import dense_w8 as p_dw8
+    int8 copy while dense_w8_skinny_ok on the whole merged copy, else the
+    port's bf16 F.linear."""
     from strix_vllm import inkling2 as p_ink
 
     if not s.w8 or _disabled("inkling2_linear"):
@@ -446,7 +475,7 @@ def _strix_inkling(s: _Spec, copies: int, cu: int, opts: Options) -> _Path:
     sets = []
     for _ in range(copies):
         base = torch.randn(base_n, k, device="cuda", dtype=torch.bfloat16).mul_(0.02)
-        w8 = p_dw8._quantize(base)
+        w8 = torch.ops.strix.dense_w8_quantize(base)
         w4 = p_ink._w4_copy(base) if p_ink._W4 and k % p_ink._W4_GROUP == 0 else None
         p_ink._W4_COPIES.pop(base.data_ptr(), None)  # its cache is keyed by pointer
         sets.append((base, w8, w4))
@@ -457,20 +486,19 @@ def _strix_inkling(s: _Spec, copies: int, cu: int, opts: Options) -> _Path:
         if w4 is not None and rows <= p_ink._W4_MAX_ROWS:
             q4, s4, cu4 = w4
             return p_ink._w4_gemm(x, q4[:n], s4[:n], cu4)
-        if p_dw8.skinny_ok(rows, w_q):
+        if _w8_rows_ok(rows, w_q.numel()):
             return torch.ops.strix.w8a16_skinny_gemm(w_q[:n], x, w_s[:n], None, cu, group)
         return torch.nn.functional.linear(x, base[:n])
 
     w4_on = bool(sets) and sets[0][2] is not None
     w4_strix = p_ink._w4_skinny_ok()
-    big = base_n * k >= p_dw8._W8_LARGE_NUMEL
 
     def label(rows: int) -> tuple[str, str]:
         if w4_on and rows <= p_ink._W4_MAX_ROWS:
             if w4_strix:
                 return "w4a16_skinny_gemm (inkling2_linear int4-g32 copy)", HIP
             return "wvSplitK_int4_g (inkling2_linear int4-g32 copy)", VLLM
-        if rows <= p_dw8._W8_ALWAYS_ROWS or (big and rows <= p_dw8.MAX_SKINNY_BATCH_SIZE):
+        if _w8_rows_ok(rows, base_n * k):
             return "w8a16_skinny_gemm (dense_w8 copy, inkling2_linear)", HIP
         return "hipBLASLt (the port's F.linear)", HIPBLASLT
 
@@ -479,80 +507,87 @@ def _strix_inkling(s: _Spec, copies: int, cu: int, opts: Options) -> _Path:
 
 
 def _fp8_label(s: _Spec, raw: bool) -> Callable[[int], tuple[str, str]]:
-    from strix_vllm import fp8 as p
+    c = dispatch.consts()
 
     def label(rows: int) -> tuple[str, str]:
-        # The branch order of strix_vllm/fp8.py _apply_impl.
-        if p.skinny_cfg(rows, s.n, s.k, s.fmt == FP8_BLOCK, raw) is not None:
-            return "fp8_skinny_gemm", HIP
-        if rows < p.DEQUANT_MIN_M:
-            if raw and rows <= p.RAW_MAX_M:
-                return "fp8_wmma_gemm_raw", HIP
-            return "fp8_wmma_gemm", HIP
-        sliced = s.k >= p.SLICE_MIN_K and rows > p.SLICE_ROWS
+        kernel, _ = dispatch.fp8(rows, s.n, s.k, s.fmt == FP8_BLOCK, raw)
+        if kernel != "fp8_dequant":
+            return kernel, HIP
+        sliced = s.k >= c.FP8_SLICE_MIN_K and rows > c.FP8_SLICE_ROWS
         return (
-            "fp8_dequant + hipBLASLt" + (" in 1024-row slices" if sliced else ""),
+            "fp8_dequant + hipBLASLt" + (f" in {c.FP8_SLICE_ROWS}-row slices" if sliced else ""),
             HIPBLASLT,
         )
 
     return label
 
 
-def _fp8_block_weights(n: int, k: int):
-    """Mirrors StrixFp8BlockScaledMMKernel.process_weights_after_loading
-    (strix_vllm/fp8.py), which needs a vLLM layer: the e4m3 rows padded off
-    the 1 KiB cliff and fp32 block scales [ceil(N/128), K/128]."""
-    from strix_vllm import fp8 as p
+def _fp8_pad(k: int) -> int:
+    """Bytes strix::fp8_prep_block / fp8_prep_channel add to a weight row."""
+    c = dispatch.consts()
+    return c.FP8_STRIDE_PAD_BYTES if k % c.FP8_WEIGHT_CLIFF_BYTES == 0 else 0
 
-    pad = p._STRIDE_PAD_BYTES if k % p._WEIGHT_CLIFF_BYTES == 0 else 0
-    w = _fp8_rows(n, k, pad)
-    bs = torch.rand(-(-n // p._BLOCK), k // p._BLOCK, device="cuda").mul_(0.02).add_(0.005)
+
+def _fp8_block_weights(n: int, k: int):
+    """The layout strix::fp8_prep_block leaves (StrixFp8BlockScaledMMKernel,
+    strix_vllm/fp8.py), built in place: the e4m3 rows padded off the 1 KiB
+    cliff and fp32 block scales [ceil(N/128), K/128]."""
+    block = dispatch.consts().FP8_BLOCK
+    w = _fp8_rows(n, k, _fp8_pad(k))
+    bs = torch.rand(-(-n // block), k // block, device="cuda").mul_(0.02).add_(0.005)
     return w, bs
 
 
 def _strix_fp8_block(s: _Spec, copies: int, cu: int, opts: Options) -> _Path:
-    from strix_vllm import fp8 as p
-
     if _disabled("fp8"):
         raise _NotTaken("STRIX_DISABLE=fp8")
-    if s.k % p._BLOCK:
-        raise _NotTaken(f"K={s.k} is not a multiple of {p._BLOCK}")
+    block = dispatch.consts().FP8_BLOCK
+    if s.k % block:
+        raise _NotTaken(f"K={s.k} is not a multiple of {block}")
     # StrixFp8BlockScaledMMKernel: _RAW[0] and fp16_activations_ok("fp8_raw").
     raw = not _disabled("fp8_raw") and not s.fp16_unsafe
     bias = _bias(s)
     sets = [_fp8_block_weights(s.n, s.k) for _ in range(copies)]
-    calls = [lambda x, w=w, bs=bs: p._apply_impl(x, w, bs, bias, cu, raw) for w, bs in sets]
+    op = torch.ops.strix.linear_fp8
+    calls = [lambda x, w=w, bs=bs: op(x, w, bs, bias, cu, raw) for w, bs in sets]
     return _Path(calls, _fp8_label(s, raw), note=None if raw else "fp8_raw off")
 
 
 def _strix_fp8_channel(s: _Spec, copies: int, cu: int, opts: Options) -> _Path:
-    """Weights as StrixFp8ChannelMMKernel.process_weights_after_loading
-    (strix_vllm/fp8.py) leaves them: rows padded off the 1 KiB cliff, one
-    fp32 scale per output row."""
-    from strix_vllm import fp8 as p
-
+    """Weights as strix::fp8_prep_channel leaves them
+    (StrixFp8ChannelMMKernel, strix_vllm/fp8.py): rows padded off the 1 KiB
+    cliff, one fp32 scale per output row."""
     if _disabled("fp8") or _disabled("fp8_channel"):
         raise _NotTaken("STRIX_DISABLE=fp8 / fp8_channel")
-    if s.k % p._CH_K:
-        raise _NotTaken(f"K={s.k} is not a multiple of {p._CH_K}")
+    ch_k = dispatch.consts().FP8_CH_K
+    if s.k % ch_k:
+        raise _NotTaken(f"K={s.k} is not a multiple of {ch_k}")
     raw = not _disabled("fp8_raw") and not s.fp16_unsafe
-    pad = p._STRIDE_PAD_BYTES if s.k % p._WEIGHT_CLIFF_BYTES == 0 else 0
     bias = _bias(s)
     sets = []
     for _ in range(copies):
-        w = _fp8_rows(s.n, s.k, pad)
+        w = _fp8_rows(s.n, s.k, _fp8_pad(s.k))
         sc = torch.rand(s.n, device="cuda").mul_(0.02).add_(0.005)
         sets.append((w, sc))
-    calls = [lambda x, w=w, sc=sc: p._apply_impl(x, w, sc, bias, cu, raw) for w, sc in sets]
+    op = torch.ops.strix.linear_fp8
+    calls = [lambda x, w=w, sc=sc: op(x, w, sc, bias, cu, raw) for w, sc in sets]
     return _Path(calls, _fp8_label(s, raw), note=None if raw else "fp8_raw off")
 
 
+def _choose_label(choose, metas: tuple, k: int, *args) -> Callable[[int], tuple[str, str]]:
+    """label(rows) from a `*_choose` op on meta copies of one weight set."""
+
+    def label(rows: int) -> tuple[str, str]:
+        kernel, _ = choose(_meta_x(rows, k), *metas, *args)
+        return _chosen(str(kernel))
+
+    return label
+
+
 def _strix_w8a16(s: _Spec, copies: int, cu: int, opts: Options) -> _Path:
-    """compressed-tensors W8A16: weights through linear._pack_w8_rows as
+    """compressed-tensors W8A16: weights through strix::pack_w8_rows as
     StrixW8A16LinearKernel.process_weights_after_loading does, bf16 scales
     [N, K/G] (per channel: [N], the skinny op's per-channel contract)."""
-    from strix_vllm import linear as p
-
     if _disabled("w8a16"):
         raise _NotTaken("STRIX_DISABLE=w8a16")
     if s.group not in (0, 32, 128):
@@ -562,26 +597,24 @@ def _strix_w8a16(s: _Spec, copies: int, cu: int, opts: Options) -> _Path:
     bias = _bias(s)
     sets = []
     for _ in range(copies):
-        w_q = p._pack_w8_rows(torch.randint(0, 256, (s.n, s.k), dtype=torch.int32, device="cuda"))
+        w_q = torch.ops.strix.pack_w8_rows(torch.randint(0, 256, (s.n, s.k), dtype=torch.int32, device="cuda"))
         shape = (s.n, s.k // s.group) if s.group else (s.n,)
         w_s = torch.rand(shape, device="cuda").mul_(1e-3).add_(1e-4).to(torch.bfloat16)
         sets.append((w_q, w_s))
-    calls = [lambda x, q=q, sc=sc: p._apply_impl(x, q, sc, bias, cu, s.group) for q, sc in sets]
-
-    def label(rows: int) -> tuple[str, str]:
-        if rows <= p.MAX_SKINNY_BATCH_SIZE:
-            return "w8a16_skinny_gemm", HIP
-        return "w8a8_wmma_gemm", HIP
-
-    return _Path(calls, label)
+    op = torch.ops.strix.linear_w8a16
+    calls = [lambda x, q=q, sc=sc: op(x, q, sc, bias, cu, s.group) for q, sc in sets]
+    if not sets:
+        return _Path(calls, lambda rows: ("w8a16", HIP))
+    metas = tuple(_meta(t) for t in sets[0])
+    b = _meta(bias) if bias is not None else None
+    return _Path(calls, _choose_label(torch.ops.strix.linear_w8a16_choose, metas, s.k, b, cu, s.group))
 
 
 def _strix_w8a8(s: _Spec, copies: int, cu: int, opts: Options) -> _Path:
     """W8A8: excess-128 bytes and fp32 [N] scales, as
-    StrixW8A8LinearKernel.process_weights_after_loading (strix_vllm/int8.py)
-    leaves them (its repack is an in-place XOR of the signed bytes)."""
-    from strix_vllm import int8 as p
-
+    StrixW8A8LinearKernel.process_weights_after_loading (strix_vllm/int8.py,
+    strix::w8a8_prep) leaves them (its repack is an in-place XOR of the
+    signed bytes)."""
     if _disabled("w8a8"):
         raise _NotTaken("STRIX_DISABLE=w8a8")
     from strix_vllm import _env_names
@@ -596,29 +629,23 @@ def _strix_w8a8(s: _Spec, copies: int, cu: int, opts: Options) -> _Path:
         w_s = torch.rand(s.n, device="cuda").mul_(1e-3).add_(1e-4)
         s16 = None
         if decode and s.k % 64 == 0:
-            w_q, s16 = p._pad_rows(w_q), w_s.to(torch.bfloat16)
+            w_q, s16 = torch.ops.strix.w8a8_pad_rows(w_q), w_s.to(torch.bfloat16)
         sets.append((w_q, w_s, s16))
-    calls = [lambda x, q=q, sc=sc, s16=s16: p._apply_impl(x, q, sc, bias, s16, cu)
-             for q, sc, s16 in sets]
-
-    def label(rows: int) -> tuple[str, str]:
-        if sets[0][2] is not None:
-            stream_max = p._STREAM_MAX_ROWS_SHORT_K if s.k <= p._SHORT_K else p._STREAM_MAX_ROWS
-            if rows <= p._SKINNY_MAX_ROWS:
-                return "w8a16_skinny_gemm", HIP
-            if rows <= stream_max:
-                return "w8a16_stream_gemm", HIP
-        return "w8a8_wmma_gemm", HIP
-
-    return _Path(calls, label)
+    op = torch.ops.strix.linear_w8a8
+    calls = [lambda x, q=q, sc=sc, s16=s16: op(x, q, sc, bias, s16, cu) for q, sc, s16 in sets]
+    if not sets:
+        return _Path(calls, lambda rows: ("w8a8", HIP))
+    q0, sc0, s16_0 = sets[0]
+    b = _meta(bias) if bias is not None else None
+    metas = (_meta(q0), _meta(sc0))
+    return _Path(calls, _choose_label(
+        torch.ops.strix.linear_w8a8_choose, metas, s.k, b, None if s16_0 is None else _meta(s16_0), cu))
 
 
 def _int4_skinny(n: int, k: int) -> torch.Tensor:
     """uint4b8 [N, K] through vLLM's pack_skinny_int4, the layout
     RDNAHybridW4A16LinearKernel (and the plugin's subclass) stores."""
-    from vllm.model_executor.kernels.linear.mixed_precision.rdna_hybrid_w4a16 import (
-        pack_skinny_int4,
-    )
+    from strix_vllm.linear import pack_skinny_int4
 
     return pack_skinny_int4(torch.randint(0, 16, (n, k), dtype=torch.int32, device="cuda"))
 
@@ -628,9 +655,6 @@ def _int4_scales(n: int, k: int, group: int) -> torch.Tensor:
 
 
 def _strix_w4a16(s: _Spec, copies: int, cu: int, opts: Options) -> _Path:
-    from strix_vllm import linear as p
-    from strix_vllm.mxfp4 import use_dequant
-
     if _disabled("w4a16"):
         raise _NotTaken("STRIX_DISABLE=w4a16")
     if s.zero_point:
@@ -641,32 +665,13 @@ def _strix_w4a16(s: _Spec, copies: int, cu: int, opts: Options) -> _Path:
         raise _NotTaken(f"K={s.k} is not a multiple of 128")
     bias = _bias(s)
     sets = [(_int4_skinny(s.n, s.k), _int4_scales(s.n, s.k, s.group)) for _ in range(copies)]
-    calls = [
-        lambda x, q=q, sc=sc: p._w4_apply_impl(x, q, sc, bias, cu, s.group) for q, sc in sets
-    ]
-
-    def x_probe(rows: int) -> torch.Tensor:
-        # _w4_stream_ok reads only the activation dtype.
-        return torch.empty(rows, s.k, dtype=torch.bfloat16, device="meta")
-
-    def label(rows: int) -> tuple[str, str]:
-        # The branch order of strix_vllm/linear.py _w4_apply_impl (bf16 scales).
-        lo = p.W4_STREAM_MIN_ROWS.get(s.group, p.W4_STREAM_MAX_ROWS + 1)
-        if lo <= rows <= p.W4_STREAM_MAX_ROWS and p._w4_stream_ok(
-            x_probe(rows), *sets[0], s.group
-        ):
-            return "w4a16_stream_gemm", HIP
-        if rows <= p.W4_SKINNY_MAX_ROWS:
-            return "w4a16_skinny_gemm", HIP
-        if rows <= p.MAX_SKINNY_BATCH_SIZE:
-            return "wvSplitK_int4_g (vLLM skinny int4)", VLLM
-        if s.group == 32 and rows > p.W4A16_MIN_M:
-            if use_dequant(rows, s.k):
-                return "w4a16_dequant + hipBLASLt", HIPBLASLT
-            return "w4a16_wmma_gemm", HIP
-        return "w4a8_wmma_gemm", HIP
-
-    return _Path(calls, label)
+    op = torch.ops.strix.linear_w4a16
+    calls = [lambda x, q=q, sc=sc: op(x, q, sc, bias, cu, s.group) for q, sc in sets]
+    if not sets:
+        return _Path(calls, lambda rows: ("w4a16", HIP))
+    metas = tuple(_meta(t) for t in sets[0])
+    b = _meta(bias) if bias is not None else None
+    return _Path(calls, _choose_label(torch.ops.strix.linear_w4a16_choose, metas, s.k, b, cu, s.group))
 
 
 def _mxfp4_weights(n: int, k: int):
@@ -678,26 +683,19 @@ def _mxfp4_weights(n: int, k: int):
 
 
 def _strix_mxfp4(s: _Spec, copies: int, cu: int, opts: Options) -> _Path:
-    from strix_vllm import mxfp4 as p
-
     if _disabled("mxfp4"):
         raise _NotTaken("STRIX_DISABLE=mxfp4")
     if s.k % 128:
         raise _NotTaken(f"K={s.k} is not a multiple of 128 (the plugin fails the load)")
     bias = _bias(s)
     sets = [_mxfp4_weights(s.n, s.k) for _ in range(copies)]
-    calls = [lambda x, w=w, sc=sc: p._apply_impl(x, w, sc, bias) for w, sc in sets]
-    # mxfp4_gemv's other conditions: no bias, x.stride(0) % 8, w.stride(0) % 16.
-    gemv_ok = bias is None and s.k % 8 == 0 and (s.k // 2) % 16 == 0
-
-    def label(rows: int) -> tuple[str, str]:
-        if rows <= _MXFP4_GEMV_MAX_ROWS and gemv_ok:
-            return "mxfp4_gemv", HIP
-        if p.use_dequant(rows, s.k):
-            return "mxfp4_dequant + hipBLASLt", HIPBLASLT
-        return "mxfp4_wmma_gemm", HIP
-
-    return _Path(calls, label)
+    op = torch.ops.strix.linear_mxfp4
+    calls = [lambda x, w=w, sc=sc: op(x, w, sc, bias) for w, sc in sets]
+    if not sets:
+        return _Path(calls, lambda rows: ("mxfp4", HIP))
+    metas = tuple(_meta(t) for t in sets[0])
+    b = _meta(bias) if bias is not None else None
+    return _Path(calls, _choose_label(torch.ops.strix.linear_mxfp4_choose, metas, s.k, b))
 
 
 def _strix_path(s: _Spec, copies: int, cu: int, opts: Options) -> _Path:
@@ -955,14 +953,13 @@ def _row_bytes(s: _Spec, rows: int) -> int:
 
 
 def _drop_dead_w8a8_scales() -> None:
-    """linear._W8A8_PREP caches fp32 scales by weight id behind a weakref;
-    drop the entries whose weight this bench has freed."""
+    """strix::w8a8_scales caches fp32 scales per weight tensor in C++ (the
+    W8A16 / W4A16 ops' W8A8 route); empty it once this bench has freed the
+    weights it was built for."""
     try:
-        from strix_vllm import linear as p
+        dispatch.ops().w8a8_scales_cache(True)
     except Exception:  # noqa: BLE001
         return
-    for key in [k for k, (ref, _) in p._W8A8_PREP.items() if ref() is None]:
-        p._W8A8_PREP.pop(key, None)
 
 
 def _run(

@@ -16,6 +16,110 @@ release) and a GitHub
 release with this entry, the two commits it was built from and
 `libstrix-recipes-X.Y.Z.zip` (the recipes pinned to that image).
 
+## v0.3.0 (2026-12-09): C++/HIP dispatch & kernels, Qwen4 GPTQ-Int4 & banks3 NPU, Gemma-4 assistant draft, fork on upstream main of 2026-12-09
+
+Fork commit: `d28f25084c` (branch `v0.3.x`).
+
+### Fork (asf0/strix-vllm, branch `v0.3.x`)
+
+- **Rebased onto upstream vLLM `main` of 2026-12-09** (`746f1a2563`, up from
+  `943e6dd493` in `v0.2.0`); the image reports `0.35.0.dev0+strix.g<fork commit>`.
+  - Updated for upstream scaled-MM linear kernel split (#68505) and in-place
+    GPTQ int4 shuffle in `rdna_hybrid_w4a16` (#52637).
+- **MLA `int8_per_token_head` KV cache** (`92232bf5e3`): packed
+  `[kv_c int8 | k_pe int8 | kv_c scale fp32 | k_pe scale fp32]` KV rows (`584`
+  bytes per 512+64 latent token vs 1152 in bf16) and Triton MLA decode backend
+  for Raon-1-mini on gfx1151.
+- **Qwen4Exp KV cache planning** (`d28f25084c`, backport of #72629): skips
+  reserving speculative state blocks for the PLE short conv
+  (`MambaBase.uses_speculative_state_blocks = False` on `Qwen4ExpPLELayer`).
+- **MTP vocab test fix:** zero-initialized padding rows in
+  `tests/models/qwen4_exp/test_mtp_vocab.py` to avoid NaN flakes.
+- **Kept from v0.2.0:** hybrid KV pages without lcm padding; adaptive
+  verification with routed experts; `--use-replayssm` single GDN state per
+  request; Qwen4Exp PLE disk/int8 tables, gfx1151 prefill, DFlash 2 / MTP
+  vocab subset, and shared QSA top-k buffer; Raon-1-mini and its DFlash 2 draft;
+  Inkling 2 Mini and its incoai DFlash 2 draft; Flint / LFM2.5 draft hidden
+  states; multimodal warmup GC + malloc arena trim; quiet optional-package
+  imports.
+
+### libstrix
+
+- **C++ dispatch, registry & NPU runtime:** C++ kernel registry
+  (`csrc/registry/`), Meta tensor ops (`meta_ops.cpp`), and shared dispatch
+  layer (`csrc/dispatch/`) moving linear (FP8, W8A8, MXFP4, WNA16,
+  `dense_w8`/LM head) and MoE routing plus load-time weight preparation into
+  `_C.so`, with ABI/build-id checks and `hot_ab` dispatcher overrides. Ported
+  XDNA2 NPU runtime orchestration (`NpuRuntime`, `NpuBuilder`, Qwen/Raon runners)
+  to C++ with fused GPU chain epilogue (`chain_epilogue_fused.hip`).
+- **Models & recipes:**
+  - `qwen4-35b-a3b-gptq-int4` (`asf0/Qwen4-35B-A3B-GPTQ-Int4`) with int4 MoE
+    decode/verify kernels (`moe_decode` w4, `moe_w4a8`, `moe_w4a8_pair`),
+    `STRIX_LM_HEAD_W8=w4rescore`, `dense_w8_verify`, and default-on 3-bank XDNA2
+    NPU prefill (`banks3` / `unsplit`, `K=2048`) at `GPU_UTIL=0.80` on
+    Qwen4-35B-A3B recipes.
+  - Gemma-4-26B-A4B (`gemma-4-26b-a4b`, `-awq-int4`, `-fp8`) switched to
+    Google's 4-token assistant drafter (`google/gemma-4-26B-A4B-it-assistant`) +
+    int4 shortlist draft head (`STRIX_DRAFT_HEAD_W4=128`); `gemma-4-26b-a4b-fp8`
+    `spec_equiv` PASS (`80.4` vs `40.0` tok/s single-stream, `266.2` vs
+    `142.8` tok/s at 8 requests, `3.82` mean accept length, +900k KV tokens);
+    added HIP `gemma4_routing`.
+  - Reverted `STRIX_LM_HEAD_W8=replace64` to opt-in across Qwen3.8-27B recipes.
+- **Attention & KV cache:** HIP `kv_cache_write_i8` (int8 KV cache write, up to
+  5.4x vs Triton), `attn_rows_q8` (int8 decode/verify attention for Gemma-4 and
+  Qwen3.8-27B), and default-on mid-band (17–63 query) split-KV attention
+  (`STRIX_ATTN_MID=split`).
+- **Qwen GDN & Qwen4:** Enabled HIP gated norm (`gdn_gated_rmsnorm_h128_bf16`),
+  zero-copy strided-`z` norm (`gdn_zero_copy_norm`), fused prefill conv+post
+  (`gdn_conv_post_fused`), internal prefill checkpoints (`gdn_prefill_ckpt`),
+  in-place `core_attn_out` (`gdn_inplace_out`), HIP ReplaySSM commit
+  (`gdn_recoverssm_commit`), and speculative `gdn_decode_mtp_bf16` up to 8
+  tokens/request and `1,024` (request, value-head) blocks
+  (`STRIX_GDN_MTP_HIP_MAX_HEADS`). Added Qwen3.5/3.6/3.8 HIP norms/RoPE/gates
+  (`gemma_rmsnorm`, `qwen3_5_qk_norm`, `qwen3_5_gate_mul`), Flint HIP norms/RoPE
+  (`flint_norm`, `flint_silu_mul`, `flint_qk_norm_rope`), and Qwen4Exp QSA/HC
+  HIP ops (`qsa_expand_indices`, `qsa_prepare`, `qsa_gate_mul`, opt-in
+  `qsa_union_batch`, `hc_ops`, `hc_combine_norm_inj` with `hc_prefill_mix` moved
+  to opt-in, plus `dense_w8_verify`).
+- **Raon-1-mini:** Route (`raon1_route_hip`), combine (`raon1_combine_hip`), and
+  RDA value-scale (`raon1_rda_hip`) kernels moved to HIP with bit-exact parity.
+  Routed MXFP8 experts stream nontemporally (`RAON_MOE_DEC_NT=1`) and batches
+  `<= 64` tokens on ktile experts run through persistent sweeps (`raon1_moe_sweep`)
+  with shared-expert aux-stream overlap (`raon1_shared_stream`) on by default.
+  Added wave32 `causal_conv1d_update_bf16` (`gdn_conv_update`), folded `w_raw`
+  scaling into `kda_decode_bf16`, added HIP large-T routing (`raon1_prefill_route`)
+  and `BM=64/256` + `x16` support in `raon_moe_mxfp8_wmma` (with opt-in
+  `STRIX_ENABLE=raon1_moe_combine`, `raon1_verify_grouped`, `STRIX_RAON_SWEEP_K13`
+  chunk override), enabled `dense_w8_verify` on Raon, and defaulted recipes to
+  `int8_per_token_head` MLA KV (`584` B/token).
+- **Inkling 2 Mini:** Added HIP `inkling2_attn_res`, `inkling2_sconv`,
+  `inkling2_qr_rel`, WMMA `inkling_loop_blend` (5–64 tokens), 2-launch split-K
+  `inkling_loop_split` (1–4 tokens), default-on `inkling_loop_big` (`193+` tokens),
+  and HIP unfused `inkling_pair_rms_norm` / `inkling_blend_rms_norm` (65–192 tokens),
+  fused `w2` combine (`inkling2_moe_combine`), `w4a16_stream_gemm` for 17–64 rows +
+  `3T <= 64` stacked `qkvr`, `dense_w8_verify`, and `torch.compiler.is_compiling()`
+  alignment guards.
+- **MoE, LM head & startup:** Bit-reproducible `rescore` past 4 rows
+  (`lm_head_rescore_*`); added `STRIX_LM_HEAD_W8=w4rescore` +
+  `STRIX_DRAFT_HEAD_W4=128` (`STRIX_LM_HEAD_W4_MISS=1` diagnostics), opt-in
+  `STRIX_ENABLE=moe_w8a8_pair`, and `moe_gated_add`. Added GPU-staged small weight
+  conversions (`startup.py`), startup plan fingerprinting, and background weight
+  prefetcher (`prefetch.py`).
+- **vLLM sync, kernel safety & licensing:** Updated FP8/INT8 linear kernel imports
+  and `pack_skinny_int4` for upstream `#68505` / `#52637`; blocked `fp8_skinny_gemm`
+  when `raw=False` and guarded `w8a16_skinny_gemm` behind `fp16_activations_ok()`;
+  replaced 49 raw `__syncthreads()` with `strix::barrier()` across 8/16-wave HIP
+  kernels and fixed workgroup-divergent barriers, NVFP4/MXFP8/zero-scale edge
+  cases, `PrepCache` capture guards, and RAII NPU bank cleanup; restored
+  `GPL-3.0-only` licensing with Apache-2.0 and MIT/LLVM notices.
+- **Tooling & cleanup:** Fixed `hot_ab` / `hot_hip_build` and pruned obsolete
+  one-off probes; added `spec_speed.py` and P4 parity/benchmark harnesses; removed
+  experimental gemma-4-31B bf16 NPU prefill (`gemma4_npu.py`), retired Triton
+  loop/MoE/HC fallbacks (`inkling2_loop_triton.py`, `qwen4_exp_triton.py`, and
+  Triton kernels in `inkling2_loop.py`, `inkling2_moe.py`,
+  `raon1_mini_kernels.py`), retired `legacy_triton` snapshots/stale bench scripts,
+  and rewrote `AGENTS.md` and trimmed `README.md` and `docs/`.
+
 ## v0.2.0 (2026-12-05): Qwen4-35B-A3B, Raon-1-mini, fork on upstream main of 2026-12-05
 
 Fork commit: `5cb4fb97c6` (branch `v0.2.x`).
@@ -107,7 +211,7 @@ Models:
   - Prefill 2,924-3,358 tok/s at 2k, decode 37.7 (bf16) to 51.5 (FP8) tok/s
     without a draft; GSM8K against stock 245 -> 243, 244 -> 241, 244 -> 241
     (McNemar p >= 0.375); see
-    [docs/performance.md](docs/performance.md#appendix-qwen4-35b-a3b).
+    [docs/performance.md](docs/performance.md#draft-selection).
 - **Inkling 2 Mini DFlash 2:** `inkling-2-mini-dflash2` (the incoai DFlash 2
   draft, 7 draft tokens, int8 KV, 8 sequences, `GPU_UTIL` 0.75) replaces the
   DSpark recipe `inkling-2-mini` as the served recipe: 65.1 / 137.7 tok/s at

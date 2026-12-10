@@ -160,7 +160,7 @@ __global__ __launch_bounds__(WAVES_M* WAVES_N* kWave) void mxfp4_gemm_kernel(
   int knext = k0 + BK < K ? k0 + BK : 0;
   load(k0);
   store();
-  __syncthreads();
+  barrier();
   for (int done = 0; done < nch; ++done) {
     const bool more = done + 1 < nch;
     if (more) load(knext);
@@ -177,9 +177,11 @@ __global__ __launch_bounds__(WAVES_M* WAVES_N* kWave) void mxfp4_gemm_kernel(
         for (int j = 0; j < FN; ++j) acc[i][j] = wmma_bf16(fa, fb[j], acc[i][j]);
       }
     }
-    __syncthreads();
-    if (more) store();
-    __syncthreads();
+    if (more) {
+      barrier();
+      store();
+      barrier();
+    }
     k0 = knext;
     knext = k0 + BK < K ? k0 + BK : 0;
   }

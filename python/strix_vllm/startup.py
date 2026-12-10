@@ -1,0 +1,233 @@
+# SPDX-License-Identifier: GPL-3.0-only
+"""Shorter engine startup: reuse the profiled KV cache size, and skip the
+multimodal encoder's profiling pass when the KV cache size is fixed.
+
+The startup plan (VLLM_ENABLE_STARTUP_PLAN, upstream vLLM) records the
+profiled KV cache size under $VLLM_CACHE_ROOT/startup_plan, and a later start
+with the same fingerprint applies it instead of profiling memory (it falls
+back to profiling when the device has less free memory than at the
+recording). Upstream's fingerprint is the compile hash of the config plus
+device and versions, which leaves out what changes memory but not the graph:
+GPU_UTIL, the multimodal limits, the encoder budget, environment switches,
+the plugin and the NPU. `fingerprint_extra` adds those, so a plan recorded
+under other settings, another image or another plugin build is never applied.
+The plan records the KV cache size the profiled start used, so later starts
+get the same size, and the profile pass's cached memory is freed before a
+fixed-size KV cache is allocated, as the profiled path does. The plugin turns the plan on unless the environment sets
+VLLM_ENABLE_STARTUP_PLAN (strix_vllm/__init__.py).
+
+vLLM's profile run starts with the multimodal encoder on its largest dummy
+input (Qwen3.6/3.8: one 16,384-token image, 65,536 vision patches) to measure
+its peak memory, which only feeds the KV cache size. With the KV cache size
+fixed (`--kv-cache-memory`, or an applied plan, whose size was profiled
+with that pass), the measurement is not used, yet on gfx1151 the pass takes
+37 s on Qwen3.8-27B. The profile run then skips it (`skip_mm_profiling` for
+its duration); a run that sizes its KV cache by profiling keeps it. The
+encoder cache budget comes from the config, not from this pass.
+"""
+
+import hashlib
+import json
+import os
+import re
+from pathlib import Path
+
+import torch
+from vllm.logger import init_logger
+
+logger = init_logger(f"vllm.{__name__}")
+
+# Env vars that differ between starts of the same recipe without changing
+# memory (ports, addresses, paths, the switch itself).
+_ENV_SKIP = re.compile(r"PORT|_IP$|HOST|ADDR|RPC|PATH|ROOT|DIR|ENABLE_STARTUP_PLAN")
+
+
+def fingerprint_extra(vllm_config) -> str:
+    """What the KV cache size depends on beyond upstream's fingerprint."""
+    from strix_vllm import CACHE_FACTOR, npu
+
+    cc = vllm_config.cache_config
+    sc = vllm_config.scheduler_config
+    mc = vllm_config.model_config
+    mm = getattr(mc, "multimodal_config", None)
+    spec = vllm_config.speculative_config
+    refs = {p.name: p.read_text().strip() for p in Path("/opt/strix").glob("*.ref")}
+    factors = {
+        "gpu_memory_utilization": cc.gpu_memory_utilization,
+        "cache_dtype": str(cc.cache_dtype),
+        "mamba_cache_dtype": str(getattr(cc, "mamba_cache_dtype", "")),
+        "enable_prefix_caching": cc.enable_prefix_caching,
+        "num_gpu_blocks_override": cc.num_gpu_blocks_override,
+        "max_model_len": mc.max_model_len,
+        "max_num_seqs": sc.max_num_seqs,
+        "max_num_batched_tokens": sc.max_num_batched_tokens,
+        "max_num_encoder_input_tokens": getattr(sc, "max_num_encoder_input_tokens", None),
+        "encoder_cache_size": getattr(sc, "encoder_cache_size", None),
+        "mm": None if mm is None else {
+            "limit_per_prompt": repr(getattr(mm, "limit_per_prompt", None)),
+            "mm_processor_kwargs": repr(getattr(mm, "mm_processor_kwargs", None)),
+            "language_model_only": getattr(mm, "language_model_only", None),
+            "mm_encoder_attn_backend": repr(getattr(mm, "mm_encoder_attn_backend", None)),
+        },
+        "spec": None if spec is None else {
+            "method": spec.method,
+            "model": spec.model,
+            "num_speculative_tokens": spec.num_speculative_tokens,
+            "quantization": repr(getattr(spec, "quantization", None)),
+        },
+        "env": {k: v for k, v in sorted(os.environ.items())
+                if k.startswith(("VLLM_", "STRIX_")) and v and not _ENV_SKIP.search(k)},
+        # Plugin sources, _C.so build id and every STRIX_* switch.
+        "libstrix": os.environ.get(CACHE_FACTOR) or _cache_key(),
+        "image": refs,
+        "npu": npu.unavailable() or "usable",
+    }
+    return hashlib.sha256(json.dumps(factors, sort_keys=True, default=str).encode()).hexdigest()
+
+
+def _cache_key() -> str:
+    from vllm import envs
+
+    from strix_vllm import CACHE_FACTOR
+
+    try:
+        return str(getattr(envs, CACHE_FACTOR))
+    except AttributeError:
+        return ""
+
+
+_CONVERT = (torch.float16, torch.bfloat16, torch.float32)
+# Larger tensors are few (their per-call cost does not matter) and would hold
+# a GPU staging copy of their size in the allocator cache.
+_STAGE_MAX = 16 << 20
+
+
+def _patch_copy_weight() -> None:
+    """Copy a checkpoint tensor to the GPU in its own dtype and convert it
+    there (float16/bfloat16/float32 only; round to nearest even either way).
+    PyTorch converts a CPU-to-GPU copy with a dtype change on the CPU, and
+    in the engine process, with a draft model configured, that conversion
+    took 1.6-3 ms per small tensor: 19-35 s of gemma-4-26B-A4B AWQ's load
+    for its 12,185 float16 scales (5 s for the whole load without a draft).
+    Tensors up to 16 MiB only."""
+    import sys
+
+    from vllm.model_executor import utils
+
+    orig = utils.copy_weight_
+    if getattr(orig, "strix_wrapped", False):
+        return
+
+    def copy_weight_(dst, src, *args, **kwargs):
+        if (
+            not args
+            and not kwargs
+            and src.device.type == "cpu"
+            and dst.device.type != "cpu"
+            and src.dtype != dst.dtype
+            and src.dtype in _CONVERT
+            and dst.dtype in _CONVERT
+            and src.nbytes <= _STAGE_MAX
+        ):
+            staged = torch.empty(src.shape, dtype=src.dtype, device=dst.device)
+            orig(staged, src)
+            return dst.copy_(staged)
+        return orig(dst, src, *args, **kwargs)
+
+    copy_weight_.strix_wrapped = True
+    utils.copy_weight_ = copy_weight_
+    # Modules that imported it by name before the plugin loaded.
+    for name, mod in list(sys.modules.items()):
+        if mod is not None and name.startswith("vllm") and mod.__dict__.get("copy_weight_") is orig:
+            mod.copy_weight_ = copy_weight_
+
+
+def register() -> None:
+    from vllm.v1.worker import gpu_worker, startup_plan
+    from vllm.v1.worker.gpu import model_runner
+
+    _patch_copy_weight()
+
+    fingerprint = startup_plan.compute_plan_fingerprint
+    if not getattr(fingerprint, "strix_wrapped", False):
+
+        import weakref
+
+        # Keyed by id(vllm_config) with a weakref identity check + finalizer:
+        # VllmConfig is an unhashable dataclass (WeakKeyDictionary fails), and
+        # the finalizer evicts the entry on GC so reused addresses never serve
+        # a stale KV plan.
+        seen: dict[int, tuple[weakref.ref, str]] = {}
+
+        def compute_plan_fingerprint(vllm_config, *args, **kwargs):
+            key = id(vllm_config)
+            entry = seen.get(key)
+            if entry is not None and entry[0]() is vllm_config:
+                return entry[1]
+            base = fingerprint(vllm_config, *args, **kwargs)
+            extra = fingerprint_extra(vllm_config)
+            fp = hashlib.sha256(f"{base}:{extra}".encode()).hexdigest()
+            try:
+                ref = weakref.ref(vllm_config)
+                seen[key] = (ref, fp)
+
+                def _evict(k=key, r=ref):
+                    cur = seen.get(k)
+                    if cur is not None and cur[0] is r:
+                        seen.pop(k, None)
+
+                weakref.finalize(vllm_config, _evict)
+            except TypeError:
+                pass
+            return fp
+
+        compute_plan_fingerprint.strix_wrapped = True
+        startup_plan.compute_plan_fingerprint = compute_plan_fingerprint
+
+    # Record the KV cache size this start used. Upstream records its
+    # `--kv-cache-memory` suggestion instead, which counts CUDA graph memory
+    # twice (the estimate inside the peak activation, then the captured pool)
+    # and takes 150 MiB more: 0.57-0.72 GiB less KV cache on every later start.
+    save = gpu_worker.maybe_save_startup_plan
+    if not getattr(save, "strix_wrapped", False):
+
+        def maybe_save_startup_plan(worker, kv_cache_memory_bytes):
+            used = getattr(worker, "available_kv_cache_memory_bytes", None)
+            return save(worker, int(used) if used else kv_cache_memory_bytes)
+
+        maybe_save_startup_plan.strix_wrapped = True
+        gpu_worker.maybe_save_startup_plan = maybe_save_startup_plan
+
+    cls = model_runner.GPUModelRunner
+    profile_run = cls.profile_run
+    if getattr(profile_run, "strix_wrapped", False):
+        return
+
+    def wrapped(self, *args, **kwargs):
+        fixed_kv = getattr(self.cache_config, "kv_cache_memory_bytes", None)
+        if not fixed_kv:
+            return profile_run(self, *args, **kwargs)
+        mm_config = getattr(self.model_config, "multimodal_config", None)
+        skip = mm_config is not None and not mm_config.skip_mm_profiling
+        if skip:
+            logger.info(
+                "libstrix: KV cache size fixed (%.2f GiB), skipping the "
+                "multimodal encoder profiling pass",
+                fixed_kv / (1 << 30),
+            )
+            mm_config.skip_mm_profiling = True
+        try:
+            return profile_run(self, *args, **kwargs)
+        finally:
+            if skip:
+                mm_config.skip_mm_profiling = False
+            # The profiled path frees the pass's activations before it sizes
+            # the KV cache (memory_profiling empties the allocator cache); the
+            # fixed-size path does not, so the KV cache went on top of them:
+            # 3.1 GiB more on raon-1-mini-dflash2, which tripped the memory
+            # guard at GPU_UTIL=0.85.
+            torch.cuda.synchronize()
+            torch.cuda.empty_cache()
+
+    wrapped.strix_wrapped = True
+    cls.profile_run = wrapped

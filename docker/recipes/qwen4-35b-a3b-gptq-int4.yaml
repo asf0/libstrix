@@ -1,0 +1,44 @@
+# Qwen4-35B-A3B GPTQ INT4 (W4A16): GPTQ int4 routed experts (symmetric, group 128, one
+# bf16 scale per group, compressed-tensors pack-quantized), so decode runs the
+# streaming int4 expert kernel and prefill the int8-activation one; attention,
+# GDN, shared experts, routers, hyper-connections, MTP and vision stay bf16, and
+# lm_head defaults to STRIX_LM_HEAD_W8=w4rescore (int4 with exact bf16 top-K
+# rescore; STRIX_LM_HEAD_W8=0 for bf16). asf0/Qwen4-35B-A3B-GPTQ-Int4 on the Hub, converted from
+# Qwen/Qwen4-35B-A3B by bench/model/quant_w4a16.py --calib (GPTQ on expert
+# inputs recorded by bench/model/capture_moe_inputs.py; --table-from the FP8
+# checkpoint). Its n-gram table is the FP8 table of Qwen/Qwen4-35B-A3B-FP8
+# (the same bytes, about 20 GB), kept in GPU memory beside the weights: full
+# CUDA graphs. Speculates with the checkpoint's own MTP head (MTP=<n> draft
+# tokens per step, MTP=0 for none). Defaults to GPU_UTIL=0.80 so XDNA2 NPU
+# prefill turns on automatically where available (STRIX_DISABLE=npu to turn off).
+#
+#   docker compose -f qwen4-35b-a3b-gptq-int4.yaml up -d
+#
+# Overrides go in .env (see .env.example) or the shell.
+services:
+  qwen4-35b-a3b-gptq-int4:
+    extends:
+      file: common.yaml
+      service: strix
+    environment:
+      MTP: ${MTP:-2}
+      # Int4 LM head with exact bf16 top-K rescore (STRIX_LM_HEAD_W8=0 for bf16).
+      STRIX_LM_HEAD_W8: ${STRIX_LM_HEAD_W8:-w4rescore}
+    command:
+      - /models/Qwen4-35B-A3B-GPTQ-Int4
+      # The checkpoint's own Qwen4Tokenizer (remote code, tiktoken); vLLM picks
+      # the qwen4 tokenizer mode and its native chat encoder from qwen4_moe.
+      - --trust-remote-code
+      - --mm-encoder-attn-backend=TRITON_ATTN
+      - '--engram-config={"disk_offload": false, "cpu_offload": false}'
+      - --kv-cache-dtype=fp8
+      - --gpu-memory-utilization=${GPU_UTIL:-0.80}
+      - --max-model-len=${MAX_MODEL_LEN:-131072}
+      - --max-num-batched-tokens=${MAX_BATCHED_TOKENS:-16384}
+      - --max-num-seqs=${MAX_NUM_SEQS:-8}
+      # Tool calls and reasoning come back parsed, as chat clients expect.
+      - --enable-auto-tool-choice
+      - --tool-call-parser=qwen4
+      - --reasoning-parser=qwen4
+      # Sampling defaults (Qwen4 model card, thinking mode); a request's own values win.
+      - '--override-generation-config={"temperature": 1.0, "top_p": 0.95, "top_k": 20}'

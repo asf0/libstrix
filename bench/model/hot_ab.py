@@ -33,6 +33,13 @@ Arms whose token ids diverge are not benchmarked unless
 --allow-divergence; when candidates were given and none qualifies, no round
 runs (results saved, exit 1). Each round re-checks one prompt.
 
+No-op guard: after that check every patched target of the arm (each
+counted() function and _override.Override kernel) must have run since the
+swap, at capture, traced, or eagerly (hot_ab_util.reach_problems); one that
+never ran rejects the arm, since "no difference" would then be a patch that
+was never called (a Python name whose caller moved to C++). Targets a
+parameter or the model leaves unused are marked optional in the candidate.
+
 An edited HIP kernel (a strix op's .hip source) comes in as its own small
 library: build it on the host with hot_hip_build.py (one op, ~15-40 s), then
 arm hot_candidates/hip_op.py:lib=<the .so under /work>; no image rebuild.
@@ -364,6 +371,7 @@ class Session:
         os.environ.update(env)
         if gpu_util is not None:
             kwargs["gpu_memory_utilization"] = gpu_util
+            kwargs.pop("kv_cache_memory_bytes", None)
         if max_model_len is not None:
             kwargs["max_model_len"] = max_model_len
         if language_model_only:
@@ -718,17 +726,25 @@ def run_job(session: Session, job: util.Job, plan: dict, settings: dict,
             continue
         short_pass()
         c = compare(ref, check(True))
+        # The no-op guard: every patched target (counted function, dispatcher
+        # override) must have run since the swap, in its capture or in the
+        # eager passes just made (util.reach_problems). EAGER_ONLY candidates
+        # skipped the capture check and are judged here alone.
+        qst = state()
+        counters = qst["counters"]
         if qres.get("eager_only"):
-            # EAGER_ONLY candidates skip the capture check: their counted
-            # functions must have run in the eager passes just made.
-            calls = sum(cn["total"] for cn in state()["counters"])
-            info["eager_calls"] = calls
-            if calls == 0:
-                info["status"] = "rejected"
-                info["error"] = "eager-only candidate: patched function never ran"
-                hotab(f"REJECTED {name}: {info['error']}")
-                failed = True
-                continue
+            info["eager_calls"] = sum(cn["total"] for cn in counters)
+        problems = util.reach_problems(counters, qst.get("reach_optional"))
+        info["reach"] = {"counters": counters, "patched": qst.get("patched", []),
+                         "overrides": qst.get("overrides", []),
+                         "optional": qst.get("reach_optional", {})}
+        if problems:
+            info["status"] = "rejected"
+            info["error"] = ("patch not reached in the qualification pass (an arm that "
+                             "changes nothing is an error, not a result): " + "; ".join(problems))
+            hotab(f"REJECTED {name}: {info['error']}")
+            failed = True
+            continue
         info["correctness"] = c
         info["status"] = c["status"]
         hotab(f"correctness {name}: {describe(c)}")
@@ -759,7 +775,12 @@ def run_job(session: Session, job: util.Job, plan: dict, settings: dict,
         c = compare(ref[:1], check(False))
         before = state()["counters"]
         metrics, invalid, samples = workload(label, wl=wl)
-        after = state()["counters"]
+        st_after = state()
+        after = st_after["counters"]
+        if name != "baseline":
+            missed = util.reach_problems(after, st_after.get("reach_optional"))
+            if missed:
+                invalid.append("patch not reached in this round: " + "; ".join(missed))
         rec = {
             "round": rnd if isinstance(rnd, int) else int(rnd.removeprefix("screen")),
             "arm": name,
@@ -1277,7 +1298,7 @@ def submit(args, ap) -> int:
     job = job_from_args(args).with_paths(lambda p: util.repo_path(p, ROOT))
     try:
         job.validate()
-        hip = bool(util.hip_arms(job))
+        hip = bool(util.hip_arms(job, ROOT))
     except ValueError as e:
         raise SystemExit(str(e)) from None
     if hip:

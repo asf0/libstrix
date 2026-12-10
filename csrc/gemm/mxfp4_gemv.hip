@@ -1,19 +1,14 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // MXFP4 W4A16 GEMV for M <= 8: one warp per output row, eight rows per block,
-// A staged in LDS per K chunk and shared by the eight warps. Weights are
-// decoded in registers straight from the packed stream (no LDS staging): each
-// lane owns 32-K blocks (16 weight bytes + one e8m0 scale byte), accumulates
-// all M dot products, and the warp reduces over lanes.
-//
-// This exists because the WMMA decode path stages 16 A rows for M=1 and
-// decodes weights through LDS; its 127.5 ms/step on gemma-4-31B-MXFP4 is
-// ~114 GB/s effective, and libr3d's equivalent register-decoding GEMV measured
-// 143 GB/s absolute. The bench decides whether that transfers.
+// A staged in swizzled LDS per K chunk and shared by the eight warps. Weights
+// are decoded in registers straight from the packed stream via v_perm_b32 into
+// bf16x2 pairs and dotted with v_dot2_f32_bf16; each lane owns 32-K blocks
+// (16 weight bytes + one e8m0 scale byte), prefetches the next block across
+// intra- and inter-chunk steps (overlapping with strix::barrier()'s lgkmcnt-only
+// wait), accumulates all M dot products, and reduces over the warp.
 //
 // Layout (Quark): w uint8 [N, K/2] (low nibble = even k), scales uint8
-// [N, K/32] e8m0. Decode is the same one-add-per-value trick as
-// mxfp4_wmma_gemm.hip: base = 0x3F00 + (s - 127) << 7, keep = 0 for an s == 0
-// zero block.
+// [N, K/32] e8m0 (s == 0 is a zero block; s in 1..254 is 2^(s - 127)).
 #include <ATen/hip/HIPContext.h>
 #include <torch/all.h>
 
@@ -22,16 +17,43 @@
 namespace strix {
 namespace {
 
-constexpr int kBlock = 32;    // elements per e8m0 scale byte
-constexpr int kRows = 8;      // output rows per block (one warp each)
+constexpr int kBlock = 32;  // elements per e8m0 scale byte
+constexpr int kRows = 8;    // output rows per block (one warp each)
 constexpr int kThreads = kRows * kWave;
-constexpr int kChunk = 1024;  // K staged per A step; K need not divide it
 
-__device__ __forceinline__ uint32_t nibble(uint32_t v, uint32_t base,
-                                           uint32_t keep) {
-  const uint32_t t = v & 7u;
-  const uint32_t r = base + ((t >= 2u) ? (t << 6) : 0u);
-  return t ? (((r | ((v & 8u) << 12)) & keep)) : 0u;
+typedef __bf16 bf16x2 __attribute__((ext_vector_type(2)));
+
+__device__ __forceinline__ float dot2_bf16(uint32_t a, uint32_t b, float c) {
+  return __builtin_amdgcn_fdot2_f32_bf16(__builtin_bit_cast(bf16x2, a),
+                                         __builtin_bit_cast(bf16x2, b), c,
+                                         false);
+}
+
+// Decode 8 OCP MXFP4 e2m1 nibbles (4 bytes, low nibble = even k) into 4 packed
+// bf16x2 words (unscaled; the block's power-of-two e8m0 scale is applied in
+// fp32 after the 32-element dot product). LUT: {0, 0.5, 1, 1.5, 2, 3, 4, 6} ->
+// {0x0000, 0x3F00, 0x3F80, 0x3FC0, 0x4000, 0x4040, 0x4080, 0x40C0}.
+__device__ __forceinline__ void decode_fp4x8(uint32_t word, uint32_t& w0,
+                                             uint32_t& w1, uint32_t& w2,
+                                             uint32_t& w3) {
+  constexpr uint32_t kHiLo = 0x3F3F3F00u, kHiHi = 0x40404040u;
+  constexpr uint32_t kLoLo = 0xC0800000u, kLoHi = 0xC0804000u;
+  const uint32_t sel_e = word & 0x07070707u;
+  const uint32_t sel_o = (word >> 4) & 0x07070707u;
+  const uint32_t hi_e = __builtin_amdgcn_perm(kHiHi, kHiLo, sel_e) |
+                        ((word << 4) & 0x80808080u);
+  const uint32_t lo_e = __builtin_amdgcn_perm(kLoHi, kLoLo, sel_e);
+  const uint32_t hi_o = __builtin_amdgcn_perm(kHiHi, kHiLo, sel_o) |
+                        (word & 0x80808080u);
+  const uint32_t lo_o = __builtin_amdgcn_perm(kLoHi, kLoLo, sel_o);
+  const uint32_t e02 = __builtin_amdgcn_perm(hi_e, lo_e, 0x05010400u);
+  const uint32_t e46 = __builtin_amdgcn_perm(hi_e, lo_e, 0x07030602u);
+  const uint32_t o13 = __builtin_amdgcn_perm(hi_o, lo_o, 0x05010400u);
+  const uint32_t o57 = __builtin_amdgcn_perm(hi_o, lo_o, 0x07030602u);
+  w0 = __builtin_amdgcn_perm(o13, e02, 0x05040100u);
+  w1 = __builtin_amdgcn_perm(o13, e02, 0x07060302u);
+  w2 = __builtin_amdgcn_perm(o57, e46, 0x05040100u);
+  w3 = __builtin_amdgcn_perm(o57, e46, 0x07060302u);
 }
 
 template <int M>
@@ -39,10 +61,19 @@ __global__ __launch_bounds__(kThreads) void mxfp4_gemv_kernel(
     uint16_t* __restrict__ c, const uint16_t* __restrict__ a,
     const uint8_t* __restrict__ w, const uint8_t* __restrict__ scales,
     int N, int K, int64_t lda, int64_t ldw, int64_t lds_n, int64_t ldc) {
-  __shared__ __attribute__((aligned(16))) uint16_t s_a[M][kChunk];
+  // Keep s_a <= 16 KiB/WG so 4 WGs/CU (32 waves/CU) stay resident for all M:
+  // M <= 4 stages 2048 K (2 blocks/lane/chunk); M > 4 stages 1024 K.
+  constexpr int kChunk = (M <= 4) ? 2048 : 1024;
+  constexpr int kChunkVec = kChunk / 8;  // 16-byte uint4 vectors per A row
+  constexpr int kStageIters = (M * kChunkVec + kThreads - 1) / kThreads;
+  constexpr int kSteps = kChunk / (kWave * kBlock);
+  static_assert(kChunk % (kWave * kBlock) == 0);
+  __shared__ __attribute__((aligned(16))) uint4 s_a[M][kChunkVec];
+
   const int lane = threadIdx.x % kWave, warp = threadIdx.x / kWave;
   const int n = blockIdx.x * kRows + warp;
   const bool live = n < N;
+  const int total_blocks = K / kBlock;
   float acc[M];
 #pragma unroll
   for (int m = 0; m < M; ++m) acc[m] = 0.f;
@@ -50,49 +81,76 @@ __global__ __launch_bounds__(kThreads) void mxfp4_gemv_kernel(
   const uint8_t* wrow = w + int64_t(live ? n : 0) * ldw;
   const uint8_t* srow = scales + int64_t(live ? n : 0) * lds_n;
 
+  // Prefetch the first weight block so it overlaps with the initial A staging.
+  uint4 q_cur = {};
+  uint32_t s_cur = 0;
+  if (live && lane < total_blocks) {
+    q_cur = *reinterpret_cast<const uint4*>(wrow + int64_t(lane) * 16);
+    s_cur = srow[lane];
+  }
+
   for (int k0 = 0; k0 < K; k0 += kChunk) {
     const int kc = min(kChunk, K - k0);
-    // Stage A rows [M][k0, k0+kc) cooperatively.
-    for (int i = threadIdx.x; i < M * (kc / 8); i += kThreads) {
-      const int m = i / (kc / 8), kk = (i % (kc / 8)) * 8;
-      *reinterpret_cast<uint4*>(&s_a[m][kk]) = *reinterpret_cast<const uint4*>(
-          a + int64_t(m) * lda + k0 + kk);
-    }
-    barrier();
-    for (int kb = lane; live && kb * kBlock < kc; kb += kWave) {
-      const int kk = kb * kBlock;                 // multiple of 32 within the chunk
-      const uint32_t s = srow[(k0 + kk) / kBlock];
-      const uint32_t base = 0x3F00u + ((s - 127u) << 7);
-      const uint32_t keep = s ? 0xFFFFFFFFu : 0u;
-      const uint4 q =
-          *reinterpret_cast<const uint4*>(wrow + ((k0 + kk) >> 1));
-      const uint32_t words[4] = {q.x, q.y, q.z, q.w};
-      uint32_t bf[16];
+    const int nvec = kc >> 3;
+    // Stage A rows [M][k0, k0+kc) cooperatively with XOR bank swizzle:
+    // linear uint4 index u = (kb << 2) | c maps to u ^ ((kb >> 1) & 3) so
+    // ds_load_b128 across 32 lanes (64-byte block stride) hits all 32 banks.
 #pragma unroll
-      for (int i = 0; i < 4; ++i) {
-        bf[4 * i] = nibble(words[i] & 15u, base, keep) |
-                    (nibble((words[i] >> 4) & 15u, base, keep) << 16);
-        bf[4 * i + 1] = nibble((words[i] >> 8) & 15u, base, keep) |
-                        (nibble((words[i] >> 12) & 15u, base, keep) << 16);
-        bf[4 * i + 2] = nibble((words[i] >> 16) & 15u, base, keep) |
-                        (nibble((words[i] >> 20) & 15u, base, keep) << 16);
-        bf[4 * i + 3] = nibble((words[i] >> 24) & 15u, base, keep) |
-                        (nibble((words[i] >> 28) & 15u, base, keep) << 16);
-      }
-#pragma unroll
-      for (int m = 0; m < M; ++m) {
-        float s = 0.f;
-#pragma unroll
-        for (int i = 0; i < 16; ++i) {
-          const float w0 = bf16_lo(bf[i]), w1 = bf16_hi(bf[i]);
-          const uint32_t av =
-              *reinterpret_cast<const uint32_t*>(&s_a[m][kk + 2 * i]);
-          s += bf16_lo(av) * w0 + bf16_hi(av) * w1;
+    for (int iter = 0; iter < kStageIters; ++iter) {
+      const int i = threadIdx.x + iter * kThreads;
+      if (i < M * kChunkVec) {
+        const int m = i / kChunkVec;
+        const int u = i % kChunkVec;
+        if (u < nvec) {
+          s_a[m][u ^ ((u >> 3) & 3)] = *reinterpret_cast<const uint4*>(
+              a + int64_t(m) * lda + k0 + (u << 3));
         }
-        acc[m] += s;
       }
     }
     barrier();
+
+    const int b0 = k0 / kBlock;
+    const int nb_c = kc / kBlock;
+#pragma unroll
+    for (int step = 0; step < kSteps; ++step) {
+      const int kb = lane + step * kWave;
+      if (live && kb < nb_c) {
+        const int next_gb = b0 + kb + kWave;
+        uint4 q_next = {};
+        uint32_t s_next = 0;
+        if (next_gb < total_blocks) {
+          q_next =
+              *reinterpret_cast<const uint4*>(wrow + int64_t(next_gb) * 16);
+          s_next = srow[next_gb];
+        }
+        const int s0 = (kb << 2) | ((kb >> 1) & 3);
+        const uint32_t words[4] = {q_cur.x, q_cur.y, q_cur.z, q_cur.w};
+        float p[M];
+#pragma unroll
+        for (int m = 0; m < M; ++m) p[m] = 0.f;
+#pragma unroll
+        for (int c = 0; c < 4; ++c) {
+          uint32_t w0, w1, w2, w3;
+          decode_fp4x8(words[c], w0, w1, w2, w3);
+          const int sidx = s0 ^ c;
+#pragma unroll
+          for (int m = 0; m < M; ++m) {
+            const uint4 av = s_a[m][sidx];
+            p[m] = dot2_bf16(w0, av.x, p[m]);
+            p[m] = dot2_bf16(w1, av.y, p[m]);
+            p[m] = dot2_bf16(w2, av.z, p[m]);
+            p[m] = dot2_bf16(w3, av.w, p[m]);
+          }
+        }
+        const float scale = __uint_as_float(s_cur << 23);
+#pragma unroll
+        for (int m = 0; m < M; ++m)
+          acc[m] = __builtin_fmaf(p[m], scale, acc[m]);
+        q_cur = q_next;
+        s_cur = s_next;
+      }
+    }
+    if (k0 + kChunk < K) barrier();
   }
 
 #pragma unroll

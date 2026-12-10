@@ -1,17 +1,12 @@
 libstrix
-Copyright (C) 2026 asf0
+Copyright (c) 2026 asf0
 
-libstrix is free software: you can redistribute it and/or modify it under
-the terms of the GNU General Public License as published by the Free
-Software Foundation, version 3 only (GPL-3.0-only; the text is in LICENSE).
-libstrix is distributed in the hope that it will be useful, but WITHOUT ANY
-WARRANTY; without even the implied warranty of MERCHANTABILITY or FITNESS
-FOR A PARTICULAR PURPOSE. See the GNU General Public License for more
-details.
-
-The files below contain third-party code under the Apache License 2.0
-(LICENSES/Apache-2.0.txt) and keep that license in their header. The
-register maps and formats the NPU code implements are listed after them.
+libstrix is under the GNU General Public License version 3 only
+(GPL-3.0-only, see LICENSE), except for the files below, which contain
+third-party code under their respective permissive licenses (Apache-2.0 in
+LICENSES/Apache-2.0.txt, MIT in LICENSES/MIT.txt) and keep those licenses in
+their header. The register maps and formats the NPU code implements are
+listed after them.
 
 From vLLM (https://github.com/vllm-project/vllm), Copyright contributors to
 the vLLM project, including gfx1151 changes from the asf0/strix-vllm fork:
@@ -25,6 +20,9 @@ the vLLM project, including gfx1151 changes from the asf0/strix-vllm fork:
   csrc/gemm/w8a8_wmma_gemm.hip                    derived from csrc/rocm/skinny_gemms.cu
   csrc/gdn/gdn_decode_mtp_bf16.hip                HIP port of csrc/gdn/fused_gdn_decode_kernel.cu
   csrc/gdn/gdn_recoverssm_verify_bf16.hip         HIP port of gdn_recoverssm_verify
+  csrc/gdn/gdn_recoverssm_commit.hip              HIP port of ReplaySSM commit Triton kernels
+  csrc/attn/kv_cache_write_i8.hip                 HIP port of _reshape_cache_per_token_head
+  csrc/norm/gemma_rmsnorm_bf16.hip                HIP port of gemma_rmsnorm Triton kernels
 
 From the Inkling 2 Mini CIRU Halo Agent runtime
 (https://github.com/ciru-ai/Inkling-2-Mini-CIRU-Halo-Agent-gfx1151),
@@ -34,10 +32,18 @@ Copyright (c) 2026 CIRU AI:
                                                   overlay/vllm/models/inkling2/amd/ops/hip_moe_prefill.hip
   csrc/moe/raon_moe_mxfp8_wmma.hip                Raon-only copy of the MXFP8 path of
                                                   nvfp4_moe_wmma.hip
+  csrc/moe/inkling_moe_common.h                   unpack_nvfp4_16 and unpack_mxfp8_16
+                                                  derived from nvfp4_moe_wmma.hip
 
-Formats and register maps the NPU runtime implements (csrc/npu/aie,
-GPL-3.0-only files written from these sources' headers and documentation;
-no code is copied):
+From Triton (https://github.com/triton-lang/triton, MIT, Copyright Triton
+contributors), ROCm Device Libraries OCML (MIT/NCSA, Copyright Advanced Micro
+Devices, Inc.), and LLVM (Apache-2.0 WITH LLVM-exception):
+
+  csrc/moe/triton_math.h                          transcribed gfx1151 fp32 exp / log / log1p
+                                                  lowerings matching Triton 3.8 bitwise
+
+Formats and register maps the NPU runtime implements (csrc/npu/aie, written
+from these sources' headers and documentation; no code is copied):
 
   Xilinx/aie-rt (https://github.com/Xilinx/aie-rt), Copyright Xilinx, Inc. and
   Advanced Micro Devices, Inc., under the MIT License (LICENSES/MIT.txt):

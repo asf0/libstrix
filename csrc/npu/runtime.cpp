@@ -173,8 +173,10 @@ Options Options::from_env() {
   return o;
 }
 
-Builder::Builder(std::size_t rows_max) : rows_max_(rows_max) {
+Builder::Builder(std::size_t rows_max, std::size_t k) : rows_max_(rows_max), k_(k) {
   if (rows_max == 0 || rows_max > 65536) fail("rows_max " + std::to_string(rows_max) + " is not in 1..65536");
+  if (k > 65536 || !valid_chain_k(static_cast<std::uint32_t>(k)))
+    fail("k " + std::to_string(k) + " must be a multiple of 128 in 1536..3200");
 }
 
 void Builder::add_layer(std::size_t layer, Shape shape, const std::uint16_t* weight, std::size_t n_live) {
@@ -185,7 +187,19 @@ void Builder::add_layer(std::size_t layer, Shape shape, const std::uint16_t* wei
   if (std::any_of(layers_.begin(), layers_.end(),
                   [&](const LayerWeights& l) { return l.layer == layer && l.shape == shape; }))
     fail(what + " is already in the builder");
-  layers_.push_back({layer, shape, quantize_weight(weight, n_live)});
+  layers_.push_back({layer, shape, quantize_weight(weight, n_live, k_)});
+}
+
+void Builder::add_layer_i8(std::size_t layer, Shape shape, const std::int8_t* codes, const float* scales,
+                           std::size_t n_live) {
+  const std::string what = "layer " + std::to_string(layer) + " " + shape_name(shape);
+  if (n_live == 0 || n_live > shape_pitch(shape))
+    fail(what + ": " + std::to_string(n_live) + " output columns, the shape holds 1.." +
+         std::to_string(shape_pitch(shape)));
+  if (std::any_of(layers_.begin(), layers_.end(),
+                  [&](const LayerWeights& l) { return l.layer == layer && l.shape == shape; }))
+    fail(what + " is already in the builder");
+  layers_.push_back({layer, shape, quantized_weight_from_i8(codes, scales, n_live, k_)});
 }
 
 void Builder::set_shift(Shape shape, int shift) {
@@ -451,6 +465,7 @@ struct SubmitterSetup {
   Options options;
   std::vector<ResidentLayer> layers;
   std::vector<BankMemory> banks;
+  std::uint32_t k = kProgramK;
   std::array<std::uint32_t, kShapes> full_rows{};
   std::vector<Program> loaded;  // the full-row programs read at open
   std::promise<void> started;
@@ -462,7 +477,7 @@ class Submitter {
  public:
   explicit Submitter(SubmitterSetup& s)
       : ledger_(*s.ledger), gpu_(*s.gpu), provider_(*s.provider), opt_(s.options), nbanks_(s.banks.size()),
-        full_rows_(s.full_rows), loaded_(std::move(s.loaded)), dev_(*s.sys, opt_.device_path) {
+        k_(s.k), full_rows_(s.full_rows), loaded_(std::move(s.loaded)), dev_(*s.sys, opt_.device_path) {
     dev_.map_heap();
     if (opt_.power) apply_power(*opt_.power);
     qos_.priority = opt_.priority;
@@ -607,7 +622,7 @@ class Submitter {
     } else {
       p = provider_.load(shape, rows);
     }
-    validate_program(p, shape, rows);
+    validate_program(p, shape, rows, k_);
     Loaded l{shape, rows, {}, context(p), {}, {}};
     for (const auto& s : p.streams) l.normal.push_back(dev_.dev_bo(s));
     for (const auto& s : p.recovery) l.full.push_back(dev_.dev_bo(s));
@@ -759,6 +774,7 @@ class Submitter {
   ProgramProvider& provider_;
   Options opt_;
   std::size_t nbanks_;
+  std::uint32_t k_;
   std::array<std::uint32_t, kShapes> full_rows_;
   std::vector<Program> loaded_;
   Qos qos_;
@@ -863,6 +879,7 @@ struct Runtime::Impl {
   std::shared_ptr<ProgramProvider> provider;
   Options options;
   std::size_t rows_max = 0;
+  std::uint32_t k = kProgramK;
   std::array<std::uint32_t, kShapes> full_rows{};  // 0: no layers of that shape
   std::size_t a_bytes = 0;
   std::array<std::size_t, kShapes> c_bytes{};
@@ -913,6 +930,8 @@ std::unique_ptr<Runtime> Runtime::open(Builder&& builder, std::shared_ptr<Gpu> g
 
 void Runtime::Impl::setup(Builder&& builder, std::size_t nbanks) {
   rows_max = builder.rows_max();
+  k = static_cast<std::uint32_t>(builder.k());
+  provider->request_k(k);
   // Each shape with layers: its full-row program sets the arena sizes and the
   // panel count of its layers.
   std::vector<Program> loaded;
@@ -925,7 +944,7 @@ void Runtime::Impl::setup(Builder&& builder, std::size_t nbanks) {
     provider->request_shift(shape, builder.shift(shape));
     const std::uint32_t rows = provider->padded_rows(shape, static_cast<std::uint32_t>(rows_max));
     Program p = provider->load(shape, rows);
-    validate_program(p, shape, rows);
+    validate_program(p, shape, rows, k);
     full_rows[si] = rows;
     a_bytes = std::max<std::size_t>(a_bytes, p.a_bytes);
     c_bytes[si] = p.c_bytes;
@@ -983,6 +1002,7 @@ void Runtime::Impl::setup(Builder&& builder, std::size_t nbanks) {
   s.ledger = ledger;
   s.options = options;
   s.layers = std::move(resident);
+  s.k = k;
   s.full_rows = full_rows;
   s.loaded = std::move(loaded);
   std::future<void> started = s.started.get_future();
@@ -1038,7 +1058,7 @@ Program Runtime::program_info(Shape shape, std::size_t rows) {
     if (const auto it = m.infos.find({shape, r}); it != m.infos.end()) return it->second;
   }
   Program p = m.provider->load(shape, r);
-  validate_program(p, shape, r);
+  validate_program(p, shape, r, m.k);
   std::lock_guard g(m.mu);
   return m.infos.emplace(std::make_pair(shape, r), without_payload(std::move(p))).first->second;
 }

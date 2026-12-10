@@ -122,8 +122,21 @@ def main() -> None:
         "--tokenizer",
         help="tokenizer folder (default: the model's own)",
     )
+    p.add_argument(
+        "--trust-remote-code",
+        action="store_true",
+        help="pass trust_remote_code=True to vLLM (needed by Qwen4Tokenizer)",
+    )
     p.add_argument("--kv-cache-dtype", default="auto")
     p.add_argument("--gpu-memory-utilization", type=float, default=0.80)
+    p.add_argument(
+        "--max-num-batched-tokens",
+        type=int,
+        default=8192,
+        help="prefill chunk; smaller than depth + tail makes the scored tail read "
+        "its context back from the KV cache (a quantized cache is otherwise "
+        "never read at shallow depth)",
+    )
     args = p.parse_args()
     if not args.compare and not args.corpus:
         p.error("a reference run needs --corpus or $STRIX_WIKITEXT")
@@ -158,10 +171,11 @@ def main() -> None:
         max_num_seqs=1,
         # Same prefill chunk as profile_model, so a vLLM default change does
         # not move the numerics under the comparison.
-        max_num_batched_tokens=8192,
+        max_num_batched_tokens=args.max_num_batched_tokens,
         attention_backend=args.attention_backend or None,
         **engram,
         **({"tokenizer": args.tokenizer} if args.tokenizer else {}),
+        trust_remote_code=args.trust_remote_code,
         mamba_ssm_cache_dtype=args.mamba_ssm_cache_dtype,
         kv_cache_dtype=args.kv_cache_dtype,
         enable_prefix_caching=False,

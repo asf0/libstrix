@@ -7,6 +7,7 @@ e.g. rms_norm_gated) to keep vLLM's own kernels.
 """
 
 import hashlib
+import importlib.util
 import os
 from pathlib import Path
 
@@ -29,30 +30,24 @@ def disabled(op: str) -> bool:
 # STRIX_ENABLE names them: tuning them for one model cannot change another.
 ARCH_GATED = {
     # int8 decode copies of bf16 linears: +50 % of the dense weight memory.
-    # Flint: decode 43.4 -> 61.8 tok/s at 2k (+1.7 GiB); GSM8K 228 / 227
-    # of 250 off / on, McNemar p = 1.0.
+    # On by default for the 5 families where it was measured (opt-in on
+    # Gemma-4 and all other architectures via STRIX_ENABLE=dense_w8).
     "dense_w8": (
         "Qwen4ExpForConditionalGeneration",
         "Qwen4ExpForCausalLM",
-        # Qwen4-35B-A3B (the Qwen4Exp model; FP8 experts, bf16 dense):
-        # decode 33.7 -> 48.2 tok/s at 1 request and 86.3 -> 107.2 at 4, 2k
-        # context (hot-A/B, one engine); prefill unchanged. The bf16
-        # checkpoint (+1.3 GiB): 27.8 -> 36.9 tok/s at 1 request and 66.7 ->
-        # 79.0 at 4, 2k context.
         "Qwen4MoeForConditionalGeneration",
         "FlintForCausalLM",
-        # Inkling 2 Mini (ROCm Inkling2 port, NVFP4/MXFP8 experts): decode
-        # 25.3 -> 30.0 tok/s (+1.1 GiB); GSM8K 87 / 88 of 100 off / on,
-        # McNemar p = 1.0.
         "Inkling2LoopForConditionalGeneration",
         "Inkling2ForConditionalGeneration",
-        # Raon-1-mini: decode 32.2 -> 23.4 ms/step at 2k, 39.6 -> 30.7 ms at
-        # 32k; GSM8K 239 / 238 of 250 stock / on, McNemar p = 1.0.
         "Raon1MiniForCausalLM",
     ),
     # dense_w8 copies also for 9-64 rows (speculative verify) on
     # strix::w8a16_stream_gemm instead of the bf16 GEMM; needs dense_w8.
-    "dense_w8_verify": ("Raon1MiniForCausalLM",),
+    "dense_w8_verify": (
+        "Raon1MiniForCausalLM",
+        "Qwen4MoeForConditionalGeneration",
+        "Inkling2LoopForConditionalGeneration",
+    ),
     # Compressed-tensors W8A8 int8 linears at decode and verify sizes on the
     # W8A16 skinny / stream kernels (bf16 activations, the stored int8
     # weights, rows re-laid off the 1 KiB stride; strix_vllm/int8.py).
@@ -65,11 +60,26 @@ ARCH_GATED = {
         "Qwen4MoeForConditionalGeneration",
     ),
     # int8 activations in the int4 MoE GEMM.
-    "moe_w4a8": ("Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM"),
-    # int4 experts at <= STRIX_MOE_W4_DECODE_MAX_TOKENS (16) tokens on
+    # Qwen4-35B-A3B W4A16 (group 128, hot-A/B, one engine, 3 rounds, no
+    # draft): prefill 0.717 -> 0.595 s at 2k, 2.441 -> 2.239 s at 8k,
+    # 10.240 -> 9.531 s at 32k.
+    "moe_w4a8": (
+        "Qwen4ExpForConditionalGeneration",
+        "Qwen4ExpForCausalLM",
+        "Qwen4MoeForConditionalGeneration",
+    ),
+    # int4 experts at decode and verify sizes (the kernel table's token range
+    # per shape, capped by STRIX_MOE_W4_DECODE_MAX_TOKENS) on
     # moe_decode (exact (q - 8) weights, fp32 dot2 sums): another summation
     # order than moe_gemm_w4a16's, so measured models only (strix_vllm/moe.py).
-    "moe_w4a16_decode": ("Qwen4ExpForConditionalGeneration", "Qwen4ExpForCausalLM"),
+    # Qwen4-35B-A3B W4A16 (group 128, same engine): decode 38.7 -> 57.8
+    # tok/s at 1 request, 90.1 -> 145.0 at 4 and 132.8 -> 197.7 at 8, 2k
+    # context.
+    "moe_w4a16_decode": (
+        "Qwen4ExpForConditionalGeneration",
+        "Qwen4ExpForCausalLM",
+        "Qwen4MoeForConditionalGeneration",
+    ),
 }
 
 
@@ -148,9 +158,21 @@ def fp16_activations_ok(op: str) -> bool:
     return ok
 
 
+def _strix_build_id() -> bytes:
+    """strix/_C.buildid: the build id of _C.so (a hash of the C++ sources it
+    was built from, csrc/dispatch/buildid.py), found without importing strix
+    (which would load the library)."""
+    spec = importlib.util.find_spec("strix")
+    for d in (spec.submodule_search_locations or []) if spec else []:
+        p = Path(d) / "_C.buildid"
+        if p.is_file():
+            return p.read_bytes()
+    return b"no strix/_C.buildid"
+
+
 def _cache_factor(active: bool) -> str:
-    """Whether the plugin is active, every STRIX_* env var and a digest of the
-    plugin's Python source.
+    """Whether the plugin is active, every STRIX_* env var, a digest of the
+    plugin's Python source and the build id of _C.so.
 
     Some swaps (OOT norm, W8A16 apply, GEMM wrapper) live in code that
     torch.compile traces, and vLLM keys its compile caches on its own env vars
@@ -160,7 +182,8 @@ def _cache_factor(active: bool) -> str:
     Every STRIX_* switch counts, not only STRIX_DISABLE / STRIX_ENABLE: one
     that changes the shapes of tensors the traced graph takes would make a
     cached graph replayed with the other setting fail its size guards. An
-    unrelated one only costs a compile.
+    unrelated one only costs a compile. Routing that runs in C++ (inside
+    _C.so) counts through the build id.
     """
     h = hashlib.sha256(b"active" if active else b"inactive")
     # Empty counts as unset (compose passes every switch, mostly empty).
@@ -168,6 +191,11 @@ def _cache_factor(active: bool) -> str:
         h.update(f"{key}={os.environ[key]};".encode())
     for f in sorted(Path(__file__).parent.glob("*.py")):
         h.update(f.read_bytes())
+    spec = importlib.util.find_spec("strix")
+    for d in (spec.submodule_search_locations or []) if spec else []:
+        for f in sorted(Path(d).glob("*.py")):
+            h.update(f.read_bytes())
+    h.update(b"strix _C " + _strix_build_id())
     return h.hexdigest()[:16]
 
 
@@ -217,6 +245,12 @@ def register() -> None:
     # 1-5.5 GiB of weights. vLLM reads it lazily at load, after plugins load; an
     # explicit setting wins.
     os.environ.setdefault("VLLM_RELOAD_MODE", "layerwise")
+    # The startup plan (strix_vllm/startup.py) is on where the plugin's
+    # fingerprint keys apply it, off elsewhere; empty counts as unset (compose
+    # passes it empty), which vLLM would fail to parse.
+    plan_unset = not os.environ.get("VLLM_ENABLE_STARTUP_PLAN")
+    if plan_unset:
+        os.environ["VLLM_ENABLE_STARTUP_PLAN"] = "0"
 
     from vllm import envs
     from vllm.logger import init_logger
@@ -251,20 +285,38 @@ def register() -> None:
     # directly, and models without GDN layers import nothing else from strix.
     import strix  # noqa: F401
 
+    # Startup: the startup plan on by default, and no encoder profiling pass
+    # when the KV cache size is fixed (strix_vllm/startup.py).
+    if not disabled("startup"):
+        from strix_vllm import startup
+
+        if plan_unset:
+            os.environ["VLLM_ENABLE_STARTUP_PLAN"] = "1"
+        startup.register()
+
     from strix_vllm import (
         attn,
         dense_w8,
         draft_head,
+        flint_ops,
         fp8,
         gdn,
+        gdn_recoverssm_hip,
         gemm,
+        gemma4_routing,
+        hc_ops,
         inkling2,
+        inkling2_attn_res,
+        inkling2_qr_rel,
+        inkling2_sconv,
         int8,
         linear,
         lm_head_w8,
         moe,
         mxfp4,
         norm,
+        qwen3_5_norm,
+        qwen3_5_qk_norm,
         qwen4_exp,
         raon1_decode,
         raon1_mini,
@@ -278,21 +330,30 @@ def register() -> None:
     fp8.register()
     gemm.register()
     norm.register()
+    qwen3_5_norm.register()
+    qwen3_5_qk_norm.register()
+    flint_ops.register()
     moe.register()
+    gemma4_routing.register()
     gdn.register()
+    gdn_recoverssm_hip.register()
     short_conv.register()
     attn.register()
+    hc_ops.register()
     qwen4_exp.register()
     dense_w8.register()
     # After dense_w8: its hooks on the unquantized methods run inside these.
     lm_head_w8.register()
     draft_head.register()
     inkling2.register()
+    inkling2_attn_res.register()
+    inkling2_sconv.register()
+    inkling2_qr_rel.register()
     raon1_mini.register()
     raon1_prefill.register()
     raon1_decode.register()
     # On where the XDNA2 NPU is usable (npu.unavailable()); STRIX_DISABLE=npu turns it off.
-    from strix_vllm import gemma4_npu, npu, qwen3_5_npu, qwen4_exp_npu, raon1_npu
+    from strix_vllm import npu, qwen3_5_npu, qwen4_exp_npu, raon1_npu
 
     # The device is there but not usable in this process (memlock, library,
     # permissions): say why once; the hooks stay off. No device: nothing logged.
@@ -302,7 +363,6 @@ def register() -> None:
             logger.warning("libstrix: npu prefill off: %s", why)
     qwen4_exp_npu.register()
     qwen3_5_npu.register()
-    gemma4_npu.register()
     # Raon-1-mini: opt-in only (STRIX_ENABLE=npu); after raon1_mini (it wraps
     # the fused-mHC forward and fills raon1_mini.shared_late).
     raon1_npu.register()

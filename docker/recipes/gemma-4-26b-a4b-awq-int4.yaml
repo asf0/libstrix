@@ -1,6 +1,9 @@
-# gemma-4-26B-A4B AWQ 4-bit + speculative decoding with the DFlash draft
-# (z-lab/gemma-4-26B-A4B-it-DFlash, mounted under /models). SPEC_TOKENS sets
-# the draft tokens per step (the draft's block size of 16 minus one at most).
+# gemma-4-26B-A4B AWQ 4-bit + speculative decoding with
+# Google's assistant drafter (google/gemma-4-26B-A4B-it-assistant, mounted
+# under /models): four small layers that read the target's KV cache and
+# draft one token per pass. SPEC_TOKENS sets the draft tokens per step.
+# STRIX_DRAFT_HEAD_W4 (int4 group, 0 = off) gives the drafter an int4
+# shortlist of its LM head with the top 64 rescored from the bf16 rows.
 #
 #   docker compose -f gemma-4-26b-a4b-awq-int4.yaml up -d
 #
@@ -13,9 +16,10 @@ services:
     environment:
       MTP: ${MTP:-0}
       HF_REPO: cyankiwi/gemma-4-26B-A4B-it-AWQ-4bit
+      STRIX_DRAFT_HEAD_W4: ${STRIX_DRAFT_HEAD_W4:-128}
     command:
       - /models/gemma-4-26B-A4B-it-AWQ-4bit
-      - '--speculative-config={"method": "dflash", "model": "/models/gemma-4-26B-A4B-it-DFlash", "num_speculative_tokens": ${SPEC_TOKENS:-7}}'
+      - '--speculative-config={"method": "mtp", "model": "/models/gemma-4-26B-A4B-it-assistant", "num_speculative_tokens": ${SPEC_TOKENS:-4}}'
       - --mm-encoder-attn-backend=TRITON_ATTN
       - --attention-backend=TRITON_ATTN
       - --kv-cache-dtype=int8_per_token_head

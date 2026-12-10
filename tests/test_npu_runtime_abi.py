@@ -1,7 +1,9 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""libstrix_npu.so (csrc/npu) against the ctypes declarations in
-python/strix_vllm/npu.py: every declared function is exported, and the calls
-that need no device behave as the Python side expects.
+"""libstrix_npu.so (csrc/npu, the dev-only C ABI build of the runtime) against
+the ctypes declarations of the frozen tests/legacy_npu/npu.py, which drives it
+in the legacy oracle and in bench/kernels/npu_port_check.py: every declared
+function is exported, and the calls that need no device behave as that copy
+expects. (strix_vllm.npu drives the runtime linked into strix._C instead.)
 
 Needs STRIX_NPU_LIB pointing at a built library; no NPU, GPU or torch. Also
 runs on its own: `STRIX_NPU_LIB=... python tests/test_npu_runtime_abi.py`.
@@ -17,11 +19,11 @@ try:
 except ImportError:  # run directly
     pytest = None
 
-NPU_PY = Path(__file__).resolve().parents[1] / "python/strix_vllm/npu.py"
+NPU_PY = Path(__file__).resolve().parent / "legacy_npu/npu.py"
 
 
 def declared() -> list[str]:
-    """Function names of the `sig` table in npu.py (read, not imported: it needs torch)."""
+    """Function names of the `sig` table in the frozen npu.py (read, not imported)."""
     names = re.findall(r'^\s+"(strix_npu_\w+)": \(\[', NPU_PY.read_text(), flags=re.MULTILINE)
     assert len(names) == 24, names  # 21 of ABI 2, 3 of ABI 3
     return names

@@ -79,7 +79,6 @@ def main() -> None:
     p.add_argument("--iters", type=int, default=50)
     p.add_argument("--sweep-split", action="store_true")
     args = p.parse_args()
-    from strix_vllm.dense_w8 import _quantize
     from vllm.model_executor.layers.utils import rocm_unquantized_gemm_impl
 
     cu = torch.cuda.get_device_properties(0).multi_processor_count
@@ -93,7 +92,7 @@ def main() -> None:
     for name in names:
         n, k, per_step = SHAPES[name]
         w = (torch.randn(n, k, device="cuda") * 0.02).to(torch.bfloat16)
-        w_q, w_s, group = _quantize(w)
+        w_q, w_s, group = torch.ops.strix.dense_w8_quantize(w)
         floor = (n * k + w_s.numel() * 2) / FLOOR_GBS / 1e3
         for m in (int(r) for r in args.rows.split(",")):
             x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)

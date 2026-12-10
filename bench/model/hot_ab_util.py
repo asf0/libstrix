@@ -48,6 +48,9 @@ def _switch(value: str | None) -> bool:
 
 FLAGS = {
     "--kv-cache-dtype": ("kv_cache_dtype", str),
+    "--kv-cache-memory-bytes": ("kv_cache_memory_bytes", int),
+    "--attention-backend": ("attention_backend", str),
+    "--mm-encoder-attn-backend": ("mm_encoder_attn_backend", str),
     "--gpu-memory-utilization": ("gpu_memory_utilization", float),
     "--max-model-len": ("max_model_len", int),
     "--max-num-batched-tokens": ("max_num_batched_tokens", int),
@@ -57,6 +60,8 @@ FLAGS = {
     "--tokenizer-mode": ("tokenizer_mode", str),
     "--engram-config": ("engram_config", json.loads),
     "--trust-remote-code": ("trust_remote_code", _switch),
+    "--language-model-only": ("language_model_only", _switch),
+    "--use-replayssm": ("use_replayssm", _switch),
 }
 # Student t, two-sided 95 %, df 1..30
 T975 = (
@@ -140,9 +145,11 @@ def recipe_llm_kwargs(target: str, base_env: dict | None = None) -> tuple[dict, 
     os.environ), then the default. Returns `(kwargs, env)`:
 
     - kwargs: `model` (first command element) and the flags --kv-cache-dtype,
-      --gpu-memory-utilization, --max-model-len, --max-num-batched-tokens,
-      --max-num-seqs, --speculative-config, --tokenizer, --tokenizer-mode,
-      --engram-config and --trust-remote-code (omitted when absent), as
+      --kv-cache-memory-bytes, --attention-backend,
+      --mm-encoder-attn-backend, --gpu-memory-utilization, --max-model-len,
+      --max-num-batched-tokens, --max-num-seqs, --speculative-config,
+      --tokenizer, --tokenizer-mode, --engram-config, --trust-remote-code,
+      --language-model-only and --use-replayssm (omitted when absent), as
       `--flag=value` or `--flag value` (`--trust-remote-code` alone is True).
       Other flags are listed by `recipe_ignored_flags`.
     - env: the service's `environment:` over the one of the service it
@@ -150,7 +157,8 @@ def recipe_llm_kwargs(target: str, base_env: dict | None = None) -> tuple[dict, 
       target overrides on top. `MTP=<n>` with n > 0 replaces the speculative
       config by `{"method": "mtp", "num_speculative_tokens": n}` as
       docker/entrypoint.sh does (`MTP_VOCAB` adds `mtp_draft_vocab_size`);
-      `MTP=0` keeps the recipe's.
+      `MTP=0` keeps the recipe's. `REPLAYSSM=1` sets `use_replayssm=True`
+      when `speculative_config` is present (and `NO_SPEC` is off).
 
     Two overrides exist for the harness only and do not reach `env`:
     `KV=<dtype>` sets kv_cache_dtype (`auto` removes the keyword; `bf16`
@@ -174,6 +182,8 @@ def recipe_llm_kwargs(target: str, base_env: dict | None = None) -> tuple[dict, 
         kwargs["speculative_config"] = spec
     if overrides.get("NO_SPEC", "") not in ("", "0"):
         kwargs.pop("speculative_config", None)
+    if "speculative_config" in kwargs and env.get("REPLAYSSM", "0") == "1":
+        kwargs.setdefault("use_replayssm", True)
     if overrides.get("KV"):
         if overrides["KV"] == "auto":
             kwargs.pop("kv_cache_dtype", None)
@@ -612,6 +622,40 @@ def build_arms(
         raise ValueError(f"{n} candidate arms > --max-arms {max_arms}: narrow the sweep "
                          "or raise --max-arms")
     return {"baseline": None, **{k: v for k, v in arms.items() if k != "baseline"}}, params
+
+
+def reach_problems(counters: list[dict], optional: dict | None = None) -> list[str]:
+    """Why an arm's patch was not shown to be reached ([] when it was).
+
+    `counters`: hot_swap_ext's counters of the candidate (one per counted
+    target: counted() functions and _override.Override kernels), read after
+    the qualification pass. A target is reached when it ran at least once
+    since patch(): during the swap's warmup and graph capture (a kernel
+    inside a captured graph runs in Python only then: replays run no host
+    code), traced by torch.compile, or eagerly in the short pass and the
+    correctness check (prefill, decode outside graphs).
+
+    Each target must be reached, except those marked optional (counted(...,
+    optional=reason), Override(..., optional=reason), or named in the
+    candidate's REACH_OPTIONAL = {name: reason}); REACH_OPTIONAL = "reason"
+    (`optional == {"*": reason}`) makes every target optional. Some target
+    must always run: a candidate none of whose targets ran changed nothing.
+    """
+    optional = optional or {}
+    if not counters:
+        return ["the candidate counts nothing (no counted() function, no Override): "
+                "whether its patch is reached cannot be checked"]
+    if not any(c.get("total", 0) for c in counters):
+        names = ", ".join(sorted({c["name"] for c in counters}))
+        return [f"none of its patched targets ran ({names}): another implementation owns "
+                "the path, the caller moved to C++ (patch at the dispatcher with "
+                "_override.Override), or the workload never takes it"]
+    if "*" in optional:
+        return []
+    return [f"{c['name']} never ran (caller moved to C++? a Python name nothing calls? "
+            "mark it optional with the reason if a parameter or the model leaves it unused)"
+            for c in counters
+            if not c.get("total", 0) and not c.get("optional") and c["name"] not in optional]
 
 
 def qualify_verdict(info: dict, allow_divergence: bool) -> tuple[bool, str]:
@@ -1061,7 +1105,7 @@ class HipArm:
     eager: bool = False
 
 
-def _hip_options(pairs: list[tuple[str, str]], what: str) -> dict:
+def _hip_options(pairs: list[tuple[str, str]], what: str, root=None) -> dict:
     out: dict = {}
     for key, val in pairs:
         if key not in HIP_OPTIONS:
@@ -1073,10 +1117,15 @@ def _hip_options(pairs: list[tuple[str, str]], what: str) -> dict:
                     raise ValueError(f"{what}: D={val}: {d!r} is not NAME or NAME=VAL")
             out["defines"] = defs
         elif key == "extra":
-            out["extra"] = [str(Path(e).resolve()) for e in val.split(";") if e]
-            for e in out["extra"]:
-                if not Path(e).is_file():
-                    raise ValueError(f"{what}: extra={val}: no file {e}")
+            extras = []
+            for e in val.split(";"):
+                if not e:
+                    continue
+                p = Path(repo_path(e, root) if root is not None else e).resolve()
+                if not p.is_file():
+                    raise ValueError(f"{what}: extra={val}: no file {p}")
+                extras.append(str(p))
+            out["extra"] = extras
         elif key == "eager":
             v = parse_value(val)
             if not isinstance(v, bool) and v not in (0, 1):
@@ -1089,7 +1138,7 @@ def _hip_options(pairs: list[tuple[str, str]], what: str) -> dict:
     return out
 
 
-def parse_hip_arm(spec: str) -> HipArm:
+def parse_hip_arm(spec: str, root=None) -> HipArm:
     """`NAME=file.hip[:options]` -> HipArm (paths absolute)."""
     name, _, rest = split_arm(spec)
     path, sep, ptext = rest.partition(":")
@@ -1097,11 +1146,11 @@ def parse_hip_arm(spec: str) -> HipArm:
     if name == "baseline":
         raise ValueError(f"{what}: duplicate or reserved name")
     src = _candidate_file(path, what)
-    opts = _hip_options(_split_params(ptext, what), what) if sep else {}
+    opts = _hip_options(_split_params(ptext, what), what, root=root) if sep else {}
     return HipArm(name=name, src=src, **opts)
 
 
-def parse_hip_sweep(spec: str) -> list[HipArm]:
+def parse_hip_sweep(spec: str, root=None) -> list[HipArm]:
     """`file.hip:key=v1|v2,...` -> one HipArm per combination, named
     `<stem>[key=v1,...]` as parse_sweep names them; a D value is one
     `;`-separated list of defines (`D=A=1;B=2|A=2;B=2`)."""
@@ -1116,21 +1165,22 @@ def parse_hip_sweep(spec: str) -> list[HipArm]:
     for combo in itertools.product(*(vals for _, vals in axes)):
         pairs = [(k, v) for (k, _), v in zip(axes, combo)]
         label = ",".join(f"{k}={v}" for k, v in pairs)
-        out.append(HipArm(name=f"{stem}[{label}]", src=src, **_hip_options(pairs, what)))
+        out.append(HipArm(name=f"{stem}[{label}]", src=src,
+                          **_hip_options(pairs, what, root=root)))
     return out
 
 
-def hip_arms(job: Job) -> list[tuple[int | None, HipArm]]:
+def hip_arms(job: Job, root=None) -> list[tuple[int | None, HipArm]]:
     """The .hip arms of a job: (index in job.arms, arm) for --arm, (None,
     arm) for each combination of a .hip --sweep."""
     out: list[tuple[int | None, HipArm]] = []
     for i, spec in enumerate(job.arms):
         name, sep, rest = split_arm(spec)
         if sep and is_hip(rest.partition(":")[0]):
-            out.append((i, parse_hip_arm(spec)))
+            out.append((i, parse_hip_arm(spec, root=root)))
     for spec in job.sweeps:
         if is_hip(spec.partition(":")[0]):
-            out += [(None, a) for a in parse_hip_sweep(spec)]
+            out += [(None, a) for a in parse_hip_sweep(spec, root=root)]
     return out
 
 
@@ -1150,7 +1200,7 @@ def resolve_hip_arms(job: Job, root, mode: str, out=None, lib_root=None, build=N
     `lib_root` (default root). Sweep arms come after the --arm arms."""
     import hot_hip_build as hb
 
-    found = hip_arms(job)
+    found = hip_arms(job, root=root)
     if not found:
         return job
     if mode not in ("build", "lookup"):

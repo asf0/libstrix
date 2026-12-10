@@ -243,17 +243,15 @@ def test_convert_memory(mode):
 
 
 def test_ops_compile():
-    """The registered ops trace under torch.compile(fullgraph=True) and match
-    the eager functions."""
-    pytest.importorskip("vllm")
-    lh.register_ops()
+    """The ops trace under torch.compile(fullgraph=True) and match the eager
+    functions."""
     w = _weights(n=4096)
     w_q, w_s, w_s32 = lh.quantize(w, 128)
     cu = _cu()
 
     def f(x):
-        a = torch.ops.vllm.strix_lm_head_w8(x, w_q, w_s, w_s32, None, cu, 128)
-        b = torch.ops.vllm.strix_lm_head_w8_rescore(
+        a = torch.ops.strix.lm_head_w8(x, w_q, w_s, w_s32, None, cu, 128)
+        b = torch.ops.strix.lm_head_w8_rescore(
             x, w_q, w_s, w_s32, w, None, cu, 128, 64, False
         )
         return a, b

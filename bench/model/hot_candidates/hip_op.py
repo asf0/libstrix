@@ -16,6 +16,7 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from _hip import make_patch  # noqa: E402
 
 PARAMS = {"lib": None}
+RECAPTURE_ONLY = True
 
 
 def patch(lib=None):

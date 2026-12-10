@@ -163,7 +163,7 @@ void moe_gemm_bf16_kernel(
     const int64_t r = bup ? int64_t(n_half - BN / 2 + brow) : int64_t(brow);
     boff[i] = uint32_t((r * ldb + (ch % (kBK / 8)) * 8) * 2);
   }
-  __syncthreads();
+  barrier();
   // This wave row runs its fragments i < nl; fragment i is block rows
   // frow(i) ..+16, interleaved over the wave rows (moe_v2.h).
   const int nl = moe_live_frags_read<BM, WAVES_M, FM>(s_live, wm);
@@ -221,7 +221,7 @@ void moe_gemm_bf16_kernel(
 
   load(0);
   store(0);
-  __syncthreads();
+  barrier();
   // The K loop over this wave row's first NL fragments, one copy per NL
   // (moe_with_nl), so the fragment loads still interleave with the WMMAs.
   auto kloop = [&]<int NL>() {
@@ -247,13 +247,22 @@ void moe_gemm_bf16_kernel(
         }
       }
       if constexpr (STAGES == 2) {
-        if (more) store(stage ^ 1);
-        __syncthreads();
+        if constexpr (ACT != kActNone) {
+          if (more) store(stage ^ 1);
+          barrier();
+        } else if (more) {
+          store(stage ^ 1);
+          barrier();
+        }
         stage ^= 1;
       } else {
-        __syncthreads();
-        if (more) store(0);
-        __syncthreads();
+        if (more) {
+          barrier();
+          store(0);
+          barrier();
+        } else if constexpr (ACT != kActNone) {
+          barrier();
+        }
       }
     }
   };
@@ -276,7 +285,7 @@ void moe_gemm_bf16_kernel(
             s_up[(frow(i) + acc_row(e, lane)) * kHalf + col0 + j * 16 + acc_col(lane)] =
                 acc[i][j][e];
     }
-    __syncthreads();
+    barrier();
     if (!up) {
 #pragma unroll
       for (int i = 0; i < FM; ++i) {

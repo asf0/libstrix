@@ -164,7 +164,7 @@ __global__ __launch_bounds__(WAVES_M* WAVES_N* kWave) void fp8_gemm_kernel(
   int knext = k0 + BK < K ? k0 + BK : 0;
   load(k0);
   store();
-  __syncthreads();
+  barrier();
   for (int done = 0; done < nch; ++done) {
     const bool more = done + 1 < nch;
     if (more) load(knext);
@@ -204,9 +204,11 @@ __global__ __launch_bounds__(WAVES_M* WAVES_N* kWave) void fp8_gemm_kernel(
 #pragma unroll
           for (int e = 0; e < 8; ++e) acc[i][j][e] += part[i][j][e] * sc;
     }
-    __syncthreads();
-    if (more) store();
-    __syncthreads();
+    if (more) {
+      barrier();
+      store();
+      barrier();
+    }
     k0 = knext;
     knext = k0 + BK < K ? k0 + BK : 0;
   }

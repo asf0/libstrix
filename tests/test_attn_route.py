@@ -3,8 +3,8 @@
 
 python/strix_vllm/attn.py imports only torch and strix_vllm.disabled at module
 scope. It reads the kernel table through `import strix`, which loads the
-compiled _C.so; the table itself (python/strix/registry.py) does not need it,
-so the tests load that file on its own and stand it in for `strix`.
+compiled _C.so; the table's data source (csrc/registry/kernels.py) does not
+need it, so the tests load that file on its own and stand it in for `strix`.
 """
 
 import importlib.util
@@ -20,7 +20,7 @@ RECIPES = Path(__file__).parents[1] / "docker" / "recipes"
 
 
 def _load_registry():
-    path = Path(attn.__file__).parents[1] / "strix" / "registry.py"
+    path = Path(__file__).parents[1] / "csrc" / "registry" / "kernels.py"
     spec = importlib.util.spec_from_file_location("_route_registry", path)
     module = importlib.util.module_from_spec(spec)
     sys.modules[spec.name] = module  # dataclasses looks its module up there
@@ -37,6 +37,13 @@ def table(monkeypatch):
         sys.modules, "strix", SimpleNamespace(geometries=registry.geometries)
     )
     monkeypatch.delenv("STRIX_DISABLE", raising=False)
+
+
+@pytest.fixture
+def rows_off(monkeypatch):
+    """The decode and verify launches as without strix.attn_rows, which takes
+    the int8 batches of some geometries before them."""
+    monkeypatch.setattr(attn, "ROWS_QUERIES", {})
 
 
 # layer -> (query heads, KV heads, head dim, window_left, sinks)
@@ -108,6 +115,7 @@ OTHER_RECIPES = {
     "qwen3.8-flash-next-dflash2",
     "qwen4-35b-a3b",
     "qwen4-35b-a3b-w8a8",
+    "qwen4-35b-a3b-gptq-int4",
     "qwen4-35b-a3b-fp8",
     "inkling-2-mini-dflash2",
     "bench-inkling-2-mini",
@@ -119,11 +127,11 @@ BATCHES = (1, 2, 4, 8)
 
 # layer -> the kernel of a one-query batch at b1/b2/b4/b8 (no draft model), of
 # a verify batch at the recipe's draft length, and of a full prefill chunk.
-D, V, P, T = "decode", "verify", "prefill", "triton"
+D, V, P, T, R = "decode", "verify", "prefill", "triton", "rows"
 ROUTES = {
-    "gemma-26b-full": ((D, D, D, D), V, P),
+    "gemma-26b-full": ((R, R, R, R), R, P),
     "gemma-26b-sliding": ((D, D, D, D), V, P),
-    "gemma-31b-full": ((D, D, D, D), V, P),
+    "gemma-31b-full": ((R, R, R, R), R, P),
     "gemma-31b-sliding": ((D, D, D, D), V, P),
     "muse-full": ((D, D, D, D), V, P),
     "muse-sliding": ((D, D, D, D), V, P),
@@ -142,6 +150,8 @@ BF16_KV = "every recipe serves int8 KV"
 DRAFTED = "every recipe on this geometry drafts, so no step has one query"
 NO_CALLER = "attn.py never calls it"
 NO_PROMPT = "a draft has no prompt pass and no single-query step"
+ROWS = "strix.attn_rows takes these int8 batches"
+LONG_DRAFT = "the 27B drafts 7 tokens: 8 rows, past attn_rows' range"
 UNREACHED = {
     (P, 128, 4, "bf16"): BF16_KV,
     (P, 128, 4, "int8"): NO_PROMPT,
@@ -171,7 +181,9 @@ UNREACHED = {
     (D, 256, 2, "int8"): DRAFTED,
     (D, 256, 6, "int8"): DRAFTED,
     (D, 256, 8, "int8"): DRAFTED,
-    (D, 512, 8, "int8"): DRAFTED,
+    (D, 512, 8, "int8"): ROWS,
+    (V, 512, 8, "int8"): ROWS,
+    (R, 256, 6, "int8"): LONG_DRAFT,
     ("prefill32", 512, 8, "bf16"): NO_CALLER,
 }
 
@@ -239,6 +251,7 @@ def table_kernels():
         P: ("attn_prefill", {}),
         V: ("attn_prefill", {"split_kv": True}),
         D: ("attn_decode", {}),
+        R: ("attn_rows", {}),
         "prefill32": ("attn_prefill32", {}),
     }
     return {
@@ -271,7 +284,13 @@ def test_unreached_kernels():
     # The reasons hold: without a draft the int8 decode rows are reached, and
     # on bf16 KV every row but prefill32 is.
     for (kernel, head, gqa, kv), why in UNREACHED.items():
-        if why in (NO_CALLER, NO_PROMPT):
+        if why in (NO_CALLER, NO_PROMPT, LONG_DRAFT):
+            continue
+        if why == ROWS:  # reached once attn_rows is off
+            with pytest.MonkeyPatch.context() as mp:
+                mp.setattr(attn, "ROWS_QUERIES", {})
+                layer = "gemma-31b-full"
+                assert run(layer, {V: 8, D: 1}[kernel], 1, kv=kv)[0] == kernel
             continue
         layer = next(
             x
@@ -282,10 +301,25 @@ def test_unreached_kernels():
         assert run(layer, queries, 1, kv=kv)[0] == kernel, (kernel, head, gqa, kv)
 
 
-def test_query_length_bounds():
-    # 2..VERIFY_MAX_QUERY verify, then Triton up to PREFILL_MIN_QUERY.
-    got = {q: run("qwen3.8-27b", q, 1)[0] for q in (0, 1, 2, 16, 17, 63, 64)}
-    assert got == {0: T, 1: D, 2: V, 16: V, 17: T, 63: T, 64: P}
+def test_query_length_bounds(monkeypatch):
+    # 2..VERIFY_MAX_QUERY verify, 17..63 mid-band split-KV (or Triton when off),
+    # >= PREFILL_MIN_QUERY prefill.
+    got = {q: run("qwen3.8-27b", q, 1)[0] for q in (0, 1, 2, 5, 6, 16, 17, 63, 64)}
+    assert got == {0: T, 1: D, 2: R, 5: R, 6: V, 16: V, 17: P, 63: P, 64: P}
+    got = {q: run("gemma-31b-full", q, 1)[0] for q in (1, 8, 9, 16, 17, 64)}
+    assert got == {1: R, 8: R, 9: V, 16: V, 17: P, 64: P}
+    monkeypatch.setattr(attn, "MID_MODE", "off")
+    assert run("qwen3.8-27b", 17, 1)[0] == T
+    assert run("qwen3.8-27b", 63, 1)[0] == T
+
+
+def test_disable_attn_prefill_keeps_decode_and_rows(monkeypatch):
+    monkeypatch.setenv("STRIX_DISABLE", "attn_prefill")
+    assert run("qwen3.8-27b", 8192, 1)[0] == T
+    assert run("qwen3.8-27b", 8, 1)[0] == T
+    assert run("qwen3.8-27b", 1, 1)[0] == D
+    assert run("qwen3.8-27b", 4, 1)[0] == R
+    assert run("gemma-31b-full", 4, 1)[0] == R
 
 
 def test_draft_attention():
@@ -319,7 +353,7 @@ def test_non_causal_rows():
             assert causal == (True, False), (row.name, row.constraints)
 
 
-def test_disable_attn_decode(monkeypatch):
+def test_disable_attn_decode(monkeypatch, rows_off):
     monkeypatch.setenv("STRIX_DISABLE", "attn_decode")
     for layer, (_, _, prefill) in ROUTES.items():
         assert run(layer, 1, 1)[0] == T
@@ -357,7 +391,7 @@ def splits(layer, queries, kv="int8", batches=(1, 2, 4, 8, 16), **kw):
     return [run(layer, queries, b, kv=kv, **kw)[1] for b in batches]
 
 
-def test_decode_split_counts():
+def test_decode_split_counts(rows_off):
     # The grid the splits were measured on: 2, 2, 4 and 8 KV heads.
     assert splits("qwen3.6-35b", 1) == [20, 10, 5, 7, 7]
     assert splits("qwen3.6-35b", 1, "bf16") == [20, 10, 5, 2, 1]
@@ -374,7 +408,7 @@ def test_decode_split_counts():
     assert splits("gemma-26b-full", 1, batches=(1,), max_seq_len=10) == [1]
 
 
-def test_verify_split_counts(monkeypatch):
+def test_verify_split_counts(monkeypatch, rows_off):
     # STRIX_DISABLE=attn_verify_fill: the measured table on every layer.
     monkeypatch.setenv("STRIX_DISABLE", "attn_verify_fill")
     assert splits("muse-full", 16) == [15, 5, 5, 5, 5]
@@ -440,7 +474,7 @@ FILL = {
 
 
 @pytest.mark.parametrize("layer", FILL)
-def test_verify_table(layer, monkeypatch):
+def test_verify_table(layer, monkeypatch, rows_off):
     _, hkv, _, window_left, _ = LAYERS[layer]
     kernels = kernels_of(layer)
     assert kernels.fill
@@ -465,7 +499,7 @@ def test_verify_table(layer, monkeypatch):
             assert run(layer, queries, batch, kv=kv) == route
 
 
-def test_verify_off_table_is_the_route(monkeypatch):
+def test_verify_off_table_is_the_route(monkeypatch, rows_off):
     """Every verify batch VERIFY_TABLE has no entry for makes exactly the
     VERIFY_SPLITS launch: the same splits and no extra op arguments."""
     for layer, (_, hkv, _, window_left, _) in LAYERS.items():
@@ -507,7 +541,7 @@ def test_verify_table_scope(monkeypatch):
     assert run("qwen3.8-27b", 8, 1) == (V, 32)
 
 
-def test_verify_overrides(monkeypatch):
+def test_verify_overrides(monkeypatch, rows_off):
     k27 = kernels_of("qwen3.8-27b")
     monkeypatch.setattr(attn, "VERIFY_FIXED_SPLITS", 24)
     monkeypatch.setattr(attn, "VERIFY_FIXED_TILES", 3)
@@ -557,3 +591,128 @@ def test_verify_tiles_are_built():
             assert last < lo <= hi <= attn.VERIFY_MAX_QUERY and 1 <= splits <= 64
             assert tiles == 0 or (head, gqa, tiles) in extra, (head, gqa, tiles)
             last = hi
+
+
+def test_rows_route(monkeypatch):
+    # int8 decode and causal verify of the built geometries, within their
+    # query ranges; bf16, windows, draft blocks and STRIX_DISABLE keep the rest.
+    for layer, (lo, hi) in (("gemma-31b-full", (1, 8)), ("qwen3.8-27b", (2, 5))):
+        for q in range(1, 17):
+            got = run(layer, q, 1)[0]
+            assert (got == R) == (lo <= q <= hi), (layer, q)
+        assert run(layer, 4, 1, kv="bf16")[0] != R
+    assert run("gemma-31b-sliding", 4, 1)[0] != R
+    full = kernels_of("gemma-31b-full")
+    assert attn.route(full, 4, 1, "int8", 8192, -1, 4, causal=False)[0] == V
+    monkeypatch.setenv("STRIX_DISABLE", "attn_rows")
+    assert run("gemma-31b-full", 4, 1)[0] == V
+    assert run("gemma-31b-full", 1, 1)[0] == D
+
+
+def test_rows_splits():
+    # ROWS_BLOCKS blocks, at most ROWS_MAX_SPLITS segments.
+    assert splits("gemma-31b-full", 8) == [10, 5, 2, 1, 1]
+    assert splits("gemma-26b-full", 4) == [20, 10, 5, 2, 1]
+    assert splits("qwen3.8-27b", 4) == [10, 5, 2, 1, 1]
+
+
+def test_rows_queries_are_registered():
+    for (head, gqa), (lo, hi) in attn.ROWS_QUERIES.items():
+        assert (head, gqa) in registry.geometries("attn_rows", "head_dim", "gqa")
+        row = next(
+            k for k in registry.KERNELS
+            if k.op == "attn_rows" and k.constraints["head_dim"] == head
+            and k.constraints["gqa"] == gqa
+        )  # fmt: skip
+        assert row.constraints["rows"].covers(lo) and row.constraints["rows"].covers(hi)
+
+
+# -- the band between verify and prefill (STRIX_ATTN_MID) ---------------------------
+
+
+def test_mid_band_default_is_split(monkeypatch):
+    assert attn.MID_MODE == "split"
+    for layer in LAYERS:
+        k = kernels_of(layer)
+        _, _, _, window_left, _ = LAYERS[layer]
+        for q in (17, 40, 63):
+            keys = attn.visible_keys(131072, window_left, q)
+            want = (P, attn.mid_splits(k, keys))
+            assert run(layer, q, 1) == want, (layer, q)
+            assert run(layer, q, 4) == want, (layer, q)
+    monkeypatch.setattr(attn, "MID_MODE", "off")
+    for layer in LAYERS:
+        for q in (17, 40, 63):
+            assert run(layer, q, 1)[0] == T, (layer, q)
+
+
+@pytest.mark.parametrize("layer", list(LAYERS))
+def test_mid_band_prefill(monkeypatch, layer):
+    monkeypatch.setattr(attn, "MID_MODE", "prefill")
+    for q in (17, 33, 63):
+        assert run(layer, q, 1) == (P, 1), (layer, q)
+        assert run(layer, q, 8) == (P, 1), (layer, q)
+    # The band's edges stay where they were.
+    assert run(layer, 64, 1) == (P, 1)
+    assert run(layer, 16, 1)[0] in (V, R)
+    assert run(layer, 1, 1)[0] in (D, R)
+
+
+@pytest.mark.parametrize("layer", list(LAYERS))
+def test_mid_band_split(monkeypatch, layer):
+    monkeypatch.setattr(attn, "MID_MODE", "split")
+    k = kernels_of(layer)
+    _, _, _, window_left, _ = LAYERS[layer]
+    for q, batch in ((17, 1), (40, 1), (63, 1), (24, 4), (17, 16)):
+        kernel, splits = run(layer, q, batch)
+        assert kernel == P, (layer, q)
+        keys = attn.visible_keys(131072, window_left, q)
+        assert splits == max(1, min(attn.MAX_SPLITS, attn.mid_splits(k, keys)))
+    assert run(layer, 64, 1) == (P, 1)
+
+
+def test_mid_band_split_count_override(monkeypatch):
+    monkeypatch.setattr(attn, "MID_MODE", "split")
+    monkeypatch.setattr(attn, "MID_SPLITS", 9)
+    assert run("qwen3.8-27b", 30, 1) == (P, 9)
+    monkeypatch.setattr(attn, "MID_SPLITS", 500)
+    assert run("qwen3.8-27b", 30, 1) == (P, attn.MAX_SPLITS)
+
+
+def test_mid_band_split_needs_a_split_row(monkeypatch):
+    # LFM2.5 (head 64 GQA 4) has split-KV rows on int8 KV only.
+    monkeypatch.setattr(attn, "MID_MODE", "split")
+    assert run("lfm2.5", 30, 1, kv="int8")[0] == P
+    assert run("lfm2.5", 30, 1, kv="bf16")[0] == T
+    monkeypatch.setattr(attn, "MID_MODE", "prefill")
+    assert run("lfm2.5", 30, 1, kv="bf16") == (P, 1)
+
+
+@pytest.mark.parametrize("mode", ["prefill", "split"])
+def test_mid_band_draft_blocks(monkeypatch, mode):
+    # Non-causal draft blocks of more than VERIFY_MAX_QUERY queries; prompt-
+    # sized non-causal batches (none in practice) stay on Triton.
+    monkeypatch.setattr(attn, "MID_MODE", mode)
+    full = attn.layer_kernels(128, 4, sinks=False, window=False)
+    window = attn.layer_kernels(128, 4, sinks=False, window=True)
+    for k, w in ((full, -1), (window, 2047)):
+        kernel, splits = attn.route(k, 32, 1, "int8", 8192, w, 8, causal=False)
+        assert kernel == P
+        assert (splits == 1) == (mode == "prefill")
+        assert attn.route(k, 64, 1, "int8", 8192, w, 8, causal=False)[0] == T
+        assert attn.route(k, 16, 1, "int8", 8192, w, 8, causal=False)[0] == V
+
+
+def test_mid_mode_env(monkeypatch):
+    import importlib
+
+    try:
+        for value, want in (("split", "split"), ("PREFILL", "prefill"), ("off", "off"), ("", "split")):
+            monkeypatch.setenv("STRIX_ATTN_MID", value)
+            assert importlib.reload(attn).MID_MODE == want
+        monkeypatch.setenv("STRIX_ATTN_MID", "bogus")
+        with pytest.warns(UserWarning, match="STRIX_ATTN_MID"):
+            assert importlib.reload(attn).MID_MODE == "off"
+    finally:
+        monkeypatch.delenv("STRIX_ATTN_MID")
+        importlib.reload(attn)

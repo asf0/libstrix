@@ -19,11 +19,9 @@ def build_kernel():
     from strix_vllm import int8 as strix_int8
 
     strix_int8.register()
-    from vllm.model_executor.kernels.linear.scaled_mm.ScaledMMLinearKernel import (
-        Int8ScaledMMLinearLayerConfig,
-    )
+    from vllm.model_executor.kernels.linear.int8.base import Int8LinearLayerConfig
 
-    cfg = Int8ScaledMMLinearLayerConfig(
+    cfg = Int8LinearLayerConfig(
         is_channelwise=True,
         is_static_input_scheme=False,
         input_symmetric=True,
@@ -59,9 +57,7 @@ def reference(x: torch.Tensor, w_i8: torch.Tensor, s: torch.Tensor) -> torch.Ten
 
 def test_gate_rejects_unsupported_layouts():
     from strix_vllm import int8 as strix_int8
-    from vllm.model_executor.kernels.linear.scaled_mm.ScaledMMLinearKernel import (
-        Int8ScaledMMLinearLayerConfig,
-    )
+    from vllm.model_executor.kernels.linear.int8.base import Int8LinearLayerConfig
 
     cls = strix_int8._kernel_class()
 
@@ -71,7 +67,7 @@ def test_gate_rejects_unsupported_layouts():
             "is_static_input_scheme": False,
             "input_symmetric": True,
         }
-        return Int8ScaledMMLinearLayerConfig(**{**base, **kw})
+        return Int8LinearLayerConfig(**{**base, **kw})
 
     assert cls.can_implement(cfg())[0]
     assert not cls.can_implement(cfg(is_static_input_scheme=True))[0]
@@ -220,3 +216,31 @@ def test_decode_route_off_without_gate(monkeypatch):
     assert not kernel._decode_on
     assert layer._strix_w_s16 is None
     assert layer.weight.stride(0) == 2048
+
+
+# Non-multiple-of-16 M across every BM boundary (16, 32, 64, 128) plus M=0:
+# exercises act_quant_kernel's in-place pad-row zeroing on an uninitialized
+# sa_pg buffer (poisoned with NaN in the caching allocator beforehand).
+@pytest.mark.parametrize("m", [0, 1, 6, 7, 17, 33, 65, 129])
+def test_w8a8_wmma_unaligned_m(m):
+    torch.manual_seed(m)
+    n, k = 256, 2048
+    w_i8 = torch.randint(-127, 128, (n, k), device="cuda", dtype=torch.int8)
+    w_u8 = (w_i8.to(torch.int16) + 128).to(torch.uint8)
+    s = (torch.rand((n,), device="cuda") * 0.01 + 1e-4).float()
+    x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
+
+    # Seed the caching allocator with NaNs matching sa_pg's allocation class.
+    t16 = ((m + 127) // 128) * 8 if m > 64 else (4 if m > 32 else (2 if m > 16 else 1))
+    poison = torch.full((k // 128, t16, 16), float("nan"), device="cuda", dtype=torch.float32)
+    del poison
+
+    out = torch.ops.strix.w8a8_wmma_gemm(w_u8, x, s)
+    assert out.shape == (m, n) and out.dtype == x.dtype
+    if m == 0:
+        return
+    assert out.isfinite().all()
+    ref = reference(x, w_i8, s)
+    torch.testing.assert_close(
+        out.float() / ref.abs().amax(), ref / ref.abs().amax(), rtol=0, atol=6e-2
+    )

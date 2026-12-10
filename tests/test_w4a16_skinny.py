@@ -25,9 +25,7 @@ SHAPES_27B = [
 
 
 def _pack(w_u4):
-    from vllm.model_executor.kernels.linear.mixed_precision.rdna_hybrid_w4a16 import (
-        pack_skinny_int4,
-    )
+    from strix_vllm.linear import pack_skinny_int4
 
     return pack_skinny_int4(w_u4)
 

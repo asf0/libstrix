@@ -34,6 +34,11 @@ def test_on_for_qfn(arch, op):
     assert strix_vllm.model_gate(op)
 
 
+def test_dense_w8_verify_on_for_inkling2_loop(arch):
+    arch(["Inkling2LoopForConditionalGeneration"])
+    assert strix_vllm.model_gate("dense_w8_verify")
+
+
 @pytest.mark.parametrize("op", sorted(strix_vllm.ARCH_GATED))
 @pytest.mark.parametrize("archs", OTHERS)
 def test_off_elsewhere(arch, op, archs):

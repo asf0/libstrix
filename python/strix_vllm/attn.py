@@ -7,6 +7,9 @@ The plugin overrides the TRITON_ATTN backend with a subclass, so no
   prefill  strix.attn_prefill, 16-query tiles
   verify   strix.attn_prefill split-KV, for speculative-verify batches
   decode   strix.attn_decode, one query per sequence, split-KV
+  rows     strix.attn_rows, int8 KV: decode and causal verify batches with
+           the query counts of ROWS_QUERIES (every (row, head) pair of a KV
+           head in one block, keys read once)
   triton   the parent's kernel, for every other batch
 
 The (head_dim, GQA, sinks, window, KV dtype) each kernel takes come from the
@@ -16,7 +19,9 @@ cannot drift from the geometries the HIP dispatch accepts.
 On int8 KV (vLLM's int8_per_token_head) both ops read the byte cache: the
 parent's `_pth_key_value_caches`/`_k_scale_cache` views are handed straight to
 the op, which folds the per-key scales into the scores (K) and the softmax
-weights (V).
+weights (V). The cache write of such a layer (`do_kv_cache_update`, every
+layer at every step) runs strix.kv_cache_write_i8, bit for bit the fork's
+Triton `_reshape_cache_per_token_head` (STRIX_DISABLE=kv_write keeps it).
 
 Verify batches on full-attention layers (causal, no window) of one sequence
 take the launch measured fastest for their geometry, KV dtype and query count
@@ -46,6 +51,27 @@ def _env_int(name: str, default: int) -> int:
 PREFILL_MIN_QUERY = 64
 VERIFY_MAX_QUERY = 16
 
+# The band between them (causal batches of VERIFY_MAX_QUERY + 1 to
+# PREFILL_MIN_QUERY - 1 queries: a short turn on a cached prefix, a prompt's
+# last chunk, a chunk next to decodes; non-causal draft blocks of more than
+# VERIFY_MAX_QUERY queries) runs, by STRIX_ATTN_MID:
+#   split    attn_prefill split-KV (16-query tiles, mid_splits segments, or
+#            STRIX_ATTN_MID_SPLITS of them; default, >=1.64x over Triton
+#            across all 432 points of bench/kernels/attn_mid.py);
+#   prefill  attn_prefill unsplit, as a batch of >= PREFILL_MIN_QUERY;
+#   off      the parent's Triton kernel.
+# The kernel tiles any query count either way (unsplit prefill already serves
+# the short sequences of a batch whose longest has >= PREFILL_MIN_QUERY).
+MID_MODES = ("off", "prefill", "split")
+MID_MODE = os.environ.get("STRIX_ATTN_MID", "").strip().lower() or "split"
+if MID_MODE not in MID_MODES:
+    import warnings
+
+    warnings.warn(f"STRIX_ATTN_MID={MID_MODE!r} is not one of {', '.join(MID_MODES)}: off",
+                  stacklevel=1)
+    MID_MODE = "off"
+MID_SPLITS = _env_int("STRIX_ATTN_MID_SPLITS", 0)
+
 # Split-KV grids. Blocks of one launch read equal shares of the keys, so a
 # count just past what the GPU holds at once leaves a short tail round: the
 # grid (sequences x KV heads x splits) is sized to fit, per geometry.
@@ -64,6 +90,16 @@ DECODE_MAX_SPLITS = 30
 # Fewer than DECODE_MAX_SPLITS where more measured slower (int8 head 64).
 DECODE_SPLIT_CAP = {(64, 4, "int8"): 10}
 DECODE_SPLIT_KEYS = 96  # keys per split at least
+
+# attn_rows (int8 KV, causal): the query counts per sequence it takes by
+# (head_dim, GQA), where it measured faster than attn_decode / the verify
+# launch (CUDA graphs, 2k-128k keys); the grid's blocks (sequences x KV heads x
+# segments) and at most ROWS_MAX_SPLITS segments, each of at least
+# ROWS_SPLIT_KEYS keys of the sequence (sized on the device).
+ROWS_QUERIES: dict[tuple[int, int], tuple[int, int]] = {(512, 8): (1, 8), (256, 6): (2, 5)}
+ROWS_BLOCKS = 40
+ROWS_MAX_SPLITS = 20
+ROWS_SPLIT_KEYS = _env_int("STRIX_ROWS_SPLIT_KEYS", 256)
 
 # Verify: the splits at up to so many sequences x KV heads, by (head_dim, GQA,
 # window); None is every larger batch. A geometry not listed uses `num_splits`.
@@ -132,6 +168,8 @@ class Kernels(NamedTuple):
     decode: frozenset[str]
     # Verify batches size their grid to the GPU (`verify_fill`).
     fill: bool = False
+    # strix.attn_rows takes the layer's int8 decode and verify batches.
+    rows: bool = False
 
 
 def layer_kernels(head_dim: int, gqa: int, sinks: bool, window: bool) -> Kernels:
@@ -144,21 +182,25 @@ def layer_kernels(head_dim: int, gqa: int, sinks: bool, window: bool) -> Kernels
         )
 
     # STRIX_DISABLE=attn_decode keeps the vendored Triton kernel out and must
-    # keep this one off with it.
+    # keep this one off with it; STRIX_DISABLE=attn_prefill disables prefill
+    # and verify while still allowing decode, rows and kv_write to run.
     kvs = ("bf16", "int8")
+    prefill_on = not disabled("attn_prefill")
     decode = () if disabled("attn_decode") else kvs
     return Kernels(
         head_dim=head_dim,
         gqa=gqa,
         window=window,
-        prefill=built("attn_prefill"),
+        prefill=prefill_on and built("attn_prefill"),
         verify=frozenset(
-            kv for kv in kvs if built("attn_prefill", split_kv=True, kv_dtype=kv)
+            kv for kv in kvs if prefill_on and built("attn_prefill", split_kv=True, kv_dtype=kv)
         ),
         decode=frozenset(kv for kv in decode if built("attn_decode", kv_dtype=kv)),
         fill=not window
         and (head_dim, gqa) in PACKED_TILES
         and not disabled("attn_verify_fill"),
+        rows=not disabled("attn_rows")
+        and (head_dim, gqa) in strix.geometries("attn_rows", "head_dim", "gqa", sinks=sinks, window=window),
     )
 
 
@@ -172,18 +214,25 @@ def route(
     num_kv_heads: int,
     causal: bool = True,
 ) -> tuple[str, int]:
-    """The kernel a batch runs ("decode", "prefill", "verify" or "triton")
-    and its split-KV count (0 for Triton, which picks its own)."""
+    """The kernel a batch runs ("decode", "prefill", "verify", "rows" or
+    "triton") and its split-KV count (0 for Triton, which picks its own)."""
     blocks = num_seqs * num_kv_heads
     if not causal:
         # Draft blocks (DFlash / DSpark): the verify kernel with the keys after
         # the query visible too; no single-query decode kernel.
+        keys = visible_keys(max_seq_len, window_left, max_query_len)
         if 2 <= max_query_len <= VERIFY_MAX_QUERY and kv_dtype in kernels.verify:
-            return "verify", verify_splits(
-                kernels, visible_keys(max_seq_len, window_left, max_query_len), blocks, max_seq_len
-            )
+            return "verify", verify_splits(kernels, keys, blocks, max_seq_len)
+        if VERIFY_MAX_QUERY < max_query_len < PREFILL_MIN_QUERY:
+            mid = mid_route(kernels, kv_dtype, keys, blocks, max_seq_len)
+            if mid is not None:
+                return mid
         return "triton", 0
     keys = visible_keys(max_seq_len, window_left, max(1, max_query_len))
+    if kernels.rows and kv_dtype == "int8" and causal:
+        lo, hi = ROWS_QUERIES.get((kernels.head_dim, kernels.gqa), (1, 0))
+        if lo <= max_query_len <= hi:
+            return "rows", rows_splits(blocks)
     if max_query_len == 1 and kv_dtype in kernels.decode:
         return "decode", decode_splits(kernels, kv_dtype, keys, blocks)
     if max_query_len >= PREFILL_MIN_QUERY and kernels.prefill:
@@ -194,7 +243,43 @@ def route(
         if launch is not None:
             return "verify", verify_fill(launch, keys, splits)
         return "verify", splits
+    if VERIFY_MAX_QUERY < max_query_len < PREFILL_MIN_QUERY:
+        mid = mid_route(kernels, kv_dtype, keys, blocks, max_seq_len)
+        if mid is not None:
+            return mid
     return "triton", 0
+
+
+def mid_splits(kernels: Kernels, keys: int) -> int:
+    """Split count of a mid-band (17-63 query) batch.
+
+    Fitted across all 432 points of bench/kernels/attn_mid.py (8 models,
+    worst 1.64x, geomean 6.60x vs Triton): 5 splits for head_dim >= 256,
+    7 for narrower heads, capped at one split per 512 visible keys.
+    """
+    base = 5 if kernels.head_dim >= 256 else 7
+    return max(1, min(base, keys // 512))
+
+
+def mid_route(
+    kernels: Kernels, kv_dtype: str, keys: int, blocks: int, max_seq_len: int
+) -> tuple[str, int] | None:
+    """The launch of a batch in the band between verify and prefill (see
+    MID_MODE): ("prefill", 1) unsplit, ("prefill", n) split-KV over n segments,
+    or None for the parent's Triton kernel."""
+    if MID_MODE == "prefill" and kernels.prefill:
+        return "prefill", 1
+    if MID_MODE == "split" and kv_dtype in kernels.verify:
+        n = MID_SPLITS if MID_SPLITS > 0 else mid_splits(kernels, keys)
+        return "prefill", max(1, min(MAX_SPLITS, n))
+    return None
+
+
+def rows_splits(blocks: int) -> int:
+    """Segments per sequence of an attn_rows launch over `blocks` sequences x
+    KV heads. The kernel uses one per ROWS_SPLIT_KEYS of a sequence's keys at
+    most, so one count serves every depth (CUDA graphs)."""
+    return max(1, min(ROWS_MAX_SPLITS, ROWS_BLOCKS // max(1, blocks)))
 
 
 def visible_keys(max_seq_len: int, window_left: int, queries: int = 1) -> int:
@@ -297,6 +382,61 @@ def verify_args(
     return args
 
 
+# Head sizes strix.kv_cache_write_i8 is built for (one wave per head row).
+KV_WRITE_HEADS = (64, 128, 256, 512)
+_kv_write_logged = False
+
+
+def _log_kv_write() -> None:
+    global _kv_write_logged
+    if _kv_write_logged:
+        return
+    _kv_write_logged = True
+    from vllm.logger import init_logger
+
+    init_logger(f"vllm.{__name__}").info(
+        "libstrix: int8 KV cache write -> strix kv_cache_write_i8"
+    )
+
+
+def kv_write_ok(int8_per_token_head: bool, writes_cache: bool, head_size: int) -> bool:
+    """Whether a layer's KV cache writes go to strix.kv_cache_write_i8: an
+    int8_per_token_head cache, a layer that writes one (not encoder
+    attention), a built head size; STRIX_DISABLE=kv_write keeps the fork's
+    Triton _reshape_cache_per_token_head."""
+    return (
+        int8_per_token_head
+        and writes_cache
+        and head_size in KV_WRITE_HEADS
+        and not disabled("kv_write")
+    )
+
+
+def kv_write_call_ok(key, value, kv_cache, slot_mapping) -> bool:
+    """The per-call checks of strix.kv_cache_write_i8 (anything else goes to
+    the parent's Triton kernel): bf16 K / V of one head size with a
+    contiguous last dim, the packed int8 cache, a contiguous int64 / int32
+    slot mapping covering every token."""
+    return (
+        key.dtype == value.dtype == torch.bfloat16
+        and kv_cache.dtype == torch.int8
+        and key.dim() == 3
+        and key.shape == value.shape
+        and key.shape[2] in KV_WRITE_HEADS
+        and key.stride(2) == value.stride(2) == 1
+        and slot_mapping.dtype in (torch.int64, torch.int32)
+        and slot_mapping.dim() == 1
+        and slot_mapping.stride(0) == 1
+        and slot_mapping.shape[0] >= key.shape[0]
+    )
+
+
+def kv_write(key, value, key_cache, value_cache, k_scale, v_scale, slot_mapping) -> None:
+    torch.ops.strix.kv_cache_write_i8(
+        key, value, key_cache, value_cache, k_scale, v_scale, slot_mapping
+    )
+
+
 def _extensible_kv_cache_off() -> None:
     """Default vLLM's extensible KV cache off (an explicit setting stands).
 
@@ -345,7 +485,12 @@ def register() -> None:
         triton_attn.unified_attention = triton_unified_attention.unified_attention
         _extensible_kv_cache_off()
 
-    if disabled("attn_prefill"):
+    if (
+        disabled("attn_prefill")
+        and disabled("attn_decode")
+        and disabled("attn_rows")
+        and disabled("kv_write")
+    ):
         return
     register_backend(
         AttentionBackendEnum.TRITON_ATTN,
@@ -377,7 +522,7 @@ def _classes():
                 self.attn_type == AttentionType.DECODER
                 and self._kv_quant_mode
                 in (KVQuantMode.NONE, KVQuantMode.INT8_PER_TOKEN_HEAD)
-                and (self._kernels.prefill or bool(self._kernels.decode))
+                and (self._kernels.prefill or bool(self._kernels.decode) or self._kernels.rows)
                 and self.alibi_slopes is None
                 # No window, or vLLM's decoder window (window - 1, 0).
                 and (
@@ -387,6 +532,21 @@ def _classes():
                 and not self.logits_soft_cap
                 and self.chunk_lookback == -1
             )
+            self._kv_write_ok = kv_write_ok(
+                self._kv_quant_mode == KVQuantMode.INT8_PER_TOKEN_HEAD,
+                self.attn_type not in (AttentionType.ENCODER_ONLY, AttentionType.ENCODER),
+                self.head_size,
+            )
+            if self._kv_write_ok:
+                _log_kv_write()
+
+        def do_kv_cache_update(self, layer, key, value, kv_cache, slot_mapping):
+            # int8_per_token_head: strix.kv_cache_write_i8 writes the codes
+            # and scales the parent's Triton kernel would, bit for bit.
+            if self._kv_write_ok and kv_write_call_ok(key, value, kv_cache, slot_mapping):
+                kv_write(key, value, *self._int8_kv_views(kv_cache), slot_mapping)
+                return
+            super().do_kv_cache_update(layer, key, value, kv_cache, slot_mapping)
 
         def _int8_kv_views(self, kv_cache):
             """Byte and fp32 scale views of the packed int8 cache.
@@ -470,7 +630,24 @@ def _classes():
                 # its own kernel (it also writes them on cache update).
                 key_cache, value_cache, k_scale, v_scale = self._int8_kv_views(kv_cache)
             out = output[:n].view(n, self.num_heads, self.head_size)
-            if kernel == "decode":
+            if kernel == "rows":
+                strix.attn_rows(
+                    out,
+                    query[:n],
+                    key_cache,
+                    value_cache,
+                    k_scale,
+                    v_scale,
+                    attn_metadata.query_start_loc,
+                    attn_metadata.seq_lens,
+                    attn_metadata.block_table,
+                    self.scale,
+                    attn_metadata.max_query_len,
+                    splits,
+                    ROWS_SPLIT_KEYS,
+                    window_left,
+                )
+            elif kernel == "decode":
                 strix.attn_decode(
                     out,
                     query[:n],

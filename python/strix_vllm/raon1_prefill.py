@@ -23,28 +23,33 @@
   scale applied in the prep kernel, so the separate v-scale launch and its
   copy of v go away (forks without `chunk_rda` scale v first).
 
-- `raon1_moe_prefill`: the routed experts of `raon1_moe` (`raon1_mini.
-  _routed_layout`: the fork's routing and layout, then Inkling 2's
-  `mxfp8_moe_wmma` from 64-row token tiles) on `strix::raon_moe_mxfp8_wmma`,
-  a Raon-only copy of that kernel: 16-row tiles past an expert block's rows
-  skipped, the SiTU output handed to w2 as fp16 (the same bf16-rounded
-  values). Same routing, layout, gamma 1 and combine; batches on smaller
-  token tiles keep the Inkling path. With the experts in the ktile layout
-  (`raon1_moe_layout`, repacked only when every expert path is a plugin path
-  that reads it) the kernel reads the 5-D view and every batch here is laid
-  out on tiles of at least 64 rows (the Inkling path reads rows).
+- `raon1_moe_prefill`: the routed experts of `raon1_moe` (`raon1_prefill`:
+  large-T HIP routing `strix::raon_route_layout` replacing PyTorch/Triton
+  `self.route`, then `strix::raon_moe_mxfp8_wmma` with `BM=64/128/256`,
+  `64x32` wave tiles, and fp16 `x16` activations; `STRIX_ENABLE=raon1_moe_combine`
+  opts into the fused `w2` combine epilogue). With the experts in the ktile
+  layout (`raon1_moe_layout`, repacked only when every expert path is a plugin
+  path that reads it) the kernel reads the 5-D view and every batch here is
+  laid out on tiles of at least 64 rows.
 
-STRIX_DISABLE=mla_prefill / kda_chunk / raon1_moe_prefill (or all) keeps the
-fork's kernels (for the experts: the Inkling 2 kernels).
+STRIX_DISABLE=mla_prefill / kda_chunk / raon1_moe_prefill /
+raon1_prefill_route (or all) keeps the fork's kernels (for the experts: the
+Inkling 2 kernels / `self.route`).
 """
 
 from __future__ import annotations
 
+import os
+
 import torch
 
-from strix_vllm import disabled
+from strix_vllm import _env_names, disabled
 
 _FORK: dict[str, object] = {}
+_HIP_WS: dict[torch.device, torch.Tensor] = {}
+_HIP_COUNTS: dict[tuple[int, torch.device], torch.Tensor] = {}
+_IDENTITY_SEL: dict[tuple[int, torch.device], torch.Tensor] = {}
+_HIP_WS_INTS = 1024
 
 
 def _log_once(msg: str, *args) -> None:
@@ -271,6 +276,10 @@ def _wrap_chunk_rda(rda) -> None:
     def chunk_rda(q, k, v, v_scale, **kwargs):
         kw = dict(kwargs)
         raw_g, raw_beta = kw.pop("raw_g"), kw.pop("raw_beta")
+        if v_scale.dtype == torch.bfloat16:
+            v_scale = rda.rda_value_scale(raw_beta[0], v_scale)
+            kwargs["raw_g"] = raw_g
+            kwargs["raw_beta"] = raw_beta
         A_log, g_bias = kw.pop("A_log"), kw.pop("g_bias")
         scale = kw.pop("scale", None)
         initial_state = kw.pop("initial_state", None)
@@ -377,11 +386,273 @@ def _plan(experts, tokens: int, ktile: bool):
     return plan
 
 
+def _hip_ws(device: torch.device) -> torch.Tensor:
+    t = _HIP_WS.get(device)
+    if t is None:
+        t = torch.zeros(_HIP_WS_INTS, dtype=torch.int32, device=device)
+        if not torch.cuda.is_current_stream_capturing():
+            _HIP_WS[device] = t
+    return t
+
+
+def _hip_counts(num_local: int, device: torch.device) -> torch.Tensor:
+    key = (num_local, device)
+    t = _HIP_COUNTS.get(key)
+    if t is None:
+        t = torch.zeros(num_local, dtype=torch.int32, device=device)
+        if not torch.cuda.is_current_stream_capturing():
+            _HIP_COUNTS[key] = t
+    return t
+
+
+def _identity_sel(tokens: int, device: torch.device) -> torch.Tensor:
+    key = (tokens, device)
+    t = _IDENTITY_SEL.get(key)
+    if t is None:
+        t = torch.zeros(tokens, dtype=torch.int32, device=device)
+        if not torch.cuda.is_current_stream_capturing():
+            _IDENTITY_SEL[key] = t
+    return t
+
+
+def _wmma_v2_ok() -> bool:
+    """Whether `torch.ops.strix.raon_moe_mxfp8_wmma` exposes the v2 arguments
+    (cfg, comb_acc, comb_row_token, ws, shared, steer, alpha)."""
+    try:
+        op = torch.ops.strix.raon_moe_mxfp8_wmma
+        overload = getattr(op, "default", None)
+        if overload is not None and hasattr(overload, "_schema"):
+            return len(overload._schema.arguments) >= 18
+        schemas = getattr(op, "_schemas", None)
+        if schemas:
+            return len(next(iter(schemas.values())).arguments) >= 18
+    except Exception:
+        pass
+    return False
+
+
+def _wmma_cfg() -> int:
+    try:
+        v = int(os.environ.get("STRIX_RAON_MOE_CFG", "") or "0")
+    except ValueError:
+        return 0
+    return v if 0 <= v <= 4 else 0
+
+
+def prefill_route_ok(self, x: torch.Tensor, plan) -> bool:
+    """Whether `strix::raon_route_layout` takes this prefill router call."""
+    if disabled("raon1_prefill_route") or disabled("raon1_route"):
+        return False
+    if not _has_op("raon_route_layout"):
+        return False
+    gate = getattr(self, "gate", None)
+    if gate is None:
+        return False
+    bias = getattr(gate, "e_score_correction_bias", None)
+    gw = getattr(gate, "weight", None)
+    if (
+        not x.is_cuda
+        or x.dtype != torch.bfloat16
+        or x.dim() != 2
+        or x.stride(1) != 1
+        or x.stride(0) % 8 != 0
+        or x.data_ptr() % 16 != 0
+    ):
+        return False
+    if (
+        gw is None
+        or not gw.is_cuda
+        or gw.dtype != torch.bfloat16
+        or not gw.is_contiguous()
+        or gw.dim() != 2
+        or gw.data_ptr() % 16 != 0
+        or gw.size(1) != x.size(1)
+    ):
+        return False
+    tokens, hidden = x.shape
+    experts = gw.size(0)
+    topk = int(getattr(gate, "topk", 0))
+    return (
+        tokens >= 1
+        and plan.max_ctas >= 1
+        and 1 <= topk <= 8
+        and topk <= experts
+        and (experts <= 256 if tokens <= 64 else experts <= 128)
+        and hidden >= 16
+        and hidden % 16 == 0
+        and (tokens <= 64 or hidden <= 4096)
+        and bias is not None
+        and bias.dtype == torch.float32
+        and bias.is_contiguous()
+        and bias.numel() == experts
+    )
+
+
+def _route_prefill(self, x: torch.Tensor, plan, need_x16: bool):
+    """`(routing, x16)`: `strix::raon_route_layout` when eligible, else `self.route`."""
+    if not prefill_route_ok(self, x, plan):
+        return self.route(x, plan.tile, plan.max_ctas), None
+    from strix_vllm.raon1_mini import _is_padding
+    from vllm.models.raon1_mini.amd.ops.moe import RaonRouting
+
+    _log_once("libstrix: Raon1MiniMoE prefill route -> strix::raon_route_layout")
+    gate, experts = self.gate, self.experts
+    tokens, hidden = x.shape
+    topk = int(gate.topk)
+    device = x.device
+    src2dst = torch.empty(tokens * topk, dtype=torch.int32, device=device)
+    gammas = torch.empty(plan.rows, dtype=torch.float32, device=device)
+    rows = torch.empty(tokens * topk, dtype=torch.int32, device=device)
+    tiles = torch.empty(2 * plan.max_ctas + 3, dtype=torch.int32, device=device)
+    row_token = torch.empty(plan.rows, dtype=torch.int32, device=device)
+    weights = torch.empty((tokens, topk), dtype=torch.float32, device=device)
+    x16 = torch.empty((tokens, hidden), dtype=torch.float16, device=device) if need_x16 else None
+    bounds = getattr(experts, "expert_bounds", None)
+    counts = getattr(experts, "counts", None)
+    if counts is None or counts.numel() < 1:
+        counts = _hip_counts(experts.num_experts, device)
+    torch.ops.strix.raon_route_layout(
+        src2dst,
+        gammas,
+        rows,
+        tiles,
+        row_token,
+        weights,
+        _hip_ws(device),
+        counts,
+        x,
+        gate.weight,
+        gate.e_score_correction_bias,
+        bounds,
+        _is_padding(),
+        x16,
+        None,
+        topk,
+        float(gate.route_scale),
+        bool(getattr(gate, "renormalize", True)),
+        plan.tile,
+        plan.max_ctas,
+    )
+    return RaonRouting(src2dst, gammas, rows, tiles, row_token, weights), x16
+
+
+def _combine_enabled() -> bool:
+    """Fused w2 combine is opt-in (STRIX_ENABLE=raon1_moe_combine)."""
+    return "raon1_moe_combine" in _env_names("STRIX_ENABLE") and not disabled("raon1_moe_combine")
+
+
+def moe_combine_ok(experts, tokens: int) -> bool:
+    """Whether `strix::raon_moe_mxfp8_wmma` can fuse w2's combine epilogue."""
+    return (
+        _combine_enabled()
+        and _wmma_v2_ok()
+        and 1 <= tokens <= (1 << 26)
+        and experts.w2_weight.shape[1] // 128 <= 64
+    )
+
+
+def _run_routed_experts(
+    self,
+    x: torch.Tensor,
+    plan,
+    ktile: bool,
+    shared: torch.Tensor | None = None,
+    steer: torch.Tensor | None = None,
+    alpha: float = 0.0,
+    combine: bool = False,
+):
+    from strix_vllm import raon1_moe_layout as layout
+    from strix_vllm.raon1_mini import _ones
+
+    experts = self.experts
+    v2 = _wmma_v2_ok()
+    routing, x16 = _route_prefill(
+        self, x, plan, need_x16=v2 and not disabled("raon1_prefill_x16")
+    )
+    act_in = x16 if x16 is not None else x
+    tiles = routing.tiles
+    w13, w2 = layout.weight(experts, "w13_weight"), layout.weight(experts, "w2_weight")
+    # Weights apply after w2 (the combine): the SiTU's gamma is 1.
+    inter, hidden = experts.w2_weight.shape[2], experts.w2_weight.shape[1]
+    act = torch.empty((plan.rows, inter), dtype=torch.float16, device=x.device)
+    cfg = _wmma_cfg()
+    if v2:
+        torch.ops.strix.raon_moe_mxfp8_wmma(
+            act,
+            act_in,
+            w13,
+            experts.w13_weight_scale,
+            tiles,
+            plan.max_ctas,
+            plan.tile,
+            _ones(plan.rows, x.device),
+            float(experts.gate_cap or 0.0),
+            float(experts.up_cap or 0.0),
+            routing.row_token,
+            cfg,
+        )
+    else:
+        torch.ops.strix.raon_moe_mxfp8_wmma(
+            act,
+            act_in,
+            w13,
+            experts.w13_weight_scale,
+            tiles,
+            plan.max_ctas,
+            plan.tile,
+            _ones(plan.rows, x.device),
+            float(experts.gate_cap or 0.0),
+            float(experts.up_cap or 0.0),
+            routing.row_token,
+        )
+    if combine:
+        tokens = x.shape[0]
+        if shared is not None and (
+            shared.stride(1) != 1 or shared.stride(0) % 8 != 0 or shared.data_ptr() % 16 != 0
+        ):
+            shared = shared.contiguous()
+        if steer is not None and alpha and (not steer.is_contiguous() or steer.data_ptr() % 16 != 0):
+            steer = steer.contiguous()
+        comb_acc = torch.zeros((tokens, hidden), dtype=torch.float32, device=x.device)
+        out = torch.empty((tokens, hidden), dtype=torch.bfloat16, device=x.device)
+        torch.ops.strix.raon_moe_mxfp8_wmma(
+            out,
+            act,
+            w2,
+            experts.w2_weight_scale,
+            tiles,
+            plan.max_ctas,
+            plan.tile,
+            routing.gammas,
+            0.0,
+            0.0,
+            None,
+            cfg,
+            comb_acc,
+            routing.row_token,
+            _hip_ws(x.device),
+            shared,
+            steer if alpha else None,
+            float(alpha),
+        )
+        return out, routing
+    down = torch.empty((plan.rows, hidden), dtype=torch.bfloat16, device=x.device)
+    if v2:
+        torch.ops.strix.raon_moe_mxfp8_wmma(
+            down, act, w2, experts.w2_weight_scale, tiles, plan.max_ctas, plan.tile,
+            None, 0.0, 0.0, None, cfg,
+        )
+    else:
+        torch.ops.strix.raon_moe_mxfp8_wmma(
+            down, act, w2, experts.w2_weight_scale, tiles, plan.max_ctas, plan.tile
+        )
+    return down, routing
+
+
 def routed_layout(self, x: torch.Tensor):
     """`raon1_mini._routed_layout` on `strix::raon_moe_mxfp8_wmma`: (down
     [rows, H] bf16, src2dst [T * K], weights [T, K])."""
     from strix_vllm import raon1_moe_layout as layout
-    from strix_vllm.raon1_mini import _ones
 
     experts = self.experts
     ktile = layout.is_ktile(experts)
@@ -397,30 +668,70 @@ def routed_layout(self, x: torch.Tensor):
         "libstrix: Raon1MiniMoE experts -> strix raon_moe_mxfp8_wmma (%s weights)",
         "ktile" if ktile else "row",
     )
-    routing = self.route(x, plan.tile, plan.max_ctas)
-    tiles = routing.tiles
-    w13, w2 = layout.weight(experts, "w13_weight"), layout.weight(experts, "w2_weight")
-    # Weights apply after w2 (the combine): the SiTU's gamma is 1.
-    inter, hidden = experts.w2_weight.shape[2], experts.w2_weight.shape[1]
-    act = torch.empty((plan.rows, inter), dtype=torch.float16, device=x.device)
-    torch.ops.strix.raon_moe_mxfp8_wmma(
-        act,
-        x,
-        w13,
-        experts.w13_weight_scale,
-        tiles,
-        plan.max_ctas,
-        plan.tile,
-        _ones(plan.rows, x.device),
-        float(experts.gate_cap or 0.0),
-        float(experts.up_cap or 0.0),
-        routing.row_token,
-    )
-    down = torch.empty((plan.rows, hidden), dtype=torch.bfloat16, device=x.device)
-    torch.ops.strix.raon_moe_mxfp8_wmma(
-        down, act, w2, experts.w2_weight_scale, tiles, plan.max_ctas, plan.tile
-    )
+    down, routing = _run_routed_experts(self, x, plan, ktile, combine=False)
     return down, routing.src2dst, routing.weights
+
+
+def moe_forward(self, x: torch.Tensor, alpha: float = 0.0) -> torch.Tensor:
+    """`raon1_mini.moe_forward` for prefill batches on `raon_route_layout` +
+    `raon_moe_mxfp8_wmma` with fused `w2` combine."""
+    from strix_vllm import raon1_mini
+    from strix_vllm import raon1_mini_kernels as K
+    from strix_vllm import raon1_moe_layout as layout
+
+    x = x.contiguous()
+    tokens = x.shape[0]
+    if (
+        tokens <= K.HIP_MAX_TOKENS
+        or not _combine_enabled()
+        or not _wmma_v2_ok()
+    ):
+        return _FORK["moe_forward"](self, x, alpha)
+    experts = self.experts
+    ktile = layout.is_ktile(experts)
+    plan = _plan(experts, tokens, ktile)
+    if not (moe_prefill_ok(experts, plan) and moe_combine_ok(experts, tokens)):
+        if ktile and not moe_prefill_ok(experts, plan):
+            raise RuntimeError(
+                f"Raon-1-mini experts are in the ktile layout but raon_moe_mxfp8_wmma "
+                f"refuses them (tile {plan.tile})"
+            )
+        return _FORK["moe_forward"](self, x, alpha)
+    steer = self.reasoning_effort_steering if alpha else None
+    if steer is not None and alpha and steer.dtype not in (torch.bfloat16, torch.float32):
+        return _FORK["moe_forward"](self, x, alpha)
+    late = None
+    if (
+        raon1_mini.shared_late is not raon1_mini._no_shared_late
+        and self.shared_experts is not None
+    ):
+        late = raon1_mini.shared_late(self, x)
+    shared = None
+    if self.shared_experts is not None and late is None:
+        shared = self.shared_experts(x)
+    _log_once(
+        "libstrix: Raon1MiniMoE prefill -> strix raon_moe_mxfp8_wmma fused combine (%s weights)",
+        "ktile" if ktile else "row",
+    )
+    if late is None:
+        out, _ = _run_routed_experts(
+            self, x, plan, ktile, shared=shared, steer=steer, alpha=float(alpha), combine=True
+        )
+        return out
+    out, _ = _run_routed_experts(
+        self, x, plan, ktile, shared=None, steer=None, alpha=0.0, combine=True
+    )
+    shared = late()
+    return raon1_mini._combine(
+        out,
+        _identity_sel(tokens, x.device),
+        raon1_mini._ones(tokens, x.device),
+        1,
+        True,
+        shared,
+        steer,
+        alpha,
+    )
 
 
 def register() -> None:
@@ -446,3 +757,13 @@ def register() -> None:
         if "routed_layout" not in _FORK:
             _FORK["routed_layout"] = raon1_mini._routed_layout
             raon1_mini._routed_layout = routed_layout
+        if "moe" in raon1_mini._FORK and "moe_forward" not in _FORK and _combine_enabled():
+            _FORK["moe_forward"] = raon1_mini.moe_forward
+            raon1_mini.moe_forward = moe_forward
+            try:
+                from vllm.models.raon1_mini.amd import moe
+
+                if moe.Raon1MiniMoE.forward is _FORK["moe_forward"]:
+                    moe.Raon1MiniMoE.forward = moe_forward
+            except ImportError:
+                pass

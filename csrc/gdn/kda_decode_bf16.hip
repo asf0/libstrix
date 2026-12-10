@@ -28,6 +28,7 @@
 #include <torch/all.h>
 
 #include "../strix_common.h"
+#include "raon_rda_common.h"
 
 namespace strix {
 namespace {
@@ -69,13 +70,14 @@ struct KdaArgs {
   const uint16_t* g;
   const uint16_t* beta;
   const float* vscale;
+  const uint16_t* w_raw;
   const float* a_log;
   const float* dt_bias;
   void* state;
   const int* indices;
   const int* cu_seqlens;  // null: decode (one token per request)
   const int* num_accepted;
-  int64_t qkv_row, g_row, beta_row, vs_row, state_slot, idx_row;
+  int64_t qkv_row, g_row, beta_row, vs_row, w_row, state_slot, idx_row;
   int H;
   float scale, lower_bound;
 };
@@ -136,20 +138,33 @@ __global__ __launch_bounds__(kKdaThreads) void kda_decode_kernel(const KdaArgs p
     }
     const float qn = rsqrtf(group_sum<32>(qsq) + 1e-6f) * p.scale;
     const float kn = rsqrtf(group_sum<32>(ksq) + 1e-6f);
-    const float vs = p.vscale[tok * p.vs_row + h];
+    const bool has_vscale = (p.vscale != nullptr) || (p.w_raw != nullptr);
+    float vs = 1.f;
+    if (lane == 0) {
+      const float raw_b = kda_bf(p.beta[tok * p.beta_row + h]);
+      s_beta[t] = kda_sigmoid(raw_b);
+      if (p.w_raw != nullptr) {
+        const float raw_w = kda_bf(p.w_raw[tok * p.w_row + h]);
+        vs = rda_value_scale_f32(raw_b, raw_w);
+      }
+    }
+    if (p.w_raw != nullptr) {
+      vs = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(vs), 0));
+    } else if (p.vscale != nullptr) {
+      vs = p.vscale[tok * p.vs_row + h];
+    }
     const float a = expf(p.a_log[h]);
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
       const int d = lane + 32 * i;
       s_q[t][d] = qv[i] * qn;
       s_k[t][d] = kv[i] * kn;
-      // _scale_v: bf16(v * scale), widened again.
+      // _scale_v: bf16(v * scale), widened again when v_scale or w_raw is given.
       const float v = kda_bf(row[2 * P + h * kKdaD + d]);
-      s_v[t][d] = kda_bf(kda_to_bf(v * vs));
+      s_v[t][d] = has_vscale ? kda_bf(kda_to_bf(v * vs)) : v;
       const float g = kda_bf(p.g[tok * p.g_row + h * kKdaD + d]) + p.dt_bias[h * kKdaD + d];
       s_dec[t][d] = expf(p.lower_bound * kda_sigmoid(a * g));
     }
-    if (lane == 0) s_beta[t] = kda_sigmoid(kda_bf(p.beta[tok * p.beta_row + h]));
   }
   barrier();
 
@@ -190,20 +205,21 @@ __global__ __launch_bounds__(kKdaThreads) void kda_decode_kernel(const KdaArgs p
 
 // out [T, H, 128] bf16 <- the RDA recurrence over qkv [T, 3 H 128] (post-conv
 // q | k | v, v not yet scaled), raw_g [T, H 128] (bf16, before dt_bias and the
-// gate), raw_beta [T, H] (bf16, before the sigmoid), v_scale [T, H] (fp32);
-// rows may be strided, columns contiguous. state [slots, H, 128, 128] fp32 or
-// bf16, updated in place. Decode: cu_seqlens / num_accepted absent,
-// state_indices [T] (token i = request i, read from and written to its slot).
-// Verify: state_indices [N, S], cu_seqlens [N + 1], num_accepted [N] (start
-// slot indices[n, num_accepted[n] - 1], position t written to indices[n, t]),
-// at most 8 positions per request.
+// gate), raw_beta [T, H] (bf16, before the sigmoid), optional v_scale [T, H]
+// (fp32) or optional w_raw [T, H] (bf16, computes v_scale from raw_beta and
+// w_raw in-kernel); if both are omitted, v is unscaled. Rows may be strided,
+// columns contiguous. state [slots, H, 128, 128] fp32 or bf16, updated in
+// place. Decode: cu_seqlens / num_accepted absent, state_indices [T] (token i =
+// request i, read from and written to its slot). Verify: state_indices [N, S],
+// cu_seqlens [N + 1], num_accepted [N] (start slot indices[n, num_accepted[n] -
+// 1], position t written to indices[n, t]), at most 8 positions per request.
 void kda_decode_bf16(torch::Tensor& out, const torch::Tensor& qkv, const torch::Tensor& raw_g,
-                     const torch::Tensor& raw_beta, const torch::Tensor& v_scale,
+                     const torch::Tensor& raw_beta, const std::optional<torch::Tensor>& v_scale,
                      const torch::Tensor& a_log, const torch::Tensor& dt_bias,
                      torch::Tensor& state, const torch::Tensor& state_indices,
                      const std::optional<torch::Tensor>& cu_seqlens,
                      const std::optional<torch::Tensor>& num_accepted, double scale,
-                     double lower_bound) {
+                     double lower_bound, const std::optional<torch::Tensor>& w_raw) {
   using at::ScalarType;
   TORCH_CHECK(state.dim() == 4 && state.size(2) == kKdaD && state.size(3) == kKdaD &&
                   state.stride(3) == 1 && state.stride(2) == kKdaD &&
@@ -224,9 +240,18 @@ void kda_decode_bf16(torch::Tensor& out, const torch::Tensor& qkv, const torch::
   TORCH_CHECK(raw_beta.scalar_type() == ScalarType::BFloat16 && raw_beta.dim() == 2 &&
                   raw_beta.stride(1) == 1 && raw_beta.size(0) == T && raw_beta.size(1) == H,
               "raw_beta: bf16 [T, H], contiguous columns");
-  TORCH_CHECK(v_scale.scalar_type() == ScalarType::Float && v_scale.dim() == 2 &&
-                  v_scale.stride(1) == 1 && v_scale.size(0) == T && v_scale.size(1) == H,
-              "v_scale: fp32 [T, H], contiguous columns");
+  TORCH_CHECK(!(v_scale.has_value() && w_raw.has_value()),
+              "kda_decode_bf16: pass v_scale or w_raw, not both");
+  if (v_scale.has_value()) {
+    TORCH_CHECK(v_scale->scalar_type() == ScalarType::Float && v_scale->dim() == 2 &&
+                    v_scale->stride(1) == 1 && v_scale->size(0) == T && v_scale->size(1) == H,
+                "v_scale: fp32 [T, H], contiguous columns");
+  }
+  if (w_raw.has_value()) {
+    TORCH_CHECK(w_raw->scalar_type() == ScalarType::BFloat16 && w_raw->dim() == 2 &&
+                    w_raw->stride(1) == 1 && w_raw->size(0) == T && w_raw->size(1) == H,
+                "w_raw: bf16 [T, H], contiguous columns");
+  }
   TORCH_CHECK(a_log.scalar_type() == ScalarType::Float && a_log.is_contiguous() &&
                   a_log.numel() == H,
               "A_log: contiguous fp32 [H]");
@@ -262,7 +287,9 @@ void kda_decode_bf16(torch::Tensor& out, const torch::Tensor& qkv, const torch::
                   reinterpret_cast<const uint16_t*>(qkv.data_ptr()),
                   reinterpret_cast<const uint16_t*>(raw_g.data_ptr()),
                   reinterpret_cast<const uint16_t*>(raw_beta.data_ptr()),
-                  v_scale.data_ptr<float>(),
+                  v_scale.has_value() ? v_scale->data_ptr<float>() : nullptr,
+                  w_raw.has_value() ? reinterpret_cast<const uint16_t*>(w_raw->data_ptr())
+                                    : nullptr,
                   a_log.data_ptr<float>(),
                   dt_bias.data_ptr<float>(),
                   state.data_ptr(),
@@ -272,7 +299,8 @@ void kda_decode_bf16(torch::Tensor& out, const torch::Tensor& qkv, const torch::
                   qkv.stride(0),
                   raw_g.stride(0),
                   raw_beta.stride(0),
-                  v_scale.stride(0),
+                  v_scale.has_value() ? v_scale->stride(0) : 0,
+                  w_raw.has_value() ? w_raw->stride(0) : 0,
                   state.stride(0),
                   idx_row,
                   int(H),

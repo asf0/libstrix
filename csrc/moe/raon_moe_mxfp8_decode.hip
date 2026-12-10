@@ -126,6 +126,24 @@ constexpr int rm_lds_bytes() {
   return TB * 2 * KU * 16 + kRmWaves * ROWS * (KU / 2);
 }
 
+// Weight loads with the nontemporal (streaming) hint, both kernels: 1
+// __builtin_nontemporal_load, 0 plain loads. The same bytes either way;
+// Raon-1-mini decode of 4 sequences runs 4.2 % faster with 1 (hot-A/B,
+// 3 rounds, CI +4.1 to +4.3 %; bench/model/hot_candidates/raon_moe_nt.py).
+#ifndef RAON_MOE_DEC_NT
+#define RAON_MOE_DEC_NT 1
+#endif
+
+__device__ __forceinline__ uint4 dec_load_w(const uint4* p) {
+#if RAON_MOE_DEC_NT
+  typedef uint32_t u32x4 __attribute__((ext_vector_type(4)));
+  const u32x4 v = __builtin_nontemporal_load(reinterpret_cast<const u32x4*>(p));
+  return make_uint4(v[0], v[1], v[2], v[3]);
+#else
+  return *p;
+#endif
+}
+
 template <int KU, int ROWS, bool SITU, int TB>
 __global__ __launch_bounds__(kRmThreads) void raon_moe_mxfp8_kernel(
     uint16_t* __restrict__ out, int64_t ldo, const uint16_t* act, int64_t lda,
@@ -232,7 +250,7 @@ __global__ __launch_bounds__(kRmThreads) void raon_moe_mxfp8_kernel(
   auto issue = [&](uint4 (&buf)[PJ], int p) {
     const uint4* q = wptr(p) + lane;
 #pragma unroll
-    for (int j = 0; j < PJ; ++j) buf[j] = q[j * kWave];
+    for (int j = 0; j < PJ; ++j) buf[j] = dec_load_w(q + j * kWave);
   };
   __builtin_amdgcn_sched_barrier(0);
   uint4 A[PJ], B[PJ];
@@ -546,7 +564,7 @@ __global__ __launch_bounds__(kRmThreads) void raon_moe_mxfp8_kt_kernel(
   const uint8_t* wt = w + int64_t(e) * w_es + int64_t(r0 / kKtRows) * (KT * kKtBytes);
   const uint32_t w_lane = uint32_t(((r0 % kKtRows) + wave * ROWS) * kKtCols + lane * 16);
   // Load j: K tile j / H, rows 8 (j % H) .. + 8 of the wave.
-#if RAON_MOE_DEC_BUFFER
+#if RAON_MOE_DEC_BUFFER  // (RAON_MOE_DEC_NT applies to the global loads only)
   const __amdgpu_buffer_rsrc_t w_rs =
       __builtin_amdgcn_make_buffer_rsrc(const_cast<uint8_t*>(wt), (short)0, -1, 0x31004000);
   auto load_w = [&](int kt, int h) -> uint4 {
@@ -557,7 +575,8 @@ __global__ __launch_bounds__(kRmThreads) void raon_moe_mxfp8_kt_kernel(
 #else
   const uint8_t* wl = wt + w_lane;
   auto load_w = [&](int kt, int h) -> uint4 {
-    return *reinterpret_cast<const uint4*>(wl + int64_t(kt) * kKtBytes + h * 8 * kKtCols);
+    return dec_load_w(
+        reinterpret_cast<const uint4*>(wl + int64_t(kt) * kKtBytes + h * 8 * kKtCols));
   };
 #endif
   const uint4* sg =

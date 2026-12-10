@@ -1,9 +1,10 @@
 // SPDX-License-Identifier: GPL-3.0-only
 // The GPU producer of a chain NPU program's A argument (csrc/npu/c_api.cpp,
-// "Chain programs"): bf16 activations x [rows, 2560] -> one fp32 scale per row
-// and int8 codes, scattered straight into the NPU's A arena.
+// "Chain programs"): bf16 activations x [rows, K] (K a multiple of 64, e.g.
+// 2048 or 2560) -> one fp32 scale per row and int8 codes, scattered straight
+// into the NPU's A arena.
 //
-// Scale rule (per row r over its 2560 values; the epilogue takes the scale as an
+// Scale rule (per row r over its K values; the epilogue takes the scale as an
 // fp32 value):
 //   amax        = max_k |x[r][k]|                    (exact, a bf16 value)
 //   a_scale[r]  = amax / 127                         (fp32, correctly rounded)
@@ -41,18 +42,13 @@
 namespace strix {
 namespace {
 
-constexpr int kK = 2560;
-constexpr int kKc = kK / 64;            // K chunks: 40
 constexpr int kGroupRows = 16;          // rows of one row group (two bands of 8)
 constexpr int kSlots = 12;              // row-group slots per step
 constexpr int kStreamStepBytes = 3072;  // bytes of one step in one of the 4 streams
 constexpr int kThreads = 512;
-// Output groups of a row group: 16 rows x 2560 / 16 bytes = 2560; 5 per thread.
-constexpr int kPerThread = kGroupRows * kK / 16 / kThreads;
-static_assert(kK == static_cast<int>(npu::kProgramK) && kKc == static_cast<int>(npu::kChainKc));
+constexpr int kMaxKc = 64;              // K <= 4096 (8 waves x up to 8 chunks per wave)
 static_assert(kGroupRows == static_cast<int>(npu::kChainRows));
 static_assert(4 * kStreamStepBytes == static_cast<int>(npu::kChainAStepBytes));
-static_assert(kPerThread == 5 && kThreads / 64 * kPerThread == kKc);
 
 // Abs bits of a bf16 (sign cleared). Their unsigned order is the magnitude
 // order with Inf above every finite value and NaN above Inf.
@@ -102,14 +98,16 @@ __device__ __forceinline__ uint4 load8(const uint16_t* p) {
   }
 }
 
-template <bool kVecIn>
+template <bool kVecIn, int kKc>
 __global__ __launch_bounds__(kThreads) void chain_pack_a_kernel(
     const uint16_t* __restrict__ x, int64_t ldx, int rows_live, uint8_t* __restrict__ arena,
     uint32_t steps, float* __restrict__ a_scale) {
+  static_assert(kKc % 8 == 0 && kKc <= kMaxKc);
+  constexpr int kPerThread = kKc / 8;
   __shared__ uint32_t s_amax[kGroupRows];
   const int t = threadIdx.x;
   const int e = blockIdx.x;  // row group
-  // Thread -> (h, kb, ch, band, chunk base); the five chunks are cb + 8q.
+  // Thread -> (h, kb, ch, band, chunk base); its kPerThread chunks are cb + 8q.
   const int h = t & 1, kb = (t >> 1) & 7, ch = (t >> 4) & 1, band = (t >> 5) & 1, cb = t >> 6;
   const int lr = band * 8 + h * 4 + ch * 2;  // local row of the group's even row (i even)
   const int r0 = e * kGroupRows + lr;
@@ -162,11 +160,80 @@ __global__ __launch_bounds__(kThreads) void chain_pack_a_kernel(
   }
 }
 
+template <bool kVecIn>
+__global__ __launch_bounds__(kThreads) void chain_pack_a_generic_kernel(
+    const uint16_t* __restrict__ x, int64_t ldx, int rows_live, int kc,
+    uint8_t* __restrict__ arena, uint32_t steps, float* __restrict__ a_scale) {
+  constexpr int kMaxPerThread = kMaxKc / 8;
+  __shared__ uint32_t s_amax[kGroupRows];
+  const int t = threadIdx.x;
+  const int e = blockIdx.x;
+  const int h = t & 1, kb = (t >> 1) & 7, ch = (t >> 4) & 1, band = (t >> 5) & 1, cb = t >> 6;
+  const int lr = band * 8 + h * 4 + ch * 2;
+  const int r0 = e * kGroupRows + lr;
+  const bool live0 = r0 < rows_live, live1 = r0 + 1 < rows_live;
+
+  uint4 v0[kMaxPerThread], v1[kMaxPerThread];
+  const uint16_t* x0 = x + int64_t(r0) * ldx + kb * 8;
+  const uint16_t* x1 = x0 + ldx;
+  uint32_t m0 = 0, m1 = 0;
+  for (int q = 0; q < kMaxPerThread; ++q) {
+    const int c = cb + 8 * q;
+    if (c >= kc) break;
+    const int k0 = c * 64;
+    v0[q] = live0 ? load8<kVecIn>(x0 + k0) : make_uint4(0u, 0u, 0u, 0u);
+    v1[q] = live1 ? load8<kVecIn>(x1 + k0) : make_uint4(0u, 0u, 0u, 0u);
+    m0 = max(m0, absmax_bf16x8(v0[q]));
+    m1 = max(m1, absmax_bf16x8(v1[q]));
+  }
+  if (t < kGroupRows) s_amax[t] = 0u;
+
+#pragma unroll
+  for (int s = 2; s <= 8; s <<= 1) {
+    m0 = max(m0, uint32_t(xor_shuffle_b32(int(m0), s)));
+    m1 = max(m1, uint32_t(xor_shuffle_b32(int(m1), s)));
+  }
+  barrier();  // s_amax zeroed
+  if (kb == 0) {
+    atomicMax(&s_amax[lr], m0);
+    atomicMax(&s_amax[lr + 1], m1);
+  }
+  barrier();
+  const float s0 = row_scale(s_amax[lr]), s1 = row_scale(s_amax[lr + 1]);
+  if (t < kGroupRows && e * kGroupRows + t < rows_live) a_scale[e * kGroupRows + t] = row_scale(s_amax[t]);
+  const bool q0 = s0 > 0.f, q1 = s1 > 0.f;
+
+  const int j = e % kSlots, gen = e / kSlots;
+  const int o = 2 * ((j * kc) / 24);
+  uint8_t* const base = arena + size_t(2 * band + ch) * steps * kStreamStepBytes +
+                        size_t(j * 16 + kb * 2 + h) * 16;
+  for (int q = 0; q < kMaxPerThread; ++q) {
+    const int c = cb + 8 * q;
+    if (c >= kc) break;
+    const uint32_t n = uint32_t(gen) * uint32_t(kc) + o + (c - o + kc) % kc;
+    const uint2 a = codes8(v0[q], s0, q0), b = codes8(v1[q], s1, q1);
+    *reinterpret_cast<uint4*>(base + size_t(n) * kStreamStepBytes) = make_uint4(a.x, a.y, b.x, b.y);
+  }
+}
+
+template <bool kVecIn>
+void dispatch_pack_a(dim3 grid, hipStream_t stream, const uint16_t* xp, int64_t ldx, int rows,
+                     int kc, uint8_t* arena, uint32_t steps, float* a_scale) {
+  if (kc == 40)
+    chain_pack_a_kernel<kVecIn, 40><<<grid, kThreads, 0, stream>>>(xp, ldx, rows, arena, steps, a_scale);
+  else if (kc == 32)
+    chain_pack_a_kernel<kVecIn, 32><<<grid, kThreads, 0, stream>>>(xp, ldx, rows, arena, steps, a_scale);
+  else
+    chain_pack_a_generic_kernel<kVecIn>
+        <<<grid, kThreads, 0, stream>>>(xp, ldx, rows, kc, arena, steps, a_scale);
+}
+
 void launch_pack_a(const torch::Tensor& x, uint8_t* arena, int64_t arena_len,
                    int64_t padded_rows, torch::Tensor& a_scale, const char* who) {
+  const int64_t k = x.dim() == 2 ? x.size(1) : 0;
   TORCH_CHECK(x.is_cuda() && x.scalar_type() == at::kBFloat16 && x.dim() == 2 &&
-                  x.size(1) == kK && x.stride(1) == 1,
-              who, ": x must be a CUDA bf16 [rows, 2560] tensor with unit column stride");
+                  k >= 64 && k <= kMaxKc * 64 && k % 64 == 0 && x.stride(1) == 1,
+              who, ": x must be a CUDA bf16 [rows, K] tensor (K a multiple of 64 in 64..4096) with unit column stride");
   TORCH_CHECK(a_scale.is_cuda() && a_scale.scalar_type() == at::kFloat && a_scale.is_contiguous(),
               who, ": a_scale must be a contiguous CUDA float32 tensor");
   TORCH_CHECK(padded_rows > 0 && padded_rows <= 65536 && padded_rows % kGroupRows == 0, who,
@@ -174,21 +241,23 @@ void launch_pack_a(const torch::Tensor& x, uint8_t* arena, int64_t arena_len,
   const int64_t rows = x.size(0);
   TORCH_CHECK(rows <= padded_rows, who, ": ", rows, " live rows exceed padded_rows ", padded_rows);
   TORCH_CHECK(a_scale.numel() >= rows, who, ": a_scale holds ", a_scale.numel(), " < ", rows, " rows");
-  const uint64_t need = npu::chain_a_bytes(static_cast<uint32_t>(padded_rows));
+  const auto ku = static_cast<uint32_t>(k);
+  const uint64_t need = npu::chain_a_bytes(static_cast<uint32_t>(padded_rows), ku);
   TORCH_CHECK(arena != nullptr && arena_len >= 0 && static_cast<uint64_t>(arena_len) >= need, who,
               ": A arena of ", arena_len, " bytes, the program reads ", need);
   TORCH_CHECK(reinterpret_cast<uintptr_t>(arena) % 16 == 0, who, ": A arena must be 16-byte aligned");
-  const uint32_t steps = npu::chain_steps(static_cast<uint32_t>(padded_rows));
+  const uint32_t steps = npu::chain_steps(static_cast<uint32_t>(padded_rows), ku);
+  const int kc = static_cast<int>(k / 64);
   const auto* xp = reinterpret_cast<const uint16_t*>(x.data_ptr());
   const bool vec = reinterpret_cast<uintptr_t>(xp) % 16 == 0 && (rows <= 1 || x.stride(0) % 8 == 0);
   const dim3 grid(static_cast<unsigned>(padded_rows / kGroupRows));
   const hipStream_t stream = at::hip::getCurrentHIPStream();
   if (vec)
-    chain_pack_a_kernel<true><<<grid, kThreads, 0, stream>>>(xp, x.stride(0), int(rows), arena, steps,
-                                                             a_scale.data_ptr<float>());
+    dispatch_pack_a<true>(grid, stream, xp, x.stride(0), int(rows), kc, arena, steps,
+                          a_scale.data_ptr<float>());
   else
-    chain_pack_a_kernel<false><<<grid, kThreads, 0, stream>>>(xp, x.stride(0), int(rows), arena, steps,
-                                                              a_scale.data_ptr<float>());
+    dispatch_pack_a<false>(grid, stream, xp, x.stride(0), int(rows), kc, arena, steps,
+                           a_scale.data_ptr<float>());
 }
 
 }  // namespace

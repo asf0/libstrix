@@ -35,8 +35,21 @@ _W4_GROUP = 32
 # logprob gaps of 0.7-1.0 flipped). 16 rows: one request's verify with up to
 # 15 drafts, two with 7.
 _W4_MAX_ROWS = 16
+# 17..64 rows (multi-request / DFlash verify) stream the same int4-g32 copy
+# through strix::w4a16_stream_gemm instead of falling back to bf16.
+_W4_STREAM_MAX_ROWS = 64
 # wvSplitK_int4_g takes 1-8 rows; larger batches run in slices of 8.
 _W4_VLLM_ROWS = 8
+
+
+def _log_once(msg: str, *args) -> None:
+    if torch.compiler.is_compiling():
+        return
+    try:
+        from vllm.logger import init_logger
+    except ImportError:
+        return
+    init_logger(f"vllm.{__name__}").info_once(msg, *args)
 
 
 def register() -> None:
@@ -330,8 +343,9 @@ def _register_draft_head() -> None:
         if w8 is None or not dense_w8.skinny_ok(x_2d.size(0), w8[0]):
             return bf16_logits(self, hidden_states)
         w_q, w_s, group, cu = w8
-        return torch.ops.vllm.strix_dense_w8_apply(
-            x_2d, self.lm_head.weight, w_q, w_s, None, cu, group
+        return torch.ops.strix.dense_w8(
+            x_2d, self.lm_head.weight, w_q, w_s, None, cu, group,
+            bool(dense_w8._STREAM["on"]),
         )
 
     dspark.Inkling2DSparkModel.compute_base_logits = compute_base_logits
@@ -377,7 +391,9 @@ def _register_moe() -> None:
         from strix_vllm import inkling2_moe
     except ImportError:
         return
-    moe.Inkling2MoE.forward = inkling2_moe.moe_forward
+    if moe.Inkling2MoE.forward is not inkling2_moe.moe_forward:
+        inkling2_moe._FORK_FORWARD = moe.Inkling2MoE.forward
+        moe.Inkling2MoE.forward = inkling2_moe.moe_forward
 
 
 def _w4_skinny_ok() -> bool:
@@ -408,6 +424,42 @@ def _w4_gemm(x_2d: torch.Tensor, w_q: torch.Tensor, w_s: torch.Tensor, cu: int) 
             x_2d, w_q, w_s, None, _W4_GROUP, _w4_skinny_cfg(x_2d.size(0), w_q.size(0))
         )
     return _wvsplitk_int4(x_2d, w_q, w_s, cu)
+
+
+def _w4_stream_ok(x_2d: torch.Tensor, w_q: torch.Tensor, w_s: torch.Tensor) -> bool:
+    """Whether strix::w4a16_stream_gemm takes this 17..64-row call on the
+    int4-g32 copy: op enabled and present, K % 256 == 0, x bf16/fp16 matching
+    scales, 16-byte aligned int8 w_q, and scales aligned to 2 * (256 // group)."""
+    if disabled("w4a16_stream") or not hasattr(torch.ops.strix, "w4a16_stream_gemm"):
+        return False
+    k = x_2d.size(1)
+    gps = 256 // _W4_GROUP
+    return (
+        x_2d.dtype in (torch.bfloat16, torch.float16)
+        and w_s.dtype == x_2d.dtype
+        and k % 256 == 0
+        and w_q.dtype == torch.int8
+        and w_q.dim() == 2
+        and w_q.stride(1) == 1
+        and w_q.stride(0) % 16 == 0
+        and w_q.data_ptr() % 16 == 0
+        and w_s.dim() == 2
+        and w_s.stride(1) == 1
+        and w_s.stride(0) % gps == 0
+        and w_s.data_ptr() % (2 * gps) == 0
+    )
+
+
+def _w4_stream_gemm(x_2d: torch.Tensor, w_q: torch.Tensor, w_s: torch.Tensor) -> torch.Tensor:
+    """`x_2d @ W.T` on strix::w4a16_stream_gemm (17..64 rows on the int4-g32
+    copy, avoiding the bf16 cliff past `_W4_MAX_ROWS`)."""
+    if x_2d.stride(1) != 1 or x_2d.stride(0) % 8 or x_2d.data_ptr() % 16:
+        x_2d = x_2d.clone(memory_format=torch.contiguous_format)
+    _log_once(
+        "libstrix: Inkling2 inkling2_linear 17..64 rows -> strix::w4a16_stream_gemm (group %d)",
+        _W4_GROUP,
+    )
+    return torch.ops.strix.w4a16_stream_gemm(x_2d, w_q, w_s, None, _W4_GROUP, -1)
 
 
 def _wvsplitk_int4(x_2d: torch.Tensor, w_q: torch.Tensor, w_s: torch.Tensor, cu: int) -> torch.Tensor:
@@ -466,11 +518,15 @@ def _register_linear() -> None:
     def inkling2_linear(x: torch.Tensor, weight: torch.Tensor) -> torch.Tensor:
         base = weight if weight._base is None else weight._base
         x_2d = x.reshape(-1, x.shape[-1])
+        m = x_2d.size(0)
         if _W4 and base.size(1) % _W4_GROUP == 0:
             # Made at first use (the profile run), whatever the row count.
             w_q, w_s, cu = _w4_slice(base, weight)
-            if x_2d.size(0) <= _W4_MAX_ROWS:
+            if 1 <= m <= _W4_MAX_ROWS:
                 out = _w4_gemm(x_2d, w_q, w_s, cu)
+                return out.reshape(*x.shape[:-1], weight.size(0))
+            if _W4_MAX_ROWS < m <= _W4_STREAM_MAX_ROWS and _w4_stream_ok(x_2d, w_q, w_s):
+                out = _w4_stream_gemm(x_2d, w_q, w_s)
                 return out.reshape(*x.shape[:-1], weight.size(0))
         entry = dense_w8.lookup(base)
         # Past the skinny rows, strix::w8a16_stream_gemm where dense_w8's
@@ -516,12 +572,13 @@ def _register_qkv_rows(attention) -> None:
     int4 GEMVs of it (6552 + 1024 + 1024 rows on Inkling 2 Mini, the k and v
     ones 7.5 us for 1.3 MB each). When the inputs are the rows of one
     (3, T, D) tensor (they are: the AttnRes mixes and the loop blend write
-    them that way), one strix::w4a16_skinny_gemm of all 3T rows against the
-    whole `qkvr` copy reads the same weight bytes once, and the q-side
-    columns of rows [0, T), k of [T, 2T) and v of [2T, 3T) are the separate
-    calls' outputs bitwise (`_w4_gemm`); the other products are discarded.
-    Off with STRIX_DISABLE=inkling2_w4_qkv or inkling2_w4_skinny."""
-    if disabled("inkling2_w4_qkv") or not _W4 or not _w4_skinny_ok():
+    them that way), one int4 GEMM of all 3T rows against the whole `qkvr`
+    copy reads the same weight bytes once (`strix::w4a16_skinny_gemm` for
+    3T <= 16, `strix::w4a16_stream_gemm` for 17 <= 3T <= 64, covering T <= 21
+    including 1- and 2-req DFlash 2 verify), and the q-side columns of rows
+    [0, T), k of [T, 2T) and v of [2T, 3T) are kept; the other products are
+    discarded. Off with STRIX_DISABLE=inkling2_w4_qkv."""
+    if disabled("inkling2_w4_qkv") or not _W4:
         return
     cls = getattr(attention, "Inkling2Attention", None)
     if cls is None or not hasattr(cls, "_project"):
@@ -529,14 +586,13 @@ def _register_qkv_rows(attention) -> None:
     port_project = cls._project
 
     def _project(self, x_q, x_k, x_v):
-        if x_k is x_q and x_v is x_q or not _w4_skinny_ok():
+        if x_k is x_q and x_v is x_q:
             return port_project(self, x_q, x_k, x_v)
         weight = self.qkvr.weight
         t = x_q.shape[0]
-        stacked = _stacked_rows(x_q, x_k, x_v) if 3 * t <= 16 else None
+        stacked = _stacked_rows(x_q, x_k, x_v) if 0 < 3 * t <= _W4_STREAM_MAX_ROWS else None
         if (
             stacked is None
-            or t > _W4_MAX_ROWS
             or weight._base is not None
             or weight.size(1) % _W4_GROUP
         ):
@@ -544,7 +600,15 @@ def _register_qkv_rows(attention) -> None:
         q_side, kv_size = sum(self.split_sizes[:4]), self.split_sizes[4]
         k_end = q_side + kv_size
         w_q, w_s, cu = _w4_copy(weight)
-        out = _w4_gemm(stacked, w_q[: k_end + kv_size], w_s[: k_end + kv_size], cu)
+        w_q_s, w_s_s = w_q[: k_end + kv_size], w_s[: k_end + kv_size]
+        if 3 * t <= _W4_MAX_ROWS:
+            if not _w4_skinny_ok():
+                return port_project(self, x_q, x_k, x_v)
+            out = _w4_gemm(stacked, w_q_s, w_s_s, cu)
+        elif _w4_stream_ok(stacked, w_q_s, w_s_s):
+            out = _w4_stream_gemm(stacked, w_q_s, w_s_s)
+        else:
+            return port_project(self, x_q, x_k, x_v)
         projected = out[:t, : sum(self.q_side_splits)]
         k = out[t : 2 * t, q_side:k_end]
         v = out[2 * t :, k_end : k_end + kv_size]
@@ -563,9 +627,7 @@ def _w4_copy(base: torch.Tensor) -> tuple:
     entry = _W4_COPIES.get(base.data_ptr())
     if entry is not None:
         return entry
-    from vllm.model_executor.kernels.linear.mixed_precision.rdna_hybrid_w4a16 import (
-        pack_skinny_int4,
-    )
+    from strix_vllm.linear import pack_skinny_int4
     from vllm.utils.platform_utils import num_compute_units
 
     n, k = base.shape
@@ -573,11 +635,12 @@ def _w4_copy(base: torch.Tensor) -> tuple:
     scale = torch.empty((n, k // _W4_GROUP), dtype=base.dtype, device=base.device)
     for r0 in range(0, n, 16384):
         wf = base[r0 : r0 + 16384].float().view(-1, k // _W4_GROUP, _W4_GROUP)
-        s = (wf.abs().amax(-1) / 7.0).clamp_min(1e-12)
+        s = (wf.abs().amax(-1) / 7.0).to(base.dtype)
+        s = torch.where(s == 0, torch.ones_like(s), s)
         q[r0 : r0 + 16384] = (
-            torch.round(wf / s[..., None]).clamp(-8, 7).view(-1, k) + 8
+            torch.round(wf / s.float()[..., None]).clamp(-8, 7).view(-1, k) + 8
         ).to(torch.int32)
-        scale[r0 : r0 + 16384] = s.to(base.dtype)
+        scale[r0 : r0 + 16384] = s
     entry = (pack_skinny_int4(q), scale, num_compute_units())
     del q
     _W4_COPIES[base.data_ptr()] = entry

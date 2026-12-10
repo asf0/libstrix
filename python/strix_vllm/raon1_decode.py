@@ -3,9 +3,10 @@
 
 The fork serves Raon's 7 NoPE MLA layers on vLLM's Triton MLA backend
 (`TritonMLAImpl.forward_mqa`: the absorbed query [ql_nope 512 | q_pe 64] per
-row and head over one latent KV head, bf16 cache rows of 576, split-KV
-Triton kernels with as many splits as max_model_len allows, 80 in the served
-graphs). Plain decode (one row per request) and speculative verify (1 + k
+row and head over one latent KV head, bf16 cache rows of 576 or
+int8_per_token_head rows of 584 bytes ([kv_c 512 | k_pe 64] int8 and their
+fp32 scale pair), split-KV Triton kernels with as many splits as
+max_model_len allows, 80 in the served graphs). Plain decode (one row per request) and speculative verify (1 + k
 rows per request, causal) both come through it. `mla_decode` runs that call
 on `strix::mla_decode_bf16` for the layers of `Raon1MiniMLA` only (their
 impl is marked when the module is built); the fork's W_UK absorption before
@@ -15,9 +16,12 @@ The workgroup grid is fixed by (requests, query tokens per request) and a
 split count chosen on the host from those and the static max_model_len, never
 from a sequence length: the key segment per workgroup is derived from each
 request's seq_len on the device, so a captured graph serves every context
-length. Other geometries (fp8 / fp16 caches, sliding windows, decode context
-parallel, VLLM_BATCH_INVARIANT, latent dims other than 512 + 64) keep the
-fork's Triton kernels.
+length. On the int8 cache the kernel widens each row's latent to bf16
+integers and applies its scale to the score and to P (the pe slice is
+rescaled to the latent's scale while widening), so it reads half the bytes
+per key with bf16 queries and arithmetic. Other geometries (fp8 / fp16
+caches, sliding windows, decode context parallel, VLLM_BATCH_INVARIANT,
+latent dims other than 512 + 64) keep the fork's Triton kernels.
 
 STRIX_DISABLE=mla_decode (or all) keeps them for Raon too.
 """
@@ -28,6 +32,8 @@ import torch
 
 LATENT = 512
 ROPE = 64
+# int8_per_token_head cache row: the int8 latent and pe, then two fp32 scales.
+INT8_ROW_BYTES = LATENT + ROPE + 8
 # Query rows per workgroup (csrc/attn/mla_decode_bf16.hip: 16 x kDecodeMT
 # for plain decode, 16 x RAON_MLA_VERIFY_TILES for verify rows).
 BLOCK_ROWS = 48
@@ -134,7 +140,8 @@ def mla_decode(
     splits: int | None = None,
 ) -> torch.Tensor:
     """Absorbed MLA attention of B = N * qlen query rows ([B, H, 512] +
-    [B, H, 64]) over the paged latent cache [blocks, block_size, 576]:
+    [B, H, 64]) over the paged latent cache [blocks, block_size, 576] bf16
+    (or the int8_per_token_head cache [blocks, block_size, 584] int8):
     [B, H, 512] bf16 (lse: optional [B, H] fp32, natural log)."""
     rows, heads = q_nope.shape[0], q_nope.shape[1]
     if out is None:
@@ -174,6 +181,28 @@ def split_query(q) -> tuple[torch.Tensor, torch.Tensor] | None:
     return q[..., :LATENT], q[..., LATENT:]
 
 
+def cache_ok(kv_cache: torch.Tensor, kv_cache_dtype: str) -> bool:
+    """A paged latent cache the kernel reads: bf16 rows of 576 (16-byte
+    aligned), or int8_per_token_head rows of 584 bytes (8-byte aligned)."""
+    if kv_cache.dim() != 3 or kv_cache.stride(2) != 1 or kv_cache.shape[1] % 16:
+        return False
+    if kv_cache.dtype == torch.bfloat16:
+        return (
+            kv_cache.shape[2] == LATENT + ROPE
+            and kv_cache.stride(0) % 8 == 0
+            and kv_cache.stride(1) % 8 == 0
+            and kv_cache.data_ptr() % 16 == 0
+        )
+    return (
+        kv_cache.dtype == torch.int8
+        and kv_cache_dtype == "int8_per_token_head"
+        and kv_cache.shape[2] == INT8_ROW_BYTES
+        and kv_cache.stride(0) % 8 == 0
+        and kv_cache.stride(1) % 8 == 0
+        and kv_cache.data_ptr() % 8 == 0
+    )
+
+
 def mla_decode_ok(impl, q_nope, q_pe, kv_cache, attn_metadata) -> bool:
     from vllm import envs
 
@@ -193,14 +222,7 @@ def mla_decode_ok(impl, q_nope, q_pe, kv_cache, attn_metadata) -> bool:
         _rows_ok(q_nope, LATENT)
         and _rows_ok(q_pe, ROPE)
         and tuple(q_pe.shape[:2]) == tuple(q_nope.shape[:2])
-        and kv_cache.dtype == torch.bfloat16
-        and kv_cache.dim() == 3
-        and kv_cache.shape[2] == LATENT + ROPE
-        and kv_cache.stride(2) == 1
-        and kv_cache.stride(0) % 8 == 0
-        and kv_cache.stride(1) % 8 == 0
-        and kv_cache.shape[1] % 16 == 0
-        and kv_cache.data_ptr() % 16 == 0
+        and cache_ok(kv_cache, getattr(impl, "kv_cache_dtype", "auto"))
         and nseq > 0
         and rows % nseq == 0
         and seq_lens.dtype == torch.int32
@@ -227,7 +249,10 @@ def make_forward_mqa(fork, raon_only: bool = True):
         ):
             _log_once("libstrix: MLA decode -> fork Triton (geometry)")
             return fork(self, q, kv_c_and_k_pe_cache, attn_metadata, layer)
-        _log_once("libstrix: MLA decode -> strix mla_decode_bf16")
+        _log_once(
+            "libstrix: MLA decode -> strix mla_decode_bf16 (%s KV)",
+            "int8" if kv_c_and_k_pe_cache.dtype == torch.int8 else "bf16",
+        )
         decode = attn_metadata.decode
         max_len = self._vllm_config.model_config.max_model_len
         out = mla_decode(

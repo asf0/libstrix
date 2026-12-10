@@ -308,17 +308,17 @@ def _kda_write_gate(geo: _Kda, rows: int, opts: Options) -> Timing:
         notes.insert(0, f"no strix path: {what}")
     else:
         if folded:
-            t.strix_kernel = f"rda_value_scale (Triton; the multiply folded into {what})"
+            t.strix_kernel = f"raon_rda_value_scale (HIP; the multiply folded into {what})"
         else:
-            t.strix_kernel = f"rda_value_scale + rda_scale_v (Triton; {what})"
-        t.backend = TRITON
+            t.strix_kernel = f"raon_rda_value_scale + raon_rda_scale_v (HIP; {what})"
+        t.backend = HIP
         notes.insert(0, "strix: the plugin's raon1_rda_vscale (STRIX_DISABLE=raon1_rda_vscale)")
 
         def strix_launch():
             for v, b, w, _ in sets:
-                scale = K.rda_value_scale(b, w)
+                scale = K.rda_value_scale_hip(b, w)
                 if not folded:
-                    K.rda_scale_v(v.view(rows, -1), scale, geo.dv)
+                    K.rda_scale_v_hip(v.view(rows, -1), scale, geo.dv)
 
         _timed(strix_launch, rows, opts, copies, t, notes, "strix")
     t.note = "; ".join(notes)

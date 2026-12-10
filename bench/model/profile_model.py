@@ -183,6 +183,17 @@ def main() -> None:
         "(engram_config={'disk_offload': True})",
     )
     p.add_argument(
+        "--engram-config",
+        help="JSON engram_config, e.g. the recipe's "
+        "'{\"disk_offload\": false, \"cpu_offload\": false}'; overrides "
+        "--engram-disk-offload",
+    )
+    p.add_argument(
+        "--trust-remote-code",
+        action="store_true",
+        help="Qwen4-35B-A3B: its tokenizer is remote code, as in the recipes",
+    )
+    p.add_argument(
         "--use-replayssm",
         action="store_true",
         help="one GDN state per request under speculation, as the Qwen GDN "
@@ -262,12 +273,19 @@ def main() -> None:
         # Per-request token timestamps (RequestOutput.metrics) for DECODE lines.
         disable_log_stats=False,
         enforce_eager=args.enforce_eager,
+        trust_remote_code=args.trust_remote_code,
         **(
             {"compilation_config": json.loads(args.compilation_config)}
             if args.compilation_config
             else {}
         ),
-        **({"engram_config": {"disk_offload": True}} if args.engram_disk_offload else {}),
+        **(
+            {"engram_config": json.loads(args.engram_config)}
+            if args.engram_config
+            else {"engram_config": {"disk_offload": True}}
+            if args.engram_disk_offload
+            else {}
+        ),
         **({"use_replayssm": True} if args.use_replayssm else {}),
         speculative_config=spec_arg,
         profiler_config=(

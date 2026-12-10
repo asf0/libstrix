@@ -1,5 +1,6 @@
 // SPDX-License-Identifier: GPL-3.0-only
-// Qwen4-35B-A3B hyper-connection combine_and_mix for decode (1-8 rows), on
+// Qwen4-35B-A3B / Qwen3.8-Flash-Next hyper-connection combine_and_mix for
+// decode (1-8 rows), on
 // dense_w8's int8 copies of the HC weights, in two kernels (three at 7-8 rows) instead of five
 // (hc_combine_norm, the down GEMV, hc_silu, the up GEMV, hc_gate_mix):
 //
@@ -21,7 +22,10 @@
 // Block 0 writes down (the next combine's injection is a column slice of it).
 //
 // Weights are uint8b128 (int8 + 128) with bf16 scales per 128 columns, rows
-// padded to any stride (dense_w8's layout). C, L multiples of 512 / 128.
+// padded to any stride (dense_w8's layout); Wu may have one scale per row
+// instead (dense_w8's per-channel copy when L % 128 != 0: Flash-Next's 320).
+// C a multiple of 512, L of 16. A final mixer (use_combine=False) is the same
+// call with ND = L: its down has no injection rows.
 #include <ATen/hip/HIPContext.h>
 #include <torch/all.h>
 
@@ -359,7 +363,7 @@ __global__ __launch_bounds__(kHcThreads) void hc_dec_up_kernel(
     uint16_t* __restrict__ y, uint16_t* __restrict__ down_out,
     const float* __restrict__ part, const uint16_t* __restrict__ xn,
     const uint8_t* __restrict__ wu, const uint16_t* __restrict__ wu_s, int C, int L, int ND,
-    int64_t ld_y, int64_t ld_down, int64_t ld_xn, int64_t ld_wu, int64_t ld_wus) {
+    int64_t ld_y, int64_t ld_down, int64_t ld_xn, int64_t ld_wu, int64_t ld_wus, int wus_shift) {
   extern __shared__ __attribute__((aligned(16))) uint32_t s_low[];  // [M][L/2] fp16x2
   __shared__ float s_gate[kHcThreads / kWave][M][16];
   const int tid = threadIdx.x, lane = tid % kWave, wave = tid / kWave;
@@ -381,7 +385,7 @@ __global__ __launch_bounds__(kHcThreads) void hc_dec_up_kernel(
       const int sg = q * 16 + seg;
       if (sg < nseg) {
         wq[i][q] = hc_load_nt(wu + int64_t(r) * ld_wu + sg * 16);
-        ws[i][q] = wu_s[int64_t(r) * ld_wus + (sg * 16) / kHcGroup];
+        ws[i][q] = wu_s[int64_t(r) * ld_wus + ((sg * 16) >> wus_shift)];
       }
     }
   }
@@ -475,7 +479,8 @@ __global__ __launch_bounds__(kHcThreads) void hc_dec_up_kernel(
 // res_out, xn_out: [M, 4C] bf16; down_out: [M, ND] bf16; y: [M, C] bf16;
 // part: [4, M, ND] fp32 workspace. residual [M, 4C], block_output [M, C],
 // injection [M, >= 4] (a column slice), norm_w [4C] bf16; wd [ND, >= 4C]
-// uint8b128 with wd_s [ND, 4C / 128] bf16; wu [4C, >= L] with wu_s [4C, L / 128].
+// uint8b128 with wd_s [ND, 4C / 128] bf16; wu [4C, >= L] with wu_s [4C, L / 128]
+// (L = 128 x its columns), or wu [4C, L] with wu_s [4C] (one scale per row).
 void hc_dec_mix(torch::Tensor& res_out, torch::Tensor& xn_out, torch::Tensor& down_out,
                 torch::Tensor& y, torch::Tensor& part, const torch::Tensor& residual,
                 const torch::Tensor& block_output, const torch::Tensor& injection,
@@ -483,10 +488,15 @@ void hc_dec_mix(torch::Tensor& res_out, torch::Tensor& xn_out, torch::Tensor& do
                 const torch::Tensor& wd_s, const torch::Tensor& wu,
                 const torch::Tensor& wu_s, double eps) {
   const int64_t M = residual.size(0), D = residual.size(1);
-  const int64_t C = D / kHcStreams, ND = wd.size(0), L = wu_s.size(1) * kHcGroup;
+  const bool wu_rows = wu_s.dim() == 1;  // one scale per Wu row
+  const int64_t C = D / kHcStreams, ND = wd.size(0);
+  const int64_t L = wu_rows ? wu.size(1) : wu_s.size(1) * kHcGroup;
   TORCH_CHECK(M >= 1 && M <= 8, "hc_dec_mix: 1-8 rows, got ", M);
   TORCH_CHECK(D % kHcStreams == 0 && C % 512 == 0 && C <= 4096, "hc_dec_mix: 4C with C % 512 == 0, C <= 4096");
-  TORCH_CHECK(L % kHcGroup == 0 && L <= 512 && L <= ND, "hc_dec_mix: low rank L % 128 == 0, <= 512");
+  TORCH_CHECK(L % 16 == 0 && L > 0 && L <= 512 && L <= ND,
+              "hc_dec_mix: low rank L % 16 == 0, <= 512, <= down rows");
+  TORCH_CHECK(wu_rows ? wu_s.size(0) == D : (wu_s.dim() == 2 && wu_s.size(0) == D),
+              "hc_dec_mix: wu_s [4C, L / 128] or [4C]");
   TORCH_CHECK(ND % kHcRowsA == 0 && ND <= 544, "hc_dec_mix: down rows % 16 == 0, <= 544");
   TORCH_CHECK(C % kHcColsB == 0, "hc_dec_mix: C % 32 == 0");
   for (const torch::Tensor* t : std::initializer_list<const torch::Tensor*>{
@@ -535,7 +545,7 @@ void hc_dec_mix(torch::Tensor& res_out, torch::Tensor& xn_out, torch::Tensor& do
     if (!HC_SKIP_B) hc_dec_up_kernel<_M><<<dim3(C / kHcColsB), kHcThreads, lds_b, stream>>>(                   \
         o16(y), o16(down_out), part.data_ptr<float>(), u16(xn_out), wu.data_ptr<uint8_t>(),    \
         u16(wu_s), int(C), int(L), int(ND), y.stride(0), down_out.stride(0), xn_out.stride(0), \
-        wu.stride(0), wu_s.stride(0));                                                         \
+        wu.stride(0), wu_rows ? 1 : wu_s.stride(0), wu_rows ? 30 : 7);                         \
     break;
   switch (M) {
     HC_DEC_LAUNCH(1)

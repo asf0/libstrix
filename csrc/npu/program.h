@@ -53,20 +53,30 @@ enum class CType : int {
   Int16 = 1,  // C16: the consumer computes bf16(C16 * 2^shift * a_scale[row] * b_scale[col])
 };
 
-inline constexpr std::uint32_t kProgramK = 2560;            // GEMM inputs of every program
+inline constexpr std::uint32_t kProgramK = 2560;            // default GEMM input width
+inline constexpr std::uint32_t kMinChainK = 1536;           // smallest K the chain array supports (24 chunks)
+inline constexpr std::uint32_t kMaxChainK = 3200;           // largest K fitting two column tiles in a mem tile
 inline constexpr std::uint32_t kChainPanelN = 1200;         // 15 column tiles of 80
 inline constexpr std::uint32_t kChainRows = 16;             // row granularity (two bands of 8)
-inline constexpr std::uint32_t kChainKc = kProgramK / 64;   // K chunks: 40
+inline constexpr std::uint32_t kChainKc = kProgramK / 64;   // default K chunks: 40
 inline constexpr std::uint32_t kChainAStepBytes = 12288;    // A bytes per step (both bands)
-inline constexpr std::uint64_t kChainBPanelBytes = 15ull * kProgramK * 80;  // 3,072,000
+inline constexpr std::uint64_t kChainBPanelBytes = 15ull * kProgramK * 80;  // 3,072,000 at K = 2560
+constexpr bool valid_chain_k(std::uint32_t k) {
+  return k >= kMinChainK && k <= kMaxChainK && k % 128 == 0;
+}
+constexpr std::uint32_t chain_kc(std::uint32_t k = kProgramK) { return k / 64; }
+constexpr std::uint64_t chain_b_panel_bytes(std::uint32_t k = kProgramK) {
+  return 15ull * k * 80;
+}
 // Steps of a chain command: G = rows / 16 row groups per worker, 12 slots,
 // slot j starting at step 2 * floor(j * kc / 24) of each kc-step pass.
-constexpr std::uint32_t chain_steps(std::uint32_t rows) {
+constexpr std::uint32_t chain_steps(std::uint32_t rows, std::uint32_t k = kProgramK) {
+  const std::uint32_t kc = chain_kc(k);
   const std::uint32_t last = rows / kChainRows - 1;
-  return kChainKc * (last / 12) + 2 * ((last % 12) * kChainKc / 24) + kChainKc;
+  return kc * (last / 12) + 2 * ((last % 12) * kc / 24) + kc;
 }
-constexpr std::uint64_t chain_a_bytes(std::uint32_t rows) {
-  return std::uint64_t{chain_steps(rows)} * kChainAStepBytes;
+constexpr std::uint64_t chain_a_bytes(std::uint32_t rows, std::uint32_t k = kProgramK) {
+  return std::uint64_t{chain_steps(rows, k)} * kChainAStepBytes;
 }
 
 // Panels of a shape: 14 / 12 (pitch 16800 / 14400).

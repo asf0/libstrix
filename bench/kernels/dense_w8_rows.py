@@ -14,7 +14,6 @@ import argparse
 import strix  # noqa: F401  (registers torch.ops.strix)
 import torch
 
-from strix_vllm.dense_w8 import _quantize
 
 # Qwen3.8-Flash-Next bf16 linears (N, K): GDN in_proj_qkvz and out_proj, QSA
 # qkv and o_proj, shared expert gate_up, LM head.
@@ -54,7 +53,7 @@ def main() -> None:
     print(f"{'layer':16} {'rows':>4} {'int8 us':>9} {'bf16 us':>9} {'speedup':>8} {'err':>7}")
     for name, (n, k) in SHAPES.items():
         w = (torch.randn(n, k, device="cuda") * 0.02).to(torch.bfloat16)
-        w_q, w_s, group = _quantize(w)
+        w_q, w_s, group = torch.ops.strix.dense_w8_quantize(w)
         for m in (int(x) for x in args.rows.split(",")):
             x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
             want = (x.float() @ w.float().t())

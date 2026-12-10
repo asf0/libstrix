@@ -166,7 +166,7 @@ def bench_decode(shapes, iters, rows_w, kt_w, scales, dec_lib, noise) -> None:
     router = (torch.randn(E, H, device="cuda", generator=gen) * 0.02).bfloat16()
     bias = torch.zeros(E, device="cuda")
     print(f"\nDecode experts (w13 + SiTU, w2; route excluded), us\n"
-          f"{'shape':>6} {'tok':>4} {'exp':>4} {'tb':>3} {'gemv rows':>10} {'gemv kt':>9} "
+          f"{'shape':>6} {'tok':>4} {'exp':>4} {'tb':>3} "
           f"{'hip rows':>9} {'hip kt':>8} {'floor':>8} {'kt/floor':>8} {'best':>9}  check")
     for shape in shapes:
         reqs, per = (int(v) for v in shape.split("x"))
@@ -174,16 +174,10 @@ def bench_decode(shapes, iters, rows_w, kt_w, scales, dec_lib, noise) -> None:
         base = torch.randn(reqs, 1, H, device="cuda", generator=gen)
         x = (base + noise * torch.randn(reqs, per, H, device="cuda", generator=gen)).reshape(-1, H)
         x = x.bfloat16().contiguous()
-        ids, _ = K.route_decode(x, router, bias, TOPK, 1.0)
+        ids, _ = K.route_hip(x, router, bias, TOPK, 1.0)
         distinct = int(ids.unique().numel())
         floor = distinct * EXPERT_BYTES / FLOOR_GBS / 1e3
         tb = K.expert_tb(tokens)
-
-        def gemv(a13, a2):
-            def fn():
-                act = K.expert_gemv(x, ids, a13, s13, TOPK, True, (4.0, 25.0))
-                return act, K.expert_gemv(act, ids, a2, s2, TOPK, False)
-            return fn
 
         def hip(op, a13, a2):
             def fn():
@@ -196,11 +190,6 @@ def bench_decode(shapes, iters, rows_w, kt_w, scales, dec_lib, noise) -> None:
 
         check = []
         cols = {}
-        if tokens <= K.GEMV_MAX_TOKENS:
-            g_r, g_k = gemv(w13, w2)(), gemv(k13, k2)()
-            check.append(f"gemv kt {'bitwise' if torch.equal(g_r[1], g_k[1]) else 'DIFFERS'}")
-            cols["gemv rows"] = _time(gemv(w13, w2), iters)
-            cols["gemv kt"] = _time(gemv(k13, k2), iters)
         h_r = hip(builtin, w13, w2)()
         cols["hip rows"] = _time(hip(builtin, w13, w2), iters)
         kt_op = side if side is not None else builtin
@@ -217,7 +206,7 @@ def bench_decode(shapes, iters, rows_w, kt_w, scales, dec_lib, noise) -> None:
 
         best = min(cols, key=cols.get)
         kt_floor = f"{cols['hip kt'] / floor:8.2f}" if "hip kt" in cols else f"{'-':>8}"
-        print(f"{shape:>6} {tokens:4d} {distinct:4d} {tb:3d} {c('gemv rows', 10)} {c('gemv kt', 9)} "
+        print(f"{shape:>6} {tokens:4d} {distinct:4d} {tb:3d} "
               f"{c('hip rows', 9)} {c('hip kt', 8)} {floor:8.1f} {kt_floor} {best:>9}  "
               f"{'; '.join(check)}")
 

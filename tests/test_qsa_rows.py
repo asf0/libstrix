@@ -130,6 +130,74 @@ def test_hook_converts_and_matches_vllm(dtype, reqs, union_max, monkeypatch):
     torch.testing.assert_close(got.float(), want.float(), rtol=3e-2, atol=3e-2)
 
 
+@pytest.mark.parametrize("dtype", ["fp8", "int8", "bf16"])
+@pytest.mark.parametrize(
+    "req_rows,expect",
+    [
+        (8, ["qsa_union_attn_bf16"] * 3),
+        # requests of 17, 17 and 16 rows: the last one per row
+        (17, ["qsa_union_attn_bf16", "qsa_union_attn_bf16", "qsa_rows_attn_bf16"]),
+        (64, ["qsa_rows_attn_bf16"]),  # one run of small requests
+    ],
+)
+def test_union_batch_matches_vllm(dtype, req_rows, expect, monkeypatch):
+    """STRIX_ENABLE=qsa_union_batch: a batched chunk takes the union kernel per
+    request of at least _UNION_REQ_ROWS rows and the per-row kernel for runs of
+    smaller ones, matching vLLM's kernel on the same cache."""
+    ops = pytest.importorskip("vllm.models.qwen4_exp.amd.ops.qsa")
+    from strix_vllm import qwen4_exp
+
+    import inspect
+
+    if dtype == "int8" and "k_scale" not in inspect.signature(
+        ops.qsa_sparse_paged_attention
+    ).parameters:
+        pytest.skip("this vLLM has no int8 QSA cache")
+    monkeypatch.setattr(qwen4_exp, "_MIN_ROWS", 16)
+    monkeypatch.setattr(qwen4_exp, "_BF16_MIN_ROWS", 16)
+    monkeypatch.setattr(qwen4_exp, "_UNION_BATCH", True)
+    monkeypatch.setattr(qwen4_exp, "_UNION_REQ_ROWS", req_rows)
+    q, k16, v16, indices, block_table, t2r = setup(50, 3000, 257, 3, g=8)
+    # Distinct tokens per row, as the indexer selects: the union kernel counts
+    # a token once, vLLM's kernel once per occurrence.
+    indices[:, :250] = torch.rand(50, 3000, device="cuda").topk(250, dim=1).indices.int()
+    indices[3] = -1
+    scales = {}
+    if dtype == "fp8":
+        fp8 = qwen4_exp._FP8[0]
+        k_cache, v_cache = (k16 * 0.25).to(fp8), (v16 * 0.25).to(fp8)
+    elif dtype == "int8":
+        k_scale = (k16.float().abs().amax(-1) / 127).clamp_min(1e-6)
+        v_scale = (v16.float().abs().amax(-1) / 127).clamp_min(1e-6)
+        k_cache = (k16.float() / k_scale[..., None]).round().clamp(-128, 127).to(torch.int8)
+        v_cache = (v16.float() / v_scale[..., None]).round().clamp(-128, 127).to(torch.int8)
+        scales = {"k_scale": k_scale, "v_scale": v_scale}
+    else:
+        k_cache, v_cache = k16, v16
+    orig = ops.qsa_sparse_paged_attention
+    want = orig(q, k_cache, v_cache, indices, block_table, t2r, None, **scales)
+    calls = []
+    strix_ops = torch.ops.strix
+
+    class Ops:
+        def __getattr__(self, name):
+            real = getattr(strix_ops, name)
+            if name.startswith("qsa_"):
+                return lambda *a: (calls.append(name), real(*a))[1]
+            return real
+
+    monkeypatch.setattr(qwen4_exp.torch.ops, "strix", Ops(), raising=False)
+    try:
+        qwen4_exp._register_qsa_rows()
+        got = ops.qsa_sparse_paged_attention(
+            q, k_cache, v_cache, indices, block_table, t2r, None, **scales
+        )
+    finally:
+        ops.qsa_sparse_paged_attention = orig
+    assert calls == expect, calls
+    torch.testing.assert_close(got.float(), want.float(), rtol=3e-2, atol=3e-2)
+
+
 @pytest.mark.parametrize("g", [12, 8])
 @pytest.mark.parametrize("rows,reqs", [(1, 1), (5, 1), (16, 2), (37, 3)])
 def test_decode_fp8_matches_reference(rows, reqs, g):

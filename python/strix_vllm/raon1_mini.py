@@ -2,8 +2,11 @@
 """Raon-1-mini (the strix-vllm fork's `vllm.models.raon1_mini`) on gfx1151.
 
 - `raon1_moe`: `Raon1MiniMoE.forward` (routed experts, MXFP8, top-6,
-  SiTU-GLU caps 4 / 25, plus the shared expert). Up to 64 tokens
-  (`raon1_route`): `raon1_mini_kernels` routes in one launch, runs the
+  SiTU-GLU caps 4 / 25, plus the shared expert). Up to 64 tokens on ktile
+  experts (`raon1_moe_sweep`, on by default): route, routed experts and
+  combine in one op, `strix::raon_moe_decode` (`_moe_sweep`). Without it
+  (`STRIX_DISABLE=raon1_moe_sweep`), or for experts it does not take, up to
+  64 tokens (`raon1_route`): `raon1_mini_kernels` routes in one launch, runs the
   experts on `strix::raon_moe_mxfp8_decode` (`raon1_moe_hip`: w13 with the
   SiTU in its epilogue, then w2, each touched expert read once for the
   tokens routed to it) and one combine; without that op, up to 16 tokens on
@@ -94,72 +97,9 @@ def _is_padding():
     return None
 
 
-def _routed_layout(self, x: torch.Tensor):
-    """The fork's routing and layout on the libstrix expert kernels: (down
-    [rows, H], src2dst [T * K], weights [T, K])."""
-    from strix_vllm.inkling2_moe import (
-        FUSED_SWIGLU,
-        _copy_rows_kernel,
-        _expert_gemm,
-        _swiglu_wmma_ok,
-        gemm_nvfp4_swiglu,
-        swiglu_bf16,
-    )
-
-    experts = self.experts
-    plan = experts.plan(x.shape[0])
-    routing = self.route(x, plan.tile, plan.max_ctas)
-    tiles = routing.tiles
-    # Weights apply after w2 (the combine): the SwiGLU's gamma is 1.
-    ones = _ones(plan.rows, x.device)
-    if FUSED_SWIGLU and _swiglu_wmma_ok(experts, plan):
-        activated = gemm_nvfp4_swiglu(x, experts, tiles, plan, ones, routing.row_token)
-    else:
-        tokens, hidden = x.shape
-        values = torch.empty((plan.rows, hidden), dtype=x.dtype, device=x.device)
-        head = 1 << (hidden.bit_length() - 1)
-        _copy_rows_kernel[(tokens, experts.topk)](
-            x,
-            routing.src2dst,
-            values,
-            H=hidden,
-            TOPK=experts.topk,
-            HEAD=head,
-            TAIL=hidden - head,
-            num_warps=2,
-        )
-        gate_up = _expert_gemm(experts, values, "w13", tiles, plan)
-        del values
-        activated = swiglu_bf16(
-            gate_up,
-            ones,
-            experts.gate_cap,
-            experts.up_cap,
-            (routing.rows, tiles[2 * plan.max_ctas + 2 :]),
-            plan.tile,
-        )
-        del gate_up
-    down = _expert_gemm(experts, activated, "w2", tiles, plan)
-    return down, routing.src2dst, routing.weights
+_routed_layout = None
 
 
-_routed_layout_inkling = _routed_layout
-
-
-# Batch shapes on the Triton GEMVs rather than raon_moe_mxfp8_decode: plain
-# decode up to this many tokens, and verify batches of two or more requests up
-# to GEMV_VERIFY_MAX_TOKENS. In the served model (hot_ab, raon-1-mini) the
-# GEMVs win at 1 sequence (23.21 vs 23.62 ms/step at 2k) and lose at 4
-# (44.15 vs 43.78 ms), unlike the isolated kernel bench.
-GEMV_DECODE_MAX_TOKENS = 1
-GEMV_VERIFY_MAX_TOKENS = 8
-# The same with the experts in the ktile layout (raon1_moe_layout), whose
-# HIP kernel stages and multiplies only an expert pass's own tokens: verify
-# batches of several requests take it too (the round-7 kernel lost 2x4 to the
-# GEMVs by 2 %, 1598 vs 1562 us per layer). Not yet measured in the served
-# model: hot_candidates/raon_moe_ktile.py sweeps decode_max / verify_max.
-GEMV_DECODE_MAX_TOKENS_KTILE = 1
-GEMV_VERIFY_MAX_TOKENS_KTILE = 0
 # Tokens an expert pass of raon_moe_mxfp8_decode reads at most in plain
 # decode (one token per request, which share experts only by chance) and in
 # verify batches; raon1_mini_kernels.expert_tb caps both at 8.
@@ -199,26 +139,6 @@ def decode_shape() -> tuple[int, int] | None:
     return shape
 
 
-def moe_prefer_gemv(tokens: int, ktile: bool = False) -> bool:
-    """Whether a batch of `tokens` that both expert paths take runs faster on
-    the Triton GEMVs (see the module docstring); `ktile`: the experts are in
-    the ktile layout (raon1_moe_layout, the other HIP kernel)."""
-    shape = decode_shape()
-    if shape is None:
-        return False
-    reqs, qlen = shape
-    if reqs * qlen != tokens:  # padded or partial: keep the HIP kernel
-        return False
-    dmax, vmax = (
-        (GEMV_DECODE_MAX_TOKENS_KTILE, GEMV_VERIFY_MAX_TOKENS_KTILE)
-        if ktile
-        else (GEMV_DECODE_MAX_TOKENS, GEMV_VERIFY_MAX_TOKENS)
-    )
-    if qlen == 1:
-        return tokens <= dmax
-    return reqs >= 2 and tokens <= vmax
-
-
 def hip_tb(tokens: int) -> int:
     """Token width of a raon_moe_mxfp8_decode expert pass for this batch:
     plain decode capped at HIP_DECODE_TB_CAP, other batches at
@@ -234,8 +154,8 @@ def _no_shared_late(moe, x):
     return None
 
 
-# Hook for batches past the decode paths (> HIP_MAX_TOKENS and GEMV_MAX_TOKENS
-# rows): `shared_late(moe, x)` may start the shared expert elsewhere and
+# Hook for batches past the decode path (> HIP_MAX_TOKENS rows):
+# `shared_late(moe, x)` may start the shared expert elsewhere and
 # return a function that finishes it after the routed experts are enqueued
 # (strix_vllm.raon1_npu: its gate_up on the NPU while the GPU runs the routed
 # experts), or None to compute it first as usual. Replaced only with
@@ -243,8 +163,168 @@ def _no_shared_late(moe, x):
 shared_late = _no_shared_late
 
 
+def _route_pt(x: torch.Tensor, gate, topk: int, is_padding: torch.Tensor | None):
+    logits = x.float() @ gate.weight.float().t()
+    keys = torch.sigmoid(logits) + gate.e_score_correction_bias.float()
+    _, idx = torch.topk(keys, topk, dim=-1)
+    scores = torch.sigmoid(logits.gather(-1, idx))
+    weights = scores / (scores.sum(dim=-1, keepdim=True) + 1e-20) * float(gate.route_scale)
+    ids = idx.to(torch.int32)
+    if is_padding is not None:
+        ids = torch.where(is_padding[: x.shape[0], None] == 0, ids, -1)
+    return ids.reshape(-1), weights.reshape(-1)
+
+
+def _combine_pt(down, sel, weights, topk, identity, shared, steer, alpha):
+    tokens = weights.numel() // topk
+    hidden = down.shape[1]
+    out = torch.empty((tokens, hidden), dtype=torch.bfloat16, device=down.device)
+    if tokens == 0:
+        return out
+    sel_m = sel.view(tokens, topk)
+    if identity:
+        rows = down[: tokens * topk].view(tokens, topk, hidden)
+    else:
+        safe = sel_m.clamp_min(0).long()
+        rows = down[safe]
+    rows = torch.where(sel_m.unsqueeze(-1) >= 0, rows.float(), 0.0)
+    out = (rows * weights.view(tokens, topk, 1)).sum(dim=1).to(torch.bfloat16)
+    if shared is not None:
+        out = (out.float() + shared.float()).to(torch.bfloat16)
+    if steer is not None and alpha != 0.0:
+        out = (out.float() + float(alpha) * steer.float()).to(torch.bfloat16)
+    return out
+
+
+def _route(x, gate, topk):
+    """Expert ids and weights of a <= 64-token batch on `strix::raon_route_bf16`
+    (with a PyTorch reference fallback when HIP route is off)."""
+    from strix_vllm import raon1_mini_kernels as K
+
+    bias = gate.e_score_correction_bias
+    pad = _is_padding()
+    if x.is_cuda and K.opt_in("raon1_route_hip") and K.hip_route_ok(x, gate.weight, bias):
+        _log_once("libstrix: Raon1MiniMoE route -> strix::raon_route_bf16 (HIP)")
+        return K.route_hip(x, gate.weight, bias, topk, gate.route_scale, pad)
+    return _route_pt(x, gate, topk, pad)
+
+
+def _combine(down, sel, weights, topk, identity, shared, steer, alpha):
+    """Weighted combine on `strix::raon_combine_bf16` (with a PyTorch
+    fallback when HIP combine is off)."""
+    from strix_vllm import raon1_mini_kernels as K
+
+    if (
+        down.is_cuda
+        and K.opt_in("raon1_combine_hip")
+        and K._has_op("raon_combine_bf16")
+        and down.stride(-1) == 1
+        and (steer is None or not alpha or steer.dtype in (torch.bfloat16, torch.float32))
+    ):
+        _log_once("libstrix: Raon1MiniMoE combine -> strix::raon_combine_bf16 (HIP)")
+        return K.combine_hip(down, sel, weights, topk, identity, shared, steer, alpha)
+    return _combine_pt(down, sel, weights, topk, identity, shared, steer, alpha)
+
+
+_CU: list[int] = []
+
+
+def _cu_count() -> int:
+    if not _CU:
+        from vllm.utils.platform_utils import num_compute_units
+
+        _CU.append(int(num_compute_units()))
+    return _CU[0]
+
+
+def _moe_sweep(self, x: torch.Tensor, alpha: float):
+    """The MoE of a <= 64-token batch on strix::raon_moe_decode (HIP route,
+    sweep experts, combine; raon1_moe_sweep, on by default), or None when the
+    batch or the experts do not fit (the caller takes its usual path). By
+    default (`raon1_shared_stream`, on with `raon1_moe_sweep`) the shared expert
+    runs on vLLM's aux stream while the route and the routed experts run on
+    this one."""
+    from strix_vllm import raon1_mini_kernels as K
+    from strix_vllm import raon1_moe_layout as layout
+
+    experts, gate = self.experts, self.gate
+    tokens, topk = x.shape[0], experts.topk
+    # On by default: every batch passes here first, so the cheap host checks
+    # come before anything that reads the layer's tensors.
+    if not (
+        x.is_cuda
+        and 1 <= tokens <= K.HIP_MAX_TOKENS
+        and gate.renormalize
+        and not disabled("raon1_route")
+        and topk <= 8
+        and tokens * topk <= K.SWEEP_MAX_SLOTS
+        and K.sweep_ok(experts)
+    ):
+        return None
+    bias = gate.e_score_correction_bias
+    if not K.hip_route_ok(x, gate.weight, bias):
+        return None
+    steer = self.reasoning_effort_steering if alpha else None
+    if steer is not None and steer.dtype not in (torch.bfloat16, torch.float32):
+        return None
+    tb = hip_tb(tokens)
+    if tokens > 8 and K.opt_in("raon1_verify_grouped"):
+        shape = decode_shape()
+        if shape is not None and shape[1] > 1:
+            tb = 16  # w13; the family op and expert_sweep keep w2 at 8
+    w13 = layout.weight(experts, "w13_weight")
+    w2 = layout.weight(experts, "w2_weight")
+    caps = (float(experts.gate_cap), float(experts.up_cap))
+    stream = None
+    if self.shared_experts is not None and K.opt_in("raon1_shared_stream"):
+        from vllm.utils.torch_utils import aux_stream
+
+        stream = aux_stream()
+    if stream is None:
+        _log_once(
+            "libstrix: Raon1MiniMoE <= %d tokens -> strix::raon_moe_decode (HIP route, "
+            "sweep experts, combine)",
+            K.HIP_MAX_TOKENS,
+        )
+        shared = self.shared_experts(x) if self.shared_experts is not None else None
+        return torch.ops.strix.raon_moe_decode(
+            x, gate.weight, bias, _is_padding(), w13, experts.w13_weight_scale, w2,
+            experts.w2_weight_scale, shared, steer, K.hip_counters(x.device), topk,
+            float(gate.route_scale), caps[0], caps[1], float(alpha), tb, _cu_count(),
+        )
+    _log_once(
+        "libstrix: Raon1MiniMoE <= %d tokens -> HIP route + sweep experts, shared expert "
+        "on the aux stream",
+        K.HIP_MAX_TOKENS,
+    )
+    main = torch.cuda.current_stream()
+    ready, done = _stream_events()
+    ready.record(main)
+    with torch.cuda.stream(stream):
+        ready.wait(stream)
+        shared = self.shared_experts(x)
+        done.record(stream)
+    ids, weights = K.route_hip(x, gate.weight, bias, topk, gate.route_scale, _is_padding())
+    act = K.expert_sweep(x, ids, w13, experts.w13_weight_scale, topk, tb, _cu_count(), caps)
+    down = K.expert_sweep(act, ids, w2, experts.w2_weight_scale, 1, tb, _cu_count())
+    done.wait(main)
+    # `shared` lives in the aux stream's pool and is read here; the next layer
+    # makes the aux stream wait for this stream (`ready`) before it allocates
+    # again, so no record_stream (vLLM's shared-expert overlap does the same).
+    return K.combine_hip(down, ids, weights, topk, True, shared, steer, alpha)
+
+
+_EVENTS: list = []
+
+
+def _stream_events():
+    if not _EVENTS:
+        _EVENTS.extend((torch.cuda.Event(), torch.cuda.Event()))
+    return _EVENTS[0], _EVENTS[1]
+
+
 def moe_forward(self, x: torch.Tensor, alpha: float = 0.0) -> torch.Tensor:
-    """`Raon1MiniMoE.forward` on the libstrix kernels, plus `alpha` times the
+    """`Raon1MiniMoE.forward` on the libstrix HIP kernels, plus `alpha` times the
     layer's steering vector (0: none, the fork's layer adds it)."""
     from strix_vllm import raon1_mini_kernels as K
     from strix_vllm import raon1_moe_layout as layout
@@ -253,44 +333,34 @@ def moe_forward(self, x: torch.Tensor, alpha: float = 0.0) -> torch.Tensor:
     experts, gate = self.experts, self.gate
     ktile = layout.is_ktile(experts)
     topk = experts.topk
-    late = None
-    if (
-        shared_late is not _no_shared_late
-        and self.shared_experts is not None
-        and x.shape[0] > max(K.HIP_MAX_TOKENS, K.GEMV_MAX_TOKENS)
-    ):
-        late = shared_late(self, x)
-    shared = None
-    if self.shared_experts is not None and late is None:
-        shared = self.shared_experts(x)
-    steer = self.reasoning_effort_steering if alpha else None
+    if K.opt_in("raon1_moe_sweep"):
+        out = _moe_sweep(self, x, alpha)
+        if out is not None:
+            return out
     tokens = x.shape[0]
     route = (
         not disabled("raon1_route")
         and gate.renormalize
-        and K.route_decode_ok(tokens, topk, gate.weight)
+        and 1 <= tokens <= K.ROUTE_MAX_TOKENS
+        and topk <= 8
+        and gate.weight.shape[0] <= 4096
+        and gate.weight.dtype == torch.bfloat16
     )
-    gemv = route and tokens <= K.GEMV_MAX_TOKENS and K.expert_gemv_ok(experts)
     if (
         route
         and tokens <= K.HIP_MAX_TOKENS
+        and x.is_cuda
         and x.data_ptr() % 16 == 0
         and K.hip_experts_ok(experts)
-        and not (gemv and moe_prefer_gemv(tokens, ktile))
     ):
+        shared = self.shared_experts(x) if self.shared_experts is not None else None
+        steer = self.reasoning_effort_steering if alpha else None
         _log_once(
             "libstrix: Raon1MiniMoE <= %d tokens -> strix route + "
             "raon_moe_mxfp8_decode (HIP)",
             K.HIP_MAX_TOKENS,
         )
-        ids, weights = K.route_decode(
-            x,
-            gate.weight,
-            gate.e_score_correction_bias,
-            topk,
-            gate.route_scale,
-            _is_padding(),
-        )
+        ids, weights = _route(x, gate, topk)
         tb = hip_tb(tokens)
         act = K.expert_mxfp8(
             x,
@@ -304,57 +374,31 @@ def moe_forward(self, x: torch.Tensor, alpha: float = 0.0) -> torch.Tensor:
         down = K.expert_mxfp8(
             act, ids, layout.weight(experts, "w2_weight"), experts.w2_weight_scale, 1, tb
         )
-        return K.combine(down, ids, weights, topk, True, shared, steer, alpha)
-    if gemv:
-        if K.hip_experts_ok(experts):
-            _log_once(
-                "libstrix: Raon1MiniMoE plain decode <= %d tokens (verify of >= 2 "
-                "requests <= %d) -> strix route + GEMV",
-                GEMV_DECODE_MAX_TOKENS_KTILE if ktile else GEMV_DECODE_MAX_TOKENS,
-                GEMV_VERIFY_MAX_TOKENS_KTILE if ktile else GEMV_VERIFY_MAX_TOKENS,
-            )
-        else:
-            _log_once(
-                "libstrix: Raon1MiniMoE <= %d tokens -> strix route + GEMV",
-                K.GEMV_MAX_TOKENS,
-            )
-        ids, weights = K.route_decode(
-            x,
-            gate.weight,
-            gate.e_score_correction_bias,
-            topk,
-            gate.route_scale,
-            _is_padding(),
-        )
-        act = K.expert_gemv(
-            x,
-            ids,
-            layout.weight(experts, "w13_weight"),
-            experts.w13_weight_scale,
-            topk,
-            gather=True,
-            caps=(float(experts.gate_cap), float(experts.up_cap)),
-        )
-        down = K.expert_gemv(
-            act,
-            ids,
-            layout.weight(experts, "w2_weight"),
-            experts.w2_weight_scale,
-            topk,
-            gather=False,
-        )
-        return K.combine(down, ids, weights, topk, True, shared, steer, alpha)
+        return _combine(down, ids, weights, topk, True, shared, steer, alpha)
+    if _routed_layout is None:
+        if ktile:
+            raise RuntimeError("Raon-1-mini experts are ktile but the WMMA routed layout is off")
+        out = _FORK["moe"](self, x)
+        if alpha:
+            c = self.reasoning_effort_steering
+            out = (out.float() + float(alpha) * c.float()).to(out.dtype)
+        return out
+    late = None
+    if (
+        shared_late is not _no_shared_late
+        and self.shared_experts is not None
+        and tokens > K.HIP_MAX_TOKENS
+    ):
+        late = shared_late(self, x)
+    shared = None
+    if self.shared_experts is not None and late is None:
+        shared = self.shared_experts(x)
+    steer = self.reasoning_effort_steering if alpha else None
     _log_once("libstrix: Raon1MiniMoE -> fork routing + strix experts")
-    # raon1_prefill.routed_layout when swapped in (it reads ktile experts);
-    # this module's Inkling path reads rows only.
-    if ktile and _routed_layout is _routed_layout_inkling:
-        raise RuntimeError("Raon-1-mini experts are ktile but the WMMA routed layout is off")
     down, src2dst, weights = _routed_layout(self, x)
     if late is not None:
         shared = late()
-    return K.combine(
-        down, src2dst, weights.reshape(-1), topk, False, shared, steer, alpha
-    )
+    return _combine(down, src2dst, weights.reshape(-1), topk, False, shared, steer, alpha)
 
 
 # ------------------------------------------------------------------- mHC
@@ -522,33 +566,41 @@ def model_forward(self, input_ids, positions, inputs_embeds=None):
 
 def _wrap_rda_vscale(rda) -> None:
     """The RDA write-gate value scale (`rda_value_scale`, `_scale_v`, module
-    globals of the fork's rda.py) as one Triton launch each."""
+    globals of the fork's rda.py) on HIP (fork fallback when off)."""
     fork_scale, fork_scale_v = rda.rda_value_scale, rda._scale_v
 
     def rda_value_scale(beta_raw, w_raw):
         from strix_vllm import raon1_mini_kernels as K
 
         if (
-            not (K.rda_ok(beta_raw) and K.rda_ok(w_raw))
-            or beta_raw.shape != w_raw.shape
+            beta_raw.is_cuda
+            and w_raw.is_cuda
+            and K.rda_ok(beta_raw)
+            and K.rda_ok(w_raw)
+            and beta_raw.shape == w_raw.shape
+            and K.opt_in("raon1_rda_hip")
+            and K._has_op("raon_rda_value_scale")
         ):
-            return fork_scale(beta_raw, w_raw)
-        _log_once("libstrix: RDA value scale -> strix (Triton)")
-        return K.rda_value_scale(beta_raw, w_raw)
+            _log_once("libstrix: RDA value scale -> strix::raon_rda_value_scale (HIP)")
+            return K.rda_value_scale_hip(beta_raw, w_raw)
+        return fork_scale(beta_raw, w_raw)
 
     def scale_v(v, scale, head_dim):
         from strix_vllm import raon1_mini_kernels as K
 
-        if not (
-            K.rda_ok(v)
+        if (
+            v.is_cuda
+            and K.rda_ok(v)
             and scale.dim() == 2
             and scale.stride(-1) == 1
             and scale.dtype == torch.float32
             and head_dim & (head_dim - 1) == 0
             and v.shape[1] == scale.shape[1] * head_dim
+            and K.opt_in("raon1_rda_hip")
+            and K.rda_hip_ok(v, head_dim)
         ):
-            return fork_scale_v(v, scale, head_dim)
-        return K.rda_scale_v(v, scale, head_dim)
+            return K.rda_scale_v_hip(v, scale, head_dim)
+        return fork_scale_v(v, scale, head_dim)
 
     rda.rda_value_scale = rda_value_scale
     rda._scale_v = scale_v
@@ -575,7 +627,7 @@ def _kda_common_ok(mixed_qkv, v_scale, raw_g, raw_beta, A_log, dt_bias, lower_bo
         and raw_beta.dtype == torch.bfloat16
         and tuple(raw_beta.shape) == (1, tokens, heads)
         and raw_beta.stride(2) == 1
-        and v_scale.dtype == torch.float32
+        and v_scale.dtype in (torch.float32, torch.bfloat16)
         and tuple(v_scale.shape) == (tokens, heads)
         and v_scale.stride(1) == 1
         and A_log.dtype == torch.float32
@@ -605,28 +657,46 @@ def _wrap_kda_decode(rda) -> None:
     Triton recurrence and copies the output)."""
     fork_decode, fork_verify = rda.kda_decode, rda.kda_verify
     _FORK["kda_decode"], _FORK["kda_verify"] = fork_decode, fork_verify
+    has_w_raw = (
+        hasattr(torch.ops.strix.kda_decode_bf16, "default")
+        and len(torch.ops.strix.kda_decode_bf16.default._schema.arguments) >= 14
+    )
+
+    def _ensure_fp32_vscale(v_scale, raw_beta):
+        if v_scale.dtype == torch.bfloat16:
+            return rda.rda_value_scale(raw_beta[0], v_scale)
+        return v_scale
 
     def kda_decode(mixed_qkv, v_scale, raw_g, raw_beta, A_log, dt_bias, lower_bound,
                    state, state_indices, head_dim, out=None):
         if not (
             _kda_common_ok(mixed_qkv, v_scale, raw_g, raw_beta, A_log, dt_bias,
                            lower_bound, state, head_dim)
+            and (v_scale.dtype == torch.float32 or has_w_raw)
             and state_indices.dim() == 1
             and state_indices.dtype == torch.int32
             and state_indices.stride(0) == 1
             and state_indices.numel() >= mixed_qkv.shape[0]
         ):
             _log_once("libstrix: RDA decode recurrence -> fork Triton (shapes)")
-            return fork_decode(mixed_qkv, v_scale, raw_g, raw_beta, A_log, dt_bias,
-                               lower_bound, state, state_indices, head_dim, out=out)
+            return fork_decode(mixed_qkv, _ensure_fp32_vscale(v_scale, raw_beta), raw_g,
+                               raw_beta, A_log, dt_bias, lower_bound, state,
+                               state_indices, head_dim, out=out)
         _log_once("libstrix: RDA decode recurrence -> strix kda_decode_bf16")
         tokens, heads = mixed_qkv.shape[0], state.shape[1]
         o = _kda_out(out, tokens, heads, mixed_qkv)
-        torch.ops.strix.kda_decode_bf16(
-            o[0], mixed_qkv, raw_g[0].reshape(tokens, heads * 128), raw_beta[0],
-            v_scale, A_log, dt_bias, state, state_indices, None, None,
-            head_dim**-0.5, float(lower_bound),
-        )
+        if v_scale.dtype == torch.bfloat16:
+            torch.ops.strix.kda_decode_bf16(
+                o[0], mixed_qkv, raw_g[0].reshape(tokens, heads * 128), raw_beta[0],
+                None, A_log, dt_bias, state, state_indices, None, None,
+                head_dim**-0.5, float(lower_bound), v_scale,
+            )
+        else:
+            torch.ops.strix.kda_decode_bf16(
+                o[0], mixed_qkv, raw_g[0].reshape(tokens, heads * 128), raw_beta[0],
+                v_scale, A_log, dt_bias, state, state_indices, None, None,
+                head_dim**-0.5, float(lower_bound),
+            )
         if out is not None and o is not out:
             out.copy_(o)
             return out
@@ -638,6 +708,7 @@ def _wrap_kda_decode(rda) -> None:
         if not (
             _kda_common_ok(mixed_qkv, v_scale, raw_g, raw_beta, A_log, dt_bias,
                            lower_bound, state, head_dim)
+            and (v_scale.dtype == torch.float32 or has_w_raw)
             and state_indices.dim() == 2
             and state_indices.shape[1] <= 8
             and state_indices.dtype == torch.int32
@@ -651,17 +722,24 @@ def _wrap_kda_decode(rda) -> None:
             and num_accepted_tokens.numel() >= state_indices.shape[0]
         ):
             _log_once("libstrix: RDA verify recurrence -> fork Triton (shapes)")
-            return fork_verify(mixed_qkv, v_scale, raw_g, raw_beta, A_log, dt_bias,
-                               lower_bound, state, cu_seqlens, state_indices,
-                               num_accepted_tokens, head_dim, out=out)
+            return fork_verify(mixed_qkv, _ensure_fp32_vscale(v_scale, raw_beta), raw_g,
+                               raw_beta, A_log, dt_bias, lower_bound, state, cu_seqlens,
+                               state_indices, num_accepted_tokens, head_dim, out=out)
         _log_once("libstrix: RDA verify recurrence -> strix kda_decode_bf16")
         tokens, heads = mixed_qkv.shape[0], state.shape[1]
         o = _kda_out(out, tokens, heads, mixed_qkv)
-        torch.ops.strix.kda_decode_bf16(
-            o[0], mixed_qkv, raw_g[0].reshape(tokens, heads * 128), raw_beta[0],
-            v_scale, A_log, dt_bias, state, state_indices, cu_seqlens,
-            num_accepted_tokens, head_dim**-0.5, float(lower_bound),
-        )
+        if v_scale.dtype == torch.bfloat16:
+            torch.ops.strix.kda_decode_bf16(
+                o[0], mixed_qkv, raw_g[0].reshape(tokens, heads * 128), raw_beta[0],
+                None, A_log, dt_bias, state, state_indices, cu_seqlens,
+                num_accepted_tokens, head_dim**-0.5, float(lower_bound), v_scale,
+            )
+        else:
+            torch.ops.strix.kda_decode_bf16(
+                o[0], mixed_qkv, raw_g[0].reshape(tokens, heads * 128), raw_beta[0],
+                v_scale, A_log, dt_bias, state, state_indices, cu_seqlens,
+                num_accepted_tokens, head_dim**-0.5, float(lower_bound),
+            )
         if out is not None and o is not out:
             out.copy_(o)
             return out
@@ -669,6 +747,51 @@ def _wrap_kda_decode(rda) -> None:
 
     rda.kda_decode = kda_decode
     rda.kda_verify = kda_verify
+    if has_w_raw and hasattr(rda, "Raon1MiniRDA") and hasattr(rda.Raon1MiniRDA, "forward"):
+        prev_chunk = getattr(rda, "chunk_rda", None)
+        if prev_chunk is not None:
+            def chunk_rda_vscale(q, k, v, v_scale, **kwargs):
+                if v_scale.dtype == torch.bfloat16:
+                    v_scale = rda.rda_value_scale(kwargs["raw_beta"][0], v_scale)
+                return prev_chunk(q, k, v, v_scale, **kwargs)
+            rda.chunk_rda = chunk_rda_vscale
+
+        def rda_forward(self, hidden_states: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
+            from einops import rearrange
+
+            num_tokens = hidden_states.size(0)
+            projected = self.in_proj(hidden_states)[0]
+            split_sizes = [
+                3 * self.local_projection_size,
+                self.local_projection_size,
+                self.decay_rank,
+                self.local_num_heads,
+                self.local_num_heads,
+            ]
+            if self.in_proj_padding:
+                split_sizes.append(self.in_proj_padding)
+            mixed_qkv, gate, f_a, beta, w = projected.split(split_sizes, dim=-1)[:5]
+            g1 = rearrange(self.f_b_proj(f_a)[0], "n (h d) -> 1 n h d", d=self.head_dim)
+            core_attn_out = torch.empty(
+                (1, num_tokens, self.local_num_heads, self.head_dim),
+                dtype=hidden_states.dtype,
+                device=hidden_states.device,
+            )
+            self._forward(
+                mixed_qkv=mixed_qkv,
+                g1=g1,
+                beta=beta.unsqueeze(0),
+                v_scale=w.unsqueeze(0),
+                core_attn_out=core_attn_out,
+            )
+            normed = self.o_norm(
+                core_attn_out.view(-1, self.head_dim),
+                gate.reshape(-1, self.head_dim),
+            )
+            return self.o_proj(normed.view(num_tokens, -1))[0]
+
+        _FORK["rda_forward"] = rda.Raon1MiniRDA.forward
+        rda.Raon1MiniRDA.forward = rda_forward
 
 
 def _has_op(name: str) -> bool:
@@ -713,6 +836,107 @@ def load_weights(self, weights):
     return loaded
 
 
+def _wrap_conv_update(orig):
+    def causal_conv1d_update(
+        x,
+        conv_state,
+        weight,
+        bias=None,
+        activation=None,
+        conv_state_indices=None,
+        num_accepted_tokens=None,
+        query_start_loc=None,
+        max_query_len=-1,
+        null_block_id=0,
+        validate_data=False,
+        out=None,
+        enable_pdl=False,
+    ):
+        compiling = torch.compiler.is_compiling()
+        if isinstance(activation, bool):
+            silu = activation
+            act_ok = True
+        elif activation is None:
+            silu = False
+            act_ok = True
+        else:
+            silu = activation in ("silu", "swish")
+            act_ok = silu
+        width = weight.shape[1] if weight.dim() == 2 else -1
+        dim = weight.shape[0] if weight.dim() == 2 else -1
+        x_ok = (
+            x.is_cuda
+            and x.dtype == torch.bfloat16
+            and x.dim() in (2, 3)
+            and (x.dim() == 2 or query_start_loc is None)
+            and x.size(1) == dim
+            and x.stride(1) == 1
+            and x.stride(0) % 8 == 0
+            and (compiling or x.data_ptr() % 16 == 0)
+            and (x.dim() == 2 or x.size(2) == 1 or x.stride(2) % 8 == 0)
+        )
+        out_ok = out is None or (
+            out.is_cuda
+            and out.dtype == torch.bfloat16
+            and out.shape == x.shape
+            and out.stride(1) == 1
+            and out.stride(0) % 8 == 0
+            and (compiling or out.data_ptr() % 16 == 0)
+            and (out.dim() == 2 or out.size(2) == 1 or out.stride(2) % 8 == 0)
+        )
+        supported = (
+            act_ok
+            and x_ok
+            and out_ok
+            and 2 <= width <= 4
+            and dim % 8 == 0
+            and weight.dtype == torch.bfloat16
+            and weight.is_contiguous()
+            and (compiling or weight.data_ptr() % 16 == 0)
+            and (bias is None or (bias.dtype == torch.bfloat16 and bias.is_contiguous() and bias.numel() == dim))
+            and conv_state is not None
+            and conv_state.dtype == torch.bfloat16
+            and conv_state.dim() == 3
+            and conv_state.size(1) == dim
+            and conv_state.size(2) >= width - 1
+            and (conv_state_indices is None or (conv_state_indices.dtype == torch.int32 and conv_state_indices.dim() == 1))
+            and (num_accepted_tokens is None or (num_accepted_tokens.dtype == torch.int32 and num_accepted_tokens.dim() == 1))
+            and (
+                query_start_loc is None
+                or (
+                    query_start_loc.dtype == torch.int32
+                    and query_start_loc.dim() == 1
+                    and query_start_loc.is_contiguous()
+                    and conv_state_indices is not None
+                )
+            )
+        )
+        if not supported:
+            _log_once("libstrix: RDA causal_conv1d_update -> vLLM Triton (shapes)")
+            return orig(
+                x, conv_state, weight, bias=bias, activation=activation,
+                conv_state_indices=conv_state_indices,
+                num_accepted_tokens=num_accepted_tokens,
+                query_start_loc=query_start_loc,
+                max_query_len=max_query_len,
+                null_block_id=null_block_id,
+                validate_data=validate_data,
+                out=out,
+                enable_pdl=enable_pdl,
+            )
+        _log_once("libstrix: RDA causal_conv1d_update -> strix causal_conv1d_update_bf16")
+        dst = x if out is None else out
+        has_null = null_block_id is not None
+        nbid = 0 if null_block_id is None else int(null_block_id)
+        torch.ops.strix.causal_conv1d_update_bf16(
+            dst, x, weight, bias, conv_state, conv_state_indices,
+            num_accepted_tokens, query_start_loc, nbid, has_null, silu,
+        )
+        return dst
+
+    return causal_conv1d_update
+
+
 def register() -> None:
     try:
         from vllm.models.raon1_mini.amd import model, moe, rda
@@ -740,3 +964,10 @@ def register() -> None:
         from strix_vllm.gdn import _wrap_conv
 
         rda.causal_conv1d_fn = _wrap_conv(rda.causal_conv1d_fn)
+        if (
+            not disabled("gdn_conv_update")
+            and _has_op("causal_conv1d_update_bf16")
+            and hasattr(rda, "causal_conv1d_update")
+        ):
+            _FORK["causal_conv1d_update"] = rda.causal_conv1d_update
+            rda.causal_conv1d_update = _wrap_conv_update(rda.causal_conv1d_update)

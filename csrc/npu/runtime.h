@@ -102,12 +102,18 @@ struct LayerWeights {
 // Collects the layers of a runtime before it opens.
 class Builder {
  public:
-  // Programs of up to `rows_max` rows (1..65536).
-  explicit Builder(std::size_t rows_max);
-  // Layer `layer`'s fused weight for `shape`: `n_live` rows of 2560 bf16 values
+  // Programs of up to `rows_max` rows (1..65536) and input width `k` (a
+  // multiple of 128 in 1536..3200; default 2560).
+  explicit Builder(std::size_t rows_max, std::size_t k = kProgramK);
+  // Layer `layer`'s fused weight for `shape`: `n_live` rows of `k` bf16 values
   // (raw bits, vLLM's [out, in] layout), quantized here. Outputs past n_live
   // are zero.
   void add_layer(std::size_t layer, Shape shape, const std::uint16_t* weight, std::size_t n_live);
+  // Layer `layer`'s pre-quantized weight for `shape`: `n_live` rows of `k`
+  // signed int8 codes and `n_live` fp32 per-channel scales (zero re-quantization
+  // loss for W8A8 checkpoints). Outputs past n_live are zero.
+  void add_layer_i8(std::size_t layer, Shape shape, const std::int8_t* codes, const float* scales,
+                    std::size_t n_live);
   // The shift of the programs built for `shape` (0..31), or -1 (the default):
   // the smallest shift at which no sum of these weights with activation codes
   // in [-127, 127] saturates (|sum| <= 127 * the largest column L1 norm of the
@@ -115,10 +121,12 @@ class Builder {
   void set_shift(Shape shape, int shift);
   std::uint32_t shift(Shape shape) const;
   std::size_t rows_max() const { return rows_max_; }
+  std::size_t k() const { return k_; }
   std::vector<LayerWeights>& layers() { return layers_; }
 
  private:
   std::size_t rows_max_;
+  std::size_t k_;
   std::vector<LayerWeights> layers_;
   std::array<int, kShapes> shift_{-1, -1};
 };

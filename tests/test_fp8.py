@@ -356,9 +356,10 @@ def test_fp8_apply_dispatch(m, raw):
 # WMMA, then the WMMA tile; empty entries go to WMMA from one row; unknown
 # shapes keep the skinny kernel to 5 rows; fp16-unsafe models stop at 5.
 def test_skinny_table_rule():
+    import legacy
     from strix_vllm import fp8 as strix_fp8
 
-    t = strix_fp8.SKINNY_TABLE[(6656, 19968, True)]
+    t = legacy.load("fp8").SKINNY_TABLE[(6656, 19968, True)]  # the table is C++ now
     for m in range(1, 17):
         want = t[m - 1] if m <= len(t) else None
         assert strix_fp8.skinny_cfg(m, 6656, 19968, True, True) == want

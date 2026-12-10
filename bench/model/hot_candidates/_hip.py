@@ -1,11 +1,11 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Shared by hip_op.py: load a side library built by
-bench/model/hot_hip_build.py and point `torch.ops.strix.<op>` at its op.
+bench/model/hot_hip_build.py and make its op the kernel of `strix::<op>`.
 
-The plugin calls every strix op as `torch.ops.strix.<op>(...)`, an attribute
-lookup at call time on torch's op namespace object (which caches each op as
-an instance attribute on first use), so setting that attribute redirects
-every call site of the op at once; undo puts the built-in op back.
+The side op replaces the built-in kernel at the dispatcher (the CUDA key,
+_override.py), so every caller sees it: Python's `torch.ops.strix.<op>(...)`,
+the C++ dispatch layer in _C.so, Inductor's generated code and references
+taken before the patch. Undo drops the override; the built-in kernel is back.
 
 A library stays loaded (dlopen cannot be undone), and a process takes one
 library per namespace `strix_hot_<tag>`: a second TORCH_LIBRARY of a
@@ -147,11 +147,12 @@ def load(lib: str):
 def make_patch(lib: str):
     def patch():
         import torch
+        from _override import Override
         from hot_swap_ext import counted
 
         meta, packet, _ = load(lib)
-        op, ns = meta["op"], torch.ops.strix
-        builtin = getattr(ns, op)
+        op = meta["op"]
+        builtin = getattr(torch.ops.strix, op)
         if _signature(builtin) != _signature(packet):
             raise TypeError(
                 f"hip_op: {meta['namespace']}::{op}{_signature(packet)} does not match "
@@ -162,11 +163,8 @@ def make_patch(lib: str):
         def side_op(*args, **kwargs):
             return packet(*args, **kwargs)
 
-        setattr(ns, op, counted(side_op, name=f"{meta['namespace']}::{op}"))
-
-        def undo() -> None:
-            setattr(ns, op, builtin)
-
-        return undo
+        ov = Override("strix", "CUDA")
+        ov.replace(op, counted(side_op, name=f"{meta['namespace']}::{op}"))
+        return ov.undo
 
     return patch

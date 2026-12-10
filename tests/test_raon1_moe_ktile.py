@@ -223,21 +223,6 @@ def forward_context(monkeypatch):
     return set_batch
 
 
-@pytest.mark.parametrize(
-    "reqs,qlen,rows_gemv,ktile_gemv",
-    [
-        (1, 1, True, True), (2, 1, False, False), (8, 1, False, False),
-        (1, 4, False, False), (2, 4, True, False), (4, 2, True, False), (4, 4, False, False),
-    ],
-)
-def test_ktile_gate(forward_context, reqs, qlen, rows_gemv, ktile_gemv):
-    from strix_vllm import raon1_mini
-
-    forward_context(reqs, qlen)
-    assert raon1_mini.moe_prefer_gemv(reqs * qlen) is rows_gemv
-    assert raon1_mini.moe_prefer_gemv(reqs * qlen, ktile=True) is ktile_gemv
-
-
 def test_hip_tb_plain_and_verify(forward_context, monkeypatch):
     from strix_vllm import raon1_mini
 
@@ -250,19 +235,6 @@ def test_hip_tb_plain_and_verify(forward_context, monkeypatch):
     assert raon1_mini.hip_tb(8) == 8
     forward_context(1, 3)
     assert raon1_mini.hip_tb(3) == 4
-
-
-def test_candidate_params_match_gate():
-    sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "bench/model/hot_candidates"))
-    import importlib
-
-    cand = importlib.import_module("raon_moe_ktile")
-    from strix_vllm import raon1_mini
-
-    assert cand.PARAMS["decode_max"] == raon1_mini.GEMV_DECODE_MAX_TOKENS_KTILE
-    assert cand.PARAMS["verify_max"] == raon1_mini.GEMV_VERIFY_MAX_TOKENS_KTILE
-    assert cand.PARAMS["decode_tb"] == raon1_mini.HIP_DECODE_TB_CAP
-    assert cand.PARAMS["verify_tb"] == raon1_mini.HIP_VERIFY_TB_CAP
 
 
 # ------------------------------------------------------------------ GPU
@@ -366,7 +338,7 @@ def _decode_case(tokens, per, seed, experts=128):
     base = torch.randn(reqs, 1, HIDDEN, device="cuda", generator=g) * 3
     x = (base + torch.randn(reqs, per, HIDDEN, device="cuda", generator=g)).reshape(-1, HIDDEN)
     x = x.bfloat16().contiguous()
-    ids, w = K.route_decode(x, router, bias, TOPK, 1.0)
+    ids, w = K.route_hip(x, router, bias, TOPK, 1.0)
     return x, ids, w, (w13, s13, w2, s2)
 
 
@@ -445,20 +417,6 @@ def test_decode_ktile_padding_slots(side_libs):
     assert bool((down_p[2 * TOPK : 3 * TOPK] == 0).all())
     keep = pad >= 0
     assert torch.equal(act_p[keep], act[keep]) and torch.equal(down_p[keep], down[keep])
-
-
-@gpu
-@pytest.mark.parametrize("tokens", [1, 3, 16])
-def test_gemv_ktile_bitwise(tokens):
-    from strix_vllm import raon1_mini_kernels as K
-
-    x, ids, _, (w13, s13, w2, s2) = _decode_case(tokens, 1, seed=2100 + tokens)
-    outs = {}
-    for name, a13, a2 in (("rows", w13, w2), ("ktile", _ktile_copy(w13), _ktile_copy(w2))):
-        act = K.expert_gemv(x, ids, a13, s13, TOPK, True, (GATE_CAP, UP_CAP))
-        outs[name] = (act, K.expert_gemv(act, ids, a2, s2, TOPK, False))
-    assert torch.equal(outs["ktile"][0], outs["rows"][0])
-    assert torch.equal(outs["ktile"][1], outs["rows"][1])
 
 
 @gpu

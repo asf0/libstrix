@@ -58,31 +58,65 @@ void parallel(std::size_t count, F&& body) {
 }
 }  // namespace
 
-QuantizedWeight quantize_weight(const std::uint16_t* weight, std::size_t n_live) {
+QuantizedWeight quantize_weight(const std::uint16_t* weight, std::size_t n_live, std::size_t k) {
   if (n_live == 0) fail("a layer needs at least one live column");
+  if (k == 0 || k % kChunkK != 0) fail("weight k must be a positive multiple of 64");
   QuantizedWeight q;
   q.n_live = n_live;
-  q.codes.resize(n_live * kK);
+  q.k = k;
+  q.codes.resize(n_live * k);
   q.scales.resize(n_live);
   std::vector<std::uint64_t> l1(n_live);
   parallel(n_live, [&](std::size_t r) {
-    std::int8_t* codes = q.codes.data() + r * kK;
-    q.scales[r] = quantize_row(weight + r * kK, kK, codes);
+    std::int8_t* codes = q.codes.data() + r * k;
+    q.scales[r] = quantize_row(weight + r * k, k, codes);
     std::uint64_t sum = 0;
-    for (std::size_t i = 0; i < kK; ++i) sum += static_cast<std::uint64_t>(codes[i] < 0 ? -codes[i] : codes[i]);
+    for (std::size_t i = 0; i < k; ++i) {
+      const int v = codes[i];
+      sum += static_cast<std::uint64_t>(v < 0 ? -v : v);
+    }
     l1[r] = sum;
   });
   q.max_column_l1 = *std::max_element(l1.begin(), l1.end());
   return q;
 }
 
-void pack_chain_panel(const std::int8_t* codes, std::size_t n_live, std::size_t panel, std::uint8_t* out) {
-  constexpr std::size_t kc = kChunks, chunk = kTileCodeBytes;  // 40, 5120
-  std::memset(out, 0, kChainPanelBytes);
+QuantizedWeight quantized_weight_from_i8(const std::int8_t* codes, const float* scales,
+                                         std::size_t n_live, std::size_t k) {
+  if (n_live == 0) fail("a layer needs at least one live column");
+  if (k == 0 || k % kChunkK != 0) fail("weight k must be a positive multiple of 64");
+  if (!codes || !scales) fail("null weight codes or scales");
+  for (std::size_t r = 0; r < n_live; ++r)
+    if (!std::isfinite(scales[r])) fail("non-finite weight scale");
+  QuantizedWeight q;
+  q.n_live = n_live;
+  q.k = k;
+  q.codes.assign(codes, codes + n_live * k);
+  q.scales.assign(scales, scales + n_live);
+  std::vector<std::uint64_t> l1(n_live);
+  parallel(n_live, [&](std::size_t r) {
+    const std::int8_t* row = q.codes.data() + r * k;
+    std::uint64_t sum = 0;
+    for (std::size_t i = 0; i < k; ++i) {
+      const int v = row[i];
+      sum += static_cast<std::uint64_t>(v < 0 ? -v : v);
+    }
+    l1[r] = sum;
+  });
+  q.max_column_l1 = *std::max_element(l1.begin(), l1.end());
+  return q;
+}
+
+void pack_chain_panel(const std::int8_t* codes, std::size_t n_live, std::size_t panel,
+                      std::uint8_t* out, std::size_t k) {
+  if (k == 0 || k % kChunkK != 0) fail("pack_chain_panel: k must be a positive multiple of 64");
+  const std::size_t kc = k / kChunkK, chunk = kTileCodeBytes;
+  const std::size_t panel_bytes = static_cast<std::size_t>(chain_b_panel_bytes(static_cast<std::uint32_t>(k)));
+  std::memset(out, 0, panel_bytes);
   for (std::size_t n = 0; n < kChainPanelCols; ++n) {
     const std::size_t col_global = panel * kChainPanelCols + n;
     if (col_global >= n_live) break;
-    const std::int8_t* src = codes + col_global * kK;
+    const std::int8_t* src = codes + col_global * k;
     const std::size_t ct = n / kTileN, nn = n % kTileN, col = (ct + 1) / 2;
     const std::size_t first = col ? 2 * col - 1 : 0, count = col ? 2 : 1, t = ct - first;
     // Within a 64-byte block: row k % 8, column n % 8; the block (pair, kb, half).
@@ -101,31 +135,34 @@ void pack_chain_panel(const std::int8_t* codes, std::size_t n_live, std::size_t 
 
 std::vector<std::vector<std::uint8_t>> pack_chain_layer(const QuantizedWeight& q, std::size_t panels) {
   if (q.n_live == 0 || q.n_live > panels * kChainPanelCols) fail("live columns outside the layer's panels");
+  const std::size_t panel_bytes = static_cast<std::size_t>(chain_b_panel_bytes(static_cast<std::uint32_t>(q.k)));
   std::vector<std::vector<std::uint8_t>> out(panels);
   parallel(panels, [&](std::size_t p) {
-    out[p].resize(kChainPanelBytes);
-    pack_chain_panel(q.codes.data(), q.n_live, p, out[p].data());
+    out[p].resize(panel_bytes);
+    pack_chain_panel(q.codes.data(), q.n_live, p, out[p].data(), q.k);
   });
   return out;
 }
 
-std::uint64_t chain_a_offset(std::uint32_t rows, std::uint32_t r, std::uint32_t k) {
-  constexpr std::uint32_t kc = kChainKc;
-  const std::uint64_t steps = chain_steps(rows);
+std::uint64_t chain_a_offset(std::uint32_t rows, std::uint32_t r, std::uint32_t k_idx, std::uint32_t k) {
+  const std::uint32_t kc = chain_kc(k);
+  const std::uint64_t steps = chain_steps(rows, k);
   const std::uint32_t e = r / 16, band = (r / 8) % 2, i = r % 8, j = e % 12, gen = e / 12;
-  const std::uint32_t o = 2 * (j * kc / 24), c = k / 64;
+  const std::uint32_t o = 2 * (j * kc / 24), c = k_idx / 64;
   const std::uint64_t n = std::uint64_t{gen} * kc + o + (c + kc - o) % kc;  // the step that reads chunk c
-  const std::uint32_t pos = j * 512 + ((k % 64) / 8) * 64 + 8 * i + k % 8;  // byte of the step's 6144-byte image
+  const std::uint32_t pos = j * 512 + ((k_idx % 64) / 8) * 64 + 8 * i + k_idx % 8;  // byte of the step's 6144-byte image
   const std::uint32_t g = pos / 16, ch = g % 2;
   return ((2 * band + ch) * steps + n) * (kChainAStepBytes / 4) + (g / 2) * 16 + pos % 16;
 }
 
-void pack_chain_a(const std::int8_t* a, std::uint32_t rows, std::uint8_t* out) {
+void pack_chain_a(const std::int8_t* a, std::uint32_t rows, std::uint8_t* out, std::uint32_t k) {
   if (rows == 0 || rows % kChainRows) fail("chain A: rows must be a positive multiple of 16");
-  std::memset(out, 0, chain_a_bytes(rows));
+  if (k == 0 || k % 64) fail("chain A: k must be a positive multiple of 64");
+  std::memset(out, 0, chain_a_bytes(rows, k));
   parallel(rows, [&](std::size_t r) {
-    for (std::uint32_t k = 0; k < kProgramK; ++k)
-      out[chain_a_offset(rows, static_cast<std::uint32_t>(r), k)] = static_cast<std::uint8_t>(a[r * kProgramK + k]);
+    for (std::uint32_t ki = 0; ki < k; ++ki)
+      out[chain_a_offset(rows, static_cast<std::uint32_t>(r), ki, k)] =
+          static_cast<std::uint8_t>(a[r * k + ki]);
   });
 }
 

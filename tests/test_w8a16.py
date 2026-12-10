@@ -181,9 +181,7 @@ def test_w8a16_layer_matches_reference(n, k, m, group_size):
 @pytest.mark.parametrize("m", [6, 64, 300])
 @pytest.mark.parametrize("group_size", [0, 128, 32])
 def test_w4a8_matches_reference(n, k, m, group_size):
-    from vllm.model_executor.kernels.linear.mixed_precision.rdna_hybrid_w4a16 import (
-        pack_skinny_int4,
-    )
+    from strix_vllm.linear import pack_skinny_int4
 
     torch.manual_seed(0)
     x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
@@ -208,9 +206,7 @@ def test_w4a8_matches_reference(n, k, m, group_size):
 @pytest.mark.parametrize("m", [6, 64, 300])
 @pytest.mark.parametrize("group_size", [32, 128])
 def test_w4a16_matches_reference(n, k, m, group_size):
-    from vllm.model_executor.kernels.linear.mixed_precision.rdna_hybrid_w4a16 import (
-        pack_skinny_int4,
-    )
+    from strix_vllm.linear import pack_skinny_int4
 
     torch.manual_seed(0)
     x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16)
@@ -231,9 +227,7 @@ def test_w4a16_matches_reference(n, k, m, group_size):
 @pytest.mark.parametrize("n,k", [(256, 1024), (5376, 2048)])
 @pytest.mark.parametrize("group_size", [32, 128])
 def test_w4a16_dequant_matches_reference(n, k, group_size):
-    from vllm.model_executor.kernels.linear.mixed_precision.rdna_hybrid_w4a16 import (
-        pack_skinny_int4,
-    )
+    from strix_vllm.linear import pack_skinny_int4
 
     torch.manual_seed(0)
     w_u4 = torch.randint(0, 16, (n, k), device="cuda", dtype=torch.int32)

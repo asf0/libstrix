@@ -124,7 +124,7 @@ __global__ __launch_bounds__(WAVES_M* WAVES_N* kWave) void moe_gemm_w4a16_kernel
     s_sid[i] = ok ? sid : -1;
     s_arow[i] = ok ? int64_t(sid / top_k) * lda : -1;
   }
-  __syncthreads();
+  barrier();
 
   const int64_t w_base = int64_t(expert) * w_expert_stride;
   const int64_t s_base = int64_t(expert) * s_expert_stride;
@@ -255,7 +255,7 @@ __global__ __launch_bounds__(WAVES_M* WAVES_N* kWave) void moe_gemm_w4a16_kernel
 
   load(0);
   store();
-  __syncthreads();
+  barrier();
   for (int k0 = 0; k0 < k_dim; k0 += kBK) {
     const bool more = k0 + kBK < k_dim;
     if (more) load(k0 + kBK);
@@ -302,9 +302,13 @@ __global__ __launch_bounds__(WAVES_M* WAVES_N* kWave) void moe_gemm_w4a16_kernel
         for (int i = 0; i < FM; ++i) rsum[i] = f32x8{};
       }
     }
-    __syncthreads();
-    if (more) store();
-    __syncthreads();
+    if (more) {
+      barrier();
+      store();
+      barrier();
+    } else if constexpr (ACT != kActNone) {
+      barrier();
+    }
   }
 
   // acc[i][j][e] = C[token row wm*TM + i*16 + acc_row(e)][n wn*TN + j*16 + col]
@@ -323,7 +327,7 @@ __global__ __launch_bounds__(WAVES_M* WAVES_N* kWave) void moe_gemm_w4a16_kernel
             s_up[(wm * TM + i * 16 + acc_row(e, lane)) * kHalf + col0 + j * 16 +
                  acc_col(lane)] = acc[i][j][e];
     }
-    __syncthreads();
+    barrier();
     if (!up) {
 #pragma unroll
       for (int i = 0; i < FM; ++i) {
@@ -418,7 +422,7 @@ void moe_gemm_w4a16_v2_kernel(
     s_arow[i] = ok ? int64_t(sid / top_k) * lda : -1;
   }
   moe_live_ballot<BM>(s_live, tid < BM && sorted_ids[mb * BM + tid] < num_valid, tid);
-  __syncthreads();
+  barrier();
   // This wave row runs its fragments i < nl; fragment i is block rows
   // frow(i) ..+16, interleaved over the wave rows (moe_v2.h).
   const int nl = moe_live_frags_read<BM, WAVES_M, FM>(s_live, wm);
@@ -510,7 +514,7 @@ void moe_gemm_w4a16_v2_kernel(
 
   load(0);
   store();
-  __syncthreads();
+  barrier();
   // The K loop over this wave row's first NL fragments, one copy per NL
   // (moe_with_nl).
   auto kloop = [&]<int NL>() {
@@ -530,9 +534,13 @@ void moe_gemm_w4a16_v2_kernel(
           for (int j = 0; j < FN; ++j) acc[i][j] = wmma_bf16(fa, fb[j], acc[i][j]);
         }
       }
-      __syncthreads();
-      if (more) store();
-      __syncthreads();
+      if (more) {
+        barrier();
+        store();
+        barrier();
+      } else if constexpr (ACT != kActNone) {
+        barrier();
+      }
     }
   };
   moe_with_nl<FM>(nl, kloop);
@@ -553,7 +561,7 @@ void moe_gemm_w4a16_v2_kernel(
             s_up[(frow(i) + acc_row(e, lane)) * kHalf + col0 + j * 16 + acc_col(lane)] =
                 acc[i][j][e];
     }
-    __syncthreads();
+    barrier();
     if (!up) {
 #pragma unroll
       for (int i = 0; i < FM; ++i) {

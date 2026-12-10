@@ -32,9 +32,9 @@ strix GEMM path (max |d|, cosine).
 import argparse
 import os
 
-import strix  # noqa: F401  (loads torch.ops.strix)
+import strix  # loads torch.ops.strix and strix._C
 import torch
-from strix_vllm.moe import FP8_ROW_PAD, fp8_raw_blocks, wna16_blocks
+FP8_ROW_PAD = strix._C.MOE_FP8_ROW_PAD  # strix::moe_pad_fp8_rows' row padding (bytes)
 from vllm import _custom_ops as ops
 from vllm.model_executor.layers.fused_moe.fused_moe import fused_experts_impl
 from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
@@ -191,9 +191,9 @@ def run(m, w1, w2, s1, s2, wb, tokens):
         ops.moe_sum(c3.view(tokens, top_k, h), out_new)
 
     if w4:
-        bm, bn = wna16_blocks(tokens, 2 * i, h)
+        bm, bn = torch.ops.strix.moe_wna16_blocks(tokens, 2 * i, h)
     else:
-        bm, bn = fp8_raw_blocks(tokens, 2 * i, h)
+        bm, bn = torch.ops.strix.moe_fp8_raw_blocks(tokens, 2 * i, h)
 
     def cur_block(ids, twf):
         sorted_ids, expert_ids, num_post = moe_align_block_size(ids, bm, e)

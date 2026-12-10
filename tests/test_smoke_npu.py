@@ -1,0 +1,79 @@
+# SPDX-License-Identifier: GPL-3.0-only
+"""bench/container/smoke.py's NPU check on canned startup logs: a served NPU
+recipe whose runtime did not open must fail the smoke, not pass it with the
+GPU path (D2 on the npu-port image passed with "npu prefill off")."""
+
+from __future__ import annotations
+
+import sys
+from pathlib import Path
+
+import pytest
+
+sys.path.insert(0, str(Path(__file__).resolve().parent.parent / "bench" / "container"))
+pytest.importorskip("yaml")
+import smoke  # noqa: E402
+from common import parse_target, recipe_env  # noqa: E402
+
+PRE = "(EngineCore pid=94) INFO 12-06 17:35:40 [__init__.py:322] "
+PATCH = PRE + "libstrix: npu prefill patch installed (STRIX_ENABLE=npu)\n"
+ON = PRE + ("libstrix: npu prefill on: 46 layers resident, two banks of <= 8192 rows, "
+            "from 4096 tokens, 2.77 GiB pinned\n")
+OFF_DEVICE = PRE + "libstrix: npu prefill off: device id must be non-negative!-1\n"
+OFF_CHAIN = PRE + "libstrix: npu prefill off after a failed NPU chain: strix-npu wait: timeout\n"
+OFF_UTIL = PRE + ("libstrix: npu prefill off: --gpu-memory-utilization 0.85 leaves too little host "
+                  "memory for its pinned memory (<= 0.82, or STRIX_ENABLE=npu to force it)\n")
+OFF_FP8 = PRE + "libstrix: npu prefill off: no bf16 GDN projection weights\n"
+
+
+def asked(target: str) -> bool:
+    recipe, over = parse_target(target)
+    return smoke.npu_asked({**recipe_env(recipe), **over})
+
+
+def test_what_asks_for_the_npu():
+    assert asked("qwen3.8-flash-next-dflash2.yaml")  # the recipe's STRIX_ENABLE default
+    assert not asked("qwen3.8-flash-next-dflash2.yaml:STRIX_ENABLE=")
+    assert not asked("qwen3.8-flash-next-dflash2.yaml:STRIX_DISABLE=npu")
+    assert not asked("qwen3.8-flash-next-dflash2.yaml:STRIX_DISABLE=all")
+    assert asked("qwen3.8-27b.yaml:GPU_UTIL=0.82,STRIX_NPU_DIAG=64")
+    assert asked("qwen3.8-27b.yaml:STRIX_NPU=1")
+    assert not asked("qwen3.8-27b.yaml")
+    assert asked("raon-1-mini-dflash2.yaml:STRIX_ENABLE=npu")
+    assert not asked("raon-1-mini-dflash2.yaml")
+
+
+def test_recipe_env_resolves_defaults_over_common():
+    env = recipe_env("qwen3.8-flash-next-dflash2.yaml")
+    assert env["STRIX_ENABLE"] == "npu"
+    assert env["STRIX_NPU_DIAG"] == ""  # from common.yaml
+
+
+@pytest.mark.parametrize("log, want", [
+    (PATCH + ON, "on"),
+    (PATCH + OFF_DEVICE, "FAIL"),  # the npu-port D2-fn-NEW log
+    (PATCH, "FAIL"),  # no runtime line at all
+    (PATCH + ON + OFF_CHAIN, "FAIL"),
+    (PATCH + OFF_UTIL, "FAIL"),  # asked, yet off
+    (PATCH + OFF_FP8, "FAIL"),  # asked, yet off
+])
+def test_asked(log, want):
+    assert smoke.npu_state(log, True).startswith(want)
+
+
+@pytest.mark.parametrize("log, want", [
+    ("", "-"),
+    (PATCH, "-"),  # a model the NPU does not serve
+    (PATCH + ON, "on"),  # the 27B at GPU_UTIL <= 0.82
+    (PATCH + OFF_UTIL, "off (GPU_UTIL)"),  # the 27B at its 0.85 default
+    (PATCH + OFF_FP8, "off (checkpoint)"),  # an FP8 Qwen GDN model at GPU_UTIL <= 0.82
+    (PATCH + OFF_DEVICE, "FAIL"),  # tried on its own and broke
+    (PATCH + ON + OFF_CHAIN, "FAIL"),
+])
+def test_not_asked(log, want):
+    assert smoke.npu_state(log, False).startswith(want)
+
+
+def test_a_failed_npu_fails_the_smoke():
+    res = {"recipe": "x", "text": "ok", "npu": smoke.npu_state(PATCH + OFF_DEVICE, True)}
+    assert any(str(v).startswith("FAIL") for v in res.values())

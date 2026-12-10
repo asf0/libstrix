@@ -104,3 +104,47 @@ def test_layer_takes_over(monkeypatch, backend, forward):
     else:
         assert op._forward_method == op.forward_strix
         assert op._fallback == getattr(op, forward)
+
+
+@pytest.mark.parametrize("state_dtype", [torch.float32, torch.bfloat16])
+def test_checkpoint_export_matches_split(state_dtype):
+    """gdn_chunk_fwd_ckpt_k128_v128_c64_bf16 saves the exact per-sequence state
+    at checkpoint_offsets (64-token boundaries, including seq_len; 0 skips)."""
+    lens = [190, 128, 80, 200]
+    ckpts = [128, 128, 0, 64]
+    hk, hv = 16, 32
+    q, k, v, g, beta, state, cu = make_inputs(lens, hk, hv, seed=5, state_dtype=state_dtype)
+    scale = 128**-0.5
+    cu32 = cu.to(torch.int32).contiguous()
+    chunk_off = torch.zeros_like(cu32)
+    torch.cumsum((cu32[1:] - cu32[:-1] + 63) // 64, 0, out=chunk_off[1:])
+    max_chunks = (q.size(0) + 63) // 64 + len(lens)
+    o = torch.empty_like(v)
+    final = torch.empty_like(state)
+    ckpt_state = torch.full_like(state, 7.5)
+    ckpt_offs = torch.tensor(ckpts, dtype=torch.int32, device="cuda")
+    ws_a = v.new_empty((max_chunks, hv, 64, 64))
+    ws_p = v.new_empty((max_chunks, hv, 64, 64))
+    ws_gc = v.new_empty((max_chunks, hv, 64), dtype=torch.float32)
+
+    torch.ops.strix.gdn_chunk_fwd_ckpt_k128_v128_c64_bf16(
+        o, final, ckpt_state, ckpt_offs, ws_a, ws_p, ws_gc,
+        q, k, v, g.contiguous(), beta.contiguous(), state, cu32, chunk_off,
+        max_chunks, scale,
+    )
+    o_ref, final_ref = strix.gdn_chunk_fwd(q, k, v, g, beta, state, cu, scale)
+    assert torch.equal(o, o_ref)
+    assert torch.equal(final, final_ref)
+
+    pos = 0
+    for i, (ln, ck) in enumerate(zip(lens, ckpts)):
+        if ck == 0:
+            assert torch.all(ckpt_state[i] == state.new_full((), 7.5))
+        else:
+            cu_p = torch.tensor([0, ck], dtype=torch.int32, device="cuda")
+            _, s_ck = strix.gdn_chunk_fwd(
+                q[pos : pos + ck], k[pos : pos + ck], v[pos : pos + ck],
+                g[pos : pos + ck], beta[pos : pos + ck], state[i : i + 1], cu_p, scale,
+            )
+            assert torch.equal(ckpt_state[i], s_ck[0]), f"seq {i} ckpt {ck}"
+        pos += ln

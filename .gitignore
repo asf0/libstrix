@@ -1,4 +1,6 @@
 build/
+build-dispatch/
+python/strix/_C.buildid
 *.so
 __pycache__/
 .pytest_cache/

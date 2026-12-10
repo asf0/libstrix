@@ -101,8 +101,10 @@ class StepTimer:
         self.cur: dict | None = None
         self.undo: list = []
 
-    def ev(self, name: str) -> None:
+    def ev(self, name: str, first: bool = False) -> None:
         if self.cur is not None:
+            if first and name in self.cur["ev"]:
+                return
             e = self.torch.cuda.Event(enable_timing=True)
             e.record()
             self.cur["ev"][name] = e
@@ -151,11 +153,12 @@ class StepTimer:
             self.steps.append(self.cur)
             self.cur = None
 
-        def mark(name, flag=None):
+        def mark(name, flag=None, first=False):
             def f(a, kw, out=None):
-                self.ev(name)
+                self.ev(name, first)
                 if flag and self.cur is not None:
                     self.cur["flags"].add(flag)
+                    self.cur["n_" + flag] = self.cur.get("n_" + flag, 0) + 1
             return f
 
         self._wrap(r, "execute_model", exec_before, exec_after)
@@ -166,10 +169,15 @@ class StepTimer:
                        mark("tgt_end", "target_graph"))
         if spec is not None:
             self._wrap(spec, "propose", mark("prop_start"), mark("prop_end"))
-            qm = getattr(spec, "query_cudagraph_manager", None)
-            if qm is not None:
-                self._wrap(qm, "run_fullgraph", mark("draft_start"),
-                           mark("draft_end", "draft_graph"))
+            # DFlash / DFlash 2: one query graph. MTP and other autoregressive
+            # drafts: a first pass over 1 + k rows, then one graph per extra
+            # draft token; draft spans the first start to the last end.
+            for attr in ("query_cudagraph_manager", "prefill_cudagraph_manager",
+                         "decode_cudagraph_manager", "cudagraph_manager"):
+                qm = getattr(spec, attr, None)
+                if qm is not None and hasattr(qm, "run_fullgraph"):
+                    self._wrap(qm, "run_fullgraph", mark("draft_start", first=True),
+                               mark("draft_end", "draft_graph"))
 
     def remove(self) -> None:
         for obj, attr, fn, had in reversed(self.undo):
@@ -189,13 +197,18 @@ class StepTimer:
                  ("prop_start", "draft_start", "draft_prep"),
                  ("draft_start", "draft_end", "draft"), ("draft_end", "prop_end", "draft_tail"),
                  ("prop_end", "st_end", "tail")]
+        self.coverage = {"decode_steps": 0, "target_graph": 0, "draft_graph": 0}
         for i, s in enumerate(steps):
             ev = s["ev"]
-            if not {"target_graph", "draft_graph"} <= s["flags"]:
-                continue
             if s["reqs"] <= 0 or s["tokens"] != s["reqs"] * tokens_per_step:
                 continue
-            row = {"reqs": s["reqs"], "tokens": s["tokens"]}
+            self.coverage["decode_steps"] += 1
+            for f in ("target_graph", "draft_graph"):
+                self.coverage[f] += f in s["flags"]
+            if not {"target_graph", "draft_graph"} <= s["flags"]:
+                continue
+            row = {"reqs": s["reqs"], "tokens": s["tokens"],
+                   "draft_graphs": s.get("n_draft_graph", 0)}
             for a, b, name in order:
                 if a in ev and b in ev:
                     row[name] = ev[a].elapsed_time(ev[b])
@@ -404,6 +417,16 @@ def main() -> int:
     ap.add_argument("--depths", default="2048,32768")
     ap.add_argument("--decode-steps", type=int, default=128)
     ap.add_argument("--text-file")
+    ap.add_argument("--chat", action="store_true",
+                    help="the 16 chat prompts of bench/container/spec_speed.py (greedy, "
+                         "thinking off, up to --decode-steps tokens, stops at EOS) "
+                         "instead of --depths")
+    ap.add_argument("--concurrency", default="1",
+                    help="requests started together (comma list); prompts run in "
+                         "groups of that many")
+    ap.add_argument("--spec-config",
+                    help="JSON speculative config replacing the recipe's (keys merged "
+                         "over it when it starts with '+', e.g. '+{\"num_speculative_tokens\": 3}')")
     ap.add_argument("--gpu-util", type=float)
     ap.add_argument("--max-model-len", type=int)
     ap.add_argument("--micro", action="store_true", help="also time the draft's parts")
@@ -414,6 +437,16 @@ def main() -> int:
 
     kwargs, env = util.recipe_llm_kwargs(args.recipe)
     os.environ.update(env)
+    if env.get("REPLAYSSM") == "1" and kwargs.get("speculative_config"):
+        kwargs["use_replayssm"] = True  # docker/entrypoint.sh adds --use-replayssm
+    if args.spec_config:
+        if args.spec_config.startswith("+"):
+            base = kwargs.get("speculative_config") or {}
+            if isinstance(base, str):
+                base = json.loads(base)
+            kwargs["speculative_config"] = {**base, **json.loads(args.spec_config[1:])}
+        else:
+            kwargs["speculative_config"] = json.loads(args.spec_config)
     if args.gpu_util is not None:
         kwargs["gpu_memory_utilization"] = args.gpu_util
     if args.max_model_len is not None:
@@ -431,61 +464,96 @@ def main() -> int:
     tok = llm.get_tokenizer()
     text = TextPrompts(tok, args.text_file, seed=0) if args.text_file else None
 
-    def prompt(depth: int) -> list[int]:
+    def prompt(depth: int, i: int = 0) -> list[int]:
         if text is not None:
             return text.batch(1, depth)[0]
         import random
 
-        rng = random.Random(depth)
+        rng = random.Random(depth * 1000 + i)
         return [rng.randrange(1000, 150000) for _ in range(depth)]
 
-    def counts() -> tuple[float, float]:
+    def counts() -> tuple[float, float, list[float]]:
         d = a = 0.0
+        pos: list[float] = []
         for m in llm.get_metrics():
             if m.name == "vllm:spec_decode_num_drafts":
                 d += getattr(m, "value", 0.0)
             elif m.name == "vllm:spec_decode_num_accepted_tokens":
                 a += getattr(m, "value", 0.0)
-        return d, a
+            elif m.name == "vllm:spec_decode_num_accepted_tokens_per_pos":
+                vals = list(getattr(m, "values", []))
+                pos = [x + y for x, y in zip(pos, vals)] if pos else [float(v) for v in vals]
+        return d, a, pos
 
-    sp = SamplingParams(max_tokens=1 + args.decode_steps, temperature=0.0, ignore_eos=True)
     # Warm up: Triton kernels compile on first use.
     llm.generate([TokensPrompt(prompt_token_ids=prompt(512))],
                  SamplingParams(max_tokens=16, temperature=0.0, ignore_eos=True), use_tqdm=False)
 
+    if args.chat:
+        sys.path.insert(0, str(HERE.parent / "container"))
+        from spec_speed import PROMPTS as CHAT
+
+        workloads = [("chat", None)]
+        sp = SamplingParams(max_tokens=args.decode_steps, temperature=0.0)
+    else:
+        workloads = [(str(int(x)), int(x)) for x in args.depths.split(",") if x]
+        sp = SamplingParams(max_tokens=1 + args.decode_steps, temperature=0.0, ignore_eos=True)
+
+    def run_group(depth, idx: list[int]):
+        if depth is None:
+            convs = [[{"role": "user", "content": CHAT[i]}] for i in idx]
+            return llm.chat(convs, sp, use_tqdm=False,
+                            chat_template_kwargs={"enable_thinking": False})
+        return llm.generate([TokensPrompt(prompt_token_ids=prompt(depth, i)) for i in idx],
+                            sp, use_tqdm=False)
+
     timer = StepTimer(runner)
     timer.install()
     result: dict = {"recipe": args.recipe, "k": k, "image": os.environ.get("STRIX_HOT_IMAGE"),
-                    "depths": {}}
+                    "runs": {}}
+    levels = [int(x) for x in args.concurrency.split(",") if x]
     try:
-        for depth in [int(x) for x in args.depths.split(",") if x]:
-            p = prompt(depth)
-            timer.steps.clear()
-            d0, a0 = counts()
-            timer.on = True
-            t0 = time.perf_counter()
-            outs = llm.generate([TokensPrompt(prompt_token_ids=p)], sp, use_tqdm=False)
-            wall = time.perf_counter() - t0
-            timer.on = False
-            d1, a1 = counts()
-            rows = timer.collect(1 + k)
-            o = outs[0]
-            n = len(o.outputs[0].token_ids)
-            m = o.metrics
-            ms_tok = (m.last_token_ts - m.first_token_ts) / max(1, n - 1) * 1e3
-            acc = 1 + (a1 - a0) / (d1 - d0) if d1 > d0 else float("nan")
-            summ = {seg: med(rows, seg) for seg in SEGMENTS + ("step",)}
-            summ.update(cpu_execute_model=med(rows, "cpu_execute_model"),
-                        cpu_sample_tokens=med(rows, "cpu_sample_tokens"),
-                        ms_per_token=ms_tok, accept=acc, decode_steps_timed=len(rows),
-                        wall_s=wall)
-            result["depths"][str(depth)] = {"summary": summ, "steps": rows}
-            print(f"STEP depth={depth} steps={len(rows)} accept={acc:.3f} "
-                  f"ms/token={ms_tok:.3f} step={summ['step']:.3f} ms", flush=True)
-            for seg in SEGMENTS:
-                print(f"STEP   {seg:<11} {summ[seg]:8.3f} ms", flush=True)
-            print(f"STEP   host execute_model {summ['cpu_execute_model']:.3f} ms, "
-                  f"sample_tokens {summ['cpu_sample_tokens']:.3f} ms", flush=True)
+        for name, depth in workloads:
+            for n in levels:
+                n_prompts = len(CHAT) if depth is None else n
+                groups = [list(range(i, min(i + n, n_prompts)))
+                          for i in range(0, n_prompts, n)]
+                timer.steps.clear()
+                d0, a0, p0 = counts()
+                timer.on = True
+                t0 = time.perf_counter()
+                outs = []
+                for g in groups:
+                    outs += run_group(depth, g)
+                wall = time.perf_counter() - t0
+                timer.on = False
+                d1, a1, p1 = counts()
+                rows = timer.collect(1 + k)
+                toks = sum(len(o.outputs[0].token_ids) for o in outs)
+                acc = 1 + (a1 - a0) / (d1 - d0) if d1 > d0 else float("nan")
+                by_pos = [round((y - x) / (d1 - d0), 4) for x, y in zip(p0, p1)] \
+                    if d1 > d0 and p1 else []
+                full = [r for r in rows if r["reqs"] == n] or rows
+                summ = {seg: med(full, seg) for seg in SEGMENTS + ("step",)}
+                summ.update(cpu_execute_model=med(full, "cpu_execute_model"),
+                            cpu_sample_tokens=med(full, "cpu_sample_tokens"),
+                            step_mean=statistics.fmean(r["step"] for r in full if "step" in r)
+                            if any("step" in r for r in full) else float("nan"),
+                            draft_graphs=med(full, "draft_graphs"),
+                            accept=acc, accept_by_pos=by_pos, tokens=toks,
+                            tok_s=toks / wall, wall_s=wall,
+                            steps_at_n=len([r for r in rows if r["reqs"] == n]),
+                            decode_steps_timed=len(rows), coverage=dict(timer.coverage))
+                key = f"{name}@{n}"
+                result["runs"][key] = {"summary": summ, "steps": rows}
+                print(f"STEP {key} steps={len(rows)} (at n: {summ['steps_at_n']}) "
+                      f"accept={acc:.3f} by_pos={by_pos} tok/s={toks / wall:.1f} "
+                      f"step={summ['step']:.3f} ms (mean {summ['step_mean']:.3f}) "
+                      f"coverage={timer.coverage}", flush=True)
+                for seg in SEGMENTS:
+                    print(f"STEP   {seg:<11} {summ[seg]:8.3f} ms", flush=True)
+                print(f"STEP   host execute_model {summ['cpu_execute_model']:.3f} ms, "
+                      f"sample_tokens {summ['cpu_sample_tokens']:.3f} ms", flush=True)
     finally:
         timer.remove()
 

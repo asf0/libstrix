@@ -101,7 +101,7 @@ __global__ __launch_bounds__(WAVES_M* WAVES_N* kWave) void moe_gemm_w4a8_kernel(
     s_sid[i] = ok ? sid : -1;
     s_qrow[i] = ok ? int64_t(sid / top_k) : -1;
   }
-  __syncthreads();
+  barrier();
 
   const int64_t w_base = int64_t(expert) * w_expert_stride;
   const int64_t s_base = int64_t(expert) * s_expert_stride;
@@ -180,7 +180,7 @@ __global__ __launch_bounds__(WAVES_M* WAVES_N* kWave) void moe_gemm_w4a8_kernel(
 
   load(0);
   store();
-  __syncthreads();
+  barrier();
   for (int g = 0; g < groups; ++g) {
     const bool more = g + 1 < groups;
     if (more) load(g + 1);
@@ -216,9 +216,13 @@ __global__ __launch_bounds__(WAVES_M* WAVES_N* kWave) void moe_gemm_w4a8_kernel(
           acc[i][j][e] += float(acci[i][j][e]) * (s_row * sw[j]);
       }
     }
-    __syncthreads();
-    if (more) store();
-    __syncthreads();
+    if (more) {
+      barrier();
+      store();
+      barrier();
+    } else if constexpr (ACT != kA8None) {
+      barrier();
+    }
   }
 
   // acc[i][j][e] = C[token row wm*TM + i*16 + acc_row(e)][n wn*TN + j*16 + col]
@@ -237,7 +241,7 @@ __global__ __launch_bounds__(WAVES_M* WAVES_N* kWave) void moe_gemm_w4a8_kernel(
             s_up[(wm * TM + i * 16 + acc_row(e, lane)) * kHalf + col0 + j * 16 +
                  acc_col(lane)] = acc[i][j][e];
     }
-    __syncthreads();
+    barrier();
     if (!up) {
 #pragma unroll
       for (int i = 0; i < FM; ++i) {

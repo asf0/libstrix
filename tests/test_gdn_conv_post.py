@@ -139,3 +139,35 @@ def test_post_conv_wrapper_routes_beta_scale():
     assert wrapped(*args, beta_scale=1.0) != "vllm"
     assert wrapped(*args) != "vllm"
     assert len(calls) == 1
+
+
+@pytest.mark.parametrize("lens", [[1], [64, 1, 2, 300], [5, 0, 9], [1000, 17, 3, 2048]])
+@pytest.mark.parametrize("hk,hv", SHAPES)
+def test_conv_post_fused_matches_separate(lens, hk, hv):
+    """Fused conv1d + post-conv matches separate gdn_causal_conv1d + gdn_post_conv."""
+    dim = (2 * hk + hv) * 128
+    x, w, states, cu, idx, has_init = make_conv_case(lens, dim, True, seed=7)
+    t = x.size(0)
+    torch.manual_seed(7)
+    ab = torch.randn(t, 2 * hv, device="cuda").bfloat16()
+    a, b = ab[:, :hv], ab[:, hv:]
+    a_log = torch.rand(hv, device="cuda") * 2 - 1
+    dt_bias = torch.randn(hv, device="cuda").bfloat16()
+
+    states_ref = states.clone()
+    conv_ref = strix.gdn_causal_conv1d(x, w, None, states_ref, cu, idx, has_init)
+    q_ref, k_ref, v_ref, g_ref, beta_ref = strix.gdn_post_conv(
+        conv_ref, a, b, a_log, dt_bias, hk
+    )
+
+    q = torch.empty_like(q_ref)
+    k = torch.empty_like(k_ref)
+    v = torch.empty_like(v_ref)
+    g = torch.empty_like(g_ref)
+    beta = torch.empty_like(beta_ref)
+    torch.ops.strix.gdn_conv_post_fused_bf16(
+        q, k, v, g, beta, x, w, None, states, cu, idx, has_init, a, b, a_log, dt_bias, 1e-6, True
+    )
+    torch.testing.assert_close(states, states_ref, atol=0, rtol=0)
+    for name, o, r in zip("qkvgb", (q, k, v, g, beta), (q_ref, k_ref, v_ref, g_ref, beta_ref)):
+        torch.testing.assert_close(o.float(), r.float(), atol=1e-2, rtol=1e-2, msg=name)

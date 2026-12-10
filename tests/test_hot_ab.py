@@ -111,6 +111,44 @@ def test_recipe_tokenizer_mode_and_trust_remote_code(tmp_path):
     assert util.recipe_llm_kwargs(str(recipe), {})[0]["trust_remote_code"] is False
 
 
+def _hot_ab():
+    import hot_ab
+
+    return hot_ab
+
+
+def test_recipe_new_flags_and_replayssm(tmp_path):
+    # Flags used by current recipes and REPLAYSSM=1 propagation.
+    kwargs, _ = util.recipe_llm_kwargs("qwen3.6-35b-a3b-fp8-dflash2", {})
+    assert kwargs["attention_backend"] == "TRITON_ATTN"
+    assert kwargs["mm_encoder_attn_backend"] == "TRITON_ATTN"
+    assert kwargs["use_replayssm"] is True
+    kwargs_nospec, _ = util.recipe_llm_kwargs("qwen3.6-35b-a3b-fp8-dflash2:NO_SPEC=1", {})
+    assert "speculative_config" not in kwargs_nospec
+    assert "use_replayssm" not in kwargs_nospec
+
+    kwargs_g4, _ = util.recipe_llm_kwargs("gemma-4-31b-mxfp4", {})
+    assert kwargs_g4["language_model_only"] is True
+    kwargs_fn, _ = util.recipe_llm_kwargs("qwen3.8-flash-next-dflash2", {})
+    assert kwargs_fn["kv_cache_memory_bytes"] == 9234179686
+    assert "use_replayssm" not in kwargs_fn
+
+    r = tmp_path / "r.yaml"
+    r.write_text("services:\n  r:\n    command: [/models/M, --use-replayssm]\n")
+    assert util.recipe_llm_kwargs(str(r), {})[0]["use_replayssm"] is True
+
+
+def test_session_gpu_util_clears_kv_cache_memory_bytes(monkeypatch):
+    hot_ab = _hot_ab()
+    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+    monkeypatch.delenv("STRIX_HOT_CANDIDATE", raising=False)
+    s_default = hot_ab.Session("qwen3.8-flash-next-dflash2")
+    assert "kv_cache_memory_bytes" in s_default.kwargs
+    s_override = hot_ab.Session("qwen3.8-flash-next-dflash2", gpu_util=0.7)
+    assert s_override.kwargs["gpu_memory_utilization"] == 0.7
+    assert "kv_cache_memory_bytes" not in s_override.kwargs
+
+
 def test_first_divergence():
     assert util.first_divergence([1, 2, 3], [1, 2, 3]) is None
     assert util.first_divergence([1, 2, 3], [1, 9, 3]) == 1
@@ -236,48 +274,9 @@ def test_candidate_defines_patch(path):
 
 def test_expected_candidates():
     assert {p.stem for p in CANDIDATES} >= {
-        "noop", "launch_presweep", "launch_slow", "verify_noop", "verify_waves_half",
-        "verify_waves_double", "verify_cap128", "verify_single", "launch_params",
-        "verify_params",
+        "noop", "hip_op", "hip_op_eager", "strix_disable", "strix_optime",
+        "guard_negative", "legacy_dispatch",
     }
-
-
-def _stub_engine(monkeypatch):
-    """Fake hot_swap_ext, vllm attention ops, strix_vllm.inkling2 and torch."""
-    import types
-
-    calls = []
-
-    def counted(fn):
-        def wrapper(*a, **k):
-            calls.append(fn)
-            return fn(*a, **k)
-
-        return wrapper
-
-    def mod(name, **attrs):
-        m = types.ModuleType(name)
-        m.__dict__.update(attrs)
-        monkeypatch.setitem(sys.modules, name, m)
-        return m
-
-    ops = mod(
-        "vllm.models.inkling2.amd.ops.attention",
-        _launch=lambda *a, **k: "launched",
-        _RDNA_DECODE_BLOCK_N=16,
-        _RDNA_DECODE_WARPS=2,
-        _RDNA_SPLIT_PROGRAMS_PER_CU=8,
-    )
-    parent = mod("vllm.models.inkling2.amd.ops")
-    parent.attention = ops
-    for name in ("vllm", "vllm.models", "vllm.models.inkling2", "vllm.models.inkling2.amd"):
-        mod(name)
-    sys.modules["vllm.models.inkling2.amd"].ops = parent
-    plugin = mod("strix_vllm.inkling2", _verify_plan=lambda rows, reqs, kc, local: (3, 7))
-    mod("strix_vllm").inkling2 = plugin
-    mod("hot_swap_ext", counted=counted)
-    mod("torch", int8="int8")
-    return ops, plugin, calls
 
 
 def _load(path):
@@ -289,66 +288,178 @@ def _load(path):
     return m
 
 
-class _Cache:
-    def __init__(self, dtype, kv_heads=2):
-        self.dtype, self.shape = dtype, (1, 1, kv_heads, 1)
+def _make_fake_torch_for_candidates(monkeypatch, ops_list):
+    import os
+    import types
+
+    calls = []
+    registry = {}
+
+    def counted(fn, name=None, optional=None):
+        def wrapper(*a, **k):
+            calls.append(name or getattr(fn, "__name__", ""))
+            return fn(*a, **k)
+
+        wrapper.strix_counter = name or "counted"
+        wrapper.__wrapped__ = fn
+        return wrapper
+
+    class _Library:
+        def __init__(self, ns, kind):
+            self.ns = ns
+            self.mine = []
+
+        def impl(self, op, fn, key, with_keyset=False):
+            registry[(self.ns, op)] = (fn, with_keyset)
+            self.mine.append((self.ns, op))
+
+        def _destroy(self):
+            for k in self.mine:
+                registry.pop(k, None)
+            self.mine.clear()
+
+    def get_kernel(qualname, key):
+        ns, op = qualname.split("::", 1)
+        return types.SimpleNamespace(call_boxed=lambda _ks, *a, **kw: ("orig", ns, op, a, kw))
+
+    class _Ev:
+        def __init__(self, enable_timing=False):
+            pass
+
+        def record(self):
+            pass
+
+        def elapsed_time(self, other):
+            return 1.0
+
+    torch = types.ModuleType("torch")
+    torch.Tensor = type("FakeTensor", (), {})
+    torch._C = types.SimpleNamespace(
+        _dispatch_get_all_op_names=lambda: [f"strix::{op}" for op in ops_list],
+        _dispatch_has_kernel_for_dispatch_key=lambda q, k: q.split("::", 1)[1] in ops_list and k == "CUDA",
+        _dispatch_dump=lambda q: f"CUDA: {'ov' if tuple(q.split('::', 1)) in registry else 'orig'}",
+    )
+    torch.library = types.SimpleNamespace(Library=_Library, get_kernel=get_kernel)
+    torch.cuda = types.SimpleNamespace(
+        is_current_stream_capturing=lambda: False,
+        synchronize=lambda: None,
+        Event=_Ev,
+    )
+    torch.ops = types.SimpleNamespace(strix=types.SimpleNamespace(**{op: object() for op in ops_list}))
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    monkeypatch.setitem(sys.modules, "hot_swap_ext", types.SimpleNamespace(counted=counted, _OVERRIDES=[]))
+    # Clear cached _override so it picks up stubbed torch if needed.
+    sys.modules.pop("_override", None)
+    return torch, registry, calls, os
 
 
-def test_launch_candidates_patch_and_undo(monkeypatch):
-    ops, _, calls = _stub_engine(monkeypatch)
-    orig = ops._launch
-    before = {k: v for k, v in vars(ops).items() if k.startswith("_RDNA")}
-    expect = {
-        "noop": before,
-        "launch_presweep": {"_RDNA_DECODE_BLOCK_N": 64, "_RDNA_DECODE_WARPS": 4,
-                            "_RDNA_SPLIT_PROGRAMS_PER_CU": 2},
-        "launch_slow": {**before, "_RDNA_DECODE_BLOCK_N": 64,
-                        "_RDNA_SPLIT_PROGRAMS_PER_CU": 1},
+def test_noop_candidate_all_and_single_op(monkeypatch):
+    _, registry, calls, _ = _make_fake_torch_for_candidates(monkeypatch, ["op_a", "op_b"])
+    m = _load(CAND / "noop.py")
+    undo = m.patch()
+    assert sorted(registry) == [("strix", "op_a"), ("strix", "op_b")]
+    fn_a, ks_a = registry[("strix", "op_a")]
+    assert ks_a and fn_a(None, 1, x=2) == ("orig", "strix", "op_a", (1,), {"x": 2})
+    assert calls == ["strix::op_a"]
+    undo()
+    assert registry == {}
+
+    undo_single = m.patch(op="op_b")
+    assert list(registry) == [("strix", "op_b")]
+    undo_single()
+    assert registry == {}
+
+    with pytest.raises(ValueError, match="no CUDA or composite kernel"):
+        m.patch(op="missing_op")
+
+
+def test_strix_disable_candidate_modes(monkeypatch, tmp_path):
+    import types
+
+    _, registry, calls, os = _make_fake_torch_for_candidates(monkeypatch, ["my_op"])
+    target_mod = types.ModuleType("fake_strix_target")
+    target_mod.run = lambda x: x + 1
+    monkeypatch.setitem(sys.modules, "fake_strix_target", target_mod)
+    monkeypatch.delenv("STRIX_ENABLE", raising=False)
+    m = _load(CAND / "strix_disable.py")
+
+    # wrap=module:func (plain function) + STRIX_ENABLE
+    undo = m.patch(ops="my_opt", wrap="fake_strix_target:run", env="STRIX_ENABLE")
+    assert os.environ["STRIX_ENABLE"] == "my_opt"
+    assert target_mod.run(3) == 4 and calls == ["run"]
+    undo()
+    assert "STRIX_ENABLE" not in os.environ and target_mod.run(3) == 4
+
+    # op=<strix_op> + STRIX_DISABLE
+    monkeypatch.delenv("STRIX_DISABLE", raising=False)
+    undo2 = m.patch(ops="foo+bar", op="my_op")
+    assert os.environ["STRIX_DISABLE"] == "foo,bar"
+    assert list(registry) == [("strix", "my_op")]
+    undo2()
+    assert "STRIX_DISABLE" not in os.environ and registry == {}
+
+
+def test_strix_optime_counts_all_strix_ops(monkeypatch, capsys):
+    import json
+    import types
+
+    torch, registry, calls, _ = _make_fake_torch_for_candidates(
+        monkeypatch, ["inkling_pair_rms_norm", "raon_route_bf16"]
+    )
+    runner_mod = types.ModuleType("vllm.v1.worker.gpu.model_runner")
+    runner_mod.GPUModelRunner = type("GPUModelRunner", (), {"_dummy_run": lambda self: None})
+    for pkg in ("vllm", "vllm.v1", "vllm.v1.worker", "vllm.v1.worker.gpu"):
+        monkeypatch.setitem(sys.modules, pkg, types.ModuleType(pkg))
+    monkeypatch.setitem(sys.modules, "vllm.v1.worker.gpu.model_runner", runner_mod)
+
+    m = _load(CAND / "strix_optime.py")
+    undo = m.patch(min_rows=4)
+    assert sorted(registry) == [("strix", "inkling_pair_rms_norm"), ("strix", "raon_route_bf16")]
+
+    big = torch.Tensor()
+    big.dim = lambda: 2
+    big.shape = (16, 128)
+    for op in ("inkling_pair_rms_norm", "raon_route_bf16"):
+        fn, _ = registry[("strix", op)]
+        fn(None, big)
+    assert calls == ["strix.inkling_pair_rms_norm", "strix.raon_route_bf16"]
+    undo()
+    lines = [l for l in capsys.readouterr().out.splitlines() if l.startswith("HOTOPT ")]
+    assert {json.loads(l.removeprefix("HOTOPT "))["op"] for l in lines} == {
+        "inkling_pair_rms_norm", "raon_route_bf16"
     }
-    base = ROOT / "bench" / "model" / "hot_candidates"
-    for name, want in expect.items():
-        undo = _load(base / f"{name}.py").patch()
-        assert ops._launch is not orig and ops._launch() == "launched"
-        assert {k: v for k, v in vars(ops).items() if k.startswith("_RDNA")} == want
-        undo()
-        assert ops._launch is orig
-        assert {k: v for k, v in vars(ops).items() if k.startswith("_RDNA")} == before
-    assert len(calls) == 3
-
-
-def test_verify_candidates_plan(monkeypatch):
-    _, plugin, calls = _stub_engine(monkeypatch)
-    orig = plugin._verify_plan
-    base = ROOT / "bench" / "model" / "hot_candidates"
-    int8, bf16 = _Cache("int8"), _Cache("bf16")
-    cases = {  # name: (int8 split, bf16 local split, bf16 full split) at rows 6, 1 request
-        "verify_noop": None,
-        "verify_waves_half": (96 // 4, 48 // 4, 80 // 4),
-        "verify_waves_double": (64, 192 // 4, 64),  # 384 // 4 and 320 // 4 hit the cap
-        "verify_cap128": (192 // 4, 96 // 4, 160 // 4),
-        "verify_single": (1, 1, 1),
-    }
-    for name, want in cases.items():
-        undo = _load(base / f"{name}.py").patch()
-        plan = plugin._verify_plan
-        if want is None:
-            assert plan(6, 1, int8, False) == (3, 7)
-        else:
-            assert plan(1, 1, int8, False) == (1, 1)
-            # rows 6 -> q_rows 5, 2 row blocks, 2 KV heads: 4 blocks
-            got = (plan(6, 1, int8, False)[1], plan(6, 1, bf16, True)[1],
-                   plan(6, 1, bf16, False)[1])
-            assert got == want, name
-            assert plan(6, 1, int8, False)[0] == 5
-        undo()
-        assert plugin._verify_plan is orig
-    assert calls
 
 
 # -- parametrized candidates and sweeps --------------------------------------
 
 CAND = ROOT / "bench" / "model" / "hot_candidates"
-LAUNCH_PARAMS = str(CAND / "launch_params.py")
+
+
+def _make_param_cand(tmp_path):
+    p = tmp_path / "launch_params.py"
+    p.write_text(
+        '"""test parametrized candidate"""\n'
+        "PARAMS = {'block_n': None, 'warps': None, 'per_cu': None}\n"
+        "def patch(block_n=None, warps=None, per_cu=None):\n"
+        "    from hot_swap_ext import counted\n"
+        "    import sys\n"
+        "    m = sys.modules.get('hot_param_target')\n"
+        "    if m is not None:\n"
+        "        m.block_n = block_n\n"
+        "        m.fn = counted(lambda: (block_n, warps, per_cu), name='launch')\n"
+        "    return lambda: None\n"
+    )
+    return str(p)
+
+
+def _make_no_param_cand(tmp_path):
+    p = tmp_path / "plain_arm.py"
+    p.write_text(
+        '"""test no-param candidate"""\n'
+        "def patch():\n"
+        "    return lambda: None\n"
+    )
+    return str(p)
 
 
 def test_parse_value():
@@ -361,37 +472,40 @@ def test_parse_value():
     assert util.parse_value("") == ""
 
 
-def test_parse_arm():
+def test_parse_arm(tmp_path):
+    launch_params = _make_param_cand(tmp_path)
     assert util.parse_arm("baseline") == ("baseline", None, None)
-    name, path, params = util.parse_arm(f"x={LAUNCH_PARAMS}")
-    assert (name, path, params) == ("x", LAUNCH_PARAMS, None)
-    name, path, params = util.parse_arm(f"x={LAUNCH_PARAMS}:block_n=64,per_cu=none")
+    name, path, params = util.parse_arm(f"x={launch_params}")
+    assert (name, path, params) == ("x", launch_params, None)
+    name, path, params = util.parse_arm(f"x={launch_params}:block_n=64,per_cu=none")
     assert params == {"block_n": 64, "per_cu": None}
-    for bad in (f"baseline={LAUNCH_PARAMS}", "noname", f"x={LAUNCH_PARAMS}:block_n",
-                f"x={LAUNCH_PARAMS}:block_n=1,block_n=2", "x=/no/such/file.py",
-                f"x={LAUNCH_PARAMS}:bogus=1"):
+    for bad in (f"baseline={launch_params}", "noname", f"x={launch_params}:block_n",
+                f"x={launch_params}:block_n=1,block_n=2", "x=/no/such/file.py",
+                f"x={launch_params}:bogus=1"):
         with pytest.raises(ValueError):
             util.parse_arm(bad)
 
 
-def test_parse_sweep():
-    arms = util.parse_sweep(f"{LAUNCH_PARAMS}:block_n=16|64,per_cu=1|8")
+def test_parse_sweep(tmp_path):
+    launch_params = _make_param_cand(tmp_path)
+    arms = util.parse_sweep(f"{launch_params}:block_n=16|64,per_cu=1|8")
     assert [a[0] for a in arms] == [
         "launch_params[block_n=16,per_cu=1]", "launch_params[block_n=16,per_cu=8]",
         "launch_params[block_n=64,per_cu=1]", "launch_params[block_n=64,per_cu=8]",
     ]
     assert arms[2][2] == {"block_n": 64, "per_cu": 1}
-    assert all(a[1] == LAUNCH_PARAMS for a in arms)
+    assert all(a[1] == launch_params for a in arms)
     with pytest.raises(ValueError, match="no parameter"):
-        util.parse_sweep(f"{LAUNCH_PARAMS}:blockn=16|64")
+        util.parse_sweep(f"{launch_params}:blockn=16|64")
     with pytest.raises(ValueError):
-        util.parse_sweep(LAUNCH_PARAMS)
+        util.parse_sweep(launch_params)
 
 
-def test_build_arms():
+def test_build_arms(tmp_path):
+    launch_params = _make_param_cand(tmp_path)
     arms, params = util.build_arms(
-        [f"one={LAUNCH_PARAMS}:warps=4", "baseline"],
-        [f"{LAUNCH_PARAMS}:block_n=16|64"], max_arms=24,
+        [f"one={launch_params}:warps=4", "baseline"],
+        [f"{launch_params}:block_n=16|64"], max_arms=24,
     )
     assert list(arms) == ["baseline", "one", "launch_params[block_n=16]",
                           "launch_params[block_n=64]"]
@@ -399,20 +513,20 @@ def test_build_arms():
     assert params == {"one": {"warps": 4}, "launch_params[block_n=16]": {"block_n": 16},
                       "launch_params[block_n=64]": {"block_n": 64}}
     with pytest.raises(ValueError, match="max-arms"):
-        util.build_arms([], [f"{LAUNCH_PARAMS}:block_n=1|2|3,per_cu=1|2"], max_arms=5)
+        util.build_arms([], [f"{launch_params}:block_n=1|2|3,per_cu=1|2"], max_arms=5)
     with pytest.raises(ValueError, match="duplicate"):
-        util.build_arms([], [f"{LAUNCH_PARAMS}:block_n=1|1"], max_arms=5)
+        util.build_arms([], [f"{launch_params}:block_n=1|1"], max_arms=5)
     plain, none = util.build_arms([], [], 24)
     assert plain == {"baseline": None} and none == {}
 
 
 def test_candidate_params(tmp_path):
-    assert util.candidate_params(LAUNCH_PARAMS) == {"block_n": None, "warps": None,
+    launch_params = _make_param_cand(tmp_path)
+    plain = _make_no_param_cand(tmp_path)
+    assert util.candidate_params(launch_params) == {"block_n": None, "warps": None,
                                                     "per_cu": None}
-    assert set(util.candidate_params(str(CAND / "verify_params.py"))) == {
-        "waves_int8", "waves_local", "waves_full", "cap"}
-    assert util.candidate_params(str(CAND / "noop.py")) == {}
-    assert util.candidate_params(str(CAND / "launch_slow.py")) is None  # patch = make_patch()
+    assert util.candidate_params(str(CAND / "noop.py")) == {"op": None}
+    assert util.candidate_params(plain) == {}
     f = tmp_path / "c.py"
     f.write_text("def patch(a, b=2, *, c='x', d=len):\n    pass\n")
     assert util.candidate_params(str(f)) == {"a": None, "b": 2, "c": "x", "d": "len"}
@@ -420,7 +534,7 @@ def test_candidate_params(tmp_path):
     assert util.candidate_params(str(f)) is None
     util.check_params(str(f), {"anything": 1}, "x")  # unknown: not refused here
     with pytest.raises(ValueError):
-        util.check_params(str(CAND / "noop.py"), {"a": 1}, "x")
+        util.check_params(plain, {"a": 1}, "x")
 
 
 # -- statistics -------------------------------------------------------------
@@ -606,81 +720,32 @@ def test_qualify_verdict():
     assert util.qualify_verdict(ids, False)[0] is True
 
 
-def test_launch_params_candidate(monkeypatch):
-    ops, _, calls = _stub_engine(monkeypatch)
-    orig = ops._launch
-    before = {k: v for k, v in vars(ops).items() if k.startswith("_RDNA")}
-    m = _load(CAND / "launch_params.py")
-    undo = m.patch()
-    assert {k: v for k, v in vars(ops).items() if k.startswith("_RDNA")} == before
-    assert ops._launch() == "launched" and len(calls) == 1
-    undo()
-    undo = m.patch(block_n=64, per_cu=1)
-    assert ops._RDNA_DECODE_BLOCK_N == 64 and ops._RDNA_SPLIT_PROGRAMS_PER_CU == 1
-    assert ops._RDNA_DECODE_WARPS == before["_RDNA_DECODE_WARPS"]
-    undo()
-    assert ops._launch is orig
-    assert {k: v for k, v in vars(ops).items() if k.startswith("_RDNA")} == before
-
-
-def test_verify_params_candidate(monkeypatch):
-    _, plugin, _ = _stub_engine(monkeypatch)
-    orig = plugin._verify_plan
-    m = _load(CAND / "verify_params.py")
-    int8, bf16 = _Cache("int8"), _Cache("bf16")
-    undo = m.patch()
-    assert plugin._verify_plan(6, 1, int8, False) == (3, 7)  # the original, counted
-    undo()
-    undo = m.patch(waves_int8=96)  # others as shipped: 96, 160, cap 64
-    plan = plugin._verify_plan
-    assert (plan(6, 1, int8, False)[1], plan(6, 1, bf16, True)[1],
-            plan(6, 1, bf16, False)[1]) == (96 // 4, 96 // 4, 160 // 4)
-    undo()
-    undo = m.patch(waves_int8=1024, cap=128)
-    assert plugin._verify_plan(6, 1, int8, False)[1] == 128
-    undo()
-    assert plugin._verify_plan is orig
-
-
-def _real_ext(monkeypatch):
-    """hot_swap_ext imported for real over a stub torch."""
-    import importlib.util
+def test_swap_params_plumbing(monkeypatch, tmp_path):
     import types
 
-    torch = types.ModuleType("torch")
-    torch.int8 = "int8"
-    torch.cuda = types.SimpleNamespace(is_current_stream_capturing=lambda: False)
-    torch.compiler = types.SimpleNamespace(is_compiling=lambda: False)
-    monkeypatch.setitem(sys.modules, "torch", torch)
-    spec = importlib.util.spec_from_file_location(
-        "hot_swap_ext", ROOT / "bench" / "model" / "hot_swap_ext.py")
-    ext = importlib.util.module_from_spec(spec)
-    monkeypatch.setitem(sys.modules, "hot_swap_ext", ext)
-    spec.loader.exec_module(ext)
-    return ext
-
-
-def test_swap_params_plumbing(monkeypatch):
-    ops, _, _ = _stub_engine(monkeypatch)
+    launch_params = _make_param_cand(tmp_path)
+    plain = _make_no_param_cand(tmp_path)
+    target = types.SimpleNamespace(block_n=16, fn=None)
+    monkeypatch.setitem(sys.modules, "hot_param_target", target)
     ext = _real_ext(monkeypatch)
     w = ext.StrixHotSwap()
-    w._strix_patch(LAUNCH_PARAMS, {"block_n": 64, "warps": None})
+    w._strix_patch(launch_params, {"block_n": 64, "warps": None})
     st = w._strix_st()
     assert st["params"] == {"block_n": 64, "warps": None}
     assert st["candidate"] == "launch_params"
-    assert ops._RDNA_DECODE_BLOCK_N == 64 and ops._RDNA_DECODE_WARPS == 2
-    ops._launch()
+    assert target.block_n == 64
+    assert target.fn() == (64, None, None)
     assert ext._counters()[0]["total"] == 1
     w._strix_undo()
-    assert ops._RDNA_DECODE_BLOCK_N == 16 and st["params"] is None
-    w._strix_patch(LAUNCH_PARAMS)  # defaults: unchanged
-    assert ops._RDNA_DECODE_BLOCK_N == 16 and st["params"] is None
+    assert st["params"] is None
+    w._strix_patch(launch_params)  # defaults: unchanged
+    assert target.block_n is None and st["params"] is None
     w._strix_undo()
     for path, params, match in (
-        (LAUNCH_PARAMS, {"bogus": 1}, "takes params"),
-        (LAUNCH_PARAMS, {"block_n": [1, 2]}, "JSON scalars"),
-        (str(CAND / "noop.py"), {"block_n": 1}, "does not accept"),
-        (str(CAND / "launch_slow.py"), {"block_n": 1}, "does not accept"),
+        (launch_params, {"bogus": 1}, "takes params"),
+        (launch_params, {"block_n": [1, 2]}, "JSON scalars"),
+        (str(CAND / "noop.py"), {"block_n": 1}, "takes params"),
+        (plain, {"block_n": 1}, "does not accept"),
     ):
         with pytest.raises(TypeError, match=match):
             w._strix_patch(path, params)
@@ -749,45 +814,43 @@ def test_eager_only_skips_capture_check(monkeypatch, tmp_path):
     w._strix_undo()
 
 
-def test_raon_prefill_candidates_are_eager_only():
-    """The Raon-1-mini prefill side-library candidates swap ops that only run
-    eagerly (prefill chunks are not graph-captured)."""
-    for name in ("raon_moe_wmma", "raon_kda_chunk", "raon_prefill7"):
-        tree = ast.parse((CAND / f"{name}.py").read_text())
-        flags = {
-            t.id: n.value.value for n in tree.body if isinstance(n, ast.Assign)
-            for t in n.targets if isinstance(t, ast.Name) and isinstance(n.value, ast.Constant)
-        }
-        assert flags.get("EAGER_ONLY") is True, name
-
-
-def test_w8s_v2_candidate_params():
-    """w8s_v2.py: the sweep parses, and a bad yt / occ or a missing lib is
-    refused before torch is touched."""
-    arms = util.parse_sweep(f"{CAND / 'w8s_v2.py'}:lib=/x.so,yt=0|1|4,occ=0|3")
-    assert len(arms) == 6
-    sys.path.insert(0, str(CAND))
+def _real_ext(monkeypatch):
+    """hot_swap_ext imported for real over a stub torch."""
     import importlib.util
+    import types
 
-    spec = importlib.util.spec_from_file_location("w8s_v2_cand", CAND / "w8s_v2.py")
-    mod = importlib.util.module_from_spec(spec)
-    spec.loader.exec_module(mod)
-    for kw in ({"lib": None}, {"lib": "/x.so", "yt": 3}, {"lib": "/x.so", "occ": 8}):
-        with pytest.raises(ValueError):
-            mod.patch(**kw)
-
-
-# -- persistent engine: job schema, spool, serve loop, helper purge ----------
-
-
-def _hot_ab():
-    import hot_ab
-
-    return hot_ab
+    torch = types.ModuleType("torch")
+    torch.int8 = "int8"
+    torch.cuda = types.SimpleNamespace(is_current_stream_capturing=lambda: False)
+    torch.compiler = types.SimpleNamespace(is_compiling=lambda: False)
+    monkeypatch.setitem(sys.modules, "torch", torch)
+    spec = importlib.util.spec_from_file_location(
+        "hot_swap_ext", ROOT / "bench" / "model" / "hot_swap_ext.py")
+    ext = importlib.util.module_from_spec(spec)
+    monkeypatch.setitem(sys.modules, "hot_swap_ext", ext)
+    spec.loader.exec_module(ext)
+    return ext
 
 
-def test_job_round_trip_and_validation():
-    job = util.Job(out="profiles/x.json", arms=["baseline", f"a={LAUNCH_PARAMS}:block_n=64"],
+def test_core_candidates_flags():
+    def flags(name):
+        tree = ast.parse((CAND / f"{name}.py").read_text())
+        return {t.id: n.value.value for n in tree.body if isinstance(n, ast.Assign)
+                for t in n.targets if isinstance(t, ast.Name)
+                and isinstance(n.value, ast.Constant)}
+
+    assert flags("hip_op").get("RECAPTURE_ONLY") is True
+    assert "EAGER_ONLY" not in flags("hip_op")
+    assert flags("hip_op_eager").get("RECAPTURE_ONLY") is True
+    assert flags("hip_op_eager").get("EAGER_ONLY") is True
+    assert flags("noop").get("RECAPTURE_ONLY") is True
+    assert flags("strix_optime").get("RECAPTURE_ONLY") is True
+    assert flags("strix_optime").get("EAGER_ONLY") is True
+
+
+def test_job_round_trip_and_validation(tmp_path):
+    launch_params = _make_param_cand(tmp_path)
+    job = util.Job(out="profiles/x.json", arms=["baseline", f"a={launch_params}:block_n=64"],
                    depths=[2048], batches=[1, 4], primary="decode_tok_s_b1_ctx2048")
     d = json.loads(json.dumps(job.to_dict()))
     assert util.Job.from_dict(d) == job
@@ -810,17 +873,18 @@ def test_job_defaults_match_the_parser():
     } == {a.dest for a in hot_ab.build_parser()._actions}
 
 
-def test_plan_job_messages():
+def test_plan_job_messages(tmp_path):
     """plan_job raises the one-shot messages (hot_ab.py exits with them)."""
+    launch_params = _make_param_cand(tmp_path)
     with pytest.raises(ValueError, match="--no-recapture x: not a candidate arm"):
         util.plan_job(util.Job(out="o", no_recapture=["x"]))
     with pytest.raises(ValueError, match="--min-rounds must be >= 2"):
         util.plan_job(util.Job(out="o", eliminate=True, rounds=3, min_rounds=1))
     with pytest.raises(ValueError, match="--primary/--min-rounds"):
         util.plan_job(util.Job(out="o", eliminate=True, primary="bogus"))
-    plan = util.plan_job(util.Job(out="o", arms=[f"a={LAUNCH_PARAMS}:block_n=64"],
+    plan = util.plan_job(util.Job(out="o", arms=[f"a={launch_params}:block_n=64"],
                                   stop_when_decided=True))
-    assert plan["arms"] == {"baseline": None, "a": LAUNCH_PARAMS}
+    assert plan["arms"] == {"baseline": None, "a": launch_params}
     assert plan["arm_params"] == {"a": {"block_n": 64}}
     assert plan["sequential"]["primary"] == "decode_tok_s_b1_ctx2048"
 
@@ -1637,6 +1701,15 @@ def test_resolve_hip_arms_lookup(tmp_path):
     assert new.hip["mine"]["tag"] == spec.tag
 
 
+def test_resolve_hip_arms_relative_extra(tmp_path):
+    root, copy = _hip_root(tmp_path)
+    extra = root / "extra_helper.hip"
+    extra.write_text("// extra helper\n")
+    job = util.Job(out="o", arms=["baseline", f"m={copy}:extra=extra_helper.hip"])
+    found = util.hip_arms(job, root=root)
+    assert found[0][1].extra == [str(extra.resolve())]
+
+
 def test_submit_builds_hip_arms(tmp_path, monkeypatch, capsys):
     """--submit: no server -> NO_SERVER before any build; with a server the
     arm is built on the host and queued as hip_op.py with the library as the
@@ -1747,6 +1820,7 @@ def test_launcher_runs_and_logs_exit_code(tmp_path):
     assert log[-1] == "exit 7"
     run = next(line for line in log if line.startswith("fake docker run"))
     assert "-e VLLM_ENABLE_V1_MULTIPROCESSING" in run
+    assert "-e STRIX_HOT_IMAGE" in run
     assert run.endswith("python bench/model/hot_ab.py --rounds 2")
 
 
@@ -2041,16 +2115,55 @@ def test_write_results_owned_by_the_host_user(monkeypatch, tmp_path):
         assert seen == [(out2, st.st_uid, st.st_gid)]
 
 
-def test_gemma_candidates_flags():
-    """The gemma MoE controls run inside the opaque vllm.moe_forward op:
-    RECAPTURE_ONLY; the traced probes are not."""
-    def flags(name):
-        tree = ast.parse((CAND / f"{name}.py").read_text())
-        return {t.id: n.value.value for n in tree.body if isinstance(n, ast.Assign)
-                for t in n.targets if isinstance(t, ast.Name)
-                and isinstance(n.value, ast.Constant)}
+def test_hip_op_is_recapture_only_on_compiled_model(monkeypatch, tmp_path):
+    """hip_op.py sets RECAPTURE_ONLY = True, so strix_swap(..., recompile=False)
+    accepts it on a compiled model without recompiling."""
+    import importlib
+    import types
 
-    assert flags("gemma_noop").get("RECAPTURE_ONLY") is True
-    assert flags("gemma_slow").get("RECAPTURE_ONLY") is True
-    assert "RECAPTURE_ONLY" not in flags("gemma_stale_probe")
-    assert "RECAPTURE_ONLY" not in flags("gemma_traced_noop")
+    torch, _, _, _ = _make_fake_torch_for_candidates(monkeypatch, ["op_a"])
+    # Load real hot_swap_ext over stubbed torch/cuda
+    ext = _real_ext(monkeypatch)
+    sys.modules["torch"]._C = torch._C
+    sys.modules["torch"].library = torch.library
+    sys.modules["torch"].ops = torch.ops
+
+    fake_packet = types.SimpleNamespace(
+        default=types.SimpleNamespace(_schema="strix_hot_abc::op_a(Tensor x) -> ()")
+    )
+    torch.ops.strix.op_a = types.SimpleNamespace(
+        default=types.SimpleNamespace(_schema="strix::op_a(Tensor x) -> ()")
+    )
+    monkeypatch.syspath_prepend(str(CAND))
+    sys.modules.pop("_hip", None)
+    hip_mod = importlib.import_module("_hip")
+    monkeypatch.setattr(
+        hip_mod,
+        "load",
+        lambda lib: ({"namespace": "strix_hot_abc", "op": "op_a"}, fake_packet, {"lib": "x.so"}),
+    )
+
+    w = ext.StrixHotSwap()
+    info = {"compiled": True, "compilation_mode": "3", "has_compiled_submodule": True,
+            "compiled_call_impl": False, "num_capture_descs": 1,
+            "cudagraph_mode": "FULL_AND_PIECEWISE", "breakable": False}
+    w._strix_compile_info = lambda: dict(info)
+    w._strix_check_idle = lambda what: None
+    monkeypatch.setattr(ext, "_gpu_mem", lambda: {"free": 0})
+    monkeypatch.setattr(ext, "_TRACED_CODES", set())
+
+    def recapture(recompile):
+        assert not recompile
+        sys.modules["torch"].cuda.is_current_stream_capturing = lambda: True
+        try:
+            for c in ext._COUNTERS:
+                c.total += 1
+                c.capture += 1
+        finally:
+            sys.modules["torch"].cuda.is_current_stream_capturing = lambda: False
+        return {"release_s": 0.0, "capture_s": 0.0, "graph_bytes": 0, "free_after_release": 0}
+
+    w._strix_recapture = recapture
+    res = w.strix_swap(str(CAND / "hip_op.py"), recompile=False, params={"lib": "/tmp/x.so"})
+    assert res["mode"] == "recapture" and res["recapture_only"] is True
+    assert w.strix_restore()["mode"] == "recapture"

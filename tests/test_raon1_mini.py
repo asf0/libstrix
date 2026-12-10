@@ -267,7 +267,7 @@ def test_route_decode_matches_fork(moe_weights, tokens):
     top, weights = ops.select_experts(
         x, gate.weight_f32, gate.e_score_correction_bias, TOPK, True, 1.0
     )
-    ids, w = K.route_decode(x, gate.weight, gate.e_score_correction_bias, TOPK, 1.0)
+    ids, w = K.route_hip(x, gate.weight, gate.e_score_correction_bias, TOPK, 1.0)
     ids, w = ids.view(tokens, TOPK), w.view(tokens, TOPK)
     same = (ids.long() == top).all(1)
     # A differing token must be a near-tie of the selection keys.
@@ -277,7 +277,7 @@ def test_route_decode_matches_fork(moe_weights, tokens):
     assert bool((same | (gap < 1e-5)).all()), (ids, top)
     torch.testing.assert_close(w[same], weights[same], rtol=1e-5, atol=1e-7)
     # Called again (the counter was left at zero), the same bits.
-    ids2, w2 = K.route_decode(x, gate.weight, gate.e_score_correction_bias, TOPK, 1.0)
+    ids2, w2 = K.route_hip(x, gate.weight, gate.e_score_correction_bias, TOPK, 1.0)
     assert torch.equal(ids2.view(tokens, TOPK), ids) and torch.equal(
         w2.view(tokens, TOPK), w
     )
@@ -285,33 +285,35 @@ def test_route_decode_matches_fork(moe_weights, tokens):
 
 @pytest.mark.parametrize("tokens", [1, 3, 8, 16, 64, 2048])
 def test_moe_against_fp32(moe_weights, tokens):
-    from strix_vllm import raon1_mini
+    from strix_vllm import raon1_mini, raon1_prefill
     from strix_vllm import raon1_mini_kernels as K
 
     experts, gate, norm_w, real = moe_weights
     x = _moe_input(tokens, norm_w, seed=100 + tokens)
     stock, top = _stock_routed(experts, gate, x)
     ref = _fp32_routed(experts, gate, x, top)
-    if tokens <= K.ROUTE_MAX_TOKENS:
-        ids, w = K.route_decode(x, gate.weight, gate.e_score_correction_bias, TOPK, 1.0)
-        act = K.expert_gemv(
+    if tokens <= K.HIP_MAX_TOKENS:
+        ids, w = K.route_hip(x, gate.weight, gate.e_score_correction_bias, TOPK, 1.0)
+        tb = K.expert_tb(tokens)
+        act = K.expert_mxfp8(
             x,
             ids,
             experts.w13_weight,
             experts.w13_weight_scale,
             TOPK,
-            True,
+            tb,
             (4.0, 25.0),
         )
-        down = K.expert_gemv(
-            act, ids, experts.w2_weight, experts.w2_weight_scale, TOPK, False
+        down = K.expert_mxfp8(
+            act, ids, experts.w2_weight, experts.w2_weight_scale, 1, tb
         )
-        out = K.combine(down, ids, w, TOPK, True)
+        out = K.combine_hip(down, ids, w, TOPK, True)
         keep = (ids.view(tokens, TOPK).long() == top).all(1)
         path = "decode"
     else:
-        down, src2dst, w = raon1_mini._routed_layout(_moe_namespace(experts, gate), x)
-        out = K.combine(down, src2dst, w.reshape(-1), TOPK, False)
+        routed_fn = raon1_mini._routed_layout or raon1_prefill.routed_layout
+        down, src2dst, w = routed_fn(_moe_namespace(experts, gate), x)
+        out = K.combine_hip(down, src2dst, w.reshape(-1), TOPK, False)
         keep = torch.ones(tokens, dtype=torch.bool, device=x.device)
         path = "layout"
     assert int(keep.sum()) >= tokens - max(1, tokens // 100), "routing differs"
@@ -335,7 +337,7 @@ def test_combine_folds_shared_and_steering():
     w = torch.rand(tokens * TOPK, device="cuda")
     shared = torch.randn(tokens, HIDDEN, device="cuda").bfloat16()
     steer = torch.randn(HIDDEN, device="cuda")
-    out = K.combine(down, ids, w, TOPK, True, shared, steer, 0.05)
+    out = K.combine_hip(down, ids, w, TOPK, True, shared, steer, 0.05)
     rows = down.float().view(tokens, TOPK, HIDDEN) * w.view(tokens, TOPK, 1)
     rows[1, 1] = 0  # slot 7 has no expert
     routed = rows.sum(1).bfloat16()
@@ -445,17 +447,17 @@ def test_rda_value_scale(tokens):
     v = conv[:, 2 * 5120 :]
     bd, wd = beta.double(), w.double()
     scale_r = torch.exp(F.logsigmoid(bd + wd) - F.logsigmoid(bd))
-    scale = K.rda_value_scale(beta, w)
+    scale = K.rda_value_scale_hip(beta, w)
     scale_s = rda.rda_value_scale(beta, w)
     e = {"strix": _errors(scale, scale_r), "stock": _errors(scale_s, scale_r)}
     _report(f"rda value scale T={tokens}", e)
     _no_worse(e["strix"], e["stock"], "rda value scale")
     v_r = (v.double().view(tokens, heads, d) * scale_r[..., None]).view(tokens, -1)
-    v_strix = K.rda_scale_v(v, scale_s, d)
+    v_strix = K.rda_scale_v_hip(v, scale_s, d)
     v_stock = rda._scale_v(v, scale_s, d)
     assert torch.equal(v_strix, v_stock)
     e = {
-        "strix": _errors(K.rda_scale_v(v, scale, d), v_r),
+        "strix": _errors(K.rda_scale_v_hip(v, scale, d), v_r),
         "stock": _errors(v_stock, v_r),
     }
     _report(f"rda scaled v T={tokens}", e)

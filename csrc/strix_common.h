@@ -94,6 +94,39 @@ __device__ __forceinline__ float bf16_hi(uint32_t p) {
   return __uint_as_float(p & 0xffff0000u);
 }
 
+// exp(x) bit for bit as Triton's kernels compute it (llvm.exp.f32 lowered with
+// fp fusion on, Triton's default): x * log2e split into a rounded product ph
+// and its low part (an fma, plus x * the constant's low bits), n = rint(ph),
+// r = fma(x, log2e, -n) + low part, 2^r by v_exp_f32, scaled by 2^n. The
+// _C build's own lowering of expf takes (ph - n) as a separate subtract,
+// which differs in the last bit or two for some x. The empty asm keeps ph a
+// rounded product (no fusing it into the fma that recovers its low part).
+__device__ __forceinline__ float triton_expf(float x) {
+  const float kL2e = 0x1.715476p+0f;     // 0x3fb8aa3b
+  const float kL2eLo = 0x1.4ae0bep-26f;  // 0x32a5705f
+  float ph = x * kL2e;
+  asm volatile("" : "+v"(ph));
+  float pl = __builtin_fmaf(x, kL2e, -ph);
+  const float n = __builtin_rintf(ph);
+  pl = __builtin_fmaf(x, kL2eLo, pl);
+  const float r = __builtin_fmaf(x, kL2e, -n) + pl;
+  float e = __builtin_ldexpf(__builtin_amdgcn_exp2f(r), static_cast<int>(n));
+  e = x < -0x1.9d1da0p+6f ? 0.f : e;               // underflow: 0
+  e = x > 0x1.62e430p+6f ? __builtin_inff() : e;  // overflow: inf
+  return e;
+}
+
+// sigmoid(x) bit for bit as Triton's `tl.sigmoid(x)` computes it on ROCm:
+// 2^(x * -log2(e)) with subnormal shift below -126, then IEEE 1 / (1 + ex).
+__device__ __forceinline__ float triton_sigmoid(float x) {
+  const float kNegLog2e = -0x1.715476p+0f;  // 0xbfb8aa3b
+  const float prod = __fmul_rn(x, kNegLog2e);
+  const bool sub = prod < -126.0f;
+  const float shifted = __builtin_fmaf(x, kNegLog2e, sub ? 64.0f : 0.0f);
+  const float ex = __builtin_ldexpf(__builtin_amdgcn_exp2f(shifted), sub ? -64 : 0);
+  return __fdiv_rn(1.0f, __fadd_rn(1.0f, ex));
+}
+
 // Round-to-nearest-even fp32 -> bf16, left in the high half of the word.
 __device__ __forceinline__ uint32_t round_bf16_hi(float x) {
   const uint32_t a = __float_as_uint(x);

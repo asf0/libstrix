@@ -239,9 +239,10 @@ __device__ __forceinline__ bf16x16 load_frag_kt_scaled(const uint16_t* s_k,
 // LDS: s_k lives for the whole chunk; the pool holds Q and S^T until Y is
 // formed, then P, A and Vn^T. V goes from global straight into registers in
 // accumulator layout, so a 64-wide V slice still fits in 64 KB.
-template <int BV, typename StateT>
+template <int BV, typename StateT, bool kHasCkpt = false>
 __global__ __launch_bounds__(kThreads) void gdn_chunk_scan_kernel(
     uint16_t* __restrict__ o, StateT* __restrict__ final_state,
+    StateT* __restrict__ ckpt_state, const int32_t* __restrict__ ckpt_offsets,
     const StateT* __restrict__ init_state, const uint16_t* __restrict__ a_in,
     const uint16_t* __restrict__ p_in, const float* __restrict__ gc_in,
     const uint16_t* __restrict__ q, const uint16_t* __restrict__ k,
@@ -283,6 +284,11 @@ __global__ __launch_bounds__(kThreads) void gdn_chunk_scan_kernel(
 
   const int seq_t0 = cu[n], seq_len = cu[n + 1] - seq_t0;
   const int nchunks = (seq_len + kC - 1) / kC;
+  int ckpt_chunk = -1;
+  if constexpr (kHasCkpt) {
+    const int oc = ckpt_offsets[n];
+    if (oc > 0 && (oc % kC) == 0 && oc <= seq_len) ckpt_chunk = oc / kC - 1;
+  }
 
   // Next-chunk staging registers (flat vectors: uint4 arrays went to scratch).
   typedef uint32_t u32x16 __attribute__((ext_vector_type(16)));
@@ -448,6 +454,17 @@ __global__ __launch_bounds__(kThreads) void gdn_chunk_scan_kernel(
         s_acc[j] = wmma_bf16(kt, load_frag_bf16(s_vnt + j * 16 * kPC + t, kPC, lane),
                              s_acc[j]);
     }
+    if constexpr (kHasCkpt) {
+      if (c == ckpt_chunk) {
+#pragma unroll
+        for (int j = 0; j < kNS; ++j)
+#pragma unroll
+          for (int e = 0; e < 8; ++e) {
+            const int d = dt * 16 + acc_row(e, lane), vv = vbase + j * 16 + acc_col(lane);
+            store_state1(ckpt_state + state_off + vv * kD, d, s_acc[j][e]);
+          }
+      }
+    }
   }
 #undef STRIX_PUT4
 #undef STRIX_GET4
@@ -481,13 +498,15 @@ void check_qkv(const torch::Tensor& t, const char* name) {
 // upper bound on chunk_offsets[N] (e.g. ceil(T / 64) + N); a, p: bf16
 // workspaces of at least [max_chunks, Hv, 64, 64]; gc: fp32 workspace of at
 // least [max_chunks, Hv, 64].
-void gdn_chunk_fwd_k128_v128_c64_bf16(
-    torch::Tensor& o, torch::Tensor& final_state, torch::Tensor& a,
-    torch::Tensor& p, torch::Tensor& gc, const torch::Tensor& q,
-    const torch::Tensor& k, const torch::Tensor& v, const torch::Tensor& g,
-    const torch::Tensor& beta, const torch::Tensor& initial_state,
-    const torch::Tensor& cu_seqlens, const torch::Tensor& chunk_offsets,
-    int64_t max_chunks, double scale) {
+void gdn_chunk_fwd_impl(
+    torch::Tensor& o, torch::Tensor& final_state,
+    const std::optional<torch::Tensor>& checkpoint_state,
+    const std::optional<torch::Tensor>& checkpoint_offsets,
+    torch::Tensor& a, torch::Tensor& p, torch::Tensor& gc,
+    const torch::Tensor& q, const torch::Tensor& k, const torch::Tensor& v,
+    const torch::Tensor& g, const torch::Tensor& beta,
+    const torch::Tensor& initial_state, const torch::Tensor& cu_seqlens,
+    const torch::Tensor& chunk_offsets, int64_t max_chunks, double scale) {
   check_qkv(q, "q");
   check_qkv(k, "k");
   check_qkv(v, "v");
@@ -508,6 +527,22 @@ void gdn_chunk_fwd_k128_v128_c64_bf16(
                     t->dim() == 4 && t->size(0) == nseq && t->size(1) == hv &&
                     t->size(2) == kD && t->size(3) == kD,
                 "states must be contiguous [N, Hv, 128, 128] in one dtype");
+  const bool has_ckpt = checkpoint_state.has_value() && checkpoint_offsets.has_value();
+  TORCH_CHECK(checkpoint_state.has_value() == checkpoint_offsets.has_value(),
+              "checkpoint_state and checkpoint_offsets must both be set or None");
+  if (has_ckpt) {
+    TORCH_CHECK(checkpoint_state->scalar_type() == state_dtype &&
+                    checkpoint_state->is_contiguous() &&
+                    checkpoint_state->dim() == 4 && checkpoint_state->size(0) == nseq &&
+                    checkpoint_state->size(1) == hv && checkpoint_state->size(2) == kD &&
+                    checkpoint_state->size(3) == kD,
+                "checkpoint_state must match initial_state layout [N, Hv, 128, 128]");
+    TORCH_CHECK(checkpoint_offsets->scalar_type() == at::kInt &&
+                    checkpoint_offsets->is_contiguous() &&
+                    checkpoint_offsets->dim() == 1 &&
+                    checkpoint_offsets->numel() == nseq,
+                "checkpoint_offsets must be contiguous int32 [N]");
+  }
   TORCH_CHECK(cu_seqlens.scalar_type() == at::kInt &&
                   chunk_offsets.scalar_type() == at::kInt &&
                   chunk_offsets.numel() == nseq + 1,
@@ -534,24 +569,58 @@ void gdn_chunk_fwd_k128_v128_c64_bf16(
       beta.data_ptr<float>(), cu_seqlens.data_ptr<int32_t>(),
       chunk_offsets.data_ptr<int32_t>(), nseq, hv, hk, q.stride(0), q.stride(1),
       k.stride(0), k.stride(1), static_cast<float>(scale));
-#define STRIX_GDN_SCAN(StateT)                                                \
-  gdn_chunk_scan_kernel<kBV, StateT><<<dim3(kD / kBV, hv, nseq), kThreads, 0, \
-                                       stream>>>(                             \
-      reinterpret_cast<uint16_t*>(o.data_ptr()),                              \
-      reinterpret_cast<StateT*>(final_state.data_ptr()),                      \
-      reinterpret_cast<const StateT*>(initial_state.data_ptr()),              \
-      reinterpret_cast<const uint16_t*>(a.data_ptr()),                        \
-      reinterpret_cast<const uint16_t*>(p.data_ptr()), gc.data_ptr<float>(),  \
-      qp, kp, reinterpret_cast<const uint16_t*>(v.data_ptr()),                \
-      beta.data_ptr<float>(), cu_seqlens.data_ptr<int32_t>(),                 \
-      chunk_offsets.data_ptr<int32_t>(), hv, hk, q.stride(0), q.stride(1),    \
-      k.stride(0), k.stride(1), v.stride(0), v.stride(1), o.stride(0),        \
-      o.stride(1), static_cast<float>(scale))
-  if (state_dtype == at::kFloat)
-    STRIX_GDN_SCAN(float);
-  else
-    STRIX_GDN_SCAN(uint16_t);
+#define STRIX_GDN_SCAN(StateT, HasCkpt)                                              \
+  gdn_chunk_scan_kernel<kBV, StateT, HasCkpt>                                        \
+      <<<dim3(kD / kBV, hv, nseq), kThreads, 0, stream>>>(                           \
+          reinterpret_cast<uint16_t*>(o.data_ptr()),                                 \
+          reinterpret_cast<StateT*>(final_state.data_ptr()),                         \
+          HasCkpt ? reinterpret_cast<StateT*>(checkpoint_state->data_ptr())          \
+                  : nullptr,                                                         \
+          HasCkpt ? checkpoint_offsets->data_ptr<int32_t>() : nullptr,               \
+          reinterpret_cast<const StateT*>(initial_state.data_ptr()),                 \
+          reinterpret_cast<const uint16_t*>(a.data_ptr()),                           \
+          reinterpret_cast<const uint16_t*>(p.data_ptr()), gc.data_ptr<float>(),     \
+          qp, kp, reinterpret_cast<const uint16_t*>(v.data_ptr()),                   \
+          beta.data_ptr<float>(), cu_seqlens.data_ptr<int32_t>(),                    \
+          chunk_offsets.data_ptr<int32_t>(), hv, hk, q.stride(0), q.stride(1),       \
+          k.stride(0), k.stride(1), v.stride(0), v.stride(1), o.stride(0),           \
+          o.stride(1), static_cast<float>(scale))
+  if (state_dtype == at::kFloat) {
+    if (has_ckpt)
+      STRIX_GDN_SCAN(float, true);
+    else
+      STRIX_GDN_SCAN(float, false);
+  } else {
+    if (has_ckpt)
+      STRIX_GDN_SCAN(uint16_t, true);
+    else
+      STRIX_GDN_SCAN(uint16_t, false);
+  }
 #undef STRIX_GDN_SCAN
+}
+
+void gdn_chunk_fwd_k128_v128_c64_bf16(
+    torch::Tensor& o, torch::Tensor& final_state, torch::Tensor& a,
+    torch::Tensor& p, torch::Tensor& gc, const torch::Tensor& q,
+    const torch::Tensor& k, const torch::Tensor& v, const torch::Tensor& g,
+    const torch::Tensor& beta, const torch::Tensor& initial_state,
+    const torch::Tensor& cu_seqlens, const torch::Tensor& chunk_offsets,
+    int64_t max_chunks, double scale) {
+  gdn_chunk_fwd_impl(o, final_state, std::nullopt, std::nullopt, a, p, gc, q, k, v,
+                     g, beta, initial_state, cu_seqlens, chunk_offsets, max_chunks,
+                     scale);
+}
+
+void gdn_chunk_fwd_ckpt_k128_v128_c64_bf16(
+    torch::Tensor& o, torch::Tensor& final_state, torch::Tensor& checkpoint_state,
+    const torch::Tensor& checkpoint_offsets, torch::Tensor& a, torch::Tensor& p,
+    torch::Tensor& gc, const torch::Tensor& q, const torch::Tensor& k,
+    const torch::Tensor& v, const torch::Tensor& g, const torch::Tensor& beta,
+    const torch::Tensor& initial_state, const torch::Tensor& cu_seqlens,
+    const torch::Tensor& chunk_offsets, int64_t max_chunks, double scale) {
+  gdn_chunk_fwd_impl(o, final_state, checkpoint_state, checkpoint_offsets, a, p, gc,
+                     q, k, v, g, beta, initial_state, cu_seqlens, chunk_offsets,
+                     max_chunks, scale);
 }
 
 }  // namespace strix
