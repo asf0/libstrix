@@ -8,7 +8,6 @@ import strix_vllm
 QFN = ["Qwen4ExpForConditionalGeneration"]
 OTHERS = [
     ["Qwen3_5ForConditionalGeneration"],  # Qwen3.8-27B
-    ["Qwen3_5MoeForConditionalGeneration"],  # Qwen3.6-35B-A3B
     ["Gemma4ForConditionalGeneration"],
     [],  # no vLLM config (e.g. a kernel benchmark)
 ]
@@ -43,7 +42,8 @@ def test_dense_w8_verify_on_for_inkling2_loop(arch):
 @pytest.mark.parametrize("archs", OTHERS)
 def test_off_elsewhere(arch, op, archs):
     arch(archs)
-    assert not strix_vllm.model_gate(op)
+    want = bool(archs) and archs[0] in strix_vllm.ARCH_GATED[op]
+    assert strix_vllm.model_gate(op) is want
 
 
 @pytest.mark.parametrize("op", sorted(strix_vllm.ARCH_GATED))

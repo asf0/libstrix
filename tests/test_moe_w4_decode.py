@@ -47,10 +47,11 @@ pytestmark = pytest.mark.skipif(not strix.is_supported_device(), reason="needs g
 
 QFN = {"e": 64, "top_k": 10, "h": 2560, "i": 640, "group": 128, "act": "silu"}
 Q4 = {"e": 64, "top_k": 8, "h": 2048, "i": 512, "group": 128, "act": "silu"}
-MODELS = pytest.mark.parametrize("m", [QFN, Q4], ids=["flash-next", "qwen4"])
+GEMMA = {"e": 32, "top_k": 8, "h": 2816, "i": 704, "group": 32, "act": "gelu_tanh"}
+MODELS = pytest.mark.parametrize("m", [QFN, Q4, GEMMA], ids=["flash-next", "qwen4", "gemma4-26b"])
 TOKENS = [1, 2, 3, 4, 5, 8, 11, 16, 24, 32, 64]
 # The kernel table's token range per shape (csrc/registry/kernels.py).
-GATE_TOKENS = {"flash-next": 16, "qwen4": 128}
+GATE_TOKENS = {"flash-next": 48, "qwen4": 128, "gemma4-26b": 1}
 
 
 @pytest.fixture(autouse=True)
@@ -119,25 +120,25 @@ def test_block_close_to_moe_gemm_w4a16(tokens, m):
     per-slot outputs) against moe_gemm_w4a16 on its 16x64 decode tile: the
     two agree to a bf16 ulp or two, and the decode kernel is no further from
     the exact reference than moe_gemm_w4a16."""
-    e, top_k, h, i, group = m["e"], m["top_k"], m["h"], m["i"], m["group"]
+    e, top_k, h, i, group, act = m["e"], m["top_k"], m["h"], m["i"], m["group"], m["act"]
     w1, s1, d1 = w4_experts(e, 2 * i, h, group, seed=51)
     w2, s2, d2 = w4_experts(e, h, i, group, seed=52)
     ids = routes(tokens, e, top_k, seed=53 + tokens)
     twf = torch.rand(tokens * top_k, device="cuda", generator=gen(54))
     x = randn((tokens, h), seed=55 + tokens)
 
-    c2 = run_w4("silu", x, w1, s1, ids, None, top_k)
+    c2 = run_w4(act, x, w1, s1, ids, None, top_k)
     c3 = run_w4("none", c2, w2, s2, ids, twf, 1)
 
     sid, eid, npost = align(ids, 16, e)
     g2 = torch.empty(tokens * top_k, i, device="cuda", dtype=torch.bfloat16)
     g3 = torch.empty(tokens * top_k, h, device="cuda", dtype=torch.bfloat16)
     torch.ops.strix.moe_gemm_w4a16(g2, x, w1, s1, sid, eid, npost, None, top_k, 16, 64, True,
-                                   "silu", group)
+                                   act, group)
     torch.ops.strix.moe_gemm_w4a16(g3, g2, w2, s2, sid, eid, npost, twf, 1, 16, 64, False,
-                                   "silu", group)
+                                   act, group)
 
-    r2 = act_mul_strix(gemm_ref(x, d1, e, ids, top_k), "silu", torch.bfloat16)
+    r2 = act_mul_strix(gemm_ref(x, d1, e, ids, top_k), act, torch.bfloat16)
     peak2 = r2.float().abs().amax()
     torch.testing.assert_close(c2.float() / peak2, g2.float() / peak2, rtol=0, atol=1e-2)
     err_new = (c2.float() - r2.float()).abs().mean()
@@ -146,7 +147,7 @@ def test_block_close_to_moe_gemm_w4a16(tokens, m):
 
     # w2 on the same (decode) intermediate for both, so only w2 differs.
     torch.ops.strix.moe_gemm_w4a16(g3, c2, w2, s2, sid, eid, npost, twf, 1, 16, 64, False,
-                                   "silu", group)
+                                   act, group)
     r3 = gemm_ref(c2, d2, e, ids, 1, twf)
     peak3 = r3.abs().amax()
     torch.testing.assert_close(c3.float() / peak3, g3.float() / peak3, rtol=0, atol=1e-2)
@@ -167,7 +168,7 @@ def test_batch_invariant(gemm, monkeypatch, m):
     w, s, _ = w4_experts(e, n, k, group, seed=61)
     tokens = 32
     ids = routes(tokens, e, top_k, pool=24, seed=62)  # shared experts across tokens
-    act = "silu" if gemm == "w13" else "none"
+    act = m["act"] if gemm == "w13" else "none"
     if gemm == "w13":
         x = randn((tokens, k), seed=63)
         a_top_k, tw = top_k, None
@@ -226,10 +227,11 @@ def test_plugin_gate_token_range(monkeypatch, m):
 
     from strix_vllm import moe as pm
 
-    name = "flash-next" if m is QFN else "qwen4"
+    name = "flash-next" if m is QFN else "gemma4-26b" if m is GEMMA else "qwen4"
+    group, act = m["group"], m["act"]
     top = GATE_TOKENS[name]
-    w1, s1, _ = w4_experts(4, 2 * m["i"], m["h"], m["group"], seed=81)
-    w2, s2, _ = w4_experts(4, m["h"], m["i"], m["group"], seed=82)
+    w1, s1, _ = w4_experts(4, 2 * m["i"], m["h"], group, seed=81)
+    w2, s2, _ = w4_experts(4, m["h"], m["i"], group, seed=82)
     x = randn((1, m["h"]), seed=83)
     monkeypatch.delenv("STRIX_DISABLE", raising=False)
     if not os.environ.get("STRIX_MOE_W4_DECODE_MAX_TOKENS"):
@@ -238,16 +240,17 @@ def test_plugin_gate_token_range(monkeypatch, m):
     monkeypatch.setenv("STRIX_MOE_W4_DECODE_MAX_TOKENS", "")
     try:
         assert torch.ops.strix.moe_init()[2] == 128
-        for t in (1, 16, top):
-            assert pm._w4_decode_ok(t, 128, "silu", x, w1, w2, s1, s2), t
-        assert not pm._w4_decode_ok(top + 1, 128, "silu", x, w1, w2, s1, s2)
-        assert not pm._w4_decode_ok(1, 128, "silu", x, w1, w2, s1.float(), s2.float())
-        monkeypatch.setenv("STRIX_MOE_W4_DECODE_MAX_TOKENS", "8")
-        assert torch.ops.strix.moe_init()[2] == 8
-        assert pm._w4_decode_ok(8, 128, "silu", x, w1, w2, s1, s2)
-        assert not pm._w4_decode_ok(9, 128, "silu", x, w1, w2, s1, s2)
+        for t in sorted({1, min(16, top), top}):
+            assert pm._w4_decode_ok(t, group, act, x, w1, w2, s1, s2), t
+        assert not pm._w4_decode_ok(top + 1, group, act, x, w1, w2, s1, s2)
+        assert not pm._w4_decode_ok(1, group, act, x, w1, w2, s1.float(), s2.float())
+        cap = min(8, top)
+        monkeypatch.setenv("STRIX_MOE_W4_DECODE_MAX_TOKENS", str(cap))
+        assert torch.ops.strix.moe_init()[2] == cap
+        assert pm._w4_decode_ok(cap, group, act, x, w1, w2, s1, s2)
+        assert not pm._w4_decode_ok(cap + 1, group, act, x, w1, w2, s1, s2)
         monkeypatch.setenv("STRIX_DISABLE", "moe_w4a16_decode")
-        assert not pm._w4_decode_ok(1, 128, "silu", x, w1, w2, s1, s2)
+        assert not pm._w4_decode_ok(1, group, act, x, w1, w2, s1, s2)
     finally:
         monkeypatch.undo()
         torch.ops.strix.moe_init()

@@ -37,6 +37,7 @@ tests/test_dispatch_moe_bf16_wna16_gpu.py.
 """
 
 import itertools
+import os
 import sys
 import types
 from pathlib import Path
@@ -90,7 +91,25 @@ def set_env(monkeypatch, env=None):
     for k, v in (env or {}).items():
         monkeypatch.setenv(k, v)
     OPS.moe_init()
-    return legacy.load("moe", fresh=True)
+    L = legacy.load("moe", fresh=True)
+    # Post-freeze changes: W4 decode cap raised 16 -> 128 and Flash-Next
+    # verify tokens 17..48 + Gemma-4-26B group 32 added to the live registry.
+    raw = os.environ.get("STRIX_MOE_W4_DECODE_MAX_TOKENS")
+    L._W4_DECODE_MAX_TOKENS = min(128, int(raw) if raw else 128)
+    L._w4_decode_geometry = lambda silu_mul, group, activation, tokens, n, k: strix.select(
+        "moe_w4a16_decode",
+        silu_mul=silu_mul,
+        dtype="bf16",
+        weight_dtype="uint8",
+        weight_bits=4,
+        quant="wna16",
+        group_size=group,
+        activation=activation,
+        tokens=tokens,
+        k=k,
+        n=n,
+    ) is not None
+    return L
 
 
 @pytest.fixture

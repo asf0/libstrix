@@ -16,6 +16,7 @@ services:
     environment:
       MTP: ${MTP:-0}
       HF_REPO: cyankiwi/gemma-4-26B-A4B-it-AWQ-4bit
+      STRIX_LM_HEAD_W8: ${STRIX_LM_HEAD_W8:-w4rescore}
       STRIX_DRAFT_HEAD_W4: ${STRIX_DRAFT_HEAD_W4:-128}
     command:
       - /models/gemma-4-26B-A4B-it-AWQ-4bit

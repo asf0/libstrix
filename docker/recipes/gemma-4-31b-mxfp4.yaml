@@ -15,6 +15,7 @@ services:
       service: strix
     environment:
       MTP: ${MTP:-0}
+      STRIX_LM_HEAD_W8: ${STRIX_LM_HEAD_W8:-w4rescore}
       HF_REPO: amd/gemma-4-31B-it-MXFP4
     command:
       - /models/gemma-4-31B-it-MXFP4

@@ -14,8 +14,9 @@ services:
     environment:
       MTP: ${MTP:-0}
       REPLAYSSM: ${REPLAYSSM:-1}
-      # Opt-in int8 LM head (e.g. STRIX_LM_HEAD_W8=rescore or replace64); bf16 by default.
-      STRIX_LM_HEAD_W8: ${STRIX_LM_HEAD_W8:-}
+      # Int4 LM head + shared DFlash 2 draft head with exact bf16 top-K rescore.
+      STRIX_LM_HEAD_W8: ${STRIX_LM_HEAD_W8:-w4rescore}
+      STRIX_DRAFT_HEAD_W4: ${STRIX_DRAFT_HEAD_W4:-128}
       HF_REPO: amd/Qwen3.8-27B-Quark-AWQ-INT4-W4A16
     command:
       - /models/Qwen3.8-27B-Quark-AWQ-INT4-W4A16

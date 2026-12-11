@@ -816,11 +816,21 @@ void attn_rows_q8(torch::Tensor& out, const torch::Tensor& q, const torch::Tenso
     if (rows <= 2) STRIX_ROWS(attn_rows_q8_kernel, 256, 6, 1, 1, 32, 64);
     else if (rows <= 5) STRIX_ROWS(attn_rows_q8_kernel, 256, 6, 2, 2, 32, 64);
     else STRIX_ROWS(attn_rows_q8_kernel, 256, 6, 3, 3, 16, 64);
+  } else if (d == 256 && g == 8) {
+    if (rows <= 2) STRIX_ROWS(attn_rows_q8_lds_kernel, 256, 8, 1, 1, 16, 64);
+    else if (rows <= 4) STRIX_ROWS(attn_rows_q8_lds_kernel, 256, 8, 2, 2, 16, 64);
+    else STRIX_ROWS(attn_rows_q8_lds_kernel, 256, 8, 4, 2, 16, 64);
+  } else if (d == 128 && g == 16) {
+    if (rows == 1) STRIX_ROWS(attn_rows_q8_lds_kernel, 128, 16, 1, 1, 16, 32);
+    else if (rows == 2) STRIX_ROWS(attn_rows_q8_kernel, 128, 16, 2, 1, 32, 32);
+    else if (rows <= 4) STRIX_ROWS(attn_rows_q8_kernel, 128, 16, 4, 2, 32, 32);
+    else STRIX_ROWS(attn_rows_q8_lds_kernel, 128, 16, 8, 2, 16, 32);
   } else {
     done = false;
   }
 #undef STRIX_ROWS
-  TORCH_CHECK(done, "attn_rows_q8: head_dim ", d, " GQA ", g, " not built (256: 6; 512: 8)");
+  TORCH_CHECK(done, "attn_rows_q8: head_dim ", d, " GQA ", g,
+              " not built (128: 16; 256: 6, 8; 512: 8)");
   if (num_splits > 1)
     launch_attn_split_reduce(d, dim3(t_tokens, hq), stream, reinterpret_cast<uint16_t*>(out.data_ptr()),
                              op, mp, static_cast<int>(num_splits), hq, out.stride(0), out.stride(1),

@@ -107,7 +107,7 @@ Served `spec_equiv.py` (1 / 4 / 8 concurrent requests; diverges only on baseline
 | Raon-1-mini | 47.2 / - / 126.2 | 70.0 / - / 159.5 | 2.75 | 0.25 | 26 % |
 
 - **Depth behavior (`recipe_spec.py`):** DFlash 2 holds `2.7–4.4` tok/step across 2k–64k (Qwen3.6 FP8 `66.9 / 74.9 / 74.1`, Inkling 2 Mini `70.0 / 67.9 / 44.5`, gemma-4 DFlash `1.17–1.69×` ahead at 64k). DSpark acceptance drops with depth (MiniCPM-V-4.7 `2.64 -> 1.23`, `54.7 -> 11.7 tok/s`; LFM2.5 FP8 `3.35 -> 1.48`, `80.9 -> 31.0`).
-- **`spec_speed.py` (1 / 4 / 8 tok/s):** Qwen4-35B-A3B GPTQ-Int4 (`w4rescore + dense_w8_verify`) `89.4 / 168.9 / 231.2` non-thinking (`90.5` 1-req without `dense_w8_verify`, `89.0 / 167.3 / 226.3` thinking); Inkling 2 Mini `72.3 / 137.9 / 178.8`; Raon-1-mini `69.6 / 121.7 / 165.6`.
+- **`spec_speed.py` (1 / 4 / 8 tok/s):** Qwen4-35B-A3B GPTQ-Int4 (`w4rescore + dense_w8_verify`) `89.4 / 168.9 / 231.2` non-thinking (`90.5` 1-req without `dense_w8_verify`, `89.0 / 167.3 / 226.3` thinking); Qwen4-35B-A3B FP8 `73.3 / 137.6 / 183.3` (`247.0` at `n=16`); Qwen3.8-Flash-Next AWQ `54.3 / 87.8 / 115.0`; Qwen3.6-35B-A3B FP8 (`w4rescore + STRIX_DRAFT_HEAD_W4=128`) `98.4 / 172.3 / 223.9` (`91.2 / 164.2 / 215.6` prior to `STRIX_DRAFT_HEAD_W4=128` + `#72349`); Sage-A1.5 FP8 `92.0 / 156.1 / 208.9`; MiniCPM-V-4.7 FP8 `91.7 / 153.8 / 205.3`; Inkling 2 Mini `72.3 / 137.9 / 178.8`; Raon-1-mini `69.6 / 121.7 / 165.6`; LFM2.5-24B-A2B FP8 `88.2 / 150.4 / 231.2`; Flint FP8 `85.7 / 137.6 / 190.7`; gemma-4-26B-A4B AWQ (`moe_w4a16_decode`) `86.1 / 186.6` (`n=1,4`); Qwen3.8-27B AWQ INT4 `41.1 / 115.2 / 136.8`, AWQ MXFP4 (`BN=64` tiles) `38.4 / 78.8 / 110.7`, INT8 `30.1 / 80.5 / 117.5`, FP8 `29.6 / 80.7 / 115.2`.
 
 ### Draft selection
 
@@ -147,6 +147,11 @@ Served TTFT (`bench/container/ttft.py`, `GPU_UTIL=0.80`, kernel 7.4.0-rc2; [dock
 | model | prompt | NPU off | NPU on |
 | --- | ---: | ---: | ---: |
 | Qwen3.8-27B | 8,842 / 17,628 / 35,314 | 12.33 / 25.05 / 53.95 s (717 / 704 / 655) | 11.54 / 23.49 / 50.15 s (766 / 751 / 704, **-6.2–7.0 %**) |
+| Qwen3.8-27B FP8 (`STRIX_ENABLE=npu`) | 8,881 / 17,668 | 12.94 / 26.42 s (687 / 669) | 12.41 / 25.65 s (716 / 689, **-2.9–4.1 %**) |
+| Qwen3.8-27B INT8 (`STRIX_ENABLE=npu`) | 8,881 / 17,668 | 13.25 / 27.22 s (670 / 649) | 12.18 / 25.14 s (729 / 703, **-7.6–8.1 %**) |
+| Qwen3.8-27B AWQ INT4 (`STRIX_ENABLE=npu`) | 8,881 / 17,668 | 13.51 / 27.81 s (658 / 635) | 12.47 / 25.69 s (712 / 688, **-7.6–7.7 %**) |
+| Qwen3.6-35B-A3B FP8 (`STRIX_ENABLE=npu`) | 8,881 / 17,668 | 2.19 / 4.77 s (4,054 / 3,705) | 2.05 / 4.42 s (4,322 / 3,995, **-6.4–7.3 %**) |
+| Sage-A1.5 FP8 (`STRIX_ENABLE=npu`) | 8,881 / 17,668 | 2.04 / 4.43 s (4,349 / 3,989) | 1.97 / 4.28 s (4,498 / 4,132, **-3.4 %**) |
 | Qwen3.8-Flash-Next AWQ | 8,842 / 17,628 / 32,237 / 61,475 | 4.93 / 10.15 / 19.08 / 36.88 s (1,793–1,667) | 4.66 / 9.38 / 17.57 / 33.98 s (1,898–1,809, **-5.5–7.9 %**) |
 | Raon-1-mini (`STRIX_ENABLE=npu`, bf16 KV) | 8,911 / 17,690 / 35,379 | 2.34 / 5.08 / 11.85 s (3,802 / 3,484 / 2,985) | 2.19 / 4.83 / 11.25 s (4,073 / 3,666 / 3,146, **-4.9–6.4 %**) |
 
@@ -159,8 +164,8 @@ Qwen4-35B-A3B served TTFT (`banks3` NPU on, `MTP=0`, `fp8` KV; `GPTQ-Int4` also 
 | Qwen4-35B-A3B GPTQ-Int4 (`0.75`) | 0.58 s (3,859) | 1.84 s (4,423) | 2.01 s (4,425) | 3.71 s (4,284) |
 | Qwen4-35B-A3B FP8 (`0.75`) | 0.62 s (3,620) | 1.93 s (4,219) | 2.08 s (4,276) | 3.84 s (4,131) |
 
-- **Behavior & quality:** NPU overlaps behind GPU bank/layer work (`-5–8 %` TTFT; `15.43 ms / 45.7 TOPS` standalone GDN GEMM), leaves decode untouched, keeps KLD at `0.00187` (27B) / `0.011–0.014` (Flash-Next), and passes GSM8K (`245` off vs `246` on, `p=1.0`).
-- **Scope:** Automatic at `GPU_UTIL <= 0.82` on Qwen4-35B-A3B (`banks3`, `2.24 GiB` pinned), Qwen3.8-Flash-Next, and Qwen3.8-27B bf16; opt-in on Raon-1-mini (`STRIX_ENABLE=npu`, `1.33 GiB` pinned).
+- **Behavior & quality:** NPU overlaps behind GPU bank/layer work (`-3–8 %` TTFT; `15.43 ms / 45.7 TOPS` standalone GDN GEMM), leaves decode untouched, keeps depth-8192 NPU vs GPU KLD at `0.00187` (27B bf16), `0.00609` (27B FP8), `0.00612` (27B INT8), `0.00505` (27B AWQ INT4), `0.00409` (Qwen3.6 FP8), `0.00404` (Sage-A1.5 FP8), `0.011–0.014` (Flash-Next), and passes GSM8K (`245` off vs `246` on, `p=1.0`). MiniCPM-V-4.7 FP8 (`CompilationMode.VLLM_COMPILE: 3`) keeps GPU prefill (`2.02 / 4.31 s` vs `2.10 / 4.46 s` on NPU).
+- **Scope:** Automatic at `GPU_UTIL <= 0.82` (or `STRIX_ENABLE=npu`) on Qwen4-35B-A3B (`banks3`, `2.24 GiB` pinned), Qwen3.8-Flash-Next, Qwen3.8-27B (`bf16`, `FP8`, `INT8`, `AWQ-INT4`; `4.87 GiB` pinned), and Qwen3.6-35B-A3B / Sage-A1.5 (`K=2048`, `1.27 GiB` pinned); opt-in on Raon-1-mini (`STRIX_ENABLE=npu`, `1.33 GiB` pinned).
 
 ## Accuracy
 
@@ -199,7 +204,7 @@ Qwen4-35B-A3B served TTFT (`banks3` NPU on, `MTP=0`, `fp8` KV; `GPTQ-Int4` also 
 ## Checkpoint notes
 
 - **Disk-offloaded n-gram tables:** `Qwen3.8-Flash-Next AWQ` (102 GB table, `~17 GB` page-cached, `~0.3 s` cold miss latency) and `Qwen4-35B-A3B` bf16 (`2,513–2,626 tok/s` GPU 2k, `10.178–11.015 s` at 32k) vary with page cache residency.
-- **`dense_w8` / `dense_w8_verify`:** Default on for Qwen3.8-Flash-Next, Qwen4-35B-A3B, Flint, Inkling 2 Mini, and Raon-1-mini; opt-in on gemma-4 (`STRIX_ENABLE=dense_w8` lifts AWQ `82.0/196.0/293.0 -> 93.8/203.2/305.6`, FP8 `78.4/173.5/255.2 -> 89.1/180.8/259.0`, 31B `12.8/39.7 -> 15.5/40.0` at GSM8K `248/248`).
+- **`dense_w8` / `dense_w8_verify`:** Default on for Qwen3.8-Flash-Next, Qwen4-35B-A3B, Qwen3.6-35B-A3B / Sage-A1.5 (`Qwen3_5Moe`), MiniCPM-V-4.7 (`dense_w8` + `dense_w8_verify` across both; `LFM2.5` + `Flint` also enable both), Inkling 2 Mini, and Raon-1-mini; opt-in on gemma-4 (`STRIX_ENABLE=dense_w8` lifts AWQ `82.0/196.0/293.0 -> 93.8/203.2/305.6`, FP8 `78.4/173.5/255.2 -> 89.1/180.8/259.0`, 31B `12.8/39.7 -> 15.5/40.0` at GSM8K `248/248`). Also `STRIX_LM_HEAD_W8=w4rescore` + `STRIX_DRAFT_HEAD_W4=128` ship across non-Qwen4 DFlash/DSpark/assistant recipes (`qwen3.8-27b-awq-int4` `spec_equiv` `47.7 / 166.5`, `8/8` identical).
 - **Qwen4-35B-A3B:** Plain decode diverges slightly from prefill (`3.5–4.875` nats regret), so speculation is scored against prefill regret; `moe_decode` / `qsa_decode` stay invariant across batch sizes.
 - **High-memory speculative recipes:** Qwen3.8-27B INT8, gemma-4-26B-A4B, and gemma-4-31B QAT W4A16 served at `GPU_UTIL=0.84` during `spec_equiv` to stay inside the memory guard.
 - **Stock reference adjustments:** `Flash-Next` stock keeps `gdn_conv`; `Inkling 2 Mini` reference keeps `inkling2_moe_hip,inkling2_loop_hip`; per-channel FP8 / Inkling 2 Mini cannot run on upstream stock.

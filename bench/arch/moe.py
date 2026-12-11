@@ -596,7 +596,7 @@ def _strix_int4(s: _Spec, nsets: int) -> _Path:
         w1, w2, s1, s2 = sets[0][:4]
         if not (dec_on and ops.moe_w4_decode_ok(rows, s.group, s.act, b.x, w1, w2, s1, s2)):
             return None
-        from vllm import _custom_ops as ops
+        from vllm import _custom_ops as vops
 
         op = torch.ops.strix.moe_decode
         calls = []
@@ -608,15 +608,17 @@ def _strix_int4(s: _Spec, nsets: int) -> _Path:
             def one(w1=w1, w2=w2, s1=s1, s2=s2, ids=ids, twf=twf):
                 op(b.cache2, b.x, w1, s1, ids, None, s.top_k, "w4", s.act)
                 op(b.cache3, b.cache2, w2, s2, ids, twf, 1, "w4", "none")
-                ops.moe_sum(b.cache3.view(rows, s.top_k, s.hidden), b.out)
+                vops.moe_sum(b.cache3.view(rows, s.top_k, s.hidden), b.out)
 
             calls.append(one)
         return (None, "moe_decode (moe_w4a16_decode: w4 w13 + w2) + sum", HIP, {}, calls)
 
     def plan(rows: int, routes: list) -> list[_Run]:
         b = _bufs(s, rows)
+        dec = decode_run(rows, routes, b)
         if not _rows_ok(s, rows):
-            return [_triton_run(s, sets, routes, b, "below strix_moe_ok floor")]
+            triton = _triton_run(s, sets, routes, b, "below strix_moe_ok floor")
+            return [dec, triton] if dec is not None else [triton]
         bm, bn = ops.moe_wna16_blocks(rows, 2 * s.inter, s.hidden)
 
         def one16(w1, w2, s1, s2, sid, eid, npost, twf, b):
@@ -628,7 +630,6 @@ def _strix_int4(s: _Spec, nsets: int) -> _Path:
 
         run16: _Run = (None, "moe_gemm_w4a16", HIP, {"block": f"{bm}x{bn}"},
                        _strix_calls(s, sets, routes, b, bm, one16))
-        dec = decode_run(rows, routes, b)
         if dec is not None:
             return [dec, ("moe_w4a16_us", run16[1], HIP, {}, run16[4])]
         if not ops.moe_w4a8_ok(rows, s.group, 2 * s.inter, s.hidden):

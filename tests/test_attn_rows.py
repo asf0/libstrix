@@ -22,7 +22,7 @@ def needs_gfx1151():
 
 # (query heads, KV heads, head dim): the built (head dim, GQA) pairs on two KV
 # heads and at the served head counts (27B, gemma-4-31B, gemma-4-26B).
-GEOMETRIES = [(12, 2, 256), (24, 4, 256), (16, 2, 512), (32, 4, 512)]
+GEOMETRIES = [(12, 2, 256), (24, 4, 256), (16, 2, 256), (32, 2, 128), (16, 2, 512), (32, 4, 512)]
 
 
 def rows(c, max_rows, splits, split_keys=0, poison=True):
@@ -73,7 +73,7 @@ def test_rows_segment_edges(hq, hkv, hd, page, queries):
 
 # As served: captured at the deepest context, replayed after the sequence got
 # shorter and longer again.
-@pytest.mark.parametrize("hq,hkv,hd", [(24, 4, 256), (32, 4, 512)])
+@pytest.mark.parametrize("hq,hkv,hd", [(24, 4, 256), (16, 2, 256), (32, 2, 128), (32, 4, 512)])
 @pytest.mark.parametrize("queries", [1, 4, 8])
 def test_rows_graph_replay(hq, hkv, hd, queries):
     c = served([queries], [9000], hq, hkv, hd, 64, int8=True)

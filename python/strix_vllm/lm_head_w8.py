@@ -73,6 +73,20 @@ W4_MAX_ROWS = strix._C.LM_HEAD_W4_MAX_ROWS
 # STRIX_LM_HEAD_W4_MISS: head calls between two log lines.
 _MISS_LOG_EVERY = 256
 DEFAULT_RESCORE_K = 64
+# Past these row counts hipBLASLt on the resident bf16 head beats int4 +
+# rescore (K < 4096 crosses at 24 rows, K >= 5120 at 40-48).
+_W4_MAX_ROWS_NARROW = 20
+_W4_MAX_ROWS_WIDE = 32
+
+
+def _w4_max_rows(k_dim: int) -> int:
+    v = os.environ.get("STRIX_LM_HEAD_W4_MAX_ROWS", "").strip()
+    if v:
+        try:
+            return max(0, int(v))
+        except ValueError:
+            pass
+    return _W4_MAX_ROWS_WIDE if k_dim >= 4096 else _W4_MAX_ROWS_NARROW
 
 
 def mode() -> str | None:
@@ -254,11 +268,15 @@ def forward(
     out_fp32 = out_dtype == torch.float32
     if len(st) > 6 and st[6] == "w4":
         stats = st[7]
-        out, _ = w4_rescore_with_top(
-            x_2d, w_q, w_s, layer.weight, bias, group, k, out_fp32, stats
-        )
-        if stats is not None:
-            _log_miss(st, k)
+        max_rows = _w4_max_rows(layer.weight.size(1))
+        if stats is None and max_rows > 0 and x_2d.size(0) > max_rows:
+            out = torch.nn.functional.linear(x_2d, layer.weight, bias)
+        else:
+            out, _ = w4_rescore_with_top(
+                x_2d, w_q, w_s, layer.weight, bias, group, k, out_fp32, stats
+            )
+            if stats is not None:
+                _log_miss(st, k)
     elif k:
         out = torch.ops.strix.lm_head_w8_rescore(
             x_2d, w_q, w_s, w_s32, layer.weight, bias, cu, group, k, out_fp32

@@ -96,7 +96,12 @@ DECODE_SPLIT_KEYS = 96  # keys per split at least
 # launch (CUDA graphs, 2k-128k keys); the grid's blocks (sequences x KV heads x
 # segments) and at most ROWS_MAX_SPLITS segments, each of at least
 # ROWS_SPLIT_KEYS keys of the sequence (sized on the device).
-ROWS_QUERIES: dict[tuple[int, int], tuple[int, int]] = {(512, 8): (1, 8), (256, 6): (2, 5)}
+ROWS_QUERIES: dict[tuple[int, int], tuple[int, int]] = {
+    (512, 8): (1, 8),
+    (256, 6): (2, 5),
+    (256, 8): (2, 8),
+    (128, 16): (2, 2),
+}
 ROWS_BLOCKS = 40
 ROWS_MAX_SPLITS = 20
 ROWS_SPLIT_KEYS = _env_int("STRIX_ROWS_SPLIT_KEYS", 256)

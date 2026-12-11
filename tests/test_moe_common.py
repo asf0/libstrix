@@ -89,11 +89,17 @@ def snapshot_of(L):
 
 
 def w4_geometry_want(L, silu, group, act, t, n, k):
-    """The copy's moe_w4a16_decode table answer, with the Qwen4 rows."""
+    """The copy's moe_w4a16_decode table answer, with Qwen4, Gemma-4, and Flash-Next <= 48."""
+    if group == 32 and act == "gelu_tanh":
+        return t == 1 and n >= 128 and n % 128 == 0 and (
+            (k == 2816 and silu) or (k == 704 and not silu)
+        )
     if k in W4_DECODE_Q4_K:
         k = W4_DECODE_Q4_K[k]
         if 16 < t <= W4_DECODE_KERNEL_MAX:
             t = 16
+    elif k in (2560, 640) and 16 < t <= 48:
+        t = 16
     return L._w4_decode_geometry(silu, group, act, t, n, k)
 
 

@@ -14,6 +14,7 @@ services:
       service: strix
     environment:
       MTP: ${MTP:-0}
+      STRIX_LM_HEAD_W8: ${STRIX_LM_HEAD_W8:-w4rescore}
       HF_REPO: RedHatAI/gemma-4-31B-it-FP8-dynamic
     command:
       - /models/gemma-4-31B-it-FP8-dynamic

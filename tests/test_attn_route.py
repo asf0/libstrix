@@ -137,7 +137,7 @@ ROUTES = {
     "muse-sliding": ((D, D, D, D), V, P),
     "flint-full": ((D, D, D, D), V, P),
     "flint-sliding": ((D, D, D, D), V, P),
-    "qwen3.6-35b": ((D, D, D, D), V, P),
+    "qwen3.6-35b": ((D, D, D, D), R, P),
     "qwen3.8-27b": ((D, D, D, D), V, P),
     "lfm2.5": ((D, D, D, D), V, P),
 }
@@ -182,7 +182,9 @@ UNREACHED = {
     (D, 256, 6, "int8"): DRAFTED,
     (D, 256, 8, "int8"): DRAFTED,
     (D, 512, 8, "int8"): ROWS,
+    (V, 256, 8, "int8"): ROWS,
     (V, 512, 8, "int8"): ROWS,
+    (R, 128, 16, "int8"): "steady-state recipes draft 4 tokens: attn_rows takes 2 rows only",
     (R, 256, 6, "int8"): LONG_DRAFT,
     ("prefill32", 512, 8, "bf16"): NO_CALLER,
 }
@@ -289,8 +291,11 @@ def test_unreached_kernels():
         if why == ROWS:  # reached once attn_rows is off
             with pytest.MonkeyPatch.context() as mp:
                 mp.setattr(attn, "ROWS_QUERIES", {})
-                layer = "gemma-31b-full"
+                layer = "qwen3.6-35b" if (head, gqa) == (256, 8) else "gemma-31b-full"
                 assert run(layer, {V: 8, D: 1}[kernel], 1, kv=kv)[0] == kernel
+            continue
+        if (kernel, head, gqa) == (R, 128, 16):
+            assert run("muse-full", 2, 1, kv=kv)[0] == R
             continue
         layer = next(
             x
@@ -596,7 +601,12 @@ def test_verify_tiles_are_built():
 def test_rows_route(monkeypatch):
     # int8 decode and causal verify of the built geometries, within their
     # query ranges; bf16, windows, draft blocks and STRIX_DISABLE keep the rest.
-    for layer, (lo, hi) in (("gemma-31b-full", (1, 8)), ("qwen3.8-27b", (2, 5))):
+    for layer, (lo, hi) in (
+        ("gemma-31b-full", (1, 8)),
+        ("qwen3.8-27b", (2, 5)),
+        ("qwen3.6-35b", (2, 8)),
+        ("muse-full", (2, 2)),
+    ):
         for q in range(1, 17):
             got = run(layer, q, 1)[0]
             assert (got == R) == (lo <= q <= hi), (layer, q)
@@ -614,6 +624,8 @@ def test_rows_splits():
     assert splits("gemma-31b-full", 8) == [10, 5, 2, 1, 1]
     assert splits("gemma-26b-full", 4) == [20, 10, 5, 2, 1]
     assert splits("qwen3.8-27b", 4) == [10, 5, 2, 1, 1]
+    assert splits("qwen3.6-35b", 4) == [20, 10, 5, 2, 1]
+    assert splits("muse-full", 2) == [20, 10, 5, 2, 1]
 
 
 def test_rows_queries_are_registered():

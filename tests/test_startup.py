@@ -204,6 +204,12 @@ def _cudagraph_cfg(
     prefill_sizes=(1, 2, 4, 8, 12, 16, 20, 24, 32, 40, 48),
     capture_sizes=(1, 2, 3, 4, 6, 8, 12, 16, 20, 24, 32, 40, 48),
 ):
+    # A sequence of query lengths maps each to the full batch grid; an explicit
+    # {query_len: max_requests} dict passes through (dynamic speculative
+    # decoding runs wider query lengths only for smaller batches).
+    query_lens = (
+        dict(q_lens) if isinstance(q_lens, dict) else {q: max_num_seqs for q in q_lens}
+    )
     cc = SimpleNamespace(
         cudagraph_mode=mode,
         prefill_cudagraph_capture_token_sizes=list(prefill_sizes) if prefill_sizes is not None else None,
@@ -220,7 +226,7 @@ def _cudagraph_cfg(
         model_config=SimpleNamespace(enforce_eager=False),
         scheduler_config=SimpleNamespace(max_num_seqs=max_num_seqs, max_num_batched_tokens=8192),
         uniform_decode_query_len=decode_query_len,
-        get_decode_cudagraph_query_lens=lambda q: list(q_lens),
+        get_decode_cudagraph_query_lens=lambda q: dict(query_lens),
         speculative_config=None,
     )
 
@@ -240,6 +246,32 @@ def test_trim_cudagraph_sizes_trims_low_concurrency_and_keeps_decode(monkeypatch
         for q in (1, 3):
             if n * q <= 8 * 3:
                 assert n * q in cc.cudagraph_capture_sizes
+    assert cc.post_init_calls == 1
+
+
+def test_trim_cudagraph_sizes_respects_per_query_len_max_batch(monkeypatch):
+    FakeMode, _ = _stub_vllm_cudagraph(monkeypatch)
+    # Dynamic speculative decoding: query length 3 only runs at one request,
+    # query length 1 up to four. The prefill grid is already trimmed, so the
+    # merged list can only carry the valid decode token sizes.
+    cfg = _cudagraph_cfg(
+        FakeMode.FULL_AND_PIECEWISE,
+        max_num_seqs=4,
+        decode_query_len=3,
+        q_lens={3: 1, 1: 4},
+        decode_reqs=[1, 2, 4],
+        prefill_sizes=(1, 2, 4),
+    )
+    cc = cfg.compilation_config
+
+    startup._trim_cudagraph_sizes(cfg)
+
+    sizes = cc.cudagraph_capture_sizes
+    assert 3 in sizes  # 1 * 3: the widest batch running query length 3
+    assert 6 not in sizes  # 2 * 3: query length 3 never runs at batch 2
+    assert 12 not in sizes  # 4 * 3: query length 3 never runs at batch 4
+    assert sizes == [1, 2, 3, 4]
+    assert cc.max_cudagraph_capture_size == 4
     assert cc.post_init_calls == 1
 
 

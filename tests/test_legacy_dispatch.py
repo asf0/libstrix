@@ -211,7 +211,7 @@ POLICY_ARGS = {
     "moe_min_rows_ok": [(r, n, k) for r in (1, 2, 3, 16, 17) for n, k in
                         ((1408, 2816), (2816, 704), (64, 64))],
     "moe_w4_decode_geometry": [(silu, 128, "silu", t, n, k) for silu in (True, False)
-                               for t in (1, 16, 17) for n, k in ((1280, 2560), (2560, 640))],
+                               for t in (1, 16, 49) for n, k in ((1280, 2560), (2560, 640))],
     "moe_w8a8_decode_geometry": [(silu, "bf16", t, n, k) for silu in (True, False)
                                  for t in (1, 16) for n, k in ((1024, 2048), (2048, 512))],
     "moe_fp8_decode_geometry": [(silu, 128, "silu", t, n, k) for silu in (True, False)
@@ -499,7 +499,7 @@ def _moe_cases():
     cases.append(("moe_wna16", moe._make_wna16_experts_cls,
                   dict(quant="w4", block=[0, group], s1=s1, s2=s2, _strix_w4a8=True,
                        _strix_w4_decode=True),
-                  [_moe_args(m, e, top_k, w1, w2, k) for m in (1, 5, 17, 4096)]))
+                  [_moe_args(m, e, top_k, w1, w2, k) for m in (1, 5, 49, 4096)]))
     h, i = 2048, 512  # Qwen3.6-35B-A3B FP8 / W8A8
     fp8 = torch.float8_e4m3fn
     w1, w2 = _c(e, 2 * i, h, dtype=fp8), _c(e, h, i, dtype=fp8)

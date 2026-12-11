@@ -36,6 +36,9 @@ ARCH_GATED = {
         "Qwen4ExpForConditionalGeneration",
         "Qwen4ExpForCausalLM",
         "Qwen4MoeForConditionalGeneration",
+        "Qwen3_5MoeForConditionalGeneration",
+        "MiniCPMV4_7ForConditionalGeneration",
+        "Lfm2MoeForCausalLM",
         "FlintForCausalLM",
         "Inkling2LoopForConditionalGeneration",
         "Inkling2ForConditionalGeneration",
@@ -47,6 +50,10 @@ ARCH_GATED = {
         "Raon1MiniForCausalLM",
         "Qwen4MoeForConditionalGeneration",
         "Inkling2LoopForConditionalGeneration",
+        "Qwen3_5MoeForConditionalGeneration",
+        "MiniCPMV4_7ForConditionalGeneration",
+        "Lfm2MoeForCausalLM",
+        "FlintForCausalLM",
     ),
     # Compressed-tensors W8A8 int8 linears at decode and verify sizes on the
     # W8A16 skinny / stream kernels (bf16 activations, the stored int8
@@ -79,6 +86,7 @@ ARCH_GATED = {
         "Qwen4ExpForConditionalGeneration",
         "Qwen4ExpForCausalLM",
         "Qwen4MoeForConditionalGeneration",
+        "Gemma4ForConditionalGeneration",
     ),
 }
 
@@ -291,6 +299,13 @@ def register() -> None:
     _register_gdn_recoverssm()
     if not current_platform.is_rocm():
         return
+    # Compact runtime images omit torch/lib/aotriton.images; keep HF vision
+    # towers (e.g. Gemma-4) using PyTorch SDPA from hitting hipErrorInvalidImage.
+    import torch
+
+    if not (Path(torch.__file__).parent / "lib" / "aotriton.images").is_dir():
+        torch.backends.cuda.enable_flash_sdp(False)
+        torch.backends.cuda.enable_mem_efficient_sdp(False)
     if not gfx1151:
         logger.info("libstrix: not gfx1151, plugin inactive")
         return

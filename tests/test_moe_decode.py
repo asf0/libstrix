@@ -219,15 +219,21 @@ def test_fp8_raw_w2(tokens, model, scheme, act_dtype):
 
 
 @pytest.mark.parametrize("scale_dtype", [torch.bfloat16, torch.float16])
-def test_fp8_channel_scale_dtypes(scale_dtype):
-    m, tokens = GEMMA, 4
-    w, s, _ = fp8_case(m, "channel", "w2", seed=11)
+@pytest.mark.parametrize("model,gemm", [(GEMMA, "w2"), (FLINT, "w13"), (FLINT, "w2")])
+def test_fp8_channel_scale_dtypes(scale_dtype, model, gemm):
+    m, tokens = model, 2 if gemm == "w13" else 4
+    w, s, _ = fp8_case(m, "channel", gemm, seed=11)
     s = s.to(scale_dtype)
     (exact,) = deq_fns(w, s, "channel")
     ids = routes(tokens, m["e"], m["top_k"], seed=12)
-    c = randn((tokens * m["top_k"], m["i"]), seed=13)
-    out = run("fp8_raw", "none", c, w, s, ids, None, 1)
-    ref = gemm_ref(c.to(torch.float16), exact, m["e"], ids, 1).to(torch.bfloat16)
+    if gemm == "w13":
+        x = randn((tokens, m["h"]), seed=13, scale=2.0)
+        out = run("fp8_raw", m["act"], x, w, s, ids, None, m["top_k"])
+        ref = act_mul_strix(gemm_ref(x.to(torch.float16), exact, m["e"], ids, m["top_k"]), m["act"], torch.bfloat16)
+    else:
+        c = randn((tokens * m["top_k"], m["i"]), seed=13)
+        out = run("fp8_raw", "none", c, w, s, ids, None, 1)
+        ref = gemm_ref(c.to(torch.float16), exact, m["e"], ids, 1).to(torch.bfloat16)
     assert_matches(out, ref)
 
 

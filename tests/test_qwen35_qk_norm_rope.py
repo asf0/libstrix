@@ -302,6 +302,8 @@ def test_install_rebind_and_disable_gates(monkeypatch):
     assert mod_q3n.fused_sigmoid_gate_mul(x, g) == "orig_gm"
     assert mod_q3n.fused_sigmoid_gate_mul(x, g, scale=torch.tensor(1.0)) == "orig_gm"
     assert len(gm_calls) == 2
+    assert mod_q3n.fused_sigmoid_gate_mul(x, g, key="fp8_group128") == "orig_gm"
+    assert len(gm_calls) == 3
 
     # Verify STRIX_DISABLE gates independently via register().
     fresh_qk = types.SimpleNamespace(fused_qk_rmsnorm_rope_gate=orig_qk)
@@ -546,6 +548,7 @@ def test_sigmoid_gate_mul_matches_triton_bitwise(n_tokens, hidden):
     x = (torch.randn(n_tokens, hidden, generator=g, device="cuda") * 2.0).bfloat16()
     gate = (torch.randn(n_tokens, hidden, generator=g, device="cuda") * 4.0).bfloat16()
     ref = triton_mod.fused_sigmoid_gate_mul(x, gate)
+    ref = ref[0] if isinstance(ref, tuple) else ref
     out = torch.empty_like(x)
     torch.ops.strix.fused_sigmoid_gate_mul_bf16(out, x, gate)
     assert _bits_equal(out, ref), "fused_sigmoid_gate_mul_bf16 must match Triton bitwise"
@@ -579,23 +582,28 @@ def test_sigmoid_gate_mul_unaligned_empty_and_extremes():
 def test_sigmoid_gate_mul_wrapper_and_cuda_graph():
     fallback_calls = 0
 
-    def spy_orig(x, gate, scale=None):
+    def spy_orig(x, gate, scale=None, key=None):
         nonlocal fallback_calls
         fallback_calls += 1
-        return _ref_sigmoid_gate_mul(x, gate)
+        return (_ref_sigmoid_gate_mul(x, gate), None)
 
     mod = types.SimpleNamespace(fused_sigmoid_gate_mul=spy_orig)
     assert qk_mod.install_gate_mul(mod)
 
     x = torch.randn(16, 6144, dtype=torch.bfloat16, device="cuda")
     gate = torch.randn(16, 6144, dtype=torch.bfloat16, device="cuda")
-    out_w = mod.fused_sigmoid_gate_mul(x, gate)
+    out_w, scale_w = mod.fused_sigmoid_gate_mul(x, gate)
     assert fallback_calls == 0
+    assert scale_w is None
     torch.testing.assert_close(out_w.float(), _ref_sigmoid_gate_mul(x, gate).float(), atol=1e-6, rtol=8e-3)
 
     # Non-None scale falls back.
     mod.fused_sigmoid_gate_mul(x, gate, scale=torch.tensor(1.0, device="cuda"))
     assert fallback_calls == 1
+
+    # Non-None key falls back.
+    mod.fused_sigmoid_gate_mul(x, gate, key="fp8_group128")
+    assert fallback_calls == 2
 
     # CUDA graph capture & replay.
     out = torch.empty_like(x)

@@ -15,17 +15,17 @@ Architecture-gated switches turn on automatically only for measured
 architectures (`ARCH_GATED` in [\_\_init\_\_.py](../python/strix_vllm/__init__.py);
 `STRIX_ENABLE=<name>` opts into other models):
 
-- `dense_w8`: Qwen3.8-Flash-Next, Qwen4-35B-A3B, Flint, Inkling 2 Mini, Raon-1-mini (`STRIX_DENSE_W8_MAX_GB`, default 12).
-- `dense_w8_verify`: Raon-1-mini, Qwen4-35B-A3B, Inkling 2 Mini.
-- `w8a8_decode`, `moe_w4a8`, `moe_w4a16_decode`: Qwen3.8-Flash-Next, Qwen4-35B-A3B.
+- `dense_w8`: Qwen3.8-Flash-Next, Qwen4-35B-A3B, Qwen3.6-35B-A3B / Sage-A1.5 (`Qwen3_5Moe`), MiniCPM-V-4.7, LFM2.5, Flint, Inkling 2 Mini, Raon-1-mini (`STRIX_DENSE_W8_MAX_GB`, default 12).
+- `dense_w8_verify`: Raon-1-mini, Qwen4-35B-A3B, Inkling 2 Mini, Qwen3.6-35B-A3B / Sage-A1.5 (`Qwen3_5Moe`), MiniCPM-V-4.7, LFM2.5, Flint.
+- `w8a8_decode`, `moe_w4a8`: Qwen3.8-Flash-Next, Qwen4-35B-A3B; `moe_w4a16_decode`: Qwen3.8-Flash-Next, Qwen4-35B-A3B, Gemma-4 (`Gemma4ForConditionalGeneration`).
 
 | switch (`STRIX_DISABLE`) | kernel(s) | replaces / role | constraints & env vars |
 | --- | --- | --- | --- |
 | `rms_norm_gated` | `gdn_gated_rmsnorm_h128_bf16` | `RMSNormGated`, `_rms_norm_gated_cuda`, `_fused_gdn_gated_rms_norm` | bf16, 128 ch, norm before gate, no bias; `STRIX_GATED_NORM_TWO_ROWS_FROM` |
 | `gdn_zero_copy_norm` | `gdn_gated_rmsnorm_h128_bf16` | Zero-copy strided-`z` gated RMSNorm for non-interleaved Qwen GDN (Qwen4Exp) | bf16, 128 ch, 16B aligned |
 | `gemma_rmsnorm` | `gemma_rmsnorm_bf16` | Qwen3.5/3.6/3.8 `gemma_rmsnorm` / `gemma_fused_add_rmsnorm` | bf16, H in 1032..8192 (`% 8 == 0`), 16B aligned |
-| `qwen3_5_qk_norm` | `fused_qk_rmsnorm_rope_gate_bf16` | Qwen3.5/3.6/3.8 full-attn QK-norm + partial NeoX/mRoPE + Q-gate copy | `head_dim` in `{64,128,256}`, even `rotary_dim`, bf16 |
-| `qwen3_5_gate_mul` | `fused_sigmoid_gate_mul_bf16` | Qwen3.5/3.6/3.8 post-attn sigmoid-gate multiply | contiguous 2D bf16, `scale=None` |
+| `qwen3_5_qk_norm` | `fused_qk_rmsnorm_rope_gate_bf16` | Qwen3.5/3.6/3.8 & MiniCPM-V-4.7 full-attn QK-norm + partial NeoX/mRoPE + Q-gate copy | `head_dim` in `{64,128,256}`, even `rotary_dim`, bf16 |
+| `qwen3_5_gate_mul` | `fused_sigmoid_gate_mul_bf16` | Qwen3.5/3.6/3.8 & MiniCPM-V-4.7 post-attn sigmoid-gate multiply | contiguous 2D bf16, `scale=None` |
 | `flint_norm` | `flint_rms_norm_bf16` | Flint RMSNorm / `fused_add_rms_norm` | bf16, H in 8..8192 (`% 8 == 0`), 16B aligned |
 | `flint_silu_mul` | `flint_silu_and_mul_bf16` | Flint `silu_and_mul` | bf16 `[M, 2D]`, `D % 8 == 0`, 16B aligned |
 | `flint_qk_norm_rope` | `flint_qk_norm_rope_bf16` | Flint `qk_norm_rope_cache` (Q/K norm + NeoX RoPE) | `k_cache=v_cache=None`, `head_dim` in `{64,128,256}`, bf16 |
@@ -36,14 +36,14 @@ architectures (`ARCH_GATED` in [\_\_init\_\_.py](../python/strix_vllm/__init__.p
 | `moe_pad` | (weight layout) | Pads bf16 MoE weights and `K % 512 == 0` int8 experts by 16 B | bf16 / W8A8 TRITON backend |
 | `moe_gemm` | `moe_gemm_bf16`, v2 staged FP8/W4A16 | `TritonExperts` bf16 prefill GEMMs (fused gate-and-mul); `STRIX_MOE_STAGE_V2=0` keeps v1 | bf16, SiLU or GELU-tanh, no bias/LoRA/EP |
 | `moe_w4a16` | `moe_gemm_w4a16` | `TritonWNA16Experts` uint4 expert GEMMs with fused SiLU-and-mul | uint4, group 32/64/128, bf16 scales, TRITON backend |
-| `moe_w4a16_decode` | `moe_decode` (mode `w4`) | Arch-gated uint4 streaming expert decode/verify up to `STRIX_MOE_W4_DECODE_MAX_TOKENS` (128) | group 128, Qwen3.8-Flash-Next (K 2560/640) & Qwen4 (K 2048/512), `STRIX_MOE_W4_DECODE_TB` |
+| `moe_w4a16_decode` | `moe_decode` (mode `w4`) | Arch-gated uint4 streaming expert decode/verify up to `STRIX_MOE_W4_DECODE_MAX_TOKENS` (128) | group 128 (`<= 48` tok Flash-Next K 2560/640, `<= 128` Qwen4 K 2048/512); group 32 `gelu_tanh` (`1` tok Gemma-4 26B K 2816/704); `STRIX_MOE_W4_DECODE_TB` |
 | `moe_w4a8` | `moe_gemm_w4a8` + `moe_act_quant_i8` | Arch-gated W4A8 expert prefill from 1024 tokens | uint4 group 128, `K % 128 == 0`, `STRIX_MOE_W4A8_BLOCK` (default `64x256`) |
 | `moe_w4a8_pair` | `moe_w4a8_pair` | 3-launch fused W4A8 prefill expert pair (opt-out when `moe_w4a8` on) | `64x256` block, H/inter `% 256 == 0` |
 | `moe_w8a8_prefill` | `moe_act_quant_tok_i8`, `moe_gemm_w8a8` | Int8 expert prefill from `STRIX_MOE_W8A8_PREFILL_MIN_TOKENS` (1024) | int8 `[E,N,K]`, fp32 channel scales, `K % 64 == 0`, `N % 128 == 0` |
 | `moe_w8a8_pair` | `moe_w8a8_pair` | **Opt-in** (`STRIX_ENABLE=moe_w8a8_pair`) 2-launch fused W8A8 prefill pair | int8 per-channel, `STRIX_MOE_W8A8_BLOCK` |
 | `moe_w8a8_decode` | `moe_w8a8_decode` | Int8 expert decode/verify (`<= STRIX_MOE_W8A8_DECODE_MAX_TOKENS`, 16) with fused activation quant | int8 `[E,N,K]`, `K in {512,1024,2048}`, `N % 128 == 0` |
 | `moe_fp8` | `moe_gemm_fp8_raw` (`moe_gemm_fp8` if `moe_fp8_raw` off) | `TritonExperts` FP8 MoE without input quantization (W8A16); sets `VLLM_ROCM_USE_AITER_MOE=0` when AITER enabled | e4m3, 128x128 block or channel scales, `N % 128 == 0` |
-| `moe_fp8_decode` | `moe_decode` (mode `fp8_raw` / stream) | FP8 raw expert decode/verify (`<= STRIX_MOE_FP8_DECODE_MAX_TOKENS`, default 8, max 16); `STRIX_MOE_FP8_STREAM=0` disables streaming | both GEMMs raw, block (`K % 128 == 0`) or channel scales |
+| `moe_fp8_decode` | `moe_decode` (mode `fp8_raw` / stream) | FP8 raw expert decode/verify (`<= STRIX_MOE_FP8_DECODE_MAX_TOKENS`, default 8, max 16); `STRIX_MOE_FP8_STREAM=0` disables streaming | both GEMMs raw; block (`K % 128 == 0`) or channel scales (`<= 2` tok `K=2048` silu / `<= 4` `K=512`) |
 | `gdn_chunk` | `gdn_chunk_fwd_k128_v128_c64_bf16` | `ChunkGatedDeltaRule` GDN prefill; `gdn_inplace_out` writes `core_attn_out` in place | head 128, bf16, no in-kernel L2 norm |
 | `gdn_prefill_ckpt` | `gdn_chunk_fwd_ckpt_k128_v128_c64_bf16` | GDN chunk prefill with internal 64-token prefix-cache checkpoints | head 128, bf16, chunk 64 |
 | `gdn_conv` | `gdn_causal_conv1d_w4_bf16`, `gdn_post_conv_bf16` | `causal_conv1d_fn` + `fused_post_conv_prep`; also `gdn_conv_post_fused` combines both in one launch | width 4, bf16, heads 128, L2 norm on |
@@ -56,7 +56,7 @@ architectures (`ARCH_GATED` in [\_\_init\_\_.py](../python/strix_vllm/__init__.p
 | `attn_prefill` | `attn_prefill_bf16` | `TRITON_ATTN` prefill, verify, and DFlash attention; `STRIX_ATTN_MID=split\|prefill\|off` | head 64/128/256/512, bf16/int8 KV, `STRIX_ATTN_MID_SPLITS` |
 | `kv_write` | `kv_cache_write_i8` | `int8_per_token_head` KV cache write across target and draft | head 64/128/256/512, bf16 K/V |
 | `attn_verify_fill` | `attn_prefill_bf16` (split-KV table) | Per-geometry single-seq verify split/tile schedule (`VERIFY_TABLE`) | non-window geometries; `STRIX_VERIFY_SPLITS`, `_TILES`, `_SPLIT_KEYS` |
-| `attn_rows` | `attn_rows_q8` | Causal multi-row decode/verify on int8 KV (ahead of `attn_decode` / `attn_verify_fill`) | head 512 GQA 8 (1..8q), head 256 GQA 6 (2..5q) |
+| `attn_rows` | `attn_rows_q8` | Causal multi-row decode/verify on int8 KV (ahead of `attn_decode` / `attn_verify_fill`) | head 512 GQA 8 (`1..8q`), head 256 GQA 8 (`2..8q`), head 256 GQA 6 (`2..5q`), head 128 GQA 16 (`2q`) |
 | `attn_decode` | `attn_decode_bf16` + vendored `unified_attention` | Pure-decode `TRITON_ATTN` (plus fork Triton fallback for uncovered shapes) | head 64/128/256/512, bf16 or int8 KV |
 | `w8a16` | `w8a16_skinny_gemm`, `w8a8_wmma_gemm` | `MPLinearKernel` W8A16 linears; **opt-in** `STRIX_ENABLE=w8a16_stream` adds `9..64` rows on `w8a16_stream_gemm` | uint8b128, group 128/channel, `K % 128 == 0`, `STRIX_W8A16_STREAM_MIN` |
 | `w8a8` | `w8a8_wmma_gemm` | `TritonInt8LinearKernel` W8A8 int8 linears | per-channel int8, `K % 128 == 0` |
@@ -163,7 +163,7 @@ timeout failures (`STRIX_NPU_WATCHDOG_MS`, default 1000) log
 | --- | --- | --- | --- |
 | Qwen4-35B-A3B (`qwen4_banks3_npu.py`, `qwen4_unsplit_npu.py`) | `>= 2048` tok | GDN/QSA `in_proj`, `shared`, `out_proj` (+ `STRIX_NPU_INDEXER=1`) (`K=2048`) | Default `STRIX_NPU_QWEN4_MODE=auto` (`banks3` 3-bank pipeline; `unsplit` fallback); works on bf16, FP8, W8A8, GPTQ-Int4 |
 | Qwen3.8-Flash-Next (`qwen4_exp_npu.py`) | `>= 4096` tok | GDN `in_proj_qkvz`+`ba`, QSA `qkv_proj` (`+index_qk_proj` opt-in) (`K=2560`) | Dual-bank overlap across layers 2+; eager loop |
-| Qwen3.8-27B bf16 (`qwen3_5_npu.py`) | `>= 4096` tok (1 req) | GDN `in_proj_qkvz`+`ba` across 47 layers (`K=5120`, two 2560 halves) | 4-bank single runtime (`STRIX_NPU_HALF_RUNTIMES=1` splits); compiled tails + DFlash 2 compatible |
+| Qwen3.8-27B & Qwen3.6 / Sage-A1.5 (`qwen3_5_npu.py`) | `>= 4096` tok (1 req) | GDN `in_proj_qkvz`+`ba` across 47 dense layers (`K=5120`: bf16, FP8, W8A16 int8, symmetric W4A16) or 29 MoE layers (`K=2048` 1-chunk) | Dense: 4-bank single runtime (`STRIX_NPU_HALF_RUNTIMES=1` splits, `4.87 GiB` pinned) + compiled tails; MoE: 2-bank runtime (`1.27 GiB` pinned) + eager tails |
 | Raon-1-mini (`raon1_npu.py`) | `>= 1024` tok | RDA `in_proj`, shared `gate_up` (`STRIX_NPU_RAON=in_proj,shared`) | **Opt-in** (`STRIX_ENABLE=npu`); `STRIX_NPU_KEEPALIVE_MS` |
 
 - **Numerics:** Exact W8A8 (`csrc/npu/pack.cpp` weights packed once into `strix._C`,

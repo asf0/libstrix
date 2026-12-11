@@ -379,11 +379,11 @@ def chain_ops(fake: FakeLib):
     def pack(x, arena_ptr, arena_len, padded_rows, a_scale=None):
         fake.log.append(("pack_a", tuple(x.shape), padded_rows))
         f = x.float()
-        n = f.shape[0]
+        n, k_in = f.shape
         scale = f.abs().amax(dim=1) / 127.0
         safe = torch.where(scale > 0, scale, torch.ones_like(scale))
         codes = torch.where(scale[:, None] > 0, (f / safe[:, None]).round().clamp(-127, 127), 0.0)
-        a = fake.view(arena_ptr, padded_rows * K).view(torch.int8).view(padded_rows, K)
+        a = fake.view(arena_ptr, padded_rows * k_in).view(torch.int8).view(padded_rows, k_in)
         a.zero_()
         a[:n] = codes.to(torch.int8)
         if a_scale is None:

@@ -193,7 +193,7 @@ RUN mkdir -p /stage/rocm \
         "$SP"/mistral_common/data "$SP"/pycountry/locales "$SP"/pycountry/tests \
     && mv "$SP/torch" "$SP/triton" /stage/ \
     && rm -rf /stage/torch/test /stage/torch/include /stage/torch/share \
-        /stage/torch/lib/aotriton.images /stage/torch/lib/libtorchbind_test.so \
+        /stage/torch/lib/libtorchbind_test.so \
         /stage/torch/lib/libjitbackend_test.so /stage/torch/lib/libc10d_hip_test.so \
         /stage/triton/FileCheck /stage/triton/_C/libproton.so \
     && find /stage/torch/bin -mindepth 1 ! -name torch_shm_manager -delete \

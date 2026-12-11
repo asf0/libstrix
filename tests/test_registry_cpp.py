@@ -40,6 +40,8 @@ ADDED = (
     "gdn_recoverssm_commit",
     "attn_rows_q8",
     "attn_rows_q8",
+    "attn_rows_q8",
+    "attn_rows_q8",
     "kv_cache_write_i8",
     "inkling_moe_route",
     "inkling_moe_combine",
@@ -75,22 +77,32 @@ ADDED = (
 # expert shapes (w13, w2) next to its frozen Qwen3.8-Flash-Next rows (K =
 # 2560 / 640); the HC mix ops at Flash-Next's low rank 320 and on the final
 # mixer (no injection rows).
+LR = LEG.Range
 ADDED_ROWS = (
     ("moe_decode", "moe_w4a16_decode", "k", (2048,)),
     ("moe_decode", "moe_w4a16_decode", "k", (512,)),
+    ("moe_decode", "moe_w4a16_decode", "k", (2816,)),
+    ("moe_decode", "moe_w4a16_decode", "k", (704,)),
+    ("moe_decode", "moe_w4a16_decode", "tokens", LR(17, 48)),
+    ("moe_decode", "moe_w4a16_decode", "tokens", LR(17, 48)),
     ("hc_prefill_mix_bf16", "hc_prefill_mix_bf16", "low_rank", (320,)),
     ("hc_prefill_mix_bf16", "hc_prefill_mix_bf16", "injection_out", (False,)),
     ("hc_dec_mix", "hc_dec_mix", "low_rank", (320,)),
     ("hc_dec_mix", "hc_dec_mix", "injection_out", (False,)),
 )
-LR = LEG.Range
 
 
 def added_row(name, op, constraints):
     """The ADDED_ROWS entry of a row, or None."""
     for row in ADDED_ROWS:
         got = constraints.get(row[2])
-        if row[:2] == (name, op) and type(got) is type(row[3]) and got == row[3]:
+        if row[:2] != (name, op):
+            continue
+        if type(got) is type(row[3]) and got == row[3]:
+            return row
+        if hasattr(got, "lo") and hasattr(row[3], "lo") and (
+            got.lo, got.hi, got.multiple
+        ) == (row[3].lo, row[3].hi, row[3].multiple):
             return row
     return None
 

@@ -347,8 +347,8 @@ static torch::Tensor mxfp4_gemm_impl(const torch::Tensor& w,
   // cost instead: 128 x 128 with a 2 x 4 wave split runs 28 TFLOPS at M 512,
   // where hipBLASLt bf16 reaches 43.
   if (m <= 16) STRIX_MXK(16, 32, 1, 2, 128);
-  else if (m <= 32) STRIX_MX(32, 128, 2, 4);
-  else if (m <= 64) STRIX_MX(64, 128, 2, 4);
+  else if (m <= 32) STRIX_MX(32, 64, 1, 4);
+  else if (m <= 64) STRIX_MX(64, 64, 1, 4);
   else STRIX_MX(128, 128, 2, 4);
 #undef STRIX_MX
   return c;

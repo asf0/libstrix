@@ -1,5 +1,49 @@
 # Changelog
 
+## v0.3.3 (2026-12-11): cross-family decode/prefill gains, quantized Qwen3.5 NPU prefill, upstream vLLM sync
+
+Fork commit: `732d4bd600` (branch `v0.3.x`, rebased onto upstream vLLM `962c5de108`).
+
+### Highlights
+
+- **Quantized & MoE Qwen3.5 XDNA2 NPU prefill:** Extended NPU GDN prefill to quantized dense weights (`Qwen3.8-27B` FP8 / INT8 / AWQ-INT4) and 1-chunk `K=2048` MoE models (`Qwen3.6-35B-A3B` FP8, `Sage-A1.5` FP8), cutting TTFT by **2.9–8.1%** (`3,995–4,132 tok/s` at 17k on the MoEs) at noise-floor depth-8192 KLD (**0.00404–0.00612**).
+- **`w4rescore` LM head & draft head + `dense_w8` across non-Qwen4 families:** Rolled out `STRIX_LM_HEAD_W8=w4rescore`, `STRIX_DRAFT_HEAD_W4=128`, and `dense_w8` / `dense_w8_verify` across Qwen3.6, Qwen3.8-27B, Sage-A1.5, MiniCPM-V-4.7, LFM2.5, Flint, Muse-Glimmer, and gemma-4 recipes (`98.4 / 172.3 / 223.9 tok/s` on `Qwen3.6-35B-A3B` FP8 DFlash 2 with `STRIX_DRAFT_HEAD_W4=128` + upstream `#72349`; `86.1 / 186.6 tok/s` at `n=1,4` on gemma-4-26B-A4B AWQ).
+- **Upstream vLLM sync & full 31-recipe smoke green:** Rebased `strix-vllm` (`v0.3.x`) onto upstream vLLM `962c5de108` with updated `libstrix` plugin/startup compatibility and pinned `meteorjson==3.13.0`; all 31 container recipes pass `smoke.py`, and `Qwen4-35B-A3B` FP8 `MTP=2` reaches `247.0 tok/s` at 16 concurrent requests (`spec_speed.py`).
+
+### Performance & Efficiency
+
+Measured via `bench/container/ttft.py` at `GPU_UTIL=0.80` (`--kv-cache-dtype int8_per_token_head`, `STRIX_ENABLE=npu`, prompt `8,881 / 17,668` tokens):
+
+| Model | NPU off (8k / 17k) | NPU on (8k / 17k) | TTFT change |
+| --- | ---: | ---: | ---: |
+| `Qwen3.8-27B` FP8 | 12.94 / 26.42 s | **12.41 / 25.65 s** | **−2.9–4.1%** |
+| `Qwen3.8-27B` INT8 | 13.25 / 27.22 s | **12.18 / 25.14 s** | **−7.6–8.1%** |
+| `Qwen3.8-27B` AWQ INT4 | 13.51 / 27.81 s | **12.47 / 25.69 s** | **−7.6–7.7%** |
+| `Qwen3.6-35B-A3B` FP8 | 2.19 / 4.77 s | **2.05 / 4.42 s** | **−6.4–7.3%** |
+| `Sage-A1.5` FP8 | 2.04 / 4.43 s | **1.97 / 4.28 s** | **−3.4%** |
+
+### Features
+
+- Extended `qwen3_5_npu` (`in_proj_qkvz` / `in_proj_ba`) for FP8, W8A8, W8A16, symmetric W4A16, and AWQ W4A16 weights plus eager `K=2048` MoE tail assembly (`NpuGroup::assemble_q35_into`), with unit tests in [test_qwen3_5_npu_quant.py](tests/test_qwen3_5_npu_quant.py).
+- Enabled `w4rescore`, `STRIX_DRAFT_HEAD_W4=128`, `dense_w8`, and `dense_w8_verify` across eligible non-Qwen4 recipes in `docker/recipes/`, `ARCH_GATED`, and `docs/{docker,performance,kernels}.md`.
+- Pinned `meteorjson==3.13.0` in `docker/constraints.txt` for upstream vLLM.
+
+### Bug Fixes
+
+- Updated `wrap_gate_mul` / `_ensure_gate_mul_op` in `python/strix_vllm/qwen3_5_qk_norm.py` to accept `key=None` and return `(out, None)`, matching upstream `#72853` (`fused_sigmoid_gate_mul`).
+- Filtered `decode_tokens` by `n <= max_n` and `n * q <= decode_max_tokens` in `python/strix_vllm/startup.py`, fixing Pydantic `VllmConfig` re-validation in `load_dspark_model` (`bench-inkling-2-mini.yaml`).
+- Fixed disk-offloaded PLE (`Qwen4ExpNGramEmbedding._disk_lookup`) in `strix-vllm` (`vllm/models/qwen4_exp/amd/ple_layer.py`) to write into a caller-allocated output buffer so `@eager_break_during_capture` replays cleanly on ROCm.
+
+<details>
+<summary>Technical & kernel details</summary>
+
+- `csrc/dispatch/npu_qwen.cpp`: extracted `finish_q35` and added `NpuGroup::assemble_q35_into` for 1-chunk `K=2048` Qwen3.5 MoE eager tails.
+- `csrc/dispatch/moe_bf16_wna16.cpp`, `csrc/moe/moe_decode.hip`, `csrc/gemm/mxfp4_wmma_gemm.hip`, `csrc/attn/attn_rows_q8.hip`, `csrc/registry/kernels.py`: tuned cross-family MoE/WMMA/attention dispatch and kernel registry constraints.
+- `python/strix_vllm/qwen3_5_qk_norm.py`: added `torch.compiler.is_compiling()` custom ops and `_register_qwen3_5_decoder_flags()` for compiled `Qwen3_5DecoderLayer` paths (`MiniCPM-V-4.7` / `Qwen3_5`).
+- `strix-vllm` fork rebased cleanly onto upstream `962c5de108` (`732d4bd600` tagged `strix/v0.3.3`).
+
+</details>
+
 ## v0.3.2 (2026-12-10): 20–23% faster warm startup, +1.6 GiB KV cache
 
 Fork commit: `d28f25084c` (branch `v0.3.x`).

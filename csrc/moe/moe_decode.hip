@@ -541,19 +541,22 @@ __device__ __forceinline__ void reduce_stage_n(float (&a)[N], int lane) {
 // Waves per SIMD to compile for: Flash-Next's w13 at one token is 800 waves,
 // all resident at 10 per SIMD (its LDS allows 12); the TB = 1 instance took
 // 158 VGPRs (9 per SIMD) left to itself.
-template <int TB>
+template <int TB, int ACT, int GRP>
 constexpr int w4s_waves_per_eu() {
+  if constexpr (GRP == 32 && ACT != kActNone) return TB == 1 ? 4 : TB == 2 ? 3 : 2;
   return TB == 1 ? 10 : TB == 2 ? 8 : 5;
 }
 
-template <int KU, int ACT, int TB>
+template <int KU, int ACT, int TB, int GRP = 128>
 __global__ __launch_bounds__(kW4sWaves* kWave)
-__attribute__((amdgpu_waves_per_eu(w4s_waves_per_eu<TB>()))) void moe_w4_stream_kernel(
+__attribute__((amdgpu_waves_per_eu(w4s_waves_per_eu<TB, ACT, GRP>()))) void moe_w4_stream_kernel(
     uint16_t* __restrict__ out, int64_t ldo, const uint16_t* act, int64_t lda,
     const uint8_t* __restrict__ w, int64_t w_es, const uint16_t* __restrict__ w_scale,
     int s_f16, int64_t s_es, const int32_t* __restrict__ topk_ids, int slots, int a_top_k,
     const float* __restrict__ topk_w, int half_n, int num_experts) {
-  constexpr int G = KU / 4;  // group 128: four 32-k slices
+  constexpr int kSPG = GRP / 32;                    // 32-k slices per scale group
+  constexpr int kLG = 32 / kSPG;                    // groups per 32-lane load
+  constexpr int G = KU / kSPG;                      // scale groups per row
   constexpr int kG = w4s_kg(KU);
   constexpr int PJ = KU / kG;   // loads per period
   constexpr int RPP = 32 / kG;  // rows per period
@@ -561,7 +564,7 @@ __attribute__((amdgpu_waves_per_eu(w4s_waves_per_eu<TB>()))) void moe_w4_stream_
   constexpr int HR = SILU ? kW4sRows / 2 : kW4sRows;  // rows per half
   constexpr int NPH = HR / RPP;                       // periods per half
   constexpr int NP = SILU ? 2 * NPH : NPH;
-  static_assert(HR % RPP == 0 && NP % 2 == 0 && KU % 4 == 0);
+  static_assert(HR % RPP == 0 && (NP == 1 || NP % 2 == 0) && KU % kSPG == 0 && GRP % 32 == 0);
   constexpr int kHalves = SILU ? 2 : 1;
   constexpr int kBlkRows = kW4sWaves * HR;  // rows per half per block (= output columns)
   constexpr int kThreads = kW4sWaves * kWave;
@@ -661,7 +664,7 @@ __attribute__((amdgpu_waves_per_eu(w4s_waves_per_eu<TB>()))) void moe_w4_stream_
   __builtin_amdgcn_sched_barrier(0);
   uint4 A[PJ], B[PJ];
   issue(A, 0);
-  issue(B, 1);
+  if constexpr (NP > 1) issue(B, 1);
 
   // Stage: activation piece g = 4 s + i of token t -> s_act[t][i][s].
 #pragma unroll
@@ -712,7 +715,7 @@ __attribute__((amdgpu_waves_per_eu(w4s_waves_per_eu<TB>()))) void moe_w4_stream_
   auto step = [&]<int J>(const uint4& wv, const float* sc, const uint4* act_lds) {
     uint32_t wd[16];
     w4_pairs(wv, wd);
-    const float s = sc[J * 8 + (lane >> 2)];
+    const float s = sc[J * kLG + lane / kSPG];
     constexpr int r_lo = (32 * J) / KU, r_hi = (32 * J + 31) / KU;
     float sm[r_hi - r_lo + 1];
 #pragma unroll
@@ -742,11 +745,11 @@ __attribute__((amdgpu_waves_per_eu(w4s_waves_per_eu<TB>()))) void moe_w4_stream_
       }
     }
   };
-  // The wave's scales of period p: [half][wave's rows][G], 8 groups per load.
+  // The wave's scales of period p: [half][wave's rows][G], kLG groups per load.
   auto scales = [&](int p) {
     const int h = SILU && p >= NPH;
     const int pp = h ? p - NPH : p;
-    return s_sc + (h * kBlkRows + wave * HR) * G + pp * PJ * 8;
+    return s_sc + (h * kBlkRows + wave * HR) * G + pp * PJ * kLG;
   };
   auto period = [&]<bool REFILL>(uint4 (&buf)[PJ], int p) {
     shift();
@@ -769,13 +772,17 @@ __attribute__((amdgpu_waves_per_eu(w4s_waves_per_eu<TB>()))) void moe_w4_stream_
     }(std::make_integer_sequence<int, PJ>{});
   };
 
+  if constexpr (NP == 1) {
+    period.template operator()<false>(A, 0);
+  } else {
 #pragma unroll 1
-  for (int p = 0; p < NP - 2; p += 2) {
-    period.template operator()<true>(A, p);
-    period.template operator()<true>(B, p + 1);
+    for (int p = 0; p < NP - 2; p += 2) {
+      period.template operator()<true>(A, p);
+      period.template operator()<true>(B, p + 1);
+    }
+    period.template operator()<false>(A, NP - 2);
+    period.template operator()<false>(B, NP - 1);
   }
-  period.template operator()<false>(A, NP - 2);
-  period.template operator()<false>(B, NP - 1);
 
   // acc[r][t]: lane partials of the wave's row r (silu: 0-7 gate, 8-15 up).
 #pragma unroll
@@ -826,12 +833,12 @@ constexpr int f8s_waves_per_eu() {
   return TB == 1 ? 10 : TB == 2 ? 8 : 5;
 }
 
-template <int KU, int ACT, int TB, bool OUT_F16>
+template <bool BLOCK, int KU, int ACT, int TB, bool OUT_F16>
 __global__ __launch_bounds__(kF8sWaves* kWave)
 __attribute__((amdgpu_waves_per_eu(f8s_waves_per_eu<TB>()))) void moe_fp8_stream_kernel(
     uint16_t* __restrict__ out, int64_t ldo, const uint16_t* act, int64_t lda, int act_cvt,
     const uint8_t* __restrict__ w, int64_t w_es, int64_t w_ld,
-    const float* __restrict__ w_scale, int64_t s_es, int64_t s_rs,
+    const void* __restrict__ w_scale, int s_type, int64_t s_es, int64_t s_rs,
     const int32_t* __restrict__ topk_ids, int slots, int a_top_k,
     const float* __restrict__ topk_w, int half_n, int num_experts) {
   constexpr bool SILU = ACT != kActNone;
@@ -850,7 +857,7 @@ __attribute__((amdgpu_waves_per_eu(f8s_waves_per_eu<TB>()))) void moe_fp8_stream
   constexpr int kThreads = kF8sWaves * kWave;
   constexpr int kActU4 = TB * 2 * KU;  // 16-byte pieces of 8 fp16
   constexpr int kAL = (kActU4 + kThreads - 1) / kThreads;
-  constexpr int kSc = kHalves * KB;
+  constexpr int kSc = BLOCK ? kHalves * KB : kHalves * kBlkRows;
   static_assert(kSc <= kThreads);
 
   __shared__ __attribute__((aligned(16))) uint4 s_act[kActU4];  // [t][piece i][slice]
@@ -910,9 +917,15 @@ __attribute__((amdgpu_waves_per_eu(f8s_waves_per_eu<TB>()))) void moe_fp8_stream
   }
   float scv = 0.f;
   if (tid < kSc) {
-    const int h = tid / KB, kb = tid - h * KB;
-    const int row0 = (h ? half_n : 0) + c0;
-    scv = w_scale[(int64_t)e * s_es + (row0 / kScaleBlock) * s_rs + kb];
+    if constexpr (BLOCK) {
+      const int h = tid / KB, kb = tid - h * KB;
+      const int row0 = (h ? half_n : 0) + c0;
+      scv = static_cast<const float*>(w_scale)[(int64_t)e * s_es + (row0 / kScaleBlock) * s_rs + kb];
+    } else {
+      const int h = tid / kBlkRows, r = tid - h * kBlkRows;
+      const int row = (h ? half_n : 0) + c0 + r;
+      scv = load_scale(w_scale, s_type, (int64_t)e * s_es + row);
+    }
   }
   const uint8_t* we = w + (int64_t)e * w_es;
   auto wrow = [&](int p) {  // first row of the wave's period p (uniform)
@@ -976,19 +989,27 @@ __attribute__((amdgpu_waves_per_eu(f8s_waves_per_eu<TB>()))) void moe_fp8_stream
       wd[2 * i + 1] = fp8x2_half_bits(q[i] >> 16);
     }
     const int slice = JJ * kWave + lane;
-    const float s = sc[slice >> 3];
     const uint4* ap = act_lds + slice;
 #pragma unroll
     for (int t = 0; t < TB; ++t) {
       if (t < nrows) {  // uniform
         const uint4 x0 = ap[(t * 2) * KU], x1 = ap[(t * 2 + 1) * KU];
         const uint32_t ad[8] = {x0.x, x0.y, x0.z, x0.w, x1.x, x1.y, x1.z, x1.w};
-        float d = 0.f;
-#pragma unroll
-        for (int i = 0; i < 8; ++i) d = dot2_f16(wd[i], ad[i], d);
         float& a = acc[kF8sRows - RPP + R][t];
-        a = __builtin_fmaf(d, s, a);
-        asm volatile("" : "+v"(a));
+        if constexpr (BLOCK) {
+          const float s = sc[slice >> 3];
+          float d = 0.f;
+#pragma unroll
+          for (int i = 0; i < 8; ++i) d = dot2_f16(wd[i], ad[i], d);
+          a = __builtin_fmaf(d, s, a);
+          asm volatile("" : "+v"(a));
+        } else {
+          float d = a;
+#pragma unroll
+          for (int i = 0; i < 8; ++i) d = dot2_f16(wd[i], ad[i], d);
+          a = d;
+          asm volatile("" : "+v"(a));
+        }
       }
     }
   };
@@ -1008,13 +1029,17 @@ __attribute__((amdgpu_waves_per_eu(f8s_waves_per_eu<TB>()))) void moe_fp8_stream
     }(std::make_integer_sequence<int, PL>{});
   };
 
+  if constexpr (NP == 1) {
+    period.template operator()<false>(A, 0);
+  } else {
 #pragma unroll 1
-  for (int p = 0; p < NP - 2; p += 2) {
-    period.template operator()<true>(A, p);
-    period.template operator()<true>(B, p + 1);
+    for (int p = 0; p < NP - 2; p += 2) {
+      period.template operator()<true>(A, p);
+      period.template operator()<true>(B, p + 1);
+    }
+    period.template operator()<false>(A, NP - 2);
+    period.template operator()<false>(B, NP - 1);
   }
-  period.template operator()<false>(A, NP - 2);
-  period.template operator()<false>(B, NP - 1);
 
 #pragma unroll
   for (int t = 0; t < TB; ++t) {
@@ -1026,7 +1051,12 @@ __attribute__((amdgpu_waves_per_eu(f8s_waves_per_eu<TB>()))) void moe_fp8_stream
       reduce_stage_n<4>(v, lane);
       reduce_stage_n<2>(v, lane);
       reduce_stage_n<1>(v, lane);
-      const float sum = v[0] + xor_shuffle_f32(v[0], 16);  // row lane % 16
+      float sum = v[0] + xor_shuffle_f32(v[0], 16);  // row lane % 16
+      if constexpr (!BLOCK) {
+        const int h = SILU ? ((lane >> 3) & 1) : 0;
+        const int r = lane & (HR - 1);
+        sum *= s_sc[h * kBlkRows + wave * HR + r];
+      }
       uint16_t* o = out + (int64_t)slot_t[t] * ldo + c0 + wave * HR;
       if constexpr (SILU) {
         const float u = xor_shuffle_f32(sum, 8);
@@ -1094,37 +1124,37 @@ void launch_tb(const DecodeArgs& a, int tb, int act, bool out_f16, hipStream_t s
 }
 
 
-template <int KU, int ACT, int TB, bool OUT_F16>
+template <bool BLOCK, int KU, int ACT, int TB, bool OUT_F16>
 void launch_fp8_stream(const DecodeArgs& a, hipStream_t stream) {
   constexpr int kBlkRows = kF8sWaves * (ACT != kActNone ? kF8sRows / 2 : kF8sRows);
   const int cols = ACT != kActNone ? a.n / 2 : a.n;
   const dim3 grid(cols / kBlkRows, a.slots);
-  hipLaunchKernelGGL((moe_fp8_stream_kernel<KU, ACT, TB, OUT_F16>), grid,
+  hipLaunchKernelGGL((moe_fp8_stream_kernel<BLOCK, KU, ACT, TB, OUT_F16>), grid,
                      dim3(kF8sWaves * kWave), 0, stream, a.out, a.ldo, a.act, a.lda,
-                     a.act_cvt, a.w, a.w_es, a.w_ld, static_cast<const float*>(a.w_scale),
+                     a.act_cvt, a.w, a.w_es, a.w_ld, a.w_scale, a.s_type,
                      a.s_es, a.s_rs, a.topk_ids, a.slots, a.a_top_k, a.topk_w, a.n / 2,
                      a.num_experts);
 }
 
-template <int KU, int ACT, bool OUT_F16>
+template <bool BLOCK, int KU, int ACT, bool OUT_F16>
 void launch_fp8_stream_tb(const DecodeArgs& a, int tb, hipStream_t stream) {
-  if (tb == 1) return launch_fp8_stream<KU, ACT, 1, OUT_F16>(a, stream);
-  if (tb == 2) return launch_fp8_stream<KU, ACT, 2, OUT_F16>(a, stream);
-  return launch_fp8_stream<KU, ACT, 4, OUT_F16>(a, stream);
+  if (tb == 1) return launch_fp8_stream<BLOCK, KU, ACT, 1, OUT_F16>(a, stream);
+  if (tb == 2) return launch_fp8_stream<BLOCK, KU, ACT, 2, OUT_F16>(a, stream);
+  return launch_fp8_stream<BLOCK, KU, ACT, 4, OUT_F16>(a, stream);
 }
 
-// The streaming kernel takes this call: block scales, the shapes it is
-// instantiated for, w13 at <= 2 tokens and w2 at <= 4 (Qwen4-35B-A3B FP8
-// experts under a CUDA graph, us per layer, moe_decode_kernel / this: w13
-// 90.3 / 86.1 at 1 token, 165.7 / 159.2 at 2, 298.9 / 301.8 at 4; w2 49.9 /
-// 46.0, 93.1 / 90.0, 166.0 / 159.4). STRIX_MOE_FP8_STREAM=0 keeps the kernel
-// above (read once).
-bool fp8_stream_ok(bool block, int64_t tokens, int ac, int64_t k, int64_t n) {
+// The streaming kernel takes this call: block or per-channel scales, the
+// shapes it is instantiated for, w13 at <= 2 tokens and w2 at <= 4
+// (Qwen4-35B-A3B FP8 experts under a CUDA graph, us per layer,
+// moe_decode_kernel / this: w13 90.3 / 86.1 at 1 token, 165.7 / 159.2 at 2,
+// 298.9 / 301.8 at 4; w2 49.9 / 46.0, 93.1 / 90.0, 166.0 / 159.4).
+// STRIX_MOE_FP8_STREAM=0 keeps the kernel above (read once).
+bool fp8_stream_ok(int64_t tokens, int ac, int64_t k, int64_t n) {
   static const bool on = [] {
     const char* v = std::getenv("STRIX_MOE_FP8_STREAM");
     return !(v && *v == '0');
   }();
-  if (!on || !block || tokens > 4) return false;
+  if (!on || tokens > 4) return false;
   if (ac == kActSilu)
     return tokens <= 2 && k == 2048 && (n / 2) % (kF8sWaves * kF8sRows / 2) == 0;
   if (ac == kActNone) return k == 512 && n % (kF8sWaves * kF8sRows) == 0;
@@ -1135,23 +1165,23 @@ bool aligned16(const torch::Tensor& t) {
   return reinterpret_cast<uintptr_t>(t.data_ptr()) % 16 == 0;
 }
 
-template <int KU, int ACT, int TB>
+template <int KU, int ACT, int TB, int GRP = 128>
 void launch_w4_stream(const DecodeArgs& a, hipStream_t stream) {
   constexpr int kBlkRows = kW4sWaves * (ACT != kActNone ? kW4sRows / 2 : kW4sRows);
   const int cols = ACT != kActNone ? a.n / 2 : a.n;
   const dim3 grid(cols / kBlkRows, a.slots);
-  hipLaunchKernelGGL((moe_w4_stream_kernel<KU, ACT, TB>), grid, dim3(kW4sWaves * kWave), 0,
+  hipLaunchKernelGGL((moe_w4_stream_kernel<KU, ACT, TB, GRP>), grid, dim3(kW4sWaves * kWave), 0,
                      stream, a.out, a.ldo, a.act, a.lda, a.w, a.w_es,
                      static_cast<const uint16_t*>(a.w_scale), int(a.s_type == kScaleF16),
                      a.s_es, a.topk_ids, a.slots, a.a_top_k, a.topk_w, a.n / 2,
                      a.num_experts);
 }
 
-template <int KU, int ACT>
+template <int KU, int ACT, int GRP = 128>
 void launch_w4_stream_tb(const DecodeArgs& a, int tb, hipStream_t stream) {
-  if (tb == 1) return launch_w4_stream<KU, ACT, 1>(a, stream);
-  if (tb == 2) return launch_w4_stream<KU, ACT, 2>(a, stream);
-  return launch_w4_stream<KU, ACT, 4>(a, stream);
+  if (tb == 1) return launch_w4_stream<KU, ACT, 1, GRP>(a, stream);
+  if (tb == 2) return launch_w4_stream<KU, ACT, 2, GRP>(a, stream);
+  return launch_w4_stream<KU, ACT, 4, GRP>(a, stream);
 }
 
 }  // namespace
@@ -1211,20 +1241,25 @@ void moe_decode(torch::Tensor& out, const torch::Tensor& act, const torch::Tenso
   auto stream = at::hip::getCurrentHIPStream();
 
   if (w4) {
-    // The streaming kernel's shapes: group 128, 16-bit scales, contiguous
-    // weight and scale rows, w13 K = 2560 / 2048 with silu or w2 K = 640 / 512
-    // (Qwen3.8-Flash-Next / Qwen4-35B-A3B).
-    const bool silu_shape =
+    // The streaming kernel's shapes: group 128 (w13 K = 2560 / 2048 silu, w2
+    // K = 640 / 512) or group 32 (w13 K = 2816 gelu_tanh, w2 K = 704), 16-bit
+    // scales, contiguous weight and scale rows.
+    const bool g128_silu =
         ac == kActSilu && (k == 2560 || k == 2048) && (n / 2) % (kW4sWaves * 8) == 0;
-    const bool none_shape = ac == kActNone && (k == 640 || k == 512) && n % (kW4sWaves * 16) == 0;
-    TORCH_CHECK((silu_shape || none_shape) &&
+    const bool g128_none = ac == kActNone && (k == 640 || k == 512) && n % (kW4sWaves * 16) == 0;
+    const bool g32_gelu = ac == kActGeluTanh && k == 2816 && (n / 2) % (kW4sWaves * 8) == 0;
+    const bool g32_none = ac == kActNone && k == 704 && n % (kW4sWaves * 16) == 0;
+    const int grp = (g32_gelu || g32_none) ? 32 : 128;
+    const bool shape_ok = g128_silu || g128_none || g32_gelu || g32_none;
+    TORCH_CHECK(shape_ok &&
                     (s.scalar_type() == at::kBFloat16 || s.scalar_type() == at::kHalf) &&
-                    s.dim() == 3 && s.size(0) == e && s.size(1) == n && s.size(2) == k / 128 &&
-                    s.stride(2) == 1 && s.stride(1) == k / 128 && s.stride(0) % 2 == 0 &&
+                    s.dim() == 3 && s.size(0) == e && s.size(1) == n && s.size(2) == k / grp &&
+                    s.stride(2) == 1 && s.stride(1) == k / grp && s.stride(0) % 2 == 0 &&
                     reinterpret_cast<uintptr_t>(s.data_ptr()) % 4 == 0 &&
                     w.stride(1) == k / 2,
-                "w4: w13 K = 2560 / 2048 with silu or w2 K = 640 / 512, group 128, bf16 / fp16 scales "
-                "[E, N, K / 128] with contiguous rows, contiguous weight rows");
+                "w4: w13 K = 2560 / 2048 with silu (group 128) or 2816 with gelu_tanh (group "
+                "32), w2 K = 640 / 512 (group 128) or 704 (group 32), bf16 / fp16 scales "
+                "[E, N, K / group] with contiguous rows, contiguous weight rows");
     const DecodeArgs a{reinterpret_cast<uint16_t*>(out.data_ptr()),
                        out.stride(0),
                        reinterpret_cast<const uint16_t*>(act.data_ptr()),
@@ -1259,10 +1294,14 @@ void moe_decode(torch::Tensor& out, const torch::Tensor& act, const torch::Tenso
       tbs = tokens <= 1 ? 1 : tokens <= 2 ? 2 : 4;
       while (tbs > 1 && c > 0 && tbs > c) tbs /= 2;
     }
-    if (silu_shape && k == 2560)
+    if (g128_silu && k == 2560)
       launch_w4_stream_tb<80, kActSilu>(a, tbs, stream);
-    else if (silu_shape)
+    else if (g128_silu)
       launch_w4_stream_tb<64, kActSilu>(a, tbs, stream);
+    else if (g32_gelu)
+      launch_w4_stream_tb<88, kActGeluTanh, 32>(a, tbs, stream);
+    else if (g32_none)
+      launch_w4_stream_tb<22, kActNone, 32>(a, tbs, stream);
     else if (k == 640)
       launch_w4_stream_tb<20, kActNone>(a, tbs, stream);
     else
@@ -1319,15 +1358,25 @@ void moe_decode(torch::Tensor& out, const torch::Tensor& act, const torch::Tenso
                      int(n),
                      int(k),
                      int(e)};
-  if (fp8_stream_ok(block, tokens, ac, k, n)) {
+  if (fp8_stream_ok(tokens, ac, k, n)) {
     const int stb = tokens <= 1 ? 1 : tokens <= 2 ? 2 : 4;
     if (ac == kActSilu) {
-      if (out_f16)
-        launch_fp8_stream_tb<128, kActSilu, true>(a, stb, stream);
-      else
-        launch_fp8_stream_tb<128, kActSilu, false>(a, stb, stream);
+      if (block) {
+        if (out_f16)
+          launch_fp8_stream_tb<true, 128, kActSilu, true>(a, stb, stream);
+        else
+          launch_fp8_stream_tb<true, 128, kActSilu, false>(a, stb, stream);
+      } else {
+        if (out_f16)
+          launch_fp8_stream_tb<false, 128, kActSilu, true>(a, stb, stream);
+        else
+          launch_fp8_stream_tb<false, 128, kActSilu, false>(a, stb, stream);
+      }
     } else {
-      launch_fp8_stream_tb<32, kActNone, false>(a, stb, stream);
+      if (block)
+        launch_fp8_stream_tb<true, 32, kActNone, false>(a, stb, stream);
+      else
+        launch_fp8_stream_tb<false, 32, kActNone, false>(a, stb, stream);
     }
     return;
   }

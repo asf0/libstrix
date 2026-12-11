@@ -237,14 +237,14 @@ Plan wna16_plan(CT x, CT w1, CT w2, COT s1, COT s2, CT topk_ids, int64_t group,
   if (!why.empty() || !gates_ok) return {kWna16Triton, 0, 0, why};
   const int64_t num_tokens = x.size(0);
   const int64_t top_k = topk_ids.size(1);
+  if (w4_decode_on && kW4DecodeOk(num_tokens, group, act, x, w1, w2, *s1, *s2))
+    return {kWna16W4Decode, 0, 0, ""};
   // Logical (n, k) is what the floor is keyed on; the weights hold K/2 bytes
   // per row. Same floor as the bf16 path.
   if (!(moe::call::min_rows_ok(num_tokens, w1.size(1), w1.size(2) * 2) &&
         moe::call::min_rows_ok(num_tokens * top_k, w2.size(1), w2.size(2) * 2)))
     return {kWna16Floor, 0, 0, kFloorWhy};
   const int64_t n = w1.size(1), k = w2.size(1);
-  if (w4_decode_on && kW4DecodeOk(num_tokens, group, act, x, w1, w2, *s1, *s2))
-    return {kWna16W4Decode, 0, 0, ""};
   if (w4a8_on && kW4a8Ok(num_tokens, group, n, k)) {
     const moe::Blocks b = moe::call::w4a8_blocks();
     return {kWna16W4a8, b.bm, b.bn, ""};

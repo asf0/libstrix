@@ -188,24 +188,29 @@ def _trim_cudagraph_sizes(vllm_config) -> None:
     # Preserve all decode token sizes (target + draft) that vLLM computed.
     decode_tokens: set[int] = set()
     decode_reqs = list(getattr(cc, "decode_cudagraph_capture_request_sizes", None) or [])
+    decode_max_tokens = min(
+        max_num_tokens,
+        getattr(cc, "max_decode_cudagraph_capture_tokens", None) or max_num_tokens,
+    )
     try:
         q_lens = vllm_config.get_decode_cudagraph_query_lens(decode_query_len)
     except Exception:
         q_lens = {decode_query_len: max_num_seqs}
     for n in decode_reqs:
-        for q in q_lens:
-            if n * q <= cap:
+        for q, max_n in q_lens.items():
+            # Dynamic speculative decoding only drafts q tokens for batches
+            # up to max_n, so n * q above that never reaches a decode batch.
+            if n <= max_n and n * q <= decode_max_tokens:
                 decode_tokens.add(n * q)
     if hasattr(vllm_config, "get_draft_decode_cudagraph_request_sizes"):
         for n in vllm_config.get_draft_decode_cudagraph_request_sizes():
-            if n <= cap:
+            if n <= max_num_seqs and n <= decode_max_tokens:
                 decode_tokens.add(n)
     spec = getattr(vllm_config, "speculative_config", None)
     if spec is not None and getattr(spec, "enable_adaptive_verification", False):
         if hasattr(vllm_config, "get_varlen_decode_cudagraph_token_sizes"):
             for n in vllm_config.get_varlen_decode_cudagraph_token_sizes(decode_query_len):
-                if n <= cap:
-                    decode_tokens.add(n)
+                decode_tokens.add(n)
 
     if cc.cudagraph_mode.mixed_mode() == CUDAGraphMode.NONE:
         new_sizes = sorted(s for s in old_sizes if s <= cap)

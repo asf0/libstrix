@@ -91,6 +91,7 @@ MarkupSafe==3.0.4
 mcp==2.3.0
 mcp-types==2.3.0
 mdurl==0.1.2
+meteorjson==3.13.0
 mistral_common==1.13.1
 ml_dtypes==0.6.0
 model-hosting-container-standards==0.1.16

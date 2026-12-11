@@ -14,6 +14,8 @@ services:
     environment:
       MTP: ${MTP:-0}
       REPLAYSSM: ${REPLAYSSM:-1}
+      STRIX_LM_HEAD_W8: ${STRIX_LM_HEAD_W8:-w4rescore}
+      STRIX_DRAFT_HEAD_W4: ${STRIX_DRAFT_HEAD_W4:-128}
       HF_REPO: Avesed/Qwen3.6-35B-A3B-INT8-W8A8
     command:
       - /models/Qwen3.6-35B-A3B-INT8-W8A8

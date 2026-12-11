@@ -400,6 +400,31 @@ def test_gpu_convert_w4rescore_and_draft_reuse(monkeypatch):
 
 
 @gpu
+def test_gpu_w4rescore_row_cap_fallback(monkeypatch):
+    """Past _w4_max_rows, forward() falls back to bf16 F.linear when stats is None."""
+    from strix_vllm import lm_head_w8 as lh
+
+    monkeypatch.delenv("STRIX_LM_HEAD_W4_MISS", raising=False)
+    monkeypatch.delenv("STRIX_LM_HEAD_W4_MAX_ROWS", raising=False)
+    g = torch.Generator(device="cuda").manual_seed(6)
+    layer = torch.nn.Module()
+    layer.weight = torch.nn.Parameter(
+        (torch.randn(N, K, device="cuda", generator=g) * 0.02).to(BF16), requires_grad=False)
+    res = lh.convert(layer, "w4rescore", _cu(), 64)
+    assert isinstance(res, tuple), res
+    x_big = _xs(25, seed=8)
+    got_big = lh.forward(layer, x_big, None)
+    want_bf16 = torch.nn.functional.linear(x_big, layer.weight)
+    assert torch.equal(got_big, want_bf16)
+    monkeypatch.setenv("STRIX_LM_HEAD_W4_MAX_ROWS", "0")
+    got_w4 = lh.forward(layer, x_big, None)
+    want_w4 = OPS.lm_head_w4_rescore_top(
+        x_big, layer._strix_lm_w8[0], layer._strix_lm_w8[1], layer.weight, None, 128, 64, False
+    )[0]
+    assert torch.equal(got_w4, want_w4)
+
+
+@gpu
 @pytest.mark.parametrize("m", [1, 4, 5, 8, 16])
 def test_gpu_first_form_stages(heads, m, capsys):
     """Diagnostic for the first form's run-to-run differences (P2b: 5, 8 and

@@ -219,18 +219,8 @@ struct NpuGroup : torch::CustomClassHolder {
   // two K halves (half 0's epilogue writes bf16, half 1's adds its fp32 values
   // and rounds once), the rest computed by the GPU straight into the result;
   // both halves retire right away.
-  std::vector<Tensor> assemble_q35(const std::vector<Tensor>& ws, const Tensor& x, int64_t k,
-                                   const std::vector<int64_t>& seqs, int64_t bank) {
-    const int64_t m = x.size(0);
-    std::vector<Tensor> out;
-    for (const Tensor& w : ws) {
-      Tensor full = at::empty({m, w.size(0)}, x.options());
-      if (k < m) {
-        Tensor o = full.slice(0, k);
-        at::mm_out(o, x.slice(0, k), w.t());
-      }
-      out.push_back(full);
-    }
+  void finish_q35(int64_t k, const std::vector<int64_t>& seqs, int64_t bank,
+                  const std::vector<Tensor>& out) {
     std::vector<Tensor> dests;
     std::vector<int64_t> c_cols, ns;
     int64_t col = 0;
@@ -267,6 +257,29 @@ struct NpuGroup : torch::CustomClassHolder {
       throw;
     }
     for (size_t c = 0; c < rts_.size(); ++c) rts_[c]->retire(seqs.at(c), bank_of(c, bank));
+  }
+
+  std::vector<Tensor> assemble_q35(const std::vector<Tensor>& ws, const Tensor& x, int64_t k,
+                                   const std::vector<int64_t>& seqs, int64_t bank) {
+    const int64_t m = x.size(0);
+    std::vector<Tensor> out;
+    for (const Tensor& w : ws) {
+      Tensor full = at::empty({m, w.size(0)}, x.options());
+      if (k < m) {
+        Tensor o = full.slice(0, k);
+        at::mm_out(o, x.slice(0, k), w.t());
+      }
+      out.push_back(full);
+    }
+    finish_q35(k, seqs, bank, out);
+    return out;
+  }
+
+  // assemble_q35 when the GPU tail rows [k, m) were computed by quantized linear
+  // modules into caller-allocated `out` tensors before waiting on the NPU.
+  std::vector<Tensor> assemble_q35_into(int64_t k, const std::vector<int64_t>& seqs, int64_t bank,
+                                        std::vector<Tensor> out) {
+    finish_q35(k, seqs, bank, out);
     return out;
   }
 
@@ -458,6 +471,7 @@ void strix::npu_api::register_npu_group(torch::Library& m) {
       .def("assemble_qwen4", &NpuGroup::assemble_qwen4)
       .def("assemble_qwen4_into", &NpuGroup::assemble_qwen4_into)
       .def("assemble_q35", &NpuGroup::assemble_q35)
+      .def("assemble_q35_into", &NpuGroup::assemble_q35_into)
       .def("warm_rows_shape_bank", &NpuGroup::warm_rows_shape_bank)
       .def("warm_rows_bank", &NpuGroup::warm_rows_bank)
       .def("set_stats", &NpuGroup::set_stats)
