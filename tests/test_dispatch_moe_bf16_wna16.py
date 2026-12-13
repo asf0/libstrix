@@ -455,7 +455,7 @@ def test_wna16_plan_gates_and_warning_match_legacy(clean_env, stubs, plans, m):
     w1, w2, s1, s2 = wna16_weights(e, n, k, group, "meta")
     base = dict(int4=True, group=group, s1=s1, s2=s2, w4a8=True, w4_decode=True)
     inst_variants = [
-        {}, {"int4": False}, {"zp": True}, {"group": None}, {"group": 16}, {"group": 256},
+        {}, {"int4": False}, {"zp": True}, {"group": None}, {"group": 8}, {"group": 256},
         {"s1": None}, {"s2": s2.to(torch.float64)}, {"bias": True}, {"lora": True},
         {"s1": s1.to(FP16)}, {"zp": True, "bias": True, "group": None, "s1": None},
     ]

@@ -23,7 +23,7 @@ Final ship checks stay in [AGENTS.md](../AGENTS.md#verification-tiers) (`kld_che
 IMAGE=strix-vllm:test MODELS=/path/to/models STRIX_WIKITEXT=/path/to/wikitext-2-raw \
 bench/model/hot_ab_run.sh profiles/hot-ab/run.log \
   python bench/model/hot_ab.py \
-  --recipe bench-inkling-2-mini \
+  --recipe inkling-2-mini-dflash2 \
   --arm baseline --arm noop=bench/model/hot_candidates/noop.py \
   --rounds 10 --depths 2048,8192 --batches 1,4 --decode-steps 128 \
   --text-file /wikitext/wiki.test.raw --gpu-util 0.60 --out /work/profiles/hot-ab/run.json
@@ -63,7 +63,7 @@ to baseline between jobs and reloading helpers from `hot_candidates/`.
 
 ```sh
 TIMEOUT_S=0 bench/model/hot_ab_run.sh profiles/hot-ab/serve.log \
-  python bench/model/hot_ab.py --recipe bench-inkling-2-mini \
+  python bench/model/hot_ab.py --recipe inkling-2-mini-dflash2 \
   --serve /work/profiles/hot-ab/spool --gpu-util 0.55 --max-model-len 16384 --idle-exit 1800
 
 python3 bench/model/hot_ab.py --submit profiles/hot-ab/spool --out profiles/hot-ab/run1.json \

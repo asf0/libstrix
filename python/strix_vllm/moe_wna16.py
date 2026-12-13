@@ -19,7 +19,7 @@ import os
 import strix  # loads _C.so: torch.ops.strix.moe_wna16_* and strix._C
 import torch
 
-from strix_vllm import disabled, model_gate
+from strix_vllm import disabled, model_gate, strix_expert_flags
 
 
 def _can_atomic_out(x, w1, w2, s1, s2, cache2, output, bm, bn) -> bool:
@@ -104,11 +104,15 @@ def _make_wna16_experts_cls():
     )
 
     class StrixTritonWNA16Experts(TritonWNA16Experts):
+        _strix_hadamard128 = False
+        _strix_lut16 = False
+
         def __init__(self, *args, **kwargs):
             super().__init__(*args, **kwargs)
             # Built while vLLM's config names the model; see ARCH_GATED.
             self._strix_w4a8 = model_gate("moe_w4a8")
             self._strix_w4_decode = model_gate("moe_w4a16_decode")
+            self._strix_hadamard128, self._strix_lut16 = strix_expert_flags()
 
         def _strix_gates(self, activation, expert_map, a1q_scale, a2_scale, group):
             """The gates on vLLM's side (name -> ok); moe_wna16_plan checks
@@ -118,7 +122,7 @@ def _make_wna16_experts_cls():
                 "int4": qc.use_int4_w4a16,
                 "act_scales": a1q_scale is None and a2_scale is None,
                 "zero_point": self.w1_zp is None and self.w2_zp is None,
-                "group": group in (32, 64, 128),
+                "group": group in (16, 32, 64, 128),
                 "bias": self.w1_bias is None and self.w2_bias is None,
                 "lora": self._lora_context is None,
                 "expert_map": expert_map is None,
@@ -170,8 +174,15 @@ def _make_wna16_experts_cls():
                 self._strix_w4a8,
                 self._strix_w4_decode,
                 not bad,
+                self._strix_hadamard128,
+                self._strix_lut16,
             )
             if route in (_TRITON, _FLOOR):
+                if self._strix_hadamard128 or self._strix_lut16:
+                    raise RuntimeError(
+                        "strix hadamard128/lut16 W4A16 checkpoint cannot fall back to "
+                        f"Triton/floor (route={route}, bad={sorted(bad)}, why={why!r})"
+                    )
                 if route == _TRITON:
                     bad |= set(why.split(", ")) if why else set()
                     # Once per process: a silent fallback is how the first
@@ -257,6 +268,9 @@ def _make_wna16_experts_cls():
                 gsize,
                 activation.value,
                 apply_router_weight_on_input,
+                False,
+                self._strix_hadamard128,
+                self._strix_lut16,
             )
             self.moe_sum(
                 cache3.view(num_tokens, top_k, k), output, topk_ids, expert_map

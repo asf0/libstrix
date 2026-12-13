@@ -336,19 +336,25 @@ bool w_strides_ok(CT w1, CT w2) {
 
 // StrixInt8Experts._decode_ok's checks (the size gate passed).
 Checks int8_decode_checks(CT x, COT a1q, COT a2, CT w1, CT w2, COT s1, COT s2, CT topk_ids,
-                          const std::vector<std::string>& gates, int64_t tokens) {
+                          const std::vector<std::string>& gates, int64_t tokens, bool w8a16) {
   const bool i8 = x.scalar_type() == at::kChar;
   const std::string_view act_dtype = i8 ? "int8" : "bf16";
   const bool geometry =
-      w1.dim() == 3 && w2.dim() == 3 && w1.size(1) % 128 == 0 && w2.size(1) % 128 == 0 &&
-      moe::call::w8a8_decode_geometry(true, act_dtype, tokens, w1.size(1), w1.size(2)) &&
-      moe::call::w8a8_decode_geometry(false, "bf16", tokens, w2.size(1), w2.size(2));
+      w8a16
+          ? (w1.dim() == 3 && w2.dim() == 3 && w1.size(1) % 128 == 0 && w2.size(1) % 128 == 0 &&
+             w1.size(2) % 16 == 0 && w2.size(2) % 16 == 0 && w1.size(2) * 2 <= 32768 &&
+             w2.size(2) * 2 <= 32768 && op_registered("strix::moe_decode"))
+          : (w1.dim() == 3 && w2.dim() == 3 && w1.size(1) % 128 == 0 && w2.size(1) % 128 == 0 &&
+             moe::call::w8a8_decode_geometry(true, act_dtype, tokens, w1.size(1), w1.size(2)) &&
+             moe::call::w8a8_decode_geometry(false, "bf16", tokens, w2.size(1), w2.size(2)));
   Checks c(gates);
   // vLLM's prepare step quantizes the input per token (int8 rows + [T, 1]
-  // fp32 scales); a bf16 input is quantized the same way inside the kernel.
-  c.add("act", (i8 && a1q.has_value() && a1q->scalar_type() == at::kFloat &&
-                a1q->numel() == tokens && !a2.has_value()) ||
-                   (x.scalar_type() == at::kBFloat16 && !a1q.has_value() && !a2.has_value()));
+  // fp32 scales); a bf16 input is quantized inside the kernel (or kept bf16
+  // when w8a16 is set).
+  c.add("act",
+        (!w8a16 && i8 && a1q.has_value() && a1q->scalar_type() == at::kFloat &&
+         a1q->numel() == tokens && !a2.has_value()) ||
+            (x.scalar_type() == at::kBFloat16 && !a1q.has_value() && !a2.has_value()));
   c.gate("int8_w8a8");
   // The kernel quantizes the w2 input per row; a per-tensor activation scheme
   // would need the reference's tensor scale.
@@ -360,18 +366,19 @@ Checks int8_decode_checks(CT x, COT a1q, COT a2, CT w1, CT w2, COT s1, COT s2, C
   c.gate("expert_map");
   c.gate("activation");
   c.add("geometry", geometry);
-  c.add("aligned", w_strides_ok(w1, w2) && x.stride(1) == 1 && x.stride(0) % 16 == 0 &&
-                       moe::aligned16(x));
+  c.add("aligned", w_strides_ok(w1, w2) && x.stride(1) == 1 &&
+                       x.stride(0) % (w8a16 ? 8 : 16) == 0 && moe::aligned16(x));
   c.add("topk_ids", topk_ids.dim() == 2);
   return c;
 }
 
 // StrixInt8Experts._w8a8_prefill_ok's checks (the size gate passed).
 Checks int8_prefill_checks(CT x, COT a1q, COT a2, CT w1, CT w2, COT s1, COT s2, CT topk_ids,
-                           const std::vector<std::string>& gates, int64_t tokens, int64_t bn) {
+                           const std::vector<std::string>& gates, int64_t tokens, int64_t bn,
+                           bool w8a16) {
   TORCH_CHECK(bn != 0, "moe_int8_plan: integer modulo by zero (moe_w8a8_blocks gave block_n 0)");
   Checks c(gates);
-  c.add("act", (x.scalar_type() == at::kChar && a1q.has_value() &&
+  c.add("act", (!w8a16 && x.scalar_type() == at::kChar && a1q.has_value() &&
                 a1q->scalar_type() == at::kFloat && a1q->numel() == tokens && !a2.has_value() &&
                 x.stride(0) % 16 == 0) ||
                    (x.scalar_type() == at::kBFloat16 && !a1q.has_value() && !a2.has_value() &&
@@ -386,7 +393,8 @@ Checks int8_prefill_checks(CT x, COT a1q, COT a2, CT w1, CT w2, COT s1, COT s2, 
   c.gate("expert_map");
   c.gate("activation");
   c.add("geometry", w1.dim() == 3 && w2.dim() == 3 && w1.size(2) % 64 == 0 &&
-                        w2.size(2) % 64 == 0 && w1.size(1) % bn == 0 && w2.size(1) % bn == 0);
+                        w2.size(2) % 64 == 0 && w1.size(1) % bn == 0 && w2.size(1) % bn == 0 &&
+                        (!w8a16 || op_registered("strix::moe_gemm_i8_w8a16")));
   c.add("aligned", w_strides_ok(w1, w2) && moe::aligned16(x));
   c.add("topk_ids", topk_ids.dim() == 2);
   return c;
@@ -397,23 +405,34 @@ Checks int8_prefill_checks(CT x, COT a1q, COT a2, CT w1, CT w2, COT s1, COT s2, 
 // gate, checked before its capability checks so that mid-size batches fall
 // back without a warning. `why` holds one line per route whose checks failed.
 Plan int8_plan(CT x, COT a1q, COT a2, CT w1, CT w2, COT s1, COT s2, CT topk_ids, bool decode_on,
-               bool prefill_on, c10::string_view gates_in) {
+               bool prefill_on, c10::string_view gates_in, bool hadamard128, bool w8a16) {
   const std::vector<std::string> gates = parse_gates(gates_in, kInt8Gates, "moe_int8_plan");
   const moe::Env env = moe::env();
   std::string why;
+  if (hadamard128 && (x.scalar_type() != at::kBFloat16 || x.dim() != 2 || x.size(1) % 128 != 0 ||
+                      (w1.size(1) / 2) % 128 != 0)) {
+    return {kInt8Triton, 0, 0,
+            "hadamard128 requires 2-D bf16 inputs with H % 128 == 0 and I % 128 == 0"};
+  }
+  if (w8a16 && x.scalar_type() != at::kBFloat16) {
+    return {kInt8Triton, 0, 0, "w8a16 requires bf16 activations"};
+  }
   if (decode_on) {
     const int64_t tokens = x.size(0);
     if (0 < tokens && tokens <= env.w8a8_decode_max_tokens && x.dim() == 2) {
-      const Checks c = int8_decode_checks(x, a1q, a2, w1, w2, s1, s2, topk_ids, gates, tokens);
+      const Checks c = int8_decode_checks(x, a1q, a2, w1, w2, s1, s2, topk_ids, gates, tokens,
+                                          w8a16);
       if (c.ok()) return {kInt8Decode, 0, 0, why};
       append_why(why, kInt8DecodeWhy, c);
     }
   }
   const int64_t tokens = x.size(0);
-  if (prefill_on && tokens >= env.w8a8_prefill_min_tokens) {
-    const moe::Blocks b = call_w8a8_blocks(tokens, topk_ids.size(1), w1.size(0));
+  if (prefill_on && (hadamard128 || w8a16 || tokens >= env.w8a8_prefill_min_tokens)) {
+    const moe::Blocks b = w8a16
+                              ? moe::call::rows_blocks(tokens, topk_ids.size(1), w1.size(0))
+                              : call_w8a8_blocks(tokens, topk_ids.size(1), w1.size(0));
     const Checks c =
-        int8_prefill_checks(x, a1q, a2, w1, w2, s1, s2, topk_ids, gates, tokens, b.bn);
+        int8_prefill_checks(x, a1q, a2, w1, w2, s1, s2, topk_ids, gates, tokens, b.bn, w8a16);
     if (c.ok()) return {kInt8Prefill, b.bm, b.bn, why};
     append_why(why, kInt8PrefillWhy, c);
   }
@@ -425,9 +444,15 @@ const OpHandle<void(Tensor&, CT, COT, CT, CT, CT, COT, int64_t, bool)> kW8a8Deco
 const OpHandle<void(CT, Tensor&, Tensor&)> kActQuantTokI8{"strix::moe_act_quant_tok_i8"};
 const OpHandle<void(Tensor&, CT, CT, CT, CT, CT, CT, CT, COT, int64_t, int64_t, int64_t, bool)>
     kGemmW8a8{"strix::moe_gemm_w8a8"};
+const OpHandle<void(Tensor&, CT, CT, CT, CT, CT, CT, COT, int64_t, int64_t, int64_t, bool,
+                    c10::string_view)>
+    kGemmI8W8a16{"strix::moe_gemm_i8_w8a16"};
+const OpHandle<void(Tensor&, CT, CT, COT, CT, COT, int64_t, c10::string_view, c10::string_view)>
+    kMoeDecode{"strix::moe_decode"};
 const OpHandle<void(Tensor&, Tensor&, CT, CT, CT, CT, CT, CT, CT, CT, CT, COT, int64_t, int64_t,
                     int64_t)>
     kMoeW8a8Pair{"strix::moe_w8a8_pair"};
+const OpHandle<void(CT, Tensor&)> kHadamard128{"strix::hadamard128"};
 
 // moe_w8a8_pair's reach: 64x128 or 128x128 tiles (w13 BN = 128 quantizes one
 // 64-element group per block into cache2's storage, eliminating the bf16
@@ -458,37 +483,84 @@ at::TensorOptions on(CT x, at::ScalarType dtype) {
 // expert GEMMs on moe_w8a8_decode, routed from topk_ids, into cache2 [slots,
 // N / 2] and cache3 [slots, K].
 void int8_decode_run(CT cache2_in, CT cache3_in, CT x, COT a1q, CT w1, CT w2, CT s1, CT s2,
-                     CT topk_weights, CT topk_ids, bool router_w_on_input) {
+                     CT topk_weights, CT topk_ids, bool router_w_on_input, bool hadamard128,
+                     bool w8a16) {
   TORCH_CHECK_VALUE(topk_ids.dim() == 2, "moe_int8_decode_run: topk_ids must be [tokens, top_k]");
   const int64_t top_k = topk_ids.size(1);
   const int64_t e = w1.size(0), n = w1.size(1), k = w2.size(1);
   Tensor ids = topk_ids;
   if (ids.scalar_type() != at::kInt || !ids.is_contiguous()) ids = ids.to(at::kInt).contiguous();
+  Tensor x_in = x;
   std::optional<Tensor> x_scale;
-  if (x.scalar_type() == at::kChar) {
+  if (hadamard128) {
+    TORCH_CHECK_VALUE(x.scalar_type() == at::kBFloat16,
+                      "moe_int8_decode_run: hadamard128 requires bf16 activations");
+    x_in = at::empty_like(x);
+    kHadamard128(x, x_in);
+  } else if (!w8a16 && x.scalar_type() == at::kChar) {
     TORCH_CHECK_VALUE(a1q.has_value(), "moe_int8_decode_run: int8 activations need a1q_scale");
     x_scale = a1q->reshape(-1).contiguous();
   }
   Tensor cache2 = cache2_in;
-  kW8a8Decode(cache2, x, x_scale, w1, s1.reshape({e, n}), ids, std::nullopt, top_k, true);
+  if (w8a16) {
+    TORCH_CHECK_VALUE(x_in.scalar_type() == at::kBFloat16,
+                      "moe_int8_decode_run: w8a16 requires bf16 activations");
+    kMoeDecode(cache2, x_in, w1, s1.reshape({e, n}), ids, std::nullopt, top_k, "i8_w8a16",
+               "silu");
+  } else {
+    kW8a8Decode(cache2, x_in, x_scale, w1, s1.reshape({e, n}), ids, std::nullopt, top_k, true);
+  }
+  if (hadamard128) kHadamard128(cache2, cache2);
   Tensor cache3 = cache3_in;
   std::optional<Tensor> weights;
   if (!router_w_on_input) weights = topk_weights.reshape(-1).to(at::kFloat).contiguous();
-  kW8a8Decode(cache3, cache2, std::nullopt, w2, s2.reshape({e, k}), ids, weights, 1, false);
+  if (w8a16) {
+    kMoeDecode(cache3, cache2, w2, s2.reshape({e, k}), ids, weights, 1, "i8_w8a16", "none");
+  } else {
+    kW8a8Decode(cache3, cache2, std::nullopt, w2, s2.reshape({e, k}), ids, weights, 1, false);
+  }
 }
 
 // moe_int8_prefill_run: StrixInt8Experts._apply_w8a8_prefill after
-// moe_align_block_size and up to moe_sum: per-token int8 activations (vLLM's
-// rule), both expert GEMMs on moe_gemm_w8a8.
+// moe_align_block_size and up to moe_sum: per-token int8 activations (or bf16
+// when w8a16=true), both expert GEMMs.
 void int8_prefill_run(CT cache2_in, CT cache3_in, CT x, COT a1q, CT w1, CT w2, CT s1, CT s2,
                       CT sorted_ids, CT expert_ids, CT num_post, CT topk_weights, CT topk_ids,
-                      int64_t bm, int64_t bn, bool router_w_on_input) {
+                      int64_t bm, int64_t bn, bool router_w_on_input, bool hadamard128,
+                      bool w8a16) {
   TORCH_CHECK_VALUE(topk_ids.dim() == 2,
                     "moe_int8_prefill_run: topk_ids must be [tokens, top_k]");
   const int64_t tokens = topk_ids.size(0), top_k = topk_ids.size(1);
   const int64_t e = w1.size(0), n = w1.size(1), k = w2.size(1);
+  if (w8a16) {
+    TORCH_CHECK_VALUE(x.scalar_type() == at::kBFloat16,
+                      "moe_int8_prefill_run: w8a16 requires bf16 activations");
+    Tensor a_in = x;
+    if (hadamard128) {
+      a_in = at::empty_like(x);
+      kHadamard128(x, a_in);
+    }
+    Tensor cache2 = cache2_in;
+    kGemmI8W8a16(cache2, a_in, w1, s1.reshape({e, n}), sorted_ids, expert_ids, num_post,
+                 std::nullopt, top_k, bm, bn, true, "silu");
+    if (hadamard128) kHadamard128(cache2, cache2);
+    Tensor cache3 = cache3_in;
+    std::optional<Tensor> weights;
+    if (!router_w_on_input) weights = topk_weights.reshape(-1).to(at::kFloat).contiguous();
+    kGemmI8W8a16(cache3, cache2, w2, s2.reshape({e, k}), sorted_ids, expert_ids, num_post,
+                 weights, 1, bm, bn, false, "silu");
+    return;
+  }
   Tensor qa, sa;
-  if (x.scalar_type() == at::kChar) {
+  if (hadamard128) {
+    TORCH_CHECK_VALUE(x.scalar_type() == at::kBFloat16,
+                      "moe_int8_prefill_run: hadamard128 requires bf16 activations");
+    Tensor x_rot = at::empty_like(x);
+    kHadamard128(x, x_rot);
+    qa = at::empty(x.sizes(), on(x, at::kChar));
+    sa = at::empty({tokens}, on(x, at::kFloat));
+    kActQuantTokI8(x_rot, qa, sa);
+  } else if (x.scalar_type() == at::kChar) {
     TORCH_CHECK_VALUE(a1q.has_value(), "moe_int8_prefill_run: int8 activations need a1q_scale");
     qa = x;
     sa = a1q->reshape(-1).contiguous();
@@ -499,7 +571,7 @@ void int8_prefill_run(CT cache2_in, CT cache3_in, CT x, COT a1q, CT w1, CT w2, C
   }
   const int64_t slots = tokens * top_k;
   Tensor cache2 = cache2_in;
-  if (w8a8_pair_ok(cache2, cache3_in, qa, w1, w2, slots, bm, bn)) {
+  if (!hadamard128 && w8a8_pair_ok(cache2, cache3_in, qa, w1, w2, slots, bm, bn)) {
     Tensor cache3 = cache3_in;
     std::optional<Tensor> weights;
     if (!router_w_on_input) weights = topk_weights.reshape(-1).to(at::kFloat).contiguous();
@@ -509,6 +581,7 @@ void int8_prefill_run(CT cache2_in, CT cache3_in, CT x, COT a1q, CT w1, CT w2, C
   }
   kGemmW8a8(cache2, qa, sa, w1, s1.reshape({e, n}), sorted_ids, expert_ids, num_post,
             std::nullopt, top_k, bm, bn, true);
+  if (hadamard128) kHadamard128(cache2, cache2);
   // The w2 input, quantized per row as vLLM quantizes its silu_and_mul output
   // for the second Triton GEMM.
   Tensor q2 = at::empty({slots, n / 2}, on(x, at::kChar));
@@ -534,9 +607,9 @@ std::vector<int64_t> w8a8_blocks_op(int64_t tokens, int64_t top_k, int64_t num_e
 // Meta: the run ops write into the caller's workspaces and return nothing.
 void fp8_run_meta(CT, CT, CT, CT, CT, CT, CT, at::OptionalIntArrayRef, CT, CT, COT, COT, COT,
                   int64_t, int64_t, int64_t, c10::string_view, bool, bool, bool) {}
-void int8_decode_run_meta(CT, CT, CT, COT, CT, CT, CT, CT, CT, CT, bool) {}
+void int8_decode_run_meta(CT, CT, CT, COT, CT, CT, CT, CT, CT, CT, bool, bool, bool) {}
 void int8_prefill_run_meta(CT, CT, CT, COT, CT, CT, CT, CT, CT, CT, CT, CT, CT, int64_t, int64_t,
-                           bool) {}
+                           bool, bool, bool) {}
 
 // strix._C.MOE_FP8_* / MOE_INT8_*: the route numbers the Python classes
 // compare the plan's with, and moe_gemm_w8a8's tiles (strix_vllm.moe keeps
@@ -580,17 +653,18 @@ TORCH_LIBRARY_FRAGMENT(strix, m) {
   // route refused, without the shapes).
   m.def(
       "moe_int8_plan(Tensor x, Tensor? a1q_scale, Tensor? a2_scale, Tensor w1, Tensor w2, "
-      "Tensor? s1, Tensor? s2, Tensor topk_ids, bool decode_on, bool prefill_on, str gates) -> "
+      "Tensor? s1, Tensor? s2, Tensor topk_ids, bool decode_on, bool prefill_on, str gates, "
+      "bool hadamard128=False, bool w8a16=False) -> "
       "(int, int, int, str)");
   m.def(
       "moe_int8_decode_run(Tensor(a!) cache2, Tensor(b!) cache3, Tensor x, Tensor? a1q_scale, "
       "Tensor w1, Tensor w2, Tensor s1, Tensor s2, Tensor topk_weights, Tensor topk_ids, "
-      "bool router_w_on_input) -> ()");
+      "bool router_w_on_input, bool hadamard128=False, bool w8a16=False) -> ()");
   m.def(
       "moe_int8_prefill_run(Tensor(a!) cache2, Tensor(b!) cache3, Tensor x, Tensor? a1q_scale, "
       "Tensor w1, Tensor w2, Tensor s1, Tensor s2, Tensor sorted_ids, Tensor expert_ids, "
       "Tensor num_post, Tensor topk_weights, Tensor topk_ids, int block_m, int block_n, "
-      "bool router_w_on_input) -> ()");
+      "bool router_w_on_input, bool hadamard128=False, bool w8a16=False) -> ()");
 }
 
 // Every backend: plain ATen calls and ops through the dispatcher. On meta

@@ -8,6 +8,7 @@ when the recipe sets `--tool-call-parser`, and parsed reasoning when it sets
 numbers that go into docs/docker.md. Run before pushing an image.
 
     python bench/container/smoke.py                       # every recipe
+    python bench/container/smoke.py --fast                # the fast tier (one recipe per coverage cell)
     python bench/container/smoke.py qwen3.8-27b-fp8-dflash2.yaml muse-glimmer-30b-fp8-dflash2.yaml
 """
 
@@ -21,6 +22,33 @@ import sys
 import zlib
 
 from common import RECIPES, Server, parse_target, recipe_command, recipe_env
+
+# The fast tier: one recipe per coverage cell, cheapest first. Every entry
+# owns a cell no other recipe covers, so the roster is the coverage floor
+# (12 recipes, ~25-35 min warm): all 11 model families (Qwen4, Qwen3.8-
+# Flash-Next, Qwen3.6 MoE, Qwen3.8-27B dense, MiniCPM-V-4.7, Inkling 2 Mini,
+# LFM2.5, Flint, Muse-Glimmer, gemma-4 26B/31B, Raon-1-mini), all 7 quant/
+# kernel paths (bf16, FP8, W8A8, INT8, Strix-W4-G16, AWQ-Int4, QAT-Int4), and
+# every speculator/offload path (MTP, DFlash2, DSpark, assistant drafter, disk
+# PLE offload, NPU prefill forced). The full tier stays the default so release
+# checks remain exhaustive. Not covered here: qwen4-35b-a3b.yaml's
+# piecewise-graph disk-PLE path (74.6 GiB weights; the full tier runs it).
+# qwen3.8-flash-next-dflash2 needs a usable XDNA2 NPU (it forces STRIX_ENABLE
+# =npu) and must not run under CACHE_TMPFS=1 (it drops /dev/accel).
+FAST_RECIPES = [
+    "inkling-2-mini-dflash2.yaml",       # Inkling 2 Mini; DFlash2 draft
+    "qwen4-35b-a3b-int4.yaml",           # Qwen4; Strix-W4-G16; MTP; NPU auto at GPU_UTIL 0.80
+    "gemma-4-26b-a4b-awq-int4.yaml",     # gemma-4-26B; assistant drafter; AWQ-Int4
+    "gemma-4-31b-qat-int4.yaml",         # QAT-Int4
+    "lfm2.5-24b-a2b-fp8-dspark.yaml",    # LFM2.5; external DSpark draft; FP8
+    "qwen3.8-flash-next-dflash2.yaml",   # Flash-Next; forced NPU; disk PLE offload
+    "qwen3.8-27b-int8.yaml",             # INT8 (W8A16)
+    "qwen3.6-35b-a3b-fp8-dflash2.yaml",  # Qwen3.6 MoE; FP8; DFlash2
+    "flint-fp8.yaml",                    # Flint
+    "muse-glimmer-30b-fp8-dflash2.yaml",  # Muse-Glimmer
+    "minicpm-v-4.7-35b-a3b-fp8.yaml",    # MiniCPM-V-4.7; external DSpark draft
+    "raon-1-mini-dflash2.yaml",          # Raon-1-mini; bf16, DFlash2 draft
+]
 
 TOOLS = [{
     "type": "function",
@@ -144,9 +172,17 @@ def check(target: str) -> dict:
 def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__, formatter_class=argparse.RawDescriptionHelpFormatter)
     ap.add_argument("targets", nargs="*", help="recipe.yaml[:ENV=VAL,...] (default: all)")
+    ap.add_argument("--fast", action="store_true",
+                    help=f"only the {len(FAST_RECIPES)}-recipe fast tier (every family, "
+                         "quantization path and speculator; takes no targets)")
     ap.add_argument("--out")
     args = ap.parse_args()
-    targets = args.targets or sorted(p.name for p in RECIPES.glob("*.yaml") if p.name != "common.yaml")
+    if args.fast and args.targets:
+        ap.error("--fast takes no recipe targets: the fast tier is a fixed roster")
+    targets = args.targets or (
+        FAST_RECIPES
+        if args.fast
+        else sorted(p.name for p in RECIPES.glob("*.yaml") if p.name != "common.yaml"))
     results = []
     for t in targets:
         r = check(t)

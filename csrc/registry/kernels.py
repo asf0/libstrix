@@ -393,7 +393,7 @@ KERNELS: list[Kernel] = [
             "weight_dtype": "uint8",
             "weight_bits": 4,
             "quant": "wna16",
-            "group_size": (32, 64, 128),
+            "group_size": (16, 32, 64, 128),
             "activation": ("silu", "gelu_tanh"),
         },
         {"block_m": (16, 32, 64, 128), "block_n": (64, 128, 256)},
@@ -557,6 +557,62 @@ KERNELS: list[Kernel] = [
         {"block_m": (64, 128), "block_n": (64, 128), "k_step": 64},
     ),
     Kernel(
+        "moe_gemm_i8_w8a16",
+        "moe_i8_w8a16",
+        "prefill-sized expert w13 GEMM over compressed-tensors int8 experts "
+        "[E, N, K] with per-channel scales and bf16 activations (W8A16): "
+        "int8 bytes unpacked to exact bf16 in LDS, bf16 WMMA, channel scales "
+        "on the accumulator, fused gate-and-mul epilogue. k % 64 == 0, "
+        "n % block_n == 0",
+        {
+            "silu_mul": True,
+            **_BF16,
+            "weight_dtype": "int8",
+            "weight_bits": 8,
+            "quant": "int8_w8a16",
+            "group_size": (0,),
+            "activation": ("silu", "gelu_tanh"),
+        },
+        {"block_m": (16, 32, 64, 128), "block_n": (64, 128, 256)},
+    ),
+    Kernel(
+        "moe_gemm_i8_w8a16",
+        "moe_i8_w8a16",
+        "prefill-sized expert w2 GEMM over compressed-tensors int8 experts "
+        "with bf16 activations (W8A16), unweighted or with topk weights. "
+        "k % 64 == 0, n % block_n == 0",
+        {
+            "silu_mul": False,
+            **_BF16,
+            "weight_dtype": "int8",
+            "weight_bits": 8,
+            "quant": "int8_w8a16",
+            "group_size": (0,),
+            "activation": ("silu", "gelu_tanh"),
+        },
+        {"block_m": (16, 32, 64, 128), "block_n": (64, 128, 256)},
+    ),
+    Kernel(
+        "moe_decode",
+        "moe_i8_w8a16",
+        "decode-sized (<= 16 tokens) expert GEMM over compressed-tensors int8 "
+        "experts [E, N, K] with per-channel scales and bf16 activations "
+        "(W8A16, mode i8_w8a16): v_dot2_f32_bf16 with exact int8->bf16 decode "
+        "and strix epilogue. K % 16 == 0, N % 128 == 0",
+        {
+            **_BF16,
+            "weight_dtype": "int8",
+            "weight_bits": 8,
+            "quant": "int8_w8a16",
+            "group_size": (0,),
+            "activation": ("silu", "gelu_tanh", "none"),
+            "tokens": Range(lo=1, hi=16),
+            "k": Range(lo=16, multiple=16),
+            "n": Range(lo=128, multiple=128),
+        },
+        {"threads": "64 (<= 4 tokens) / 128", "rows_per_wave": 32, "load": "512 B per wave"},
+    ),
+    Kernel(
         "moe_act_quant_tok_i8",
         "moe_w8a8_prefill",
         "per-token int8 quantization for moe_gemm_w8a8, vLLM's "
@@ -706,8 +762,8 @@ KERNELS: list[Kernel] = [
         "moe_decode",
         "moe_w4a16_decode",
         "decode-sized expert w13 GEMM over int4 experts in "
-        "vLLM's Triton WNA16 layout (uint8 [E, N, K/2], group 128 bf16 / fp16 "
-        "scales [E, N, K/128], contiguous rows): a lane's 16-byte load is a "
+        "vLLM's Triton WNA16 layout (uint8 [E, N, K/2], group 16 / 32 / 64 / 128 "
+        "bf16 / fp16 scales [E, N, K/group], contiguous rows): a lane's 16-byte "
         "32-k slice in one group, decoded to exact (q - 8) bf16 pairs, "
         "v_dot2_f32_bf16 sums per slice scaled by the group scale into fp32; "
         "the strix act(g) * up epilogue. 16 rows per wave read as one "
@@ -720,7 +776,7 @@ KERNELS: list[Kernel] = [
             "weight_dtype": "uint8",
             "weight_bits": 4,
             "quant": "wna16",
-            "group_size": (128,),
+            "group_size": (16, 32, 64, 128),
             "activation": ("silu",),
             "tokens": Range(lo=1, hi=Q4_W4_DECODE_TOKENS),
             "k": (2048,),
@@ -740,7 +796,7 @@ KERNELS: list[Kernel] = [
             "weight_dtype": "uint8",
             "weight_bits": 4,
             "quant": "wna16",
-            "group_size": (128,),
+            "group_size": (16, 32, 64, 128),
             "activation": ("silu",),
             "tokens": Range(lo=1, hi=Q4_W4_DECODE_TOKENS),
             "k": (512,),
@@ -836,10 +892,33 @@ KERNELS: list[Kernel] = [
             "weight_dtype": "uint8",
             "weight_bits": 4,
             "quant": "wna16",
-            "group_size": (32, 64, 128),
+            "group_size": (16, 32, 64, 128),
             "activation": ("silu", "gelu_tanh"),
         },
         {"block_m": (16, 32, 64, 128), "block_n": (64, 128, 256)},
+    ),
+    Kernel(
+        "moe_gemm_w4a16_lut16",
+        "moe_w4a16_lut16",
+        "grouped int4 MoE expert GEMM using the 16-level symmetric Gaussian "
+        "LUT (csrc/moe/w4_lut16.h, kLut16F32); V1 non-DEFER staging, silu / none",
+        {
+            **_BF16,
+            "weight_dtype": "uint8",
+            "weight_bits": 4,
+            "quant": "wna16_lut16",
+            "group_size": (16, 32, 64, 128),
+            "activation": ("silu", "none"),
+        },
+        {"block_m": (16, 32, 64, 128), "block_n": (64, 128, 256)},
+    ),
+    Kernel(
+        "hadamard128",
+        "hadamard128",
+        "orthogonal 128-point Walsh-Hadamard transform along the last dim of "
+        "contiguous 2-D bf16 tensors (D % 128 == 0), 1 wave32 per 128-element chunk",
+        {**_BF16, "d": Range(lo=128, multiple=128)},
+        {"threads": 256, "chunks_per_block": 8},
     ),
     Kernel(
         "moe_pad",

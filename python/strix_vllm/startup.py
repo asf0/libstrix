@@ -24,6 +24,17 @@ with that pass), the measurement is not used, yet on gfx1151 the pass takes
 37 s on Qwen3.8-27B. The profile run then skips it (`skip_mm_profiling` for
 its duration); a run that sizes its KV cache by profiling keeps it. The
 encoder cache budget comes from the config, not from this pass.
+
+Building HF processors with new kwargs during the multimodal warmup
+(`BaseRenderer.warmup_mm`) deep-copies the renderer's tokenizer pool: each
+copy is a cached tokenizer with its whole vocabulary inside a reference cycle
+(about 30 per gemma-4 warmup). When the cyclic GC frees them late, glibc
+keeps the pages in the warmup thread's malloc arena: 1.5-2.5 GB more
+anonymous memory in the API server of multimodal checkpoints (gemma-4-26B-A4B
+FP8: 3.74 GB -> 1.23 GB [anon]). The plugin wraps `warmup_mm` to
+`gc.collect()` and `malloc_trim(0)` after the warmup (strix-vllm commit
+088f85a730, moved into the plugin so the fork can drop it at the next
+rebase).
 """
 
 import hashlib
@@ -271,12 +282,64 @@ def _patch_cudagraph_sizes() -> None:
     VllmConfig._set_cudagraph_sizes = _set_cudagraph_sizes
 
 
+def _release_warmup_memory() -> None:
+    """Free the multimodal warmup's garbage and return it to the OS.
+
+    Building HF processors with new kwargs deep-copies them, the renderer's
+    tokenizer pool included: each copy is a cached tokenizer with its whole
+    vocabulary inside a reference cycle (about 30 per gemma-4 warmup, ~0.8 GB).
+    Whether the cyclic GC frees them during the warmup depends on its timing,
+    and once freed late, glibc keeps the pages in the warmup thread's malloc
+    arena: 1.5-2.5 GB of API server memory on the multimodal checkpoints.
+    Collect on this thread, then trim every arena.
+    """
+    import contextlib
+    import ctypes
+    import gc
+
+    gc.collect()
+    with contextlib.suppress(OSError, AttributeError):
+        ctypes.CDLL("libc.so.6").malloc_trim(0)
+
+
+def _patch_renderer_warmup_gc() -> None:
+    """Wrap BaseRenderer.warmup_mm to release the warmup's memory (strix-vllm
+    commit 088f85a730, moved into the plugin so the fork can drop it). No
+    renderer subclass overrides warmup_mm and every call site looks the method
+    up at call time, so the class-level wrap covers every renderer (gemma-4's
+    HfRenderer included); the API-server process runs register() before any
+    renderer exists.
+    """
+    try:
+        from vllm.renderers.base import BaseRenderer
+    except ImportError:
+        return
+
+    orig = getattr(BaseRenderer, "warmup_mm", None)
+    if orig is None or getattr(orig, "strix_wrapped", False):
+        return
+
+    def warmup_mm(self, *args, **kwargs):
+        done = getattr(self, "_mm_warmup_done", False)
+        result = orig(self, *args, **kwargs)
+        # Trim only when the warmup actually ran here (the already-done early
+        # return allocates nothing) and the model has a multimodal processor
+        # (text-only runs allocate no tokenizer-pool copies).
+        if not done and getattr(self, "mm_processor", None):
+            _release_warmup_memory()
+        return result
+
+    warmup_mm.strix_wrapped = True
+    BaseRenderer.warmup_mm = warmup_mm
+
+
 def register() -> None:
     from vllm.v1.worker import gpu_worker, startup_plan
     from vllm.v1.worker.gpu import model_runner
 
     _patch_copy_weight()
     _patch_cudagraph_sizes()
+    _patch_renderer_warmup_gc()
 
     fingerprint = startup_plan.compute_plan_fingerprint
     if not getattr(fingerprint, "strix_wrapped", False):

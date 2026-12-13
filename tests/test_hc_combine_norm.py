@@ -216,7 +216,7 @@ def test_hook_routes_by_rows(monkeypatch):
     for n in (8, 512):
         args = _inputs(n, 2048, 4, True)
         out, y = torch.ops.vllm.strix_hc_combine_norm(*args, EPS, 4)
-        out_ref, y_ref = hc._hc_combine_norm(*args, EPS, 4)
+        out_ref, y_ref = hc.hc_combine_norm(*args, EPS, 4)
         torch.testing.assert_close(out, out_ref, atol=0, rtol=0)
         torch.testing.assert_close(y.float(), y_ref.float(), atol=2e-2, rtol=2e-2)
 
@@ -224,7 +224,7 @@ def test_hook_routes_by_rows(monkeypatch):
     monkeypatch.setattr(qwen4_exp, "_HC_CN_HIP_OP", None)
     args = _inputs(512, 2560, 4, False)
     out, y = torch.ops.vllm.strix_hc_combine_norm(*args, EPS, 4)
-    out_ref, y_ref = hc._hc_combine_norm(*args, EPS, 4)
+    out_ref, y_ref = hc.hc_combine_norm(*args, EPS, 4)
     torch.testing.assert_close(out, out_ref, atol=0, rtol=0)
     torch.testing.assert_close(y.float(), y_ref.float(), atol=2e-2, rtol=2e-2)
 

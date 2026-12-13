@@ -78,9 +78,19 @@ enum Wfmt : int {
   kWFp8Channel = 1,
   kWFp8Block = 2,
   kWFp8ChannelRaw = 3,
-  kWFp8BlockRaw = 4
+  kWFp8BlockRaw = 4,
+  kWInt8Channel = 5
 };
 constexpr int kScaleBlock = 128;
+
+// Two signed int8 bytes (bits 0-7, 8-15) -> exact bf16 pair.
+__device__ __forceinline__ uint32_t i8x2_bf16_bits(uint32_t q) {
+  const int lo = static_cast<int8_t>(q & 0xFFu);
+  const int hi = static_cast<int8_t>((q >> 8) & 0xFFu);
+  return __builtin_amdgcn_perm(__float_as_uint(static_cast<float>(hi)),
+                               __float_as_uint(static_cast<float>(lo)),
+                               0x07060302u);
+}
 
 // Two e4m3 bytes (bits 0-7, 8-15) -> the fp16 pair holding value / 2^8.
 __device__ __forceinline__ uint32_t fp8x2_half_bits(uint32_t q) {
@@ -157,7 +167,8 @@ __global__ __launch_bounds__(WAVES_M* WAVES_N* kWave) void moe_gemm_w8a16_kernel
     int64_t num_valid, int top_k, int k_dim, int s_f16, int s_f32, int64_t lda,
     int64_t ldw, int64_t w_expert_stride, int64_t s_expert_stride,
     int64_t s_row_stride, int64_t ldc, int n_half, int c_bf16) {
-  constexpr bool RAW = WFMT >= kWFp8ChannelRaw;
+  constexpr bool I8_CH = WFMT == kWInt8Channel;
+  constexpr bool RAW = WFMT == kWFp8ChannelRaw || WFMT == kWFp8BlockRaw;
   constexpr bool BLOCK_RAW = WFMT == kWFp8BlockRaw;
   constexpr int kThreads = WAVES_M * WAVES_N * kWave;
   constexpr int TM = BM / WAVES_M, TN = BN / WAVES_N;
@@ -238,8 +249,8 @@ __global__ __launch_bounds__(WAVES_M* WAVES_N* kWave) void moe_gemm_w8a16_kernel
         v = *reinterpret_cast<const uint4*>(w + w_base + row * ldw + (k0 + k16));
         // One scale per output channel (the whole row shares it), or per
         // 128x128 block: (row / 128, k / 128), constant across this 16-k chunk.
-        // The raw formats apply their scale to the accumulator instead.
-        if constexpr (!RAW) {
+        // The raw and int8-channel formats apply their scale to the accumulator.
+        if constexpr (!RAW && !I8_CH) {
           const int64_t s_off =
               WFMT == kWFp8Block
                   ? s_base + (row / kScaleBlock) * s_row_stride +
@@ -285,6 +296,22 @@ __global__ __launch_bounds__(WAVES_M* WAVES_N* kWave) void moe_gemm_w8a16_kernel
           hi.y = fp8x2_half_bits(rb[4 * i + 2] >> 16);
           hi.z = fp8x2_half_bits(rb[4 * i + 3]);
           hi.w = fp8x2_half_bits(rb[4 * i + 3] >> 16);
+          uint16_t* dst = s_b + brow * kPitch + k16;
+          *reinterpret_cast<uint4*>(dst) = lo;
+          *reinterpret_cast<uint4*>(dst + 8) = hi;
+          continue;
+        }
+        if constexpr (I8_CH) {
+          // 16 signed int8 bytes -> 16 exact bf16 values in LDS.
+          const uint4 lo = make_uint4(
+              i8x2_bf16_bits(rb[4 * i]), i8x2_bf16_bits(rb[4 * i] >> 16),
+              i8x2_bf16_bits(rb[4 * i + 1]),
+              i8x2_bf16_bits(rb[4 * i + 1] >> 16));
+          const uint4 hi = make_uint4(
+              i8x2_bf16_bits(rb[4 * i + 2]),
+              i8x2_bf16_bits(rb[4 * i + 2] >> 16),
+              i8x2_bf16_bits(rb[4 * i + 3]),
+              i8x2_bf16_bits(rb[4 * i + 3] >> 16));
           uint16_t* dst = s_b + brow * kPitch + k16;
           *reinterpret_cast<uint4*>(dst) = lo;
           *reinterpret_cast<uint4*>(dst + 8) = hi;
@@ -395,7 +422,7 @@ __global__ __launch_bounds__(WAVES_M* WAVES_N* kWave) void moe_gemm_w8a16_kernel
     }
   }
 
-  if constexpr (RAW && !BLOCK_RAW) {
+  if constexpr ((RAW && !BLOCK_RAW) || I8_CH) {
     // Per-output-channel scale: column j*16 + col of this wave's rows.
     auto channel_scale = [&](int j) {
       const int64_t s_off = s_base + wave_row0 + j * 16 + acc_col(lane);
@@ -407,7 +434,7 @@ __global__ __launch_bounds__(WAVES_M* WAVES_N* kWave) void moe_gemm_w8a16_kernel
         sv = s_f16 ? __half2float(*reinterpret_cast<const __half*>(&sraw))
                    : __uint_as_float(uint32_t(sraw) << 16);
       }
-      return sv * 256.0f;
+      return I8_CH ? sv : sv * 256.0f;
     };
 #pragma unroll
     for (int j = 0; j < FN; ++j) {
@@ -902,7 +929,7 @@ inline void launch_moe_w8(const MoeW8Launch& m) {
 
 struct W8Fmt {
   int act;
-  bool raw, block, v2;
+  bool raw, block, v2, i8;
   int fp8_cfg;
 };
 
@@ -919,6 +946,10 @@ inline void launch_w8_act(const MoeW8Launch& m, int act) {
 
 template <int BM, int BN, int WM, int WN, bool V2>
 inline void dispatch_w8_fmt(const MoeW8Launch& m, const W8Fmt& f) {
+  if (f.i8) {
+    if constexpr (!V2) launch_w8_act<BM, BN, WM, WN, kWInt8Channel, false>(m, f.act);
+    return;
+  }
   if (f.raw && f.block) {
     if constexpr (V2 && (BM == 64 || BM == 128) && BN == 128) {
       if (f.fp8_cfg == 1) {
@@ -970,22 +1001,23 @@ static void moe_gemm_impl(torch::Tensor& c, const torch::Tensor& a,
                           const std::optional<torch::Tensor>& topk_weights,
                           int64_t top_k, int64_t block_m, int64_t block_n,
                           bool silu_mul, c10::string_view activation,
-                          bool raw) {
+                          bool raw, bool i8 = false) {
   const bool s_f16 = scales.scalar_type() == at::kHalf;
   const bool s_f32 = scales.scalar_type() == at::kFloat;
   // Raw: fp16 activations in, fp16 out when the activation is fused (the next
   // GEMM's input) and bf16 out otherwise; a bf16 c keeps the fused activation
   // bf16 for models whose intermediate leaves the fp16 range.
   const at::ScalarType a_type = raw ? at::kHalf : at::kBFloat16;
+  const at::ScalarType w_type = i8 ? at::kChar : at::kFloat8_e4m3fn;
   const bool c_bf16 = c.scalar_type() == at::kBFloat16;
   const at::ScalarType c_type =
       raw && silu_mul && !c_bf16 ? at::kHalf : at::kBFloat16;
   TORCH_CHECK(a.scalar_type() == a_type &&
-                  w.scalar_type() == at::kFloat8_e4m3fn &&
+                  w.scalar_type() == w_type &&
                   (scales.scalar_type() == at::kBFloat16 || s_f16 || s_f32) &&
                   c.scalar_type() == c_type,
-              "moe_gemm_fp8: a ", a_type, ", c ", c_type,
-              "; scales bf16, fp16 or fp32; w float8_e4m3fn");
+              "moe_gemm_w8a16: a ", a_type, ", c ", c_type,
+              "; scales bf16, fp16 or fp32; w ", w_type);
 
   TORCH_CHECK(a.dim() == 2 && w.dim() == 3 && c.dim() == 2, "bad ranks");
   TORCH_CHECK(scales.dim() == 2 || scales.dim() == 3, "scales must be [E, N]");
@@ -993,8 +1025,9 @@ static void moe_gemm_impl(torch::Tensor& c, const torch::Tensor& a,
   TORCH_CHECK(a.size(1) == k && c.size(1) == (silu_mul ? n / 2 : n),
               "shape mismatch");
   // Block scales: fp32 [E, ceil(N/128), K/128]; else per channel. Per-channel
-  // raw applies the scale at the end, so K % 64 (kBK) suffices.
+  // applies the scale at the end, so K % 64 (kBK) suffices.
   const bool block = scales.dim() == 3 && scales.size(1) != n;
+  TORCH_CHECK(!(i8 && block), "moe_gemm_i8_w8a16: per-channel scales only");
   if (block) {
     TORCH_CHECK(s_f32 && n % kScaleBlock == 0 && k % kScaleBlock == 0 &&
                     scales.size(0) == w.size(0) &&
@@ -1065,13 +1098,13 @@ static void moe_gemm_impl(torch::Tensor& c, const torch::Tensor& a,
   // The V2 kernels (bitwise V1) unless STRIX_MOE_STAGE_V2=0 (read per call,
   // for A/B). V2 addresses A and W with 32-bit byte offsets (rows * pitch +
   // one K step); larger operands, never seen in practice, take V1.
-  const bool v2 = moe_stage_v2_enabled() &&
+  const bool v2 = !i8 && moe_stage_v2_enabled() &&
                   (a.size(0) * a.stride(0) + 64) * 2 < (int64_t(1) << 32) &&
                   n * w.stride(1) + 64 < (int64_t(1) << 32) &&
                   (silu_mul ||
                    (c.stride(0) % 8 == 0 &&
                     reinterpret_cast<uintptr_t>(c.data_ptr()) % 16 == 0));
-  const W8Fmt f{act, raw, block, v2, moe_fp8_cfg()};
+  const W8Fmt f{act, raw, block, v2, i8, moe_fp8_cfg()};
   if (block_m == 16 && block_n == 64) dispatch_w8<16, 64, 1, 4>(m, f);
   else if (block_m == 32 && block_n == 64) dispatch_w8<32, 64, 2, 2>(m, f);
   else if (block_m == 64 && block_n == 64) dispatch_w8<64, 64, 2, 2>(m, f);
@@ -1110,6 +1143,20 @@ void moe_gemm_fp8_raw(torch::Tensor& c, const torch::Tensor& a,
   moe_gemm_impl(c, a, w, scales, sorted_ids, expert_ids, num_post_padded,
                 topk_weights, top_k, block_m, block_n, silu_mul, activation,
                 true);
+}
+
+// Int8 experts [E, N, K] with bf16 activations (W8A16) and per-channel scales.
+void moe_gemm_i8_w8a16(torch::Tensor& c, const torch::Tensor& a,
+                       const torch::Tensor& w, const torch::Tensor& scales,
+                       const torch::Tensor& sorted_ids,
+                       const torch::Tensor& expert_ids,
+                       const torch::Tensor& num_post_padded,
+                       const std::optional<torch::Tensor>& topk_weights,
+                       int64_t top_k, int64_t block_m, int64_t block_n,
+                       bool silu_mul, c10::string_view activation) {
+  moe_gemm_impl(c, a, w, scales, sorted_ids, expert_ids, num_post_padded,
+                topk_weights, top_k, block_m, block_n, silu_mul, activation,
+                false, true);
 }
 
 }  // namespace strix

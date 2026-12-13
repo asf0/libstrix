@@ -114,6 +114,16 @@ void moe_gemm_w4a16(torch::Tensor& c, const torch::Tensor& a,
                     int64_t top_k, int64_t block_m, int64_t block_n,
                     bool silu_mul, c10::string_view activation,
                     int64_t group_size);
+void moe_gemm_w4a16_lut16(torch::Tensor& c, const torch::Tensor& a,
+                          const torch::Tensor& b, const torch::Tensor& scales,
+                          const torch::Tensor& sorted_ids,
+                          const torch::Tensor& expert_ids,
+                          const torch::Tensor& num_post_padded,
+                          const std::optional<torch::Tensor>& topk_weights,
+                          int64_t top_k, int64_t block_m, int64_t block_n,
+                          bool silu_mul, c10::string_view activation,
+                          int64_t group_size);
+void hadamard128(const torch::Tensor& x, torch::Tensor& out);
 void hc_combine_norm_bf16(torch::Tensor& out, torch::Tensor& y,
                           const torch::Tensor& residual,
                           const torch::Tensor& block_output,
@@ -269,6 +279,14 @@ void moe_gemm_fp8_raw(torch::Tensor& c, const torch::Tensor& a,
                     const std::optional<torch::Tensor>& topk_weights,
                     int64_t top_k, int64_t block_m, int64_t block_n,
                     bool silu_mul, c10::string_view activation);
+void moe_gemm_i8_w8a16(torch::Tensor& c, const torch::Tensor& a,
+                       const torch::Tensor& b, const torch::Tensor& scales,
+                       const torch::Tensor& sorted_ids,
+                       const torch::Tensor& expert_ids,
+                       const torch::Tensor& num_post_padded,
+                       const std::optional<torch::Tensor>& topk_weights,
+                       int64_t top_k, int64_t block_m, int64_t block_n,
+                       bool silu_mul, c10::string_view activation);
 void moe_act_quant_tok_i8(const torch::Tensor& x, torch::Tensor& q, torch::Tensor& s);
 void moe_gemm_w8a8(torch::Tensor& c, const torch::Tensor& qa, const torch::Tensor& sa,
                    const torch::Tensor& w, const torch::Tensor& w_scale,
@@ -640,6 +658,13 @@ TORCH_LIBRARY(strix, m) {
       "Tensor sorted_ids, Tensor expert_ids, Tensor num_post_padded, "
       "Tensor? topk_weights, int top_k, int block_m, int block_n, "
       "bool silu_mul=False, str activation='silu', int group_size=32) -> ()");
+  m.def(
+      "moe_gemm_w4a16_lut16(Tensor(a!) c, Tensor a, Tensor b, Tensor scales, "
+      "Tensor sorted_ids, Tensor expert_ids, Tensor num_post_padded, "
+      "Tensor? topk_weights, int top_k, int block_m, int block_n, "
+      "bool silu_mul=False, str activation='silu', int group_size=32) -> ()");
+  // Orthogonal 128-point Walsh-Hadamard transform along the last dim of bf16 [R, D].
+  m.def("hadamard128(Tensor x, Tensor(a!) out) -> ()");
   // Inkling 2 Mini NVFP4 expert GEMM, pre-tiled weights (CIRU-derived).
   m.def(
       "nvfp4_moe_wmma(Tensor(a!) out, Tensor act, Tensor packed, Tensor scales, "
@@ -846,6 +871,11 @@ TORCH_LIBRARY(strix, m) {
       "bool silu_mul=False, str activation='silu') -> ()");
   m.def(
       "moe_gemm_fp8_raw(Tensor(a!) c, Tensor a, Tensor b, Tensor scales, "
+      "Tensor sorted_ids, Tensor expert_ids, Tensor num_post_padded, "
+      "Tensor? topk_weights, int top_k, int block_m, int block_n, "
+      "bool silu_mul=False, str activation='silu') -> ()");
+  m.def(
+      "moe_gemm_i8_w8a16(Tensor(a!) c, Tensor a, Tensor b, Tensor scales, "
       "Tensor sorted_ids, Tensor expert_ids, Tensor num_post_padded, "
       "Tensor? topk_weights, int top_k, int block_m, int block_n, "
       "bool silu_mul=False, str activation='silu') -> ()");
@@ -1200,6 +1230,8 @@ TORCH_LIBRARY_IMPL(strix, CUDA, m) {
   m.impl("_wmma_bf16_tile", &strix::_wmma_bf16_tile);
   m.impl("moe_gemm_bf16", &strix::moe_gemm_bf16);
   m.impl("moe_gemm_w4a16", &strix::moe_gemm_w4a16);
+  m.impl("moe_gemm_w4a16_lut16", &strix::moe_gemm_w4a16_lut16);
+  m.impl("hadamard128", &strix::hadamard128);
   m.impl("nvfp4_moe_wmma", &strix::nvfp4_moe_wmma);
   m.impl("mxfp8_moe_wmma", &strix::mxfp8_moe_wmma);
   m.impl("nvfp4_moe_gemv", &strix::nvfp4_moe_gemv);
@@ -1240,6 +1272,7 @@ TORCH_LIBRARY_IMPL(strix, CUDA, m) {
   m.impl("moe_w4a8_pair", &strix::moe_w4a8_pair);
   m.impl("moe_gemm_fp8", &strix::moe_gemm_fp8);
   m.impl("moe_gemm_fp8_raw", &strix::moe_gemm_fp8_raw);
+  m.impl("moe_gemm_i8_w8a16", &strix::moe_gemm_i8_w8a16);
   m.impl("moe_act_quant_tok_i8", &strix::moe_act_quant_tok_i8);
   m.impl("moe_gemm_w8a8", &strix::moe_gemm_w8a8);
   m.impl("moe_w8a8_pair", &strix::moe_w8a8_pair);

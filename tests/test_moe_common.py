@@ -96,6 +96,8 @@ def w4_geometry_want(L, silu, group, act, t, n, k):
         )
     if k in W4_DECODE_Q4_K:
         k = W4_DECODE_Q4_K[k]
+        if group in (16, 32, 64):
+            group = 128
         if 16 < t <= W4_DECODE_KERNEL_MAX:
             t = 16
     elif k in (2560, 640) and 16 < t <= 48:

@@ -170,6 +170,7 @@ TORCH_LIBRARY_IMPL(strix, Meta, m) {
   m.impl("gemma4_routing_bf16", kNoop());
   m.impl("gemma_rmsnorm_bf16", kNoop());
   m.impl("grouped_gemma_rmsnorm_bf16", kNoop());
+  m.impl("hadamard128", kNoop());
   m.impl("hc_combine_bf16", kNoop());
   m.impl("hc_combine_norm_bf16", kNoop());
   m.impl("hc_combine_norm_inj_bf16", kNoop());
@@ -209,7 +210,9 @@ TORCH_LIBRARY_IMPL(strix, Meta, m) {
   m.impl("moe_gemm_bf16", kNoop());
   m.impl("moe_gemm_fp8", kNoop());
   m.impl("moe_gemm_fp8_raw", kNoop());
+  m.impl("moe_gemm_i8_w8a16", kNoop());
   m.impl("moe_gemm_w4a16", kNoop());
+  m.impl("moe_gemm_w4a16_lut16", kNoop());
   m.impl("moe_gemm_w4a8", kNoop());
   m.impl("moe_gemm_w8a8", kNoop());
   m.impl("moe_w4a8_pair", kNoop());

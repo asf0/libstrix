@@ -43,6 +43,7 @@
 
 #include "../strix_common.h"
 #include "moe_v2.h"
+#include "w4_lut16.h"
 
 namespace strix {
 namespace {
@@ -77,7 +78,7 @@ constexpr int w4_v2_waves() {
                                        4 * ((BM + 31) / 32) + 16);
 }
 
-template <int BM, int BN, int WAVES_M, int WAVES_N, int ACT, bool DEFER>
+template <int BM, int BN, int WAVES_M, int WAVES_N, int ACT, bool DEFER, bool LUT16 = false>
 __global__ __launch_bounds__(WAVES_M* WAVES_N* kWave) void moe_gemm_w4a16_kernel(
     uint16_t* __restrict__ c, const uint16_t* __restrict__ a,
     const uint8_t* __restrict__ w, const uint16_t* __restrict__ scales,
@@ -220,7 +221,9 @@ __global__ __launch_bounds__(WAVES_M* WAVES_N* kWave) void moe_gemm_w4a16_kernel
           const uint32_t wd = rb[2 * i + h];
 #pragma unroll
           for (int j = 0; j < 8; ++j)
-            f[8 * h + j] = float(int((wd >> (4 * j)) & 15u) - 8) * rs[i];
+            f[8 * h + j] = (LUT16 ? kLut16F32[(wd >> (4 * j)) & 15u]
+                                  : float(int((wd >> (4 * j)) & 15u) - 8)) *
+                           rs[i];
         }
         uint4 lo = make_uint4(pack_bf16x2(f[0], f[1]), pack_bf16x2(f[2], f[3]),
                               pack_bf16x2(f[4], f[5]), pack_bf16x2(f[6], f[7]));
@@ -621,10 +624,10 @@ struct MoeW4Launch {
 };
 
 // V2 (not DEFER) or V1, one instance each.
-template <int BM, int BN, int WM, int WN, int ACT, bool DEFER, bool V2>
+template <int BM, int BN, int WM, int WN, int ACT, bool DEFER, bool V2, bool LUT16 = false>
 inline void launch_moe_w4(const MoeW4Launch& m) {
   if constexpr (V2) {
-    static_assert(!DEFER, "V2 is the per-weight staging only");
+    static_assert(!DEFER && !LUT16, "V2 is the per-weight uniform staging only");
     moe_gemm_w4a16_v2_kernel<BM, BN, WM, WN, ACT>
         <<<m.grid, WM * WN * kWave, 0, m.stream>>>(
             m.c, m.a, m.w, m.scales, m.sorted_ids, m.expert_ids,
@@ -632,7 +635,7 @@ inline void launch_moe_w4(const MoeW4Launch& m) {
             __builtin_ctz(unsigned(m.group)), m.s_f16, m.lda, m.ldw, m.lds_n,
             m.w_expert_stride, m.s_expert_stride, m.ldc, m.n_half);
   } else {
-    moe_gemm_w4a16_kernel<BM, BN, WM, WN, ACT, DEFER>
+    moe_gemm_w4a16_kernel<BM, BN, WM, WN, ACT, DEFER, LUT16>
         <<<m.grid, WM * WN * kWave, 0, m.stream>>>(
             m.c, m.a, m.w, m.scales, m.sorted_ids, m.expert_ids,
             m.num_post_padded, m.topk_w, m.num_valid, m.top_k, m.k_dim, m.group,
@@ -641,21 +644,15 @@ inline void launch_moe_w4(const MoeW4Launch& m) {
   }
 }
 
-}  // namespace
-
-// a: [rows, K] bf16 (row = sid / top_k); w: uint8 [E, N, K/2] (Triton WNA16
-// layout, row pitch in bytes); scales: bf16 [E, N, K/group]; c: [num_valid, N]
-// view (row = sid) or [num_valid, N/2] with silu_mul. Same epilogue contract
-// as moe_gemm_bf16: `activation` is "silu" or "gelu_tanh".
-void moe_gemm_w4a16(torch::Tensor& c, const torch::Tensor& a,
-                    const torch::Tensor& w, const torch::Tensor& scales,
-                    const torch::Tensor& sorted_ids,
-                    const torch::Tensor& expert_ids,
-                    const torch::Tensor& num_post_padded,
-                    const std::optional<torch::Tensor>& topk_weights,
-                    int64_t top_k, int64_t block_m, int64_t block_n,
-                    bool silu_mul, c10::string_view activation,
-                    int64_t group_size) {
+void moe_gemm_w4a16_impl(torch::Tensor& c, const torch::Tensor& a,
+                         const torch::Tensor& w, const torch::Tensor& scales,
+                         const torch::Tensor& sorted_ids,
+                         const torch::Tensor& expert_ids,
+                         const torch::Tensor& num_post_padded,
+                         const std::optional<torch::Tensor>& topk_weights,
+                         int64_t top_k, int64_t block_m, int64_t block_n,
+                         bool silu_mul, c10::string_view activation,
+                         int64_t group_size, bool lut16) {
   const bool s_f16 = scales.scalar_type() == at::kHalf;
   TORCH_CHECK(a.scalar_type() == at::kBFloat16 && w.scalar_type() == at::kByte &&
                   (scales.scalar_type() == at::kBFloat16 || s_f16) &&
@@ -702,6 +699,7 @@ void moe_gemm_w4a16(torch::Tensor& c, const torch::Tensor& a,
   const int act = !silu_mul ? kActNone
                   : activation == "gelu_tanh" ? kActGeluTanh
                                               : kActSilu;
+  TORCH_CHECK(!lut16 || act != kActGeluTanh, "moe_gemm_w4a16_lut16 supports none / silu");
   const MoeW4Launch m{
       reinterpret_cast<uint16_t*>(c.data_ptr()),
       reinterpret_cast<const uint16_t*>(a.data_ptr()),
@@ -754,6 +752,13 @@ void moe_gemm_w4a16(torch::Tensor& c, const torch::Tensor& a,
 // instance spilled), as 128x64 does for symmetry with moe_gemm_w8a16.
 #define STRIX_MOE_W4(BM, BN, WM, WN)                                          \
   do {                                                                        \
+    if (lut16) {                                                              \
+      if (act == kActNone)                                                    \
+        launch_moe_w4<BM, BN, WM, WN, kActNone, false, false, true>(m);       \
+      else                                                                    \
+        launch_moe_w4<BM, BN, WM, WN, kActSilu, false, false, true>(m);       \
+      break;                                                                  \
+    }                                                                         \
     if constexpr (!(BM == 128 && BN == 64) && !(BM == 64 && BN == 256)) {     \
       if (v2) {                                                               \
         STRIX_MOE_W4_ACT(BM, BN, WM, WN, false, true);                        \
@@ -773,6 +778,36 @@ void moe_gemm_w4a16(torch::Tensor& c, const torch::Tensor& a,
 #undef STRIX_MOE_W4
 #undef STRIX_MOE_W4_DF
 #undef STRIX_MOE_W4_ACT
+}
+
+}  // namespace
+
+void moe_gemm_w4a16(torch::Tensor& c, const torch::Tensor& a,
+                    const torch::Tensor& w, const torch::Tensor& scales,
+                    const torch::Tensor& sorted_ids,
+                    const torch::Tensor& expert_ids,
+                    const torch::Tensor& num_post_padded,
+                    const std::optional<torch::Tensor>& topk_weights,
+                    int64_t top_k, int64_t block_m, int64_t block_n,
+                    bool silu_mul, c10::string_view activation,
+                    int64_t group_size) {
+  moe_gemm_w4a16_impl(c, a, w, scales, sorted_ids, expert_ids, num_post_padded,
+                      topk_weights, top_k, block_m, block_n, silu_mul,
+                      activation, group_size, false);
+}
+
+void moe_gemm_w4a16_lut16(torch::Tensor& c, const torch::Tensor& a,
+                          const torch::Tensor& w, const torch::Tensor& scales,
+                          const torch::Tensor& sorted_ids,
+                          const torch::Tensor& expert_ids,
+                          const torch::Tensor& num_post_padded,
+                          const std::optional<torch::Tensor>& topk_weights,
+                          int64_t top_k, int64_t block_m, int64_t block_n,
+                          bool silu_mul, c10::string_view activation,
+                          int64_t group_size) {
+  moe_gemm_w4a16_impl(c, a, w, scales, sorted_ids, expert_ids, num_post_padded,
+                      topk_weights, top_k, block_m, block_n, silu_mul,
+                      activation, group_size, true);
 }
 
 }  // namespace strix

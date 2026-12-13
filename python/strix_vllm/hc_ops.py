@@ -5,24 +5,26 @@ Replaces the four remaining Triton kernels in `vllm.models.qwen4_exp.amd.ops.hc`
 (the fifth, `hc_combine_norm`, is handled by `strix_vllm.qwen4_exp` on
 `strix::hc_combine_norm_bf16`):
 
-- `hc_silu` / `_hc_silu` -> `strix::hc_silu_bf16`
+- `hc_silu` -> `strix::hc_silu_bf16`
   (gated by `STRIX_DISABLE=hc_silu` or `STRIX_DISABLE=hc_ops`)
-- `hc_gate_mix` / `_hc_gate_mix` -> `strix::hc_gate_mix_bf16`
+- `hc_gate_mix` -> `strix::hc_gate_mix_bf16`
   (gated by `STRIX_DISABLE=hc_gate_mix` or `STRIX_DISABLE=hc_ops`)
-- `hc_combine` / `_hc_combine` -> `strix::hc_combine_bf16`
+- `hc_combine` -> `strix::hc_combine_bf16`
   (gated by `STRIX_DISABLE=hc_combine` or `STRIX_DISABLE=hc_ops`)
-- `grouped_gemma_rmsnorm` / `_grouped_gemma_rmsnorm` ->
+- `grouped_gemma_rmsnorm` ->
   `strix::grouped_gemma_rmsnorm_bf16`
   (gated by `STRIX_DISABLE=grouped_gemma_rmsnorm` or `STRIX_DISABLE=hc_ops`)
 
-`vllm.models.qwen4_exp.amd.hyperconnection` imports both the public custom-op
-wrappers (`grouped_gemma_rmsnorm`, `hc_silu`, `hc_gate_mix`, `hc_combine`) and
-private helpers (`_hc_silu`, `_hc_gate_mix`) by value, and `strix_vllm.qwen4_exp`
-calls `hc._hc_silu` and `hc._hc_gate_mix` directly. Public wrappers route through
-registered `torch.compile`-safe custom ops (`torch.ops.vllm.strix_*`) when
-tracing so `torch.compile(fullgraph=True)` stays free of graph breaks, while
-eager calls dispatch directly to the HIP wrapper (and fall back cleanly to the
-original Triton implementation for any unsupported dtype, device, or layout).
+The fork's `vllm.models.qwen4_exp.amd.ops.hc` exposes the public custom-op
+wrappers (`grouped_gemma_rmsnorm`, `hc_silu`, `hc_gate_mix`, `hc_combine`);
+the private `_hc_*` aliases these modules once had were removed upstream, and
+the installers below rebind them only when present. `hyperconnection` imports
+the public wrappers by value, and `strix_vllm.qwen4_exp` calls `hc_ops.hc_silu`
+and `hc.hc_gate_mix`. Public wrappers route through registered
+`torch.compile`-safe custom ops (`torch.ops.vllm.strix_*`) when tracing so
+`torch.compile(fullgraph=True)` stays free of graph breaks, while eager calls
+dispatch directly to the HIP wrapper (and fall back cleanly to the original
+Triton implementation for any unsupported dtype, device, or layout).
 """
 
 import importlib

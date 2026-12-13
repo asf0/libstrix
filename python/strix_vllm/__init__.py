@@ -150,6 +150,27 @@ def fp16_intermediate_unsafe() -> bool:
     return any(a in FP16_INTER_UNSAFE for a in _model_architectures())
 
 
+def strix_expert_flags() -> tuple[bool, bool]:
+    """Return (hadamard128, lut16) from the loaded checkpoint's hf_config."""
+    try:
+        from vllm.config import get_current_vllm_config_or_none
+
+        config = get_current_vllm_config_or_none()
+    except Exception:
+        return False, False
+    hf_cfg = getattr(getattr(config, "model_config", None), "hf_config", None)
+    if hf_cfg is None:
+        return False, False
+    text_cfg = getattr(hf_cfg, "text_config", None)
+    hadamard = getattr(hf_cfg, "strix_expert_hadamard", None)
+    if hadamard is None and text_cfg is not None:
+        hadamard = getattr(text_cfg, "strix_expert_hadamard", None)
+    w4_lut = getattr(hf_cfg, "strix_w4_lut", None)
+    if w4_lut is None and text_cfg is not None:
+        w4_lut = getattr(text_cfg, "strix_w4_lut", None)
+    return hadamard == 128, w4_lut == "lut16"
+
+
 def fp16_activations_ok(op: str) -> bool:
     """Whether the model being loaded may run `op`, a kernel that rounds its
     activations to fp16 (False for FP16_ACT_UNSAFE architectures)."""

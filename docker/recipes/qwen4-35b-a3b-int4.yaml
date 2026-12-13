@@ -1,31 +1,31 @@
-# Qwen4-35B-A3B GPTQ INT4 (W4A16): GPTQ int4 routed experts (symmetric, group 128, one
-# bf16 scale per group, compressed-tensors pack-quantized), so decode runs the
-# streaming int4 expert kernel and prefill the int8-activation one; attention,
-# GDN, shared experts, routers, hyper-connections, MTP and vision stay bf16, and
-# lm_head defaults to STRIX_LM_HEAD_W8=w4rescore (int4 with exact bf16 top-K
-# rescore; STRIX_LM_HEAD_W8=0 for bf16). asf0/Qwen4-35B-A3B-GPTQ-Int4 on the Hub, converted from
-# Qwen/Qwen4-35B-A3B by bench/model/quant_w4a16.py --calib (GPTQ on expert
-# inputs recorded by bench/model/capture_moe_inputs.py; --table-from the FP8
-# checkpoint). Its n-gram table is the FP8 table of Qwen/Qwen4-35B-A3B-FP8
-# (the same bytes, about 20 GB), kept in GPU memory beside the weights: full
-# CUDA graphs. Speculates with the checkpoint's own MTP head (MTP=<n> draft
-# tokens per step, MTP=0 for none). Defaults to GPU_UTIL=0.80 so XDNA2 NPU
-# prefill turns on automatically where available (STRIX_DISABLE=npu to turn off).
+# Qwen4-35B-A3B Strix-W4-G16 (calibrated GPTQ group-16 + Hadamard-128 +
+# Gaussian LUT16 int4 routed experts, FP8 n-gram table; attention, GDN, shared
+# experts, routers, hyper-connections, MTP and vision stay bf16), with
+# STRIX_LM_HEAD_W8=w4rescore (int4 with exact bf16 top-K rescore;
+# STRIX_LM_HEAD_W8=0 for bf16). asf0/Qwen4-35B-A3B-Strix-W4-G16 on the Hub,
+# converted from Qwen/Qwen4-35B-A3B by bench/model/quant_w4a16.py (--calib
+# --group-size 16 --hadamard128 --lut16 --table-from Qwen/Qwen4-35B-A3B-FP8).
+# Speculates with the checkpoint's own MTP head (MTP=<n> draft tokens per step,
+# MTP=0 for none). Defaults to GPU_UTIL=0.80 so XDNA2 NPU prefill turns on
+# automatically where available (STRIX_DISABLE=npu to turn off). The
+# docs/docker.md row (weights, KV cache, KV tokens, 131k requests) comes from
+# this recipe's smoke log at GPU_UTIL=0.85.
 #
-#   docker compose -f qwen4-35b-a3b-gptq-int4.yaml up -d
+#   docker compose -f qwen4-35b-a3b-int4.yaml up -d
 #
 # Overrides go in .env (see .env.example) or the shell.
 services:
-  qwen4-35b-a3b-gptq-int4:
+  qwen4-35b-a3b-int4:
     extends:
       file: common.yaml
       service: strix
     environment:
       MTP: ${MTP:-2}
+      HF_REPO: asf0/Qwen4-35B-A3B-Strix-W4-G16
       # Int4 LM head with exact bf16 top-K rescore (STRIX_LM_HEAD_W8=0 for bf16).
       STRIX_LM_HEAD_W8: ${STRIX_LM_HEAD_W8:-w4rescore}
     command:
-      - /models/Qwen4-35B-A3B-GPTQ-Int4
+      - /models/Qwen4-35B-A3B-Strix-W4-G16
       # The checkpoint's own Qwen4Tokenizer (remote code, tiktoken); vLLM picks
       # the qwen4 tokenizer mode and its native chat encoder from qwen4_moe.
       - --trust-remote-code

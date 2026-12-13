@@ -11,8 +11,12 @@ Triton fallback and the warning text. A hot-A/B candidate overrides the C++
 pieces at the dispatcher (bench/model/hot_candidates/_override.py).
 """
 
+import os
+
 import strix  # loads _C.so: torch.ops.strix.moe_int8_* and strix._C.MOE_INT8_*
 import torch
+
+from strix_vllm import strix_expert_flags
 
 
 def _make_int8_experts_cls(decode: bool = True, prefill: bool = False):
@@ -39,6 +43,16 @@ def _make_int8_experts_cls(decode: bool = True, prefill: bool = False):
     class StrixInt8Experts(TritonExperts):
         _decode = decode
         _prefill = prefill
+        _strix_hadamard128 = False
+        _w8a16 = False
+
+        def __init__(self, *args, **kwargs):
+            super().__init__(*args, **kwargs)
+            self._strix_hadamard128, _ = strix_expert_flags()
+            self._w8a16 = os.environ.get("STRIX_MOE_INT8_W8A16", "") == "1"
+            if self._strix_hadamard128 or self._w8a16:
+                self._decode = True
+                self._prefill = True
 
         @property
         def expects_unquantized_inputs(self) -> bool:
@@ -113,6 +127,8 @@ def _make_int8_experts_cls(decode: bool = True, prefill: bool = False):
                 self._decode,
                 self._prefill,
                 self._gates(activation, expert_map),
+                self._strix_hadamard128,
+                self._w8a16,
             )
             if why:
                 from vllm.logger import init_logger
@@ -124,6 +140,11 @@ def _make_int8_experts_cls(decode: bool = True, prefill: bool = False):
                         + f"w2 {tuple(w2.shape)} block {self.block_shape}"
                     )
             if route == strix._C.MOE_INT8_ROUTE_TRITON:
+                if self._strix_hadamard128 or self._w8a16:
+                    raise RuntimeError(
+                        "strix hadamard128/w8a16 int8 checkpoint cannot fall back to Triton "
+                        f"({why!r})"
+                    )
                 return parent.apply(**fallback)
             # Both routes: then vLLM's moe_sum over cache3.
             tokens, top_k = topk_ids.shape
@@ -145,6 +166,8 @@ def _make_int8_experts_cls(decode: bool = True, prefill: bool = False):
                     topk_weights,
                     topk_ids,
                     apply_router_weight_on_input,
+                    self._strix_hadamard128,
+                    self._w8a16,
                 )
             else:
                 sorted_ids, expert_ids, num_post = moe_align_block_size(
@@ -169,6 +192,8 @@ def _make_int8_experts_cls(decode: bool = True, prefill: bool = False):
                     bm,
                     bn,
                     apply_router_weight_on_input,
+                    self._strix_hadamard128,
+                    self._w8a16,
                 )
             self.moe_sum(cache3.view(tokens, top_k, k), output, topk_ids, None)
 

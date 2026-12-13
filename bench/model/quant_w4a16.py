@@ -83,11 +83,14 @@ def _bf16_scale(s: torch.Tensor) -> torch.Tensor:
     return torch.where(s > 0, s, torch.ones_like(s)).to(torch.bfloat16)
 
 
-def quant_group(w: torch.Tensor, group: int) -> tuple[torch.Tensor, torch.Tensor]:
-    """Symmetric int4 per (row, group) with a squared-error clip search.
+def quant_group(w: torch.Tensor, group: int,
+                lut16: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
+    """Symmetric int4 (or LUT16 Gaussian) per (row, group) with clip search.
 
     w: bf16 [N, K]. Returns (packed int32 [N, K / 8], bf16 scale [N, K / group]).
     """
+    import gptq_experts
+
     n, k = w.shape
     if k % group or k % 8:
         raise ValueError(f"K = {k} not a multiple of group {group} and 8")
@@ -95,18 +98,28 @@ def quant_group(w: torch.Tensor, group: int) -> tuple[torch.Tensor, torch.Tensor
     if not torch.isfinite(x).all():
         raise ValueError("non-finite weight")
     amax = x.abs().amax(dim=2, keepdim=True)
+    lut = mids = None
+    if lut16:
+        lut, mids = gptq_experts._lut16_tables(x.device)
     best_err = best_s = None
     for r in CLIP_RATIOS:
-        s = _bf16_scale(amax * (r / 7.0))
-        sf = s.float()
-        err = (x / sf).round_().clamp_(-8, 7).mul_(sf).sub_(x).square_().sum(2, keepdim=True)
+        if lut is None:
+            s = _bf16_scale(amax * (r / 7.0))
+            err = (x / s.float()).round_().clamp_(-8, 7).mul_(s.float()).sub_(x).square_().sum(2, keepdim=True)
+        else:
+            s = _bf16_scale(amax * r)
+            idx = torch.bucketize(x / s.float(), mids)
+            err = (lut[idx] * s.float() - x).square_().sum(2, keepdim=True)
         if best_err is None:
             best_err, best_s = err, s
         else:
             better = err < best_err
             best_err = torch.where(better, err, best_err)
             best_s = torch.where(better, s, best_s)
-    q = (x / best_s.float()).round_().clamp_(-8, 7)
+    if lut is None:
+        q = (x / best_s.float()).round_().clamp_(-8, 7)
+    else:
+        q = (torch.bucketize(x / best_s.float(), mids) - 8).to(torch.float32)
     return pack(q.view(n, k)), best_s.view(n, k // group)
 
 
@@ -121,12 +134,20 @@ def pack(q: torch.Tensor) -> torch.Tensor:
     return torch.where(packed >= 2**31, packed - 2**32, packed).to(torch.int32)
 
 
-def unpack(packed: torch.Tensor, scale: torch.Tensor, group: int) -> torch.Tensor:
+def unpack(packed: torch.Tensor, scale: torch.Tensor, group: int,
+           lut16: bool = False) -> torch.Tensor:
     """Dequantize quant_group's output (float32 [N, K]); the self-check."""
     n = packed.shape[0]
     p = packed.to(torch.int64) & 0xFFFFFFFF
-    q = torch.stack([(p >> (4 * j)) & 0xF for j in range(8)], dim=2).view(n, -1) - 8
-    return q.float() * scale.float().repeat_interleave(group, dim=1)
+    idx = torch.stack([(p >> (4 * j)) & 0xF for j in range(8)], dim=2).view(n, -1)
+    if lut16:
+        import gptq_experts
+
+        lut, _ = gptq_experts._lut16_tables(idx.device)
+        q = lut[idx]
+    else:
+        q = (idx - 8).float()
+    return q * scale.float().repeat_interleave(group, dim=1)
 
 
 def plan(tensors: list[SrcTensor], group: int, table: list[SrcTensor] | None = None):
@@ -191,13 +212,18 @@ def pack_units(units: list[list[OutTensor]], limit: int) -> list[OutFile]:
 class Producer:
     def __init__(self, reader: Reader, group: int, low: float, high: float,
                  calib: Path | None = None, src: dict | None = None,
-                 device: str = "cuda") -> None:
+                 device: str = "cuda", damp: float = 0.01, shrink_k: float = 128.0,
+                 smooth: bool = True, h_scale: bool = True,
+                 hadamard: int = 0, lut16: bool = False) -> None:
         self.reader, self.group, self.low, self.high = reader, group, low, high
         self._key = None
         self._val: dict = {}
         self.experts = 0
         self.max_rel_err = 0.0
         self.calib, self.src, self.device = calib, src or {}, device
+        self.damp, self.shrink_k, self.smooth, self.h_scale = damp, shrink_k, smooth, h_scale
+        self.hadamard, self.lut16 = hadamard, lut16
+        self.layer_stats: dict[int, dict] = {}
         self._layer = None  # (layer, {(tensor name, expert): val})
         if calib is not None:
             self.meta = json.loads((calib / "meta.json").read_text())
@@ -225,8 +251,15 @@ class Producer:
             ids = torch.from_numpy(np.fromfile(self.calib / f"ids_{layer}.bin", dtype=np.int16))
             ids = ids.view(-1, top_k)
             t0 = time.time()
-            q13, s13, q2, s2, counts = gptq_experts.layer(w13, w2, x, ids, self.group, self.device)
+            q13, s13, q2, s2, counts, stats = gptq_experts.layer(
+                w13, w2, x, ids, self.group, self.device,
+                damp=self.damp, shrink_k=self.shrink_k, smooth=self.smooth,
+                h_scale=self.h_scale, hadamard=self.hadamard, lut16=self.lut16)
+            self.layer_stats[layer] = stats
             n13, inter = t13.shape[1], t2.shape[2]
+            h128 = (gptq_experts.make_hadamard(128, dtype=torch.float32)
+                    if self.hadamard == 128 else None)
+            deq2_all = gptq_experts.dequantize(q2, s2, self.group, lut16=self.lut16)
             vals = {}
             for e in range(t13.shape[0]):
                 sh13 = torch.tensor([n13 // 2, hdim], dtype=torch.int64)
@@ -238,15 +271,22 @@ class Producer:
                     "down": (pack(q2[e]), s2[e].to(torch.bfloat16),
                              torch.tensor([hdim, inter], dtype=torch.int64)),
                 }
-                # The self-check: bf16 weights against the packed result.
                 if e % 61 == 0:
-                    for part, w in (("gate", w13[e, : n13 // 2]), ("down", w2[e])):
-                        packed, scale, _ = vals[(t13.name if part == "gate" else t2.name, e)][part]
-                        d = unpack(packed, scale, self.group) - w.float()
-                        self.max_rel_err = max(self.max_rel_err, (d.norm() / w.float().norm()).item())
+                    gate_w = w13[e, : n13 // 2].float()
+                    if h128 is not None:
+                        gate_w = gptq_experts.apply_h128(gate_w, h128)
+                    packed, scale, _ = vals[(t13.name, e)]["gate"]
+                    d = unpack(packed, scale, self.group, lut16=self.lut16) - gate_w
+                    self.max_rel_err = max(self.max_rel_err, (d.norm() / gate_w.norm()).item())
+                    packed, scale, _ = vals[(t2.name, e)]["down"]
+                    deq = deq2_all[e]
+                    d = unpack(packed, scale, self.group, lut16=self.lut16) - deq
+                    self.max_rel_err = max(self.max_rel_err, (d.norm() / deq.norm()).item())
             log(f"layer {layer}: GPTQ in {time.time() - t0:.1f} s, {x.shape[0]} tokens, "
-                f"experts with no tokens {int((counts == 0).sum())}, min / median tokens "
-                f"{int(counts.min())} / {int(counts.median())}")
+                f"experts with no tokens {stats['zero_experts']}, min / median tokens "
+                f"{stats['min_tokens']} / {stats['median_tokens']}, "
+                f"gate_up / down rel err {stats['gate_up_rel_mse']:.4f} / "
+                f"{stats['down_rel_mse']:.4f}, smooth alpha {stats['smooth_alpha_mean']:.3f}")
             self._layer = (layer, vals)
             self.experts += 2 * t13.shape[0]
         return self._layer[1][(o.src.name, o.expert)]
@@ -265,12 +305,17 @@ class Producer:
                 if o.src.name.endswith("gate_up_proj")
                 else {"down": w}
             )
+            import gptq_experts
+
+            h128 = (gptq_experts.make_hadamard(128, dtype=torch.float32)
+                    if self.hadamard == 128 else None)
             val = {}
             for part, x in halves.items():
-                packed, scale = quant_group(x, self.group)
+                xw = gptq_experts.apply_h128(x.float(), h128) if h128 is not None else x
+                packed, scale = quant_group(xw, self.group, lut16=self.lut16)
                 if self.experts % 997 == 0:  # spot check of the packing
-                    d = unpack(packed, scale, self.group) - x.float()
-                    rel = (d.norm() / x.float().norm()).item()
+                    d = unpack(packed, scale, self.group, lut16=self.lut16) - xw.float()
+                    rel = (d.norm() / xw.float().norm()).item()
                     self.max_rel_err = max(self.max_rel_err, rel)
                 val[part] = (packed, scale, torch.tensor(list(x.shape), dtype=torch.int64))
             self._key, self._val = key, val
@@ -339,10 +384,21 @@ def main() -> None:
     ap = argparse.ArgumentParser(description=__doc__.split("\n")[0])
     ap.add_argument("--src", required=True, type=Path)
     ap.add_argument("--dst", required=True, type=Path)
-    ap.add_argument("--group", type=int, default=128, choices=(32, 64, 128))
+    ap.add_argument("--group", type=int, default=128, choices=(16, 32, 64, 128))
     ap.add_argument("--calib", type=Path,
                     help="capture_moe_inputs.py output: GPTQ with these inputs instead of RTN")
     ap.add_argument("--device", default="cuda", help="device of the GPTQ math (--calib)")
+    ap.add_argument("--damp", type=float, default=0.01)
+    ap.add_argument("--shrink-k", type=float, default=128.0,
+                    help="cold-expert Hessian shrinkage constant (0 disables)")
+    ap.add_argument("--no-smooth", action="store_true",
+                    help="disable SwiGLU up/down AWQ channel folding")
+    ap.add_argument("--no-h-scale", action="store_true",
+                    help="disable Hessian-weighted group scale search")
+    ap.add_argument("--hadamard", type=int, default=0, choices=(0, 128),
+                    help="apply orthogonal 128-pt Hadamard rotation to routed experts (implies --no-smooth)")
+    ap.add_argument("--lut16", action="store_true",
+                    help="quantize onto 16-level symmetric Gaussian LUT instead of uniform int4")
     ap.add_argument("--table-from", type=Path,
                     help="checkpoint to take the n-gram table from (default: --src)")
     ap.add_argument("--threads", type=int, default=16)
@@ -377,8 +433,11 @@ def main() -> None:
 
     args.dst.mkdir(parents=True, exist_ok=True)
     reader = Reader()
+    smooth = (not args.no_smooth) and (args.hadamard == 0) and (not args.lut16)
     prod = Producer(reader, args.group, args.min_avail, args.resume_avail,
-                    calib=args.calib, src={t.name: t for t in src}, device=args.device)
+                    calib=args.calib, src={t.name: t for t in src}, device=args.device,
+                    damp=args.damp, shrink_k=args.shrink_k, smooth=smooth,
+                    h_scale=not args.no_h_scale, hadamard=args.hadamard, lut16=args.lut16)
     weight_map: dict[str, str] = {}
     for p in link_files:
         name = Path(p).name
@@ -406,6 +465,12 @@ def main() -> None:
     (args.dst / "model.safetensors.index.json").write_text(json.dumps(index, indent=2) + "\n")
     cfg = json.loads((args.src / "config.json").read_text())
     cfg["quantization_config"] = quantization_config(args.group)
+    if args.hadamard == 128:
+        cfg["strix_expert_hadamard"] = 128
+        cfg.setdefault("text_config", cfg)["strix_expert_hadamard"] = 128
+    if args.lut16:
+        cfg["strix_w4_lut"] = "lut16"
+        cfg.setdefault("text_config", cfg)["strix_w4_lut"] = "lut16"
     shard_dtypes = {t.dtype for t in table if NGRAM.search(t.name) and "shard_" in t.name}
     if shard_dtypes != {torch.bfloat16}:
         (dt,) = shard_dtypes
@@ -422,6 +487,16 @@ def main() -> None:
             shutil.copytree(p, dst, dirs_exist_ok=True)
         else:
             shutil.copy2(p, dst)
+    if args.calib is not None and prod.layer_stats:
+        (args.dst / "quant_diagnostics.json").write_text(json.dumps({
+            "damp": args.damp,
+            "shrink_k": args.shrink_k,
+            "smooth": smooth,
+            "h_scale": not args.no_h_scale,
+            "hadamard": args.hadamard,
+            "lut16": args.lut16,
+            "layers": {str(k): prod.layer_stats[k] for k in sorted(prod.layer_stats)},
+        }, indent=2) + "\n")
     log(
         f"done in {time.time() - t_start:.0f} s: {total / 1e9:.2f} GB written, "
         f"{prod.experts} expert tensors, spot-check max relative error {prod.max_rel_err:.4f}"

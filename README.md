@@ -21,12 +21,12 @@ leaving uncovered shapes on vLLM's own path.
 
 ## Results
 
-One AMD Strix Halo (`gfx1151`) APU, default quantized KV (full 27-recipe tables in [docs/performance.md](docs/performance.md)):
+One AMD Strix Halo (`gfx1151`) APU, default quantized KV (25-recipe roster in [docs/docker.md](docs/docker.md); benchmark tables in [docs/performance.md](docs/performance.md)):
 
 | Model | Prefill (2k / 64k) | Served decode (1 / 8 req) |
 | --- | ---: | ---: |
 | **Qwen3.6-35B-A3B FP8** | 3,793 / 2,380 tok/s | **94.6 / 229.1 tok/s** |
-| **Qwen4-35B-A3B GPTQ-Int4** | 3,864 / 3,967 tok/s | **89.4 / 231.2 tok/s** |
+| **Qwen4-35B-A3B Strix-W4-G16** | — | **80.5 / 200.2 tok/s** |
 | **gemma-4-26B-A4B AWQ-Int4** | 3,938 / 2,338 tok/s | **82.2 / 317.6 tok/s** |
 | **Inkling 2 Mini** | 2,663 / 2,285 tok/s | **74.2 / 183.5 tok/s** |
 | **Flint FP8** | 4,763 / 2,545 tok/s | **72.6 / 194.2 tok/s** |
@@ -108,7 +108,8 @@ bench/run_guarded.sh python bench/kernels/moe_gemm.py
 in `bench/model/` include `profile_model.py` (+ `tools/analyze_trace.py`),
 `e2e_check.py`, `gsm8k_check.py`, `kld_check.py` (`STRIX_WIKITEXT`) and
 `hot_ab.py` ([docs/hot-ab.md](docs/hot-ab.md)). Container tests live under
-`bench/container/`.
+`bench/container/` (including `smoke.py`, `spec_equiv.py`, `spec_speed.py`,
+`kv_pressure.py`, `gsm8k.py`, and `gauntlet.py`).
 
 ## Layout
 

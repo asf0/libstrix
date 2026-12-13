@@ -80,25 +80,20 @@ MODELS = {
     ("gemma-31b-full", "gemma-31b-sliding"): (
         "gemma-4-31b",
         "gemma-4-31b-fp8",
-        "gemma-4-31b-mxfp4",
         "gemma-4-31b-qat-int4",
     ),
     ("muse-full", "muse-sliding"): ("muse-glimmer-30b-fp8-dflash2",),
     ("flint-full", "flint-sliding"): ("flint-fp8",),
     ("qwen3.6-35b",): (
         "qwen3.6-35b-a3b",
-        "qwen3.6-35b-a3b-w8a8",
         "qwen3.6-35b-a3b-fp8-dflash2",
-        "sage-a1.5-fp8",
         "minicpm-v-4.7-35b-a3b-fp8",
     ),
     ("qwen3.8-27b",): (
         "qwen3.8-27b",
         "qwen3.8-27b-int8",
         "qwen3.8-27b-awq-int4",
-        "qwen3.8-27b-awq-mxfp4",
         "qwen3.8-27b-fp8-dflash2",
-        "qwen3.8-27b-uncensored-fp8-dflash2",
     ),
     ("lfm2.5",): ("lfm2.5-24b-a2b", "lfm2.5-24b-a2b-fp8-dspark"),
 }
@@ -114,12 +109,11 @@ RECIPE_LAYERS = {r: layers for layers, rs in MODELS.items() for r in rs}
 OTHER_RECIPES = {
     "qwen3.8-flash-next-dflash2",
     "qwen4-35b-a3b",
-    "qwen4-35b-a3b-w8a8",
-    "qwen4-35b-a3b-gptq-int4",
+    "qwen4-35b-a3b-int8",
+    "qwen4-35b-a3b-int4",
+    "qwen4-35b-a3b-mixed16",
     "qwen4-35b-a3b-fp8",
     "inkling-2-mini-dflash2",
-    "bench-inkling-2-mini",
-    "raon-1-mini",
     "raon-1-mini-dflash2",
 }
 

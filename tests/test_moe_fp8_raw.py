@@ -16,7 +16,10 @@ E, TOP_K = 256, 8
 
 def make_weights(n, k, scheme, seed=0):
     g = torch.Generator(device="cuda").manual_seed(seed)
-    w = (torch.randn((E, n, k), device="cuda", generator=g) * 40).clamp(-448, 448)
+    # In-place scale/clamp and dequant keep the fp32 peak at one (E, n, k)
+    # buffer: the old two-copy chains peaked at ~8.5 GiB, which no longer fits
+    # under conftest's 10% per-process cap once earlier modules leave headroom.
+    w = torch.randn((E, n, k), device="cuda", generator=g).mul_(40).clamp_(-448, 448)
     w = w.to(torch.float8_e4m3fn)
     if scheme == "block":
         scales = torch.rand((E, n // 128, k // 128), device="cuda", generator=g)
@@ -25,7 +28,7 @@ def make_weights(n, k, scheme, seed=0):
     else:
         scales = torch.rand((E, n), device="cuda", generator=g) * 0.02 + 0.001
         full = scales.reshape(E, n, 1)
-    return w, scales, w.float() * full
+    return w, scales, w.float().mul_(full)
 
 
 def reference(a, b, topk_ids, top_k, weights):

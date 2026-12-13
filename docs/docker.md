@@ -12,21 +12,18 @@ Multimodal checkpoints serve images via `--mm-encoder-attn-backend=TRITON_ATTN`.
 | recipe | model | weights | KV cache | KV tokens | 131k requests | images |
 | --- | --- | ---: | ---: | ---: | ---: | :---: |
 | `qwen3.6-35b-a3b` | Qwen/Qwen3.6-35B-A3B + incoai/Qwen3.6-35B-A3B-DFlash2 (7 draft tokens) | 70.5 GiB | 26.0 GiB | 2,259,431 | 17.2 | ✓ |
-| `qwen3.6-35b-a3b-w8a8` | Avesed/Qwen3.6-35B-A3B-INT8-W8A8 + incoai/Qwen3.6-35B-A3B-DFlash2 (7 draft tokens) | 37.4 GiB | 58.8 GiB | 5,115,969 | 39.0 | ✓ |
 | `qwen3.6-35b-a3b-fp8-dflash2` | Qwen/Qwen3.6-35B-A3B-FP8 + incoai/Qwen3.6-35B-A3B-DFlash2 (7 draft tokens) | 36.3 GiB | 64.1 GiB | 5,571,600 | 42.5 | ✓ |
-| `sage-a1.5-fp8` | InternScience/Sage-A1.5-FP8 + incoai/Qwen3.6-35B-A3B-DFlash2 (7 draft tokens) | 39.2 GiB | 51.9 GiB | 3,946,723 | 30.1 | ✓ |
 | `minicpm-v-4.7-35b-a3b-fp8` | openbmb/MiniCPM-V-4.7-35B-A3B-FP8 + openbmb/MiniCPM-V-4.7-35B-A3B-DSpark (4 draft tokens) | 39.7 GiB | 54.8 GiB | 3,544,360 | 27.0 | ✓ |
 | `qwen3.8-27b` | Qwen/Qwen3.8-27B + incoai/Qwen3.8-27B-DFlash2 (7 draft tokens) | 56.3 GiB | 46.1 GiB | 1,306,093 | 10.0 | ✓ |
 | `qwen3.8-27b-int8` | lued/Qwen3.8-27B-INT8-W8A16-MTP + incoai/Qwen3.8-27B-DFlash2 (7 draft tokens, 40 seqs) | 34.2 GiB | 67.0 GiB | 1,898,230 | 14.5 | ✓ |
 | `qwen3.8-27b-awq-int4` | amd/Qwen3.8-27B-Quark-AWQ-INT4-W4A16 + incoai/Qwen3.8-27B-DFlash2 (7 draft tokens) | 22.9 GiB | 79.2 GiB | 2,243,644 | 17.1 | ✓ |
-| `qwen3.8-27b-awq-mxfp4` | amd/Qwen3.8-27B-Quark-AWQ-MXFP4 + incoai/Qwen3.8-27B-DFlash2 (7 draft tokens) | 22.4 GiB | 79.8 GiB | 2,262,148 | 17.3 | ✓ |
 | `qwen3.8-27b-fp8-dflash2` | Qwen/Qwen3.8-27B-FP8 + incoai/Qwen3.8-27B-DFlash2 (7 draft tokens) | 32.9 GiB | 69.3 GiB | 1,962,995 | 15.0 | ✓ |
-| `qwen3.8-27b-uncensored-fp8-dflash2` | orcarouter/Qwen3.8-27B-Uncensored-FP8 + incoai/Qwen3.8-27B-DFlash2 (7 draft tokens, not benchmarked) | 32.9 GiB | 68.9 GiB | 1,766,683 | 13.5 | ✓ |
 | `qwen3.8-flash-next-dflash2` | wtdcode/Qwen3.8-Flash-Next-AWQ-W4A16 (disk n-gram table) + incoai/Qwen3.8-Flash-Next-DFlash2 (4 draft tokens, 8 seqs) | 74.4 GiB | 8.6 GiB | 523,057 | 4.0 | ✓ |
 | `qwen4-35b-a3b` | Qwen/Qwen4-35B-A3B (disk n-gram table) + MTP (2 draft tokens, `GPU_UTIL` 0.80, NPU on) | 74.6 GiB | 13.3 GiB | 894,566 | 6.8 | ✓ |
-| `qwen4-35b-a3b-w8a8` | Qwen4-35B-A3B W8A8 (local) + MTP (2 draft tokens, `GPU_UTIL` 0.80, NPU on) | 58.1 GiB | 30.2 GiB | 2,039,808 | 15.6 | ✓ |
-| `qwen4-35b-a3b-gptq-int4` | asf0/Qwen4-35B-A3B-GPTQ-Int4 + MTP (2 draft tokens, `GPU_UTIL` 0.80, NPU on) | 45.8 GiB | 42.0 GiB | 2,836,070 | 21.6 | ✓ |
 | `qwen4-35b-a3b-fp8` | Qwen/Qwen4-35B-A3B-FP8 + MTP (2 draft tokens, `GPU_UTIL` 0.80, NPU on) | 60.1 GiB | 27.8 GiB | 1,880,883 | 14.4 | ✓ |
+| `qwen4-35b-a3b-int8` | asf0/Qwen4-35B-A3B-Strix-W8 + MTP (2 draft tokens, `GPU_UTIL` 0.80, NPU on) | 61.1 GiB | 28.4 GiB | 1,916,928 | 14.6 | ✓ |
+| `qwen4-35b-a3b-int4` | asf0/Qwen4-35B-A3B-Strix-W4-G16 + MTP (2 draft tokens, `GPU_UTIL` 0.80, NPU on) | 49.0 GiB | 40.3 GiB | 2,718,105 | 20.7 | ✓ |
+| `qwen4-35b-a3b-mixed16` | asf0/Qwen4-35B-A3B-Strix-Mixed16 + MTP (2 draft tokens, `GPU_UTIL` 0.80, NPU on) | 53.8 GiB | 35.5 GiB | 2,398,617 | 18.3 | ✓ |
 | `lfm2.5-24b-a2b` | LiquidAI/LFM2.5-24B-A2B | 46.2 GiB | 58.0 GiB | 5,700,771 | 43.5 | text model |
 | `lfm2.5-24b-a2b-fp8-dspark` | LiquidAI/LFM2.5-24B-A2B-FP8 + LiquidAI/LFM2.5-24B-A2B-DSpark (4 draft tokens) | 24.1 GiB | 79.7 GiB | 5,207,346 | 39.7 | text model |
 | `muse-glimmer-30b-fp8-dflash2` | RedHatAI/Muse-Glimmer-30B-FP8-block + meta-models/Muse-Glimmer-30B-assistant (15 draft tokens) | 36.2 GiB | 65.8 GiB | 6,324,499 | 48.3 | ✓ |
@@ -37,26 +34,23 @@ Multimodal checkpoints serve images via `--mm-encoder-attn-backend=TRITON_ATTN`.
 | `gemma-4-26b-a4b-fp8` | RedHatAI/gemma-4-26B-A4B-it-FP8-dynamic + google/gemma-4-26B-A4B-it-assistant (4 draft tokens, int4 draft head) | 26.8 GiB | 75.9 GiB | 4,703,153 | 35.9 | ✓ |
 | `gemma-4-31b` | google/gemma-4-31B-it + z-lab/gemma-4-31B-it-DFlash (7 draft tokens) | 62.0 GiB | 40.2 GiB | 429,970 | 3.3 | ✓ |
 | `gemma-4-31b-fp8` | RedHatAI/gemma-4-31B-it-FP8-dynamic + z-lab/gemma-4-31B-it-DFlash (7 draft tokens) | 34.8 GiB | 67.4 GiB | 720,490 | 5.5 | ✓ |
-| `gemma-4-31b-mxfp4` | amd/gemma-4-31B-it-MXFP4 + z-lab/gemma-4-31B-it-DFlash (3 draft tokens) | 20.8 GiB | 81.9 GiB | 875,335 | 6.7 | text only |
 | `gemma-4-31b-qat-int4` | google/gemma-4-31B-it-qat-w4a16-ct + z-lab/gemma-4-31B-it-DFlash (3 draft tokens) | 26.6 GiB | 75.4 GiB | 806,026 | 6.1 | ✓ |
-| `raon-1-mini` | KRAFTON/Raon-1-mini | 33.0 GiB | 69.9 GiB | 15,623,782 | 119.2 | text model |
 | `raon-1-mini-dflash2` | KRAFTON/Raon-1-mini + KRAFTON/Raon-1-mini-dflash2 (3 draft tokens, int4 draft head) | 35.2 GiB | 66.4 GiB | 11,602,299 | 88.5 | text model |
 
 ### Overrides & cache
 
-- **Compose `.env` / shell overrides:** `GPU_UTIL` (default 0.85; 0.80 on Qwen4, 0.75 on Inkling 2 Mini), `MAX_MODEL_LEN`, `MAX_NUM_SEQS`, `MAX_BATCHED_TOKENS`, `MTP` (`0` = off), `SPEC_TOKENS`, `REPLAYSSM` (`1` on Qwen3.6, Sage-A1.5 and Qwen3.8-27B), `SERVED_MODEL_NAME`, `STRIX_DISABLE`, `STRIX_ENABLE` ([kernels.md](kernels.md)), `STRIX_LM_HEAD_W8`, `STRIX_LM_HEAD_RESCORE_K`, `STRIX_LM_HEAD_W4_MISS`, `STRIX_DRAFT_HEAD_W4`, `STRIX_NPU_RAON`, `STRIX_NPU_QWEN4_MODE`, `STRIX_NPU_SHIFT`, `STRIX_NPU_DIAG`, `HF_TOKEN`, `PORT`, `EXTRA_ARGS`.
+- **Compose `.env` / shell overrides:** `GPU_UTIL` (default 0.85; 0.80 on Qwen4, 0.75 on Inkling 2 Mini), `MAX_MODEL_LEN`, `MAX_NUM_SEQS`, `MAX_BATCHED_TOKENS`, `MTP` (`0` = off), `SPEC_TOKENS`, `REPLAYSSM` (`1` on Qwen3.6 and Qwen3.8-27B), `SERVED_MODEL_NAME`, `STRIX_DISABLE`, `STRIX_ENABLE` ([kernels.md](kernels.md)), `STRIX_MOE_INT8_W8A16`, `STRIX_LM_HEAD_W8`, `STRIX_LM_HEAD_RESCORE_K`, `STRIX_LM_HEAD_W4_MISS`, `STRIX_DRAFT_HEAD_W4`, `STRIX_NPU_RAON`, `STRIX_NPU_QWEN4_MODE`, `STRIX_NPU_SHIFT`, `STRIX_NPU_DIAG`, `HF_TOKEN`, `PORT`, `EXTRA_ARGS`.
 - **Compile cache (`CACHE`):** Keeps compilation caches across starts (container runs as root, so cleanup uses `sudo`). For temporary bench runs, point `CACHE=/dev/shm/strix-cache` or pass `CACHE_TMPFS=1` to harnesses (note: `CACHE_TMPFS=1` overrides `volumes:` in compose, dropping `- /dev/accel:/dev/accel` — omit `CACHE_TMPFS=1` when testing XDNA2 NPU prefill).
 
 ### Per-family notes
 
-- **`qwen3.8-27b-uncensored-fp8-dflash2`:** Uses the same FP8 + DFlash 2 layout as `qwen3.8-27b-fp8-dflash2` (unbenchmarked).
 - **`qwen3.8-flash-next-dflash2`:** Needs the `strix-vllm` fork to stream its 102 GB n-gram table from disk (must use AWQ W4A16; `GPU_UTIL=0.85` leaves page cache). Uses `MAX_BATCHED_TOKENS=16384`, `--kv-cache-dtype=fp8`, `REPLAYSSM=0`, and requires `gdn_conv` enabled (`STRIX_DISABLE=all` fails at startup).
-- **`qwen4-35b-a3b*`:** Needs the `strix-vllm` fork (`qwen4_moe` architecture, native `qwen4` tokenizer via `--trust-remote-code` without Jinja templates; pass `reasoning_effort: "none"` to disable thinking). All four recipes default to `GPU_UTIL=0.80` (XDNA2 NPU prefill auto-on), `MTP=2`, and `--kv-cache-dtype=fp8`; `qwen4-35b-a3b-gptq-int4` also defaults `STRIX_LM_HEAD_W8=w4rescore`. The n-gram table is FP8 (~20 GB) or int8 (W8A8, ~21 GB) in GPU memory with full graphs, or streamed from disk for bf16 (`"table_dtype": "int8"` fits bf16 weights + int8 table in GPU memory at ~19.4 GiB without MTP).
-  - Local conversions from `Qwen/Qwen4-35B-A3B`: W8A8 via `bench/model/quant_w8a8.py`; GPTQ-Int4 via `bench/model/quant_w4a16.py` + `bench/model/capture_moe_inputs.py`.
+- **`qwen4-35b-a3b*`:** Needs the `strix-vllm` fork (`qwen4_moe` architecture, native `qwen4` tokenizer via `--trust-remote-code` without Jinja templates; pass `reasoning_effort: "none"` to disable thinking). All five recipes default to `GPU_UTIL=0.80` (XDNA2 NPU prefill auto-on), `MTP=2`, and `--kv-cache-dtype=fp8`; `int4` and `mixed16` also default `STRIX_LM_HEAD_W8=w4rescore`, while `int8` (`asf0/Qwen4-35B-A3B-Strix-W8`, calibrated H128 + FP8 PLE; pass `STRIX_MOE_INT8_W8A16=0` for W8A8) and `mixed16` (`asf0/Qwen4-35B-A3B-Strix-Mixed16`, 16 layers int8 + 24 layers W4-G16) set `STRIX_MOE_INT8_W8A16=1` (`int4` serves `asf0/Qwen4-35B-A3B-Strix-W4-G16`, GPTQ group-16 + H128 + Gaussian LUT16). At `GPU_UTIL=0.85` (NPU off), KV grows to `37.7 / 44.9 / 49.6 GiB` (`19.4 / 23.1 / 25.6` 131k reqs) on `int8` / `mixed16` / `int4`. The n-gram table is FP8 (~20 GB) in GPU memory with full graphs, or streamed from disk for bf16 (`"table_dtype": "int8"` fits bf16 weights + int8 table in GPU memory at ~19.4 GiB without MTP).
+  - Quantization from `Qwen/Qwen4-35B-A3B`: `Strix-W8` via `bench/model/quant_w8a8.py`; `Strix-W4-G16` via `bench/model/quant_w4a16.py` + `bench/model/capture_moe_inputs.py`.
 - **`flint-fp8` & `lfm2.5-24b-a2b-fp8-dspark`:** Need the fork for Flint support and hidden-state forwarding to DFlash/DSpark drafts.
 - **`gemma-4*`:** All three `gemma-4-26b-a4b*` recipes (`gemma-4-26b-a4b`, `gemma-4-26b-a4b-awq-int4`, `gemma-4-26b-a4b-fp8`) use Google's assistant drafter (`SPEC_TOKENS=4`) + `STRIX_DRAFT_HEAD_W4=128` (`132 MB`). `STRIX_ENABLE=dense_w8` opts into int8 decode copies (up to `STRIX_DENSE_W8_MAX_GB`, default 12 GB).
-- **`inkling-2-mini-dflash2`:** Uses `int8_per_token_head` KV (`STRIX_DISABLE=all` or `inkling2_moe` fails at load), `GPU_UTIL=0.75`, `MAX_BATCHED_TOKENS=8192`, and `INKLING2_CONV_STATE_TAIL=1`. `bench-inkling-2-mini.yaml` is the 32k DSpark benchmark variant (no external draft).
-- **`raon-1-mini*`:** Needs the fork (`Raon1MiniForCausalLM`) and ships `--kv-cache-dtype=int8_per_token_head` on its 7 MLA layers (`584` B/token); `RAON_REASONING_EFFORT` (`none|low|medium|high|xhigh|max`) sets steering globally (`none` also needs `"chat_template_kwargs": {"enable_thinking": false}`). `raon-1-mini-dflash2` sets `SPEC_TOKENS=3` and `STRIX_DRAFT_HEAD_W4=128` (327 MB).
+- **`inkling-2-mini-dflash2`:** Uses `int8_per_token_head` KV (`STRIX_DISABLE=all` or `inkling2_moe` fails at load), `GPU_UTIL=0.75`, `MAX_BATCHED_TOKENS=8192`, and `INKLING2_CONV_STATE_TAIL=1`.
+- **`raon-1-mini-dflash2`:** Needs the fork (`Raon1MiniForCausalLM`) and ships `--kv-cache-dtype=int8_per_token_head` on its 7 MLA layers (`584` B/token); `RAON_REASONING_EFFORT` (`none|low|medium|high|xhigh|max`) sets steering globally (`none` also needs `"chat_template_kwargs": {"enable_thinking": false}`). Sets `SPEC_TOKENS=3` and `STRIX_DRAFT_HEAD_W4=128` (327 MB).
 
 ### Parsers and default sampling
 
@@ -64,7 +58,7 @@ Recipes configure matching tool-call and reasoning parsers (`minicpm-v-4.7-35b-a
 
 | family | temperature | top_p | top_k | other |
 | --- | ---: | ---: | ---: | --- |
-| Qwen3.6-35B-A3B (all), Sage-A1.5 | 1.0 | 0.95 | 20 | presence_penalty 1.5 |
+| Qwen3.6-35B-A3B (all) | 1.0 | 0.95 | 20 | presence_penalty 1.5 |
 | MiniCPM-V-4.7, Qwen3.8-27B (all), Flash-Next, Qwen4-35B-A3B (all), Flint | 1.0 | 0.95 | 20 | |
 | LFM2.5-24B-A2B (all) | 0.1 | | 50 | repetition_penalty 1.05 |
 | gemma-4 (all) | 1.0 | 0.95 | 64 | |
@@ -75,8 +69,8 @@ Recipes configure matching tool-call and reasoning parsers (`minicpm-v-4.7-35b-a
 Long prefill steps run input projections on the XDNA2 NPU (`>= 4096` tokens on Qwen3.8-Flash-Next and Qwen3.8-27B bf16; `>= 2048` on Qwen4-35B-A3B; `>= 1024` opt-in on Raon-1-mini), while the GPU executes the rest of the layer ([kernels.md#npu-prefill](kernels.md#npu-prefill), [performance.md#npu-prefill](performance.md#npu-prefill)).
 
 - **Automatic:** Enabled where `/dev/accel/accel0` is usable (`kernel 7.4+`, `amdxdna`, IOMMU enabled with GPU passthrough, `ulimits: memlock: -1`) and `GPU_UTIL <= 0.82` (`STRIX_NPU_MAX_UTIL`). Above 0.82 it switches off to stay above the memory guard (`STRIX_ENABLE=npu` forces on; `STRIX_DISABLE=npu` disables).
-- **Qwen4-35B-A3B (`GPU_UTIL=0.80`):** Uses `banks3` (`STRIX_NPU_QWEN4_MODE=auto`) across 40 layers (`in_proj`, `shared`, `out_proj`, optional indexer; `2.24 GiB` pinned on `gptq-int4`).
-- **Flash-Next, Qwen3.8-27B & Qwen3.6 / Sage-A1.5:** Flash-Next pins `2.77 GiB` alongside a pinned `KV_CACHE_BYTES` budget (`8.6 GiB` KV); Qwen3.8-27B (`bf16`, `FP8`, `INT8`, `AWQ-INT4`) pins `4.87 GiB` (`37.36 GiB` KV at `GPU_UTIL=0.82` on bf16, vs `43.34 GiB` NPU off); Qwen3.6-35B-A3B / Sage-A1.5 (`K=2048`) pins `1.27 GiB` across 29 GDN layers (`GPU_UTIL <= 0.82` or `STRIX_ENABLE=npu`).
+- **Qwen4-35B-A3B (`GPU_UTIL=0.80`):** Uses `banks3` (`STRIX_NPU_QWEN4_MODE=auto`) across 40 layers (`in_proj`, `shared`, `out_proj`, optional indexer; `2.24 GiB` pinned).
+- **Flash-Next, Qwen3.8-27B & Qwen3.6:** Flash-Next pins `2.77 GiB` alongside a pinned `KV_CACHE_BYTES` budget (`8.6 GiB` KV); Qwen3.8-27B (`bf16`, `FP8`, `INT8`, `AWQ-INT4`) pins `4.87 GiB` (`37.36 GiB` KV at `GPU_UTIL=0.82` on bf16, vs `43.34 GiB` NPU off); Qwen3.6-35B-A3B (`K=2048`) pins `1.27 GiB` across 29 GDN layers (`GPU_UTIL <= 0.82` or `STRIX_ENABLE=npu`).
 - **Raon-1-mini (opt-in):** `STRIX_ENABLE=npu` enables RDA `in_proj` + shared `gate_up` (`STRIX_NPU_RAON`, default `in_proj,shared`, `1.33 GiB` pinned).
 
 ## Memory guard
@@ -96,7 +90,6 @@ Measured with [startup_profile.py](../bench/container/startup_profile.py) (`stri
 
 | recipe | cold | warm |
 | --- | ---: | ---: |
-| `qwen4-35b-a3b-gptq-int4` | 118 s | 47 s |
 | `qwen4-35b-a3b-fp8` | — | 52 s |
 
 A/B baseline (`STRIX_PREFETCH=0 STRIX_DISABLE=startup`) vs. plugin startup on (prior image, `GPU_UTIL=0.55` unless noted):

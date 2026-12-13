@@ -15,8 +15,8 @@ Architecture-gated switches turn on automatically only for measured
 architectures (`ARCH_GATED` in [\_\_init\_\_.py](../python/strix_vllm/__init__.py);
 `STRIX_ENABLE=<name>` opts into other models):
 
-- `dense_w8`: Qwen3.8-Flash-Next, Qwen4-35B-A3B, Qwen3.6-35B-A3B / Sage-A1.5 (`Qwen3_5Moe`), MiniCPM-V-4.7, LFM2.5, Flint, Inkling 2 Mini, Raon-1-mini (`STRIX_DENSE_W8_MAX_GB`, default 12).
-- `dense_w8_verify`: Raon-1-mini, Qwen4-35B-A3B, Inkling 2 Mini, Qwen3.6-35B-A3B / Sage-A1.5 (`Qwen3_5Moe`), MiniCPM-V-4.7, LFM2.5, Flint.
+- `dense_w8`: Qwen3.8-Flash-Next, Qwen4-35B-A3B, Qwen3.6-35B-A3B (`Qwen3_5Moe`), MiniCPM-V-4.7, LFM2.5, Flint, Inkling 2 Mini, Raon-1-mini (`STRIX_DENSE_W8_MAX_GB`, default 12).
+- `dense_w8_verify`: Raon-1-mini, Qwen4-35B-A3B, Inkling 2 Mini, Qwen3.6-35B-A3B (`Qwen3_5Moe`), MiniCPM-V-4.7, LFM2.5, Flint.
 - `w8a8_decode`, `moe_w4a8`: Qwen3.8-Flash-Next, Qwen4-35B-A3B; `moe_w4a16_decode`: Qwen3.8-Flash-Next, Qwen4-35B-A3B, Gemma-4 (`Gemma4ForConditionalGeneration`).
 
 | switch (`STRIX_DISABLE`) | kernel(s) | replaces / role | constraints & env vars |
@@ -35,13 +35,16 @@ architectures (`ARCH_GATED` in [\_\_init\_\_.py](../python/strix_vllm/__init__.p
 | `inkling2_qr_rel` | `inkling2_qr_rel_bf16` | Inkling 2 attention-prologue Q/R clip + sheared `rel_proj` | `D % 8 == 0`, `D_REL` 16..64 (`% 16 == 0`), `E % 8 == 0`, `qr_tokens > 0` |
 | `moe_pad` | (weight layout) | Pads bf16 MoE weights and `K % 512 == 0` int8 experts by 16 B | bf16 / W8A8 TRITON backend |
 | `moe_gemm` | `moe_gemm_bf16`, v2 staged FP8/W4A16 | `TritonExperts` bf16 prefill GEMMs (fused gate-and-mul); `STRIX_MOE_STAGE_V2=0` keeps v1 | bf16, SiLU or GELU-tanh, no bias/LoRA/EP |
-| `moe_w4a16` | `moe_gemm_w4a16` | `TritonWNA16Experts` uint4 expert GEMMs with fused SiLU-and-mul | uint4, group 32/64/128, bf16 scales, TRITON backend |
-| `moe_w4a16_decode` | `moe_decode` (mode `w4`) | Arch-gated uint4 streaming expert decode/verify up to `STRIX_MOE_W4_DECODE_MAX_TOKENS` (128) | group 128 (`<= 48` tok Flash-Next K 2560/640, `<= 128` Qwen4 K 2048/512); group 32 `gelu_tanh` (`1` tok Gemma-4 26B K 2816/704); `STRIX_MOE_W4_DECODE_TB` |
+| `moe_w4a16` | `moe_gemm_w4a16`, `moe_gemm_w4a16_lut16` | `TritonWNA16Experts` uint4 expert GEMMs with fused SiLU-and-mul (`moe_gemm_w4a16_lut16` decodes 4-bit nibbles via the 16-level Gaussian LUT when `strix_w4_lut="lut16"`) | uint4, group 16/32/64/128, bf16 scales, TRITON backend |
+| `moe_w4a16_decode` | `moe_decode` (mode `w4` / `w4_lut16`) | Arch-gated uint4 streaming expert decode/verify up to `STRIX_MOE_W4_DECODE_MAX_TOKENS` (128) | group 128 (`<= 48` tok Flash-Next K 2560/640), group 16/32/64/128 (`<= 128` Qwen4 K 2048/512; `w4_lut16` at group 16/32); group 32 `gelu_tanh` (`1` tok Gemma-4 26B K 2816/704); `STRIX_MOE_W4_DECODE_TB` |
+| `hadamard128` | `hadamard128` | Orthogonal 128-pt Walsh-Hadamard transform on bf16 expert activations when `strix_expert_hadamard=128` (W4A16 & W8A8 MoE) | contiguous 2D bf16, `D % 128 == 0`, 8B aligned |
 | `moe_w4a8` | `moe_gemm_w4a8` + `moe_act_quant_i8` | Arch-gated W4A8 expert prefill from 1024 tokens | uint4 group 128, `K % 128 == 0`, `STRIX_MOE_W4A8_BLOCK` (default `64x256`) |
 | `moe_w4a8_pair` | `moe_w4a8_pair` | 3-launch fused W4A8 prefill expert pair (opt-out when `moe_w4a8` on) | `64x256` block, H/inter `% 256 == 0` |
 | `moe_w8a8_prefill` | `moe_act_quant_tok_i8`, `moe_gemm_w8a8` | Int8 expert prefill from `STRIX_MOE_W8A8_PREFILL_MIN_TOKENS` (1024) | int8 `[E,N,K]`, fp32 channel scales, `K % 64 == 0`, `N % 128 == 0` |
 | `moe_w8a8_pair` | `moe_w8a8_pair` | **Opt-in** (`STRIX_ENABLE=moe_w8a8_pair`) 2-launch fused W8A8 prefill pair | int8 per-channel, `STRIX_MOE_W8A8_BLOCK` |
 | `moe_w8a8_decode` | `moe_w8a8_decode` | Int8 expert decode/verify (`<= STRIX_MOE_W8A8_DECODE_MAX_TOKENS`, 16) with fused activation quant | int8 `[E,N,K]`, `K in {512,1024,2048}`, `N % 128 == 0` |
+| `moe_i8_w8a16` | `moe_decode` (`i8_w8a16`), `moe_gemm_i8_w8a16` | **Opt-in** (`STRIX_MOE_INT8_W8A16=1`) bf16-activation W8A16 path over compressed-tensors int8 experts | int8 `[E,N,K]`, per-channel scales, bf16 activations, `N % 128 == 0` |
+| `moe_mixed_w4w8` | `moe_decode` + `moe_gemm_w4a16*` / `moe_w8a8_*` | Per-projection mixed W4A16 (`w13`) + W8A8 (`w2`) MoE path (`python/strix_vllm/moe_mixed.py`) | `w13` symmetric group uint4, `w2` per-channel int8 |
 | `moe_fp8` | `moe_gemm_fp8_raw` (`moe_gemm_fp8` if `moe_fp8_raw` off) | `TritonExperts` FP8 MoE without input quantization (W8A16); sets `VLLM_ROCM_USE_AITER_MOE=0` when AITER enabled | e4m3, 128x128 block or channel scales, `N % 128 == 0` |
 | `moe_fp8_decode` | `moe_decode` (mode `fp8_raw` / stream) | FP8 raw expert decode/verify (`<= STRIX_MOE_FP8_DECODE_MAX_TOKENS`, default 8, max 16); `STRIX_MOE_FP8_STREAM=0` disables streaming | both GEMMs raw; block (`K % 128 == 0`) or channel scales (`<= 2` tok `K=2048` silu / `<= 4` `K=512`) |
 | `gdn_chunk` | `gdn_chunk_fwd_k128_v128_c64_bf16` | `ChunkGatedDeltaRule` GDN prefill; `gdn_inplace_out` writes `core_attn_out` in place | head 128, bf16, no in-kernel L2 norm |
@@ -119,7 +122,7 @@ architectures (`ARCH_GATED` in [\_\_init\_\_.py](../python/strix_vllm/__init__.p
 | `kda_chunk` | `kda_chunk_fwd_k128_v128_c64_bf16` | 2-launch RDA chunk prefill (`STRIX_KDA_SCAN=1` selects LDS scan) with fused `v_scale` | head 128, bf16, L2 norm in kernel |
 | `npu` | XDNA2 NPU chains (`csrc/npu`) | Prefill input projections on NPU (`STRIX_NPU_MAX_UTIL=0.82`); see [NPU prefill](#npu-prefill) | usable `/dev/accel/accel0`, `--gpu-memory-utilization <= 0.82` |
 | `npu_epilogue_fused` | `npu_chain_epilogue_fused` | Combines multi-destination/multi-half NPU chain epilogues per bank | needs `npu`, `<= 16` tiles, `<= 4` chunks/tile |
-| `startup` | none (`startup.py`) | Startup plan cache, skipped encoder profile when KV fixed, GPU dtype conversion, low-concurrency CUDA graph trimming (`STRIX_TRIM_CUDAGRAPHS=0` disables), `PYTHONPYCACHEPREFIX=/cache/pycache` | disabled for A/B (`STRIX_PREFETCH=0` disables prefetch) |
+| `startup` | none (`startup.py`) | Startup plan cache, skipped encoder profile when KV fixed, GPU dtype conversion, low-concurrency CUDA graph trimming (`STRIX_TRIM_CUDAGRAPHS=0` disables), multimodal warmup gc + malloc_trim, `PYTHONPYCACHEPREFIX=/cache/pycache` | disabled for A/B (`STRIX_PREFETCH=0` disables prefetch) |
 
 **Runtime checks & compile cache:** Most switches gate class registration in
 Python (`strix_vllm.disabled`), while C++ dispatchers (`csrc/dispatch/common.h`
@@ -161,9 +164,9 @@ timeout failures (`STRIX_NPU_WATCHDOG_MS`, default 1000) log
 
 | model (`module`) | triggers at | NPU sites (`K`) | notes |
 | --- | --- | --- | --- |
-| Qwen4-35B-A3B (`qwen4_banks3_npu.py`, `qwen4_unsplit_npu.py`) | `>= 2048` tok | GDN/QSA `in_proj`, `shared`, `out_proj` (+ `STRIX_NPU_INDEXER=1`) (`K=2048`) | Default `STRIX_NPU_QWEN4_MODE=auto` (`banks3` 3-bank pipeline; `unsplit` fallback); works on bf16, FP8, W8A8, GPTQ-Int4 |
+| Qwen4-35B-A3B (`qwen4_banks3_npu.py`, `qwen4_unsplit_npu.py`) | `>= 2048` tok | GDN/QSA `in_proj`, `shared`, `out_proj` (+ `STRIX_NPU_INDEXER=1`) (`K=2048`) | Default `STRIX_NPU_QWEN4_MODE=auto` (`banks3` 3-bank pipeline with an unsplit hybrid fast-path for PLE layers and sub-4096 steps); works on bf16, FP8, Strix-W8, Strix-Mixed16, and Strix-W4-G16 |
 | Qwen3.8-Flash-Next (`qwen4_exp_npu.py`) | `>= 4096` tok | GDN `in_proj_qkvz`+`ba`, QSA `qkv_proj` (`+index_qk_proj` opt-in) (`K=2560`) | Dual-bank overlap across layers 2+; eager loop |
-| Qwen3.8-27B & Qwen3.6 / Sage-A1.5 (`qwen3_5_npu.py`) | `>= 4096` tok (1 req) | GDN `in_proj_qkvz`+`ba` across 47 dense layers (`K=5120`: bf16, FP8, W8A16 int8, symmetric W4A16) or 29 MoE layers (`K=2048` 1-chunk) | Dense: 4-bank single runtime (`STRIX_NPU_HALF_RUNTIMES=1` splits, `4.87 GiB` pinned) + compiled tails; MoE: 2-bank runtime (`1.27 GiB` pinned) + eager tails |
+| Qwen3.8-27B & Qwen3.6 (`qwen3_5_npu.py`) | `>= 4096` tok (1 req) | GDN `in_proj_qkvz`+`ba` across 47 dense layers (`K=5120`: bf16, FP8, W8A16 int8, symmetric W4A16) or 29 MoE layers (`K=2048` 1-chunk) | Dense: 4-bank single runtime (`STRIX_NPU_HALF_RUNTIMES=1` splits, `4.87 GiB` pinned) + compiled tails; MoE: 2-bank runtime (`1.27 GiB` pinned) + eager tails |
 | Raon-1-mini (`raon1_npu.py`) | `>= 1024` tok | RDA `in_proj`, shared `gate_up` (`STRIX_NPU_RAON=in_proj,shared`) | **Opt-in** (`STRIX_ENABLE=npu`); `STRIX_NPU_KEEPALIVE_MS` |
 
 - **Numerics:** Exact W8A8 (`csrc/npu/pack.cpp` weights packed once into `strix._C`,

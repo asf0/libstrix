@@ -100,8 +100,12 @@ using MoeGemmW4a8Fn = void(Tensor&, CT, CT, CT, CT, CT, CT, CT, COT, int64_t, in
                            bool, c10::string_view);
 const OpHandle<MoeGemmFn> kMoeGemmBf16{"strix::moe_gemm_bf16"};
 const OpHandle<MoeGemmW4a16Fn> kMoeGemmW4a16{"strix::moe_gemm_w4a16"};
+const OpHandle<MoeGemmW4a16Fn> kMoeGemmW4a16Lut16{"strix::moe_gemm_w4a16_lut16"};
 const OpHandle<MoeGemmW4a8Fn> kMoeGemmW4a8{"strix::moe_gemm_w4a8"};
 const OpHandle<void(CT, Tensor&, Tensor&)> kActQuantI8{"strix::moe_act_quant_i8"};
+const OpHandle<void(CT, Tensor&)> kHadamard128{"strix::hadamard128"};
+const OpHandle<void(Tensor&, CT, CT, COT, CT, COT, int64_t, c10::string_view, c10::string_view)>
+    kMoeDecode{"strix::moe_decode"};
 using MoeW4a8PairFn = void(Tensor&, Tensor&, CT, CT, CT, CT, CT, CT, CT, CT, COT, int64_t,
                            int64_t, int64_t, c10::string_view, bool);
 const OpHandle<MoeW4a8PairFn> kMoeW4a8Pair{"strix::moe_w4a8_pair"};
@@ -218,7 +222,8 @@ bool scale_dtype_ok(const Tensor& s) {
 // gates (gates_ok) pass: the floor, the w4 decode route, the w4a8 route, the
 // w4a16 tile. `group` is int(block_shape[1]) (the caller's gate checked it).
 Plan wna16_plan(CT x, CT w1, CT w2, COT s1, COT s2, CT topk_ids, int64_t group,
-                c10::string_view act, bool w4a8_on, bool w4_decode_on, bool gates_ok) {
+                c10::string_view act, bool w4a8_on, bool w4_decode_on, bool gates_ok,
+                bool hadamard128, bool lut16) {
   const std::pair<const char*, bool> checks[] = {
       {"2d", x.dim() == 2},
       {"act_dtype", x.scalar_type() == at::kBFloat16},
@@ -227,6 +232,8 @@ Plan wna16_plan(CT x, CT w1, CT w2, COT s1, COT s2, CT topk_ids, int64_t group,
       {"scales", s1.has_value() && s2.has_value() && scale_dtype_ok(*s1) && scale_dtype_ok(*s2)},
       {"w13_row", w1.size(2) % 8 == 0},
       {"w2_row", w2.size(2) % 8 == 0},
+      {"h128_k13", !hadamard128 || (x.dim() >= 2 && x.size(1) % 128 == 0)},
+      {"h128_inter", !hadamard128 || (w1.dim() >= 2 && (w1.size(1) / 2) % 128 == 0)},
   };
   std::string why;
   for (const auto& [name, ok] : checks) {
@@ -237,15 +244,18 @@ Plan wna16_plan(CT x, CT w1, CT w2, COT s1, COT s2, CT topk_ids, int64_t group,
   if (!why.empty() || !gates_ok) return {kWna16Triton, 0, 0, why};
   const int64_t num_tokens = x.size(0);
   const int64_t top_k = topk_ids.size(1);
-  if (w4_decode_on && kW4DecodeOk(num_tokens, group, act, x, w1, w2, *s1, *s2))
+  if (w4_decode_on && (!lut16 || group == 32 || group == 16) &&
+      kW4DecodeOk(num_tokens, group, act, x, w1, w2, *s1, *s2))
     return {kWna16W4Decode, 0, 0, ""};
   // Logical (n, k) is what the floor is keyed on; the weights hold K/2 bytes
-  // per row. Same floor as the bf16 path.
-  if (!(moe::call::min_rows_ok(num_tokens, w1.size(1), w1.size(2) * 2) &&
+  // per row. Same floor as the bf16 path. Rotated / LUT16 checkpoints cannot
+  // fall back to Triton (which expects unrotated uniform uint4 weights).
+  if (!hadamard128 && !lut16 &&
+      !(moe::call::min_rows_ok(num_tokens, w1.size(1), w1.size(2) * 2) &&
         moe::call::min_rows_ok(num_tokens * top_k, w2.size(1), w2.size(2) * 2)))
     return {kWna16Floor, 0, 0, kFloorWhy};
   const int64_t n = w1.size(1), k = w2.size(1);
-  if (w4a8_on && kW4a8Ok(num_tokens, group, n, k)) {
+  if (w4a8_on && !hadamard128 && !lut16 && kW4a8Ok(num_tokens, group, n, k)) {
     const moe::Blocks b = moe::call::w4a8_blocks();
     return {kWna16W4a8, b.bm, b.bn, ""};
   }
@@ -298,15 +308,34 @@ const Tensor& need(COT t, const char* name) {
 void wna16_run(CT cache2_in, CT cache3_in, CT x, CT w1, CT w2, CT s1, CT s2, COT sorted_ids,
                COT expert_ids, COT num_post, CT topk_weights, CT topk_ids, int64_t route,
                int64_t bm, int64_t bn, int64_t group, c10::string_view act, bool rw_on_input,
-               bool reduce_out) {
+               bool reduce_out, bool hadamard128, bool lut16) {
   if (route == kWna16W4Decode) {
     TORCH_CHECK_VALUE(!reduce_out, "moe_wna16_run: reduce_out requires the moe_w4a8_pair route");
-    moe::call::decode_pair(cache2_in, cache3_in, x, w1, w2, s1, s2, topk_weights, topk_ids, act,
-                           rw_on_input, "w4");
+    const c10::string_view mode = lut16 ? "w4_lut16" : "w4";
+    if (!hadamard128) {
+      moe::call::decode_pair(cache2_in, cache3_in, x, w1, w2, s1, s2, topk_weights, topk_ids, act,
+                             rw_on_input, mode);
+      return;
+    }
+    TORCH_CHECK_VALUE(topk_ids.dim() == 2, "moe_wna16_run: topk_ids must be [tokens, top_k]");
+    const int64_t top_k = topk_ids.size(1);
+    Tensor ids = topk_ids;
+    if (ids.scalar_type() != at::kInt || !ids.is_contiguous()) ids = ids.to(at::kInt).contiguous();
+    Tensor x_rot = at::empty_like(x);
+    kHadamard128(x, x_rot);
+    Tensor cache2 = cache2_in;
+    kMoeDecode(cache2, x_rot, w1, s1, ids, std::nullopt, top_k, mode, act);
+    kHadamard128(cache2, cache2);
+    std::optional<Tensor> weights;
+    if (!rw_on_input) weights = topk_weights.reshape(-1).to(at::kFloat).contiguous();
+    Tensor cache3 = cache3_in;
+    kMoeDecode(cache3, cache2, w2, s2, ids, weights, 1, mode, "none");
     return;
   }
   TORCH_CHECK_VALUE(route == kWna16W4a16 || route == kWna16W4a8, "moe_wna16_run: route ", route,
                     " runs no strix kernel");
+  TORCH_CHECK_VALUE(!(hadamard128 || lut16) || route != kWna16W4a8,
+                    "moe_wna16_run: w4a8 route does not support hadamard128 or lut16");
   const Tensor& srt = need(sorted_ids, "sorted_ids");
   const Tensor& eid = need(expert_ids, "expert_ids");
   const Tensor& npost = need(num_post, "num_post");
@@ -343,12 +372,17 @@ void wna16_run(CT cache2_in, CT cache3_in, CT x, CT w1, CT w2, CT s1, CT s2, COT
     kMoeGemmW4a8(cache3, qa2, sa2, w2, s2, srt, eid, npost, weights, 1, bm, bn, false, "silu");
     return;
   }
-  kMoeGemmW4a16(cache2, x, w1, s1, srt, eid, npost, std::nullopt, top_k, bm, bn, true, act,
-                group);
+  Tensor a_in = x;
+  if (hadamard128) {
+    a_in = at::empty_like(x);
+    kHadamard128(x, a_in);
+  }
+  const auto& gemm = lut16 ? kMoeGemmW4a16Lut16 : kMoeGemmW4a16;
+  gemm(cache2, a_in, w1, s1, srt, eid, npost, std::nullopt, top_k, bm, bn, true, act, group);
+  if (hadamard128) kHadamard128(cache2, cache2);
   std::optional<Tensor> weights;
   if (!rw_on_input) weights = topk_weights.reshape(-1).to(at::kFloat);
-  kMoeGemmW4a16(cache3, cache2, w2, s2, srt, eid, npost, weights, 1, bm, bn, false, "silu",
-                group);
+  gemm(cache3, cache2, w2, s2, srt, eid, npost, weights, 1, bm, bn, false, "silu", group);
 }
 
 // ---- op kernels -------------------------------------------------------------------
@@ -364,7 +398,8 @@ void bf16_run_op(const Tensor& cache2, const Tensor& cache3, CT x, CT w1, CT w2,
 void bf16_run_meta(const Tensor&, const Tensor&, CT, CT, CT, CT, CT, CT, CT, int64_t, int64_t,
                    int64_t, c10::string_view, bool) {}
 void wna16_run_meta(const Tensor&, const Tensor&, CT, CT, CT, CT, CT, COT, COT, COT, CT, CT,
-                    int64_t, int64_t, int64_t, int64_t, c10::string_view, bool, bool) {}
+                    int64_t, int64_t, int64_t, int64_t, c10::string_view, bool, bool, bool, bool) {
+}
 
 // strix._C constants: the routes the plans return.
 void add_py(pybind11::module_& m) {
@@ -401,7 +436,8 @@ TORCH_LIBRARY_FRAGMENT(strix, m) {
   // (with the tile).
   m.def(
       "moe_wna16_plan(Tensor x, Tensor w1, Tensor w2, Tensor? s1, Tensor? s2, Tensor topk_ids, "
-      "int group, str act, bool w4a8_on, bool w4_decode_on, bool gates_ok=True) "
+      "int group, str act, bool w4a8_on, bool w4_decode_on, bool gates_ok=True, "
+      "bool hadamard128=False, bool lut16=False) "
       "-> (int, int, int, str)");
   // The kernel calls of a WNA16 route; sorted_ids / expert_ids / num_post are
   // unused (None) on the decode route.
@@ -409,7 +445,8 @@ TORCH_LIBRARY_FRAGMENT(strix, m) {
       "moe_wna16_run(Tensor(a!) cache2, Tensor(b!) cache3, Tensor x, Tensor w1, Tensor w2, "
       "Tensor s1, Tensor s2, Tensor? sorted_ids, Tensor? expert_ids, Tensor? num_post, "
       "Tensor topk_weights, Tensor topk_ids, int route, int bm, int bn, int group, str act, "
-      "bool rw_on_input, bool reduce_out=False) -> ()");
+      "bool rw_on_input, bool reduce_out=False, bool hadamard128=False, "
+      "bool lut16=False) -> ()");
   // The w4a8 prefill route's gate (STRIX_DISABLE per call, the token floor
   // of moe_init, group 128, n and k multiples of 128).
   m.def("moe_w4a8_ok(int tokens, int group, int n, int k) -> bool");

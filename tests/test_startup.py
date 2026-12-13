@@ -4,6 +4,8 @@ size depends on changes it; nothing that varies between starts of one recipe
 does. CPU only."""
 
 import copy
+import ctypes
+import gc
 import sys
 import types
 from types import SimpleNamespace
@@ -501,3 +503,139 @@ def test_dense_w8_geometry_check_cache(monkeypatch, check_all):
             ((64, 128), torch.bfloat16),
             ((128, 256), torch.bfloat16),
         ]
+
+
+# -- renderer warmup memory release (strix-vllm 088f85a730 moved into the plugin)
+
+
+def _stub_vllm_renderers(monkeypatch):
+    class BaseRenderer:
+        def __init__(self, mm_processor=object(), done=False):
+            self.mm_processor = mm_processor
+            self._mm_warmup_done = done
+            self.warmup_calls = 0
+
+        def warmup_mm(self):
+            self.warmup_calls += 1
+            if self._mm_warmup_done:
+                return
+            if getattr(self, "boom", False):
+                raise RuntimeError("warmup failed")
+            try:
+                pass  # the warmup body (a no-op stand-in)
+            finally:
+                self._mm_warmup_done = True
+
+    base_mod = types.ModuleType("vllm.renderers.base")
+    base_mod.BaseRenderer = BaseRenderer
+    rend_pkg = types.ModuleType("vllm.renderers")
+    rend_pkg.__path__ = []
+    rend_pkg.base = base_mod
+    if "vllm" not in sys.modules:
+        vllm_pkg = types.ModuleType("vllm")
+        vllm_pkg.__path__ = []
+        monkeypatch.setitem(sys.modules, "vllm", vllm_pkg)
+    monkeypatch.setitem(sys.modules, "vllm.renderers", rend_pkg)
+    monkeypatch.setitem(sys.modules, "vllm.renderers.base", base_mod)
+    return BaseRenderer
+
+
+def _record_release(monkeypatch):
+    """Record _release_warmup_memory's gc.collect() and malloc_trim(0) calls."""
+    gc_calls = []
+    trim_calls = []
+    monkeypatch.setattr(gc, "collect", lambda: gc_calls.append(1))
+    monkeypatch.setattr(
+        ctypes,
+        "CDLL",
+        lambda name: SimpleNamespace(malloc_trim=lambda size: trim_calls.append((name, size))),
+    )
+    return gc_calls, trim_calls
+
+
+def test_patch_renderer_warmup_gc_trims_after_the_warmup(monkeypatch):
+    BaseRenderer = _stub_vllm_renderers(monkeypatch)
+    gc_calls, trim_calls = _record_release(monkeypatch)
+
+    startup._patch_renderer_warmup_gc()
+    r = BaseRenderer()
+    r.warmup_mm()
+
+    assert r.warmup_calls == 1  # the original ran
+    assert gc_calls == [1]
+    assert trim_calls == [("libc.so.6", 0)]
+    assert getattr(BaseRenderer.warmup_mm, "strix_wrapped", False)
+
+
+def test_patch_renderer_warmup_gc_is_idempotent(monkeypatch):
+    BaseRenderer = _stub_vllm_renderers(monkeypatch)
+    gc_calls, trim_calls = _record_release(monkeypatch)
+
+    startup._patch_renderer_warmup_gc()
+    startup._patch_renderer_warmup_gc()  # the second call must not re-wrap
+    r = BaseRenderer()
+    r.warmup_mm()
+
+    assert r.warmup_calls == 1
+    assert gc_calls == [1]
+    assert trim_calls == [("libc.so.6", 0)]
+
+
+def test_patch_renderer_warmup_gc_skips_done_and_text_only(monkeypatch):
+    BaseRenderer = _stub_vllm_renderers(monkeypatch)
+    gc_calls, trim_calls = _record_release(monkeypatch)
+
+    startup._patch_renderer_warmup_gc()
+    done = BaseRenderer(done=True)
+    done.warmup_mm()  # the original early-returns; nothing to trim
+    text = BaseRenderer(mm_processor=None)
+    text.warmup_mm()  # text-only: no tokenizer-pool copies
+    assert done.warmup_calls == 1 and text.warmup_calls == 1
+    assert not gc_calls and not trim_calls
+
+
+def test_patch_renderer_warmup_gc_propagates_warmup_errors(monkeypatch):
+    BaseRenderer = _stub_vllm_renderers(monkeypatch)
+    gc_calls, trim_calls = _record_release(monkeypatch)
+
+    startup._patch_renderer_warmup_gc()
+    r = BaseRenderer()
+    r.boom = True
+    with pytest.raises(RuntimeError):
+        r.warmup_mm()
+    assert not gc_calls and not trim_calls  # a failed warmup trims nothing
+
+
+def test_patch_renderer_warmup_gc_no_ops_when_the_module_moves_upstream(monkeypatch):
+    """A future vLLM rename of the renderers module must not break startup:
+    the failed import leaves register() unharmed."""
+    _stub_vllm_renderers(monkeypatch)  # ensures the vllm package exists
+    monkeypatch.setitem(sys.modules, "vllm.renderers", None)
+    monkeypatch.setitem(sys.modules, "vllm.renderers.base", None)
+    startup._patch_renderer_warmup_gc()  # no-op, no exception
+
+
+def test_patch_renderer_warmup_gc_no_ops_when_warmup_mm_is_renamed(monkeypatch):
+    BaseRenderer = _stub_vllm_renderers(monkeypatch)
+    del BaseRenderer.warmup_mm  # upstream renamed the method
+    startup._patch_renderer_warmup_gc()  # no-op, no exception
+
+
+@pytest.mark.parametrize("raise_on", ["cdll", "symbol"])
+def test_release_warmup_memory_suppresses_trim_errors(monkeypatch, raise_on):
+    gc_calls = []
+    monkeypatch.setattr(gc, "collect", lambda: gc_calls.append(1))
+    if raise_on == "cdll":
+        def no_libc(_name):
+            raise OSError("no libc.so.6")
+
+        monkeypatch.setattr(ctypes, "CDLL", no_libc)
+    else:
+        class _NoSymbol:
+            def __getattr__(self, _name):
+                raise AttributeError("malloc_trim")
+
+        monkeypatch.setattr(ctypes, "CDLL", lambda _name: _NoSymbol())
+
+    startup._release_warmup_memory()
+    assert gc_calls == [1]  # the collect ran; the trim error was suppressed

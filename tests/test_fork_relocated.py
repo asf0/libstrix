@@ -106,17 +106,3 @@ def test_hc_hook_on_upstream_module(monkeypatch):
     assert len(seen) == 1 and seen[0][2] == 4
     gate = torch.randn(3, 1024, device="cuda")
     assert hcm.hc_gate_mix(x, gate, 4) is gate and calls == ["orig"]
-
-
-def test_hc_hook_on_older_fork():
-    from strix_vllm import qwen4_exp
-
-    def unfused(x, lowrank, weight, hc_count):
-        return "unfused"
-
-    hc = types.SimpleNamespace(hc_up_gate_mix_impl=unfused)
-    hcm = types.SimpleNamespace()
-    qwen4_exp._install_hc_hook(hcm, hc)
-    assert hc.hc_up_gate_mix_impl is not unfused
-    x = torch.zeros(2, 64, dtype=torch.float32)  # not bf16: falls back
-    assert hc.hc_up_gate_mix_impl(x, x[:, :16], x[:16], 4) == "unfused"

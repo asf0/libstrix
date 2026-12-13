@@ -1,26 +1,29 @@
-# Qwen4-35B-A3B W8A8: int8 weights (one scale per output channel) and int8
-# activations per token for the routed and shared experts, attention and the
-# GDN projections; routers, hyper-connections, the QSA indexer, lm_head, MTP
-# and vision stay bf16. The n-gram table is int8 with one fp16 scale per row
-# (about 21 GB) in GPU memory. Converted from Qwen/Qwen4-35B-A3B without
-# calibration data by bench/model/quant_w8a8.py; the folder is not on the Hub.
-# Speculates with the checkpoint's own MTP head (MTP=<n> draft tokens per
-# step, MTP=0 for none). Defaults to GPU_UTIL=0.80 so XDNA2 NPU prefill via
-# int8 weight panels turns on automatically where available (STRIX_DISABLE=npu
-# to turn off).
+# Qwen4-35B-A3B Strix-W8 (calibrated int8 experts + Hadamard-128, FP8 n-gram
+# table; attention, GDN, shared experts, routers, hyper-connections, MTP and
+# vision stay bf16), running with native bf16-activation W8A16 int8 MoE
+# kernels (STRIX_MOE_INT8_W8A16=1). asf0/Qwen4-35B-A3B-Strix-W8 on the Hub,
+# converted from Qwen/Qwen4-35B-A3B by bench/model/quant_w8a8.py (--calib
+# --hadamard128 --table-from Qwen/Qwen4-35B-A3B-FP8). Speculates with the
+# checkpoint's own MTP head (MTP=<n> draft tokens per step, MTP=0 for none).
+# Defaults to GPU_UTIL=0.80 so XDNA2 NPU prefill turns on automatically where
+# available (STRIX_DISABLE=npu to turn off). The docs/docker.md row (weights,
+# KV cache, KV tokens, 131k requests) comes from this recipe's smoke log at
+# GPU_UTIL=0.85.
 #
-#   docker compose -f qwen4-35b-a3b-w8a8.yaml up -d
+#   docker compose -f qwen4-35b-a3b-int8.yaml up -d
 #
 # Overrides go in .env (see .env.example) or the shell.
 services:
-  qwen4-35b-a3b-w8a8:
+  qwen4-35b-a3b-int8:
     extends:
       file: common.yaml
       service: strix
     environment:
       MTP: ${MTP:-2}
+      HF_REPO: asf0/Qwen4-35B-A3B-Strix-W8
+      STRIX_MOE_INT8_W8A16: ${STRIX_MOE_INT8_W8A16:-1}
     command:
-      - /models/Qwen4-35B-A3B-W8A8
+      - /models/Qwen4-35B-A3B-Strix-W8
       # The checkpoint's own Qwen4Tokenizer (remote code, tiktoken); vLLM picks
       # the qwen4 tokenizer mode and its native chat encoder from qwen4_moe.
       - --trust-remote-code

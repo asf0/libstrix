@@ -796,16 +796,16 @@ def install_step_capture(cls) -> None:
     cls.prepare_attn = prepare_attn
 
 
-_VALID_MODES = ("auto", "unsplit", "banks", "banks3")
+_VALID_MODES = ("auto", "banks", "banks3")
 
 
 def mode(hidden_size: int | None = None) -> str:
-    """STRIX_NPU_QWEN4_MODE parsed: 'unsplit', 'banks', 'banks3', or 'auto'
+    """STRIX_NPU_QWEN4_MODE parsed: 'banks', 'banks3', or 'auto'
     (default: 'banks3' for hidden_size == 2048 such as Qwen4-35B-A3B, 'banks'
     for hidden_size == 2560 such as Qwen3.8-Flash-Next)."""
     raw = os.environ.get("STRIX_NPU_QWEN4_MODE", "auto").strip().lower() or "auto"
     if raw not in _VALID_MODES:
-        raise ValueError(f"STRIX_NPU_QWEN4_MODE: unknown {raw!r}; use auto, unsplit, banks, or banks3")
+        raise ValueError(f"STRIX_NPU_QWEN4_MODE: unknown {raw!r}; use auto, banks, or banks3")
     if raw == "auto" and hidden_size is not None:
         return "banks3" if hidden_size == 2048 else "banks"
     return raw
@@ -830,12 +830,6 @@ def register() -> None:
     def patched(self, input_ids, positions, intermediate_tensors=None, inputs_embeds=None, **kwargs):
         inner = self.language_model.model
         m = mode(int(inner.config.hidden_size))
-        if m == "unsplit":
-            from strix_vllm import qwen4_unsplit_npu
-
-            return qwen4_unsplit_npu.maybe_forward(
-                self, inner, orig, input_ids, positions, intermediate_tensors, inputs_embeds, **kwargs
-            )
         if m == "banks3":
             from strix_vllm import qwen4_banks3_npu
 
@@ -903,12 +897,6 @@ def register() -> None:
     def patched_causal(self, input_ids, positions, intermediate_tensors=None, inputs_embeds=None, **kwargs):
         inner = self.model
         m = mode(int(inner.config.hidden_size))
-        if m == "unsplit":
-            from strix_vllm import qwen4_unsplit_npu
-
-            return qwen4_unsplit_npu.maybe_forward(
-                self, inner, causal_orig, input_ids, positions, intermediate_tensors, inputs_embeds, **kwargs
-            )
         if m == "banks3":
             from strix_vllm import qwen4_banks3_npu
 

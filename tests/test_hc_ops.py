@@ -89,7 +89,9 @@ def _ref_grouped_gemma_rmsnorm(
 
 def _try_hc_triton():
     """Return a namespace of unwrapped Triton functions from
-    `vllm.models.qwen4_exp.amd.ops.hc` if importable, else None."""
+    `vllm.models.qwen4_exp.amd.ops.hc` if importable, else None. The fork
+    exposes the public wrappers (the private `_hc_*` aliases were removed
+    upstream); `_unwrap` peels a strix rebind when the plugin is installed."""
     try:
         mod = importlib.import_module(ho.HC_MODULE)
     except Exception:
@@ -101,10 +103,10 @@ def _try_hc_triton():
         return fn
 
     return types.SimpleNamespace(
-        _hc_silu=_unwrap(mod._hc_silu),
-        _hc_gate_mix=_unwrap(mod._hc_gate_mix),
-        _hc_combine=_unwrap(mod._hc_combine),
-        _grouped_gemma_rmsnorm=_unwrap(mod._grouped_gemma_rmsnorm),
+        hc_silu=_unwrap(mod.hc_silu),
+        hc_gate_mix=_unwrap(mod.hc_gate_mix),
+        hc_combine=_unwrap(mod.hc_combine),
+        grouped_gemma_rmsnorm=_unwrap(mod.grouped_gemma_rmsnorm),
     )
 
 
@@ -442,7 +444,7 @@ def test_gpu_hc_silu_vectorized(low, nd, m):
 
     triton_hc = _try_hc_triton()
     if triton_hc is not None and m > 0:
-        t_ref = triton_hc._hc_silu(x, 4)
+        t_ref = triton_hc.hc_silu(x, 4)
         assert _bits_equal(out, t_ref), "hc_silu_bf16 must match Triton _hc_silu bitwise"
 
 
@@ -467,7 +469,7 @@ def test_gpu_hc_silu_scalar_unaligned_and_extremes(dim, hc_count):
 
     triton_hc = _try_hc_triton()
     if triton_hc is not None:
-        t_ref = triton_hc._hc_silu(x, hc_count)
+        t_ref = triton_hc.hc_silu(x, hc_count)
         assert _bits_equal(out, t_ref), "unaligned hc_silu_bf16 must match Triton bitwise"
 
 
@@ -487,7 +489,7 @@ def test_gpu_hc_gate_mix(hc_dim, m):
 
     triton_hc = _try_hc_triton()
     if triton_hc is not None and m > 0:
-        t_ref = triton_hc._hc_gate_mix(x, gate, hc_count)
+        t_ref = triton_hc.hc_gate_mix(x, gate, hc_count)
         assert _bits_equal(out, t_ref), "hc_gate_mix_bf16 must match Triton bitwise"
 
 
@@ -507,7 +509,7 @@ def test_gpu_hc_gate_mix_general_counts(hc_count, hc_dim):
 
     triton_hc = _try_hc_triton()
     if triton_hc is not None:
-        t_ref = triton_hc._hc_gate_mix(x, gate, hc_count)
+        t_ref = triton_hc.hc_gate_mix(x, gate, hc_count)
         assert _bits_equal(out, t_ref), "hc_gate_mix_bf16 general hc_count must match Triton bitwise"
 
 
@@ -530,7 +532,7 @@ def test_gpu_hc_combine(hc_dim, low, nd, m):
 
     triton_hc = _try_hc_triton()
     if triton_hc is not None and m > 0:
-        t_ref = triton_hc._hc_combine(res, blk, inj, hc_count)
+        t_ref = triton_hc.hc_combine(res, blk, inj, hc_count)
         assert _bits_equal(out, t_ref), "hc_combine_bf16 must match Triton bitwise"
 
 
@@ -553,7 +555,7 @@ def test_gpu_hc_combine_general_counts_and_odd_inj_slice(hc_count, hc_dim):
 
     triton_hc = _try_hc_triton()
     if triton_hc is not None:
-        t_ref = triton_hc._hc_combine(res, blk, inj, hc_count)
+        t_ref = triton_hc.hc_combine(res, blk, inj, hc_count)
         assert _bits_equal(out, t_ref), "hc_combine_bf16 odd-slice must match Triton bitwise"
 
 
@@ -574,7 +576,7 @@ def test_gpu_grouped_gemma_rmsnorm(group_dim, shared, m):
 
     triton_hc = _try_hc_triton()
     if triton_hc is not None and m > 0:
-        t_ref = triton_hc._grouped_gemma_rmsnorm(x, w, EPS, num_groups)
+        t_ref = triton_hc.grouped_gemma_rmsnorm(x, w, EPS, num_groups)
         _assert_bf16_close(out, t_ref, max_ulp=1)
 
 
@@ -598,7 +600,7 @@ def test_gpu_grouped_gemma_rmsnorm_wave_tiers_and_extremes(group_dim, num_groups
 
     triton_hc = _try_hc_triton()
     if triton_hc is not None:
-        t_ref = triton_hc._grouped_gemma_rmsnorm(x, w, EPS, num_groups)
+        t_ref = triton_hc.grouped_gemma_rmsnorm(x, w, EPS, num_groups)
         _assert_bf16_close(out, t_ref, max_ulp=1)
 
 

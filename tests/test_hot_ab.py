@@ -17,18 +17,18 @@ CANDIDATES = sorted(
     p for p in (ROOT / "bench" / "model" / "hot_candidates").glob("*.py")
     if not p.name.startswith("_")
 )
-TARGET = "bench-inkling-2-mini"
+TARGET = "inkling-2-mini-dflash2"
 
 
 def test_recipe_kwargs():
     kwargs, env = util.recipe_llm_kwargs(TARGET, {})
     assert kwargs["model"] == "/models/Inkling-2-Mini"
     assert kwargs["kv_cache_dtype"] == "int8_per_token_head"
-    assert kwargs["max_model_len"] == 32768
-    assert kwargs["max_num_seqs"] == 4
+    assert kwargs["max_model_len"] == 131072
+    assert kwargs["max_num_seqs"] == 8
     assert kwargs["max_num_batched_tokens"] == 8192
-    assert kwargs["gpu_memory_utilization"] == pytest.approx(0.80)
-    assert kwargs["speculative_config"]["method"] == "dspark"
+    assert kwargs["gpu_memory_utilization"] == pytest.approx(0.75)
+    assert kwargs["speculative_config"]["method"] == "dflash"
     assert env["STRIX_INKLING2_W4"] == "1"
     assert "STRIX_DISABLE" not in env  # empty values are dropped
 
@@ -57,7 +57,7 @@ def test_recipe_mtp_replaces_speculative_config():
     assert kwargs["speculative_config"] == {"method": "mtp", "num_speculative_tokens": 3}
     assert env["MTP"] == "3"
     kwargs, _ = util.recipe_llm_kwargs(TARGET + ":MTP=0", {})
-    assert kwargs["speculative_config"]["method"] == "dspark"
+    assert kwargs["speculative_config"]["method"] == "dflash"
 
 
 def test_recipe_base_env_and_ignored_flags():
@@ -127,15 +127,15 @@ def test_recipe_new_flags_and_replayssm(tmp_path):
     assert "speculative_config" not in kwargs_nospec
     assert "use_replayssm" not in kwargs_nospec
 
-    kwargs_g4, _ = util.recipe_llm_kwargs("gemma-4-31b-mxfp4", {})
-    assert kwargs_g4["language_model_only"] is True
     kwargs_fn, _ = util.recipe_llm_kwargs("qwen3.8-flash-next-dflash2", {})
     assert kwargs_fn["kv_cache_memory_bytes"] == 9234179686
     assert "use_replayssm" not in kwargs_fn
 
     r = tmp_path / "r.yaml"
-    r.write_text("services:\n  r:\n    command: [/models/M, --use-replayssm]\n")
-    assert util.recipe_llm_kwargs(str(r), {})[0]["use_replayssm"] is True
+    r.write_text("services:\n  r:\n    command: [/models/M, --use-replayssm, --language-model-only]\n")
+    r_kwargs, _ = util.recipe_llm_kwargs(str(r), {})
+    assert r_kwargs["use_replayssm"] is True
+    assert r_kwargs["language_model_only"] is True
 
 
 def test_session_gpu_util_clears_kv_cache_memory_bytes(monkeypatch):
@@ -909,13 +909,13 @@ def test_job_paths_resolve_against_the_checkout(tmp_path):
 def test_submit_refuses_engine_flags_and_serve_refuses_job_flags(tmp_path, capsys):
     hot_ab = _hot_ab()
     with pytest.raises(SystemExit) as e:
-        hot_ab.main(["--submit", str(tmp_path), "--recipe", "raon-1-mini",
+        hot_ab.main(["--submit", str(tmp_path), "--recipe", "raon-1-mini-dflash2",
                      "--gpu-util", "0.6", "--out", "x.json"])
     assert e.value.code == 2
     err = capsys.readouterr().err
     assert "--recipe, --gpu-util: engine settings" in err and "--serve" in err
     with pytest.raises(SystemExit) as e:
-        hot_ab.main(["--serve", str(tmp_path), "--recipe", "raon-1-mini", "--rounds", "3"])
+        hot_ab.main(["--serve", str(tmp_path), "--recipe", "raon-1-mini-dflash2", "--rounds", "3"])
     assert e.value.code == 2
     assert "--rounds: per-run settings; give them to --submit" in capsys.readouterr().err
     assert not (tmp_path / "queue").exists()
@@ -1105,7 +1105,7 @@ def test_server_heartbeat(tmp_path, monkeypatch):
     monkeypatch.setattr(util, "HEARTBEAT_S", 0.01)
     spool = util.Spool(tmp_path)
     spool.create()
-    server = hot_ab.Server(spool, "raon-1-mini", 900)
+    server = hot_ab.Server(spool, "raon-1-mini-dflash2", 900)
     first = spool.server()["heartbeat"]
     assert spool.alive()[0] and spool.server()["state"] == "starting"
     import time
@@ -1579,7 +1579,7 @@ def test_primary_checked_without_sequential_options(tmp_path, capsys):
     # the one-shot run stops before the engine starts
     hot_ab = _hot_ab()
     with pytest.raises(SystemExit) as e:
-        hot_ab.main(["--recipe", "raon-1-mini", "--out", str(tmp_path / "x.json"),
+        hot_ab.main(["--recipe", "raon-1-mini-dflash2", "--out", str(tmp_path / "x.json"),
                      "--workload", "prefill", "--primary", "decode_tok_s_b1_ctx2048"])
     assert "--primary decode_tok_s_b1_ctx2048: not a metric of this workload" in str(e.value.code)
     # and at run time, without a draft, accept_* is refused before any round
@@ -1743,7 +1743,7 @@ def test_one_shot_missing_hip_library_stops_before_the_engine(tmp_path):
     hot_ab = _hot_ab()
     _, copy = _hip_root(tmp_path)
     with pytest.raises(SystemExit) as e:
-        hot_ab.main(["--recipe", "raon-1-mini", "--arm", "baseline", "--arm", f"m={copy}",
+        hot_ab.main(["--recipe", "raon-1-mini-dflash2", "--arm", "baseline", "--arm", f"m={copy}",
                      "--out", str(tmp_path / "x.json")])
     assert "hot_hip_build.py --op inkling_rel_attn_decode" in str(e.value.code)
 

@@ -19,7 +19,17 @@ llm-compressor W8A8 exports (e.g. Avesed/Qwen3.6-35B-A3B-INT8-W8A8):
   FusedMoE compressed-tensors loader reads them.
 - n-gram (PLE) table shards `...ngram_embedding.shard_K.weight`: int8 rows
   with one fp16 scale per row (`shard_K.weight_scale` [rows, 1]), marked in
-  config.json as `text_config.ple_embedding_dtype = "int8"`.
+  config.json as `text_config.ple_embedding_dtype = "int8"`. `--table-from
+  DIR` takes the table from another checkpoint that already holds int8
+  shards instead (symlinking the files that hold nothing but table shards,
+  copying the rest of the table into `model-ngram-extra.safetensors`), the
+  same way as quant_w4a16.py.
+- `--calib DIR` (capture_moe_inputs.py output) replaces the data-free expert
+  clip search with the calibrated W8A8 of smooth_w8a8_experts.layer: the
+  SwiGLU up / down pair is SmoothQuant-folded and both halves are quantized
+  per channel against the captured prefill inputs (--device, --shrink-k,
+  --no-smooth, --no-h-scale), writing per-layer stats to
+  `quant_diagnostics.json`.
 - everything else is copied bit for bit and named in the `ignore` list.
 
 Memory: tensors are read with pread (one tensor, or one expert, at a time),
@@ -42,6 +52,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 import torch
+
+sys.path.insert(0, str(Path(__file__).resolve().parent))
 
 GiB = 1 << 30
 CLIP_RATIOS = (1.0, 0.975, 0.95, 0.925, 0.9, 0.875, 0.85, 0.8)
@@ -450,7 +462,11 @@ class StreamWriter:
 class Producer:
     """Makes output tensors from their sources, caching per-source results."""
 
-    def __init__(self, reader: Reader, low: float, high: float) -> None:
+    def __init__(self, reader: Reader, low: float, high: float,
+                 calib: Path | None = None, src: dict | None = None,
+                 device: str = "cuda", shrink_k: float = 128.0,
+                 smooth: bool = True, h_scale: bool = True,
+                 hadamard: int = 0) -> None:
         self.reader = reader
         self.low, self.high = low, high
         self._key = None
@@ -458,8 +474,62 @@ class Producer:
         self.ngram_scales: dict[str, torch.Tensor] = {}
         self.ngram_amax_min = float("inf")
         self.stats = {"linear": 0, "expert": 0, "ngram_rows": 0, "copy_bytes": 0}
+        self.calib, self.src, self.device = calib, src or {}, device
+        self.shrink_k, self.smooth, self.h_scale = shrink_k, smooth, h_scale
+        self.hadamard = hadamard
+        self.layer_stats: dict[int, dict] = {}
+        self._layer = None  # (layer, {(tensor name, expert): val})
+        if calib is not None:
+            self.meta = json.loads((calib / "meta.json").read_text())
+
+    def _calibrated(self, o: OutTensor) -> dict:
+        """Calibrated W8A8 of the whole layer of o (gate / up and down
+        together), once."""
+        import numpy as np
+
+        import smooth_w8a8_experts
+
+        layer = int(re.search(r"\.layers\.(\d+)\.", o.src.name).group(1))
+        if self._layer is None or self._layer[0] != layer:
+            self._layer = None
+            wait_for_memory(self.low, self.high)
+            base = o.src.name.rsplit(".", 1)[0]
+            t13, t2 = self.src[base + ".gate_up_proj"], self.src[base + ".down_proj"]
+            w13 = self.reader.read(t13).view(torch.bfloat16).view(*t13.shape)
+            w2 = self.reader.read(t2).view(torch.bfloat16).view(*t2.shape)
+            m = self.meta["layers"][str(layer)]
+            if m["w1"][0] != t13.shape[0]:
+                raise ValueError(f"layer {layer}: calibration w1 {m['w1']} vs {t13.shape}")
+            hdim, top_k = t13.shape[2], m["top_k"]
+            x = torch.from_numpy(np.fromfile(self.calib / f"x_{layer}.bin", dtype=np.int16))
+            x = x.view(torch.bfloat16).view(-1, hdim)
+            ids = torch.from_numpy(np.fromfile(self.calib / f"ids_{layer}.bin", dtype=np.int16))
+            ids = ids.view(-1, top_k)
+            t0 = time.time()
+            q13, s13, q2, s2, counts, stats = smooth_w8a8_experts.layer(
+                w13, w2, x, ids, self.device, shrink_k=self.shrink_k,
+                smooth=self.smooth, h_scale=self.h_scale, hadamard=self.hadamard)
+            self.layer_stats[layer] = stats
+            n13 = t13.shape[1]
+            vals = {}
+            for e in range(t13.shape[0]):
+                vals[(t13.name, e)] = {
+                    "gate": (q13[e, : n13 // 2], s13[e, : n13 // 2]),
+                    "up": (q13[e, n13 // 2 :], s13[e, n13 // 2 :]),
+                }
+                vals[(t2.name, e)] = {"down": (q2[e], s2[e])}
+            log(f"layer {layer}: W8A8 calibration in {time.time() - t0:.1f} s, "
+                f"{x.shape[0]} tokens, experts with no tokens {stats['zero_experts']}, "
+                f"min / median tokens {stats['min_tokens']} / {stats['median_tokens']}, "
+                f"gate_up / down rel err {stats['gate_up_rel_mse']:.4f} / "
+                f"{stats['down_rel_mse']:.4f}, smooth alpha {stats['smooth_alpha_mean']:.3f}")
+            self._layer = (layer, vals)
+            self.stats["expert"] += 2 * t13.shape[0]
+        return self._layer[1][(o.src.name, o.expert)]
 
     def _expert(self, o: OutTensor) -> dict:
+        if self.calib is not None:
+            return self._calibrated(o)
         key = (o.src.name, o.expert)
         if self._key != key:
             wait_for_memory(self.low, self.high)
@@ -590,6 +660,19 @@ def main() -> None:
     ap.add_argument("--src", required=True, type=Path)
     ap.add_argument("--dst", required=True, type=Path)
     ap.add_argument("--rules", default="qwen4", choices=sorted(RULES))
+    ap.add_argument("--calib", type=Path,
+                    help="capture_moe_inputs.py output: calibrated W8A8 with these inputs instead of data-free")
+    ap.add_argument("--device", default="cuda", help="device of the calibration math (--calib)")
+    ap.add_argument("--shrink-k", type=float, default=128.0,
+                    help="cold-expert Hessian diagonal shrinkage constant (0 disables)")
+    ap.add_argument("--no-smooth", action="store_true",
+                    help="disable SwiGLU up/down SmoothQuant channel folding")
+    ap.add_argument("--no-h-scale", action="store_true",
+                    help="disable activation-weighted per-channel scale search")
+    ap.add_argument("--hadamard", type=int, default=0, choices=(0, 128),
+                    help="apply orthogonal 128-pt Hadamard rotation to routed experts (implies --no-smooth)")
+    ap.add_argument("--table-from", type=Path,
+                    help="checkpoint to take the n-gram table from (default: --src)")
     ap.add_argument("--threads", type=int, default=8)
     ap.add_argument("--shard-gb", type=float, default=SHARD_BYTES / 1e9)
     ap.add_argument("--min-avail", type=float, default=25.0, help="GiB; pause below")
@@ -603,22 +686,74 @@ def main() -> None:
     rules = RULES[args.rules]
     t_start = time.time()
     src_tensors = list_tensors(args.src)
+    # --table-from: the n-gram table comes from another checkpoint that
+    # already holds int8 shards. Files holding nothing but table shards are
+    # symlinked, the table tensors in mixed files are copied as they are into
+    # one extra file, and the source's own table shards are not re-quantized.
+    table_tensors: list[SrcTensor] | None = None
+    link_files: list[str] = []
+    extra_stream: list[OutTensor] = []
+    if args.table_from is not None:
+        table_tensors = list_tensors(args.table_from)
+        table_ngram = [t for t in table_tensors if "ngram_embedding" in t.name]
+        if table_ngram:
+            by_file: dict[str, list[SrcTensor]] = {}
+            for t in table_tensors:
+                by_file.setdefault(t.path, []).append(t)
+            link_files = sorted(
+                p for p, ts in by_file.items()
+                if all("ngram_embedding" in t.name for t in ts)
+            )
+            link_set = set(link_files)
+            extra_stream = [
+                OutTensor(t.name, t.dtype, t.shape, t, "copy")
+                for t in table_ngram
+                if t.path not in link_set
+            ]
+            src_tensors = [t for t in src_tensors if "ngram_embedding" not in t.name]
+        else:
+            log("--table-from: no n-gram table in the table checkpoint; using --src")
+            table_tensors = None
     main_s, ngram_w, ngram_s = plan(src_tensors, rules)
     limit = int(args.shard_gb * 1e9)
-    groups = [("ngram", f) for f in pack(ngram_w, limit)]
+    groups: list[tuple[str, OutFile]] = []
+    if extra_stream:
+        groups.append(("ngram-extra", OutFile(extra_stream)))
+    groups += [("ngram", f) for f in pack(ngram_w, limit)]
     groups += [("scales", f) for f in pack(ngram_s, limit)]
-    groups += [("main", f) for f in pack(main_s, limit)]
+    main_files = pack(main_s, limit)
+    groups += [("main", f) for f in main_files]
     n = len(groups)
-    names = [f"model-{i + 1:05d}-of-{n:05d}.safetensors" for i in range(n)]
+    if table_tensors is not None:
+        # The main files get their own numbering so they never collide with
+        # the symlinked table files (model-00001-of-00017.safetensors ...).
+        names, m = [], 0
+        for kind, _ in groups:
+            if kind == "ngram-extra":
+                names.append("model-ngram-extra.safetensors")
+            else:
+                m += 1
+                names.append(
+                    f"model-w8a8-{m:05d}-of-{len(main_files):05d}.safetensors"
+                )
+    else:
+        names = [f"model-{i + 1:05d}-of-{n:05d}.safetensors" for i in range(n)]
     total = sum(f.nbytes for _, f in groups)
+    linked = (
+        sum(t.nbytes for t in table_tensors if t.path in set(link_files))
+        if table_tensors is not None
+        else 0
+    )
     counts: dict[str, int] = {}
     for t in src_tensors:
         a = classify(t.name, rules)
         counts[a] = counts.get(a, 0) + 1
     log(
         f"{len(src_tensors)} source tensors {counts}; {n} output files, "
-        f"{total / 1e9:.2f} GB; rules {args.rules}; MemAvailable "
-        f"{mem_available():.1f} GiB"
+        f"{total / 1e9:.2f} GB written"
+        + (f", {len(link_files)} files ({linked / 1e9:.2f} GB) linked"
+           if table_tensors is not None else "")
+        + f"; rules {args.rules}; MemAvailable {mem_available():.1f} GiB"
     )
     if args.dry_run:
         for (kind, f), name in zip(groups, names):
@@ -631,12 +766,29 @@ def main() -> None:
                 "...",
                 f.tensors[-1].name,
             )
+        for p in link_files:
+            print("link", p)
         return
 
     args.dst.mkdir(parents=True, exist_ok=True)
     reader = Reader()
-    prod = Producer(reader, args.min_avail, args.resume_avail)
+    smooth = (not args.no_smooth) and (args.hadamard == 0)
+    prod = Producer(reader, args.min_avail, args.resume_avail,
+                    calib=args.calib, src={t.name: t for t in src_tensors},
+                    device=args.device, shrink_k=args.shrink_k,
+                    smooth=smooth, h_scale=not args.no_h_scale,
+                    hadamard=args.hadamard)
     weight_map: dict[str, str] = {}
+    for p in link_files:
+        name = Path(p).name
+        link = args.dst / name
+        target = os.path.relpath(Path(p).resolve(), args.dst.resolve())
+        if link.is_symlink() or link.exists():
+            link.unlink()
+        link.symlink_to(target)
+        for t in table_tensors:
+            if t.path == p:
+                weight_map[t.name] = name
     for i, ((kind, f), name) in enumerate(zip(groups, names)):
         path = args.dst / name
         for t in f.tensors:
@@ -674,7 +826,7 @@ def main() -> None:
 
     # Index, config, other files.
     index = {
-        "metadata": {"total_size": total},
+        "metadata": {"total_size": total + linked},
         "weight_map": dict(sorted(weight_map.items())),
     }
     (args.dst / "model.safetensors.index.json").write_text(
@@ -682,8 +834,22 @@ def main() -> None:
     )
     cfg = json.loads((args.src / "config.json").read_text())
     cfg["quantization_config"] = quantization_config(ignore_list(src_tensors, rules))
+    if args.hadamard == 128:
+        cfg["strix_expert_hadamard"] = 128
+        cfg.setdefault("text_config", cfg)["strix_expert_hadamard"] = 128
     if ngram_w:
         (cfg.get("text_config") or cfg)["ple_embedding_dtype"] = "int8"
+    elif table_tensors is not None:
+        # The table is symlinked / copied as-is from the table checkpoint;
+        # its dtype is whatever that checkpoint marks (int8 shards expected).
+        dtype = "int8"
+        tcfg_path = args.table_from / "config.json"
+        if tcfg_path.exists():
+            tcfg = json.loads(tcfg_path.read_text())
+            dtype = (tcfg.get("text_config") or tcfg).get(
+                "ple_embedding_dtype", "int8"
+            )
+        (cfg.get("text_config") or cfg)["ple_embedding_dtype"] = dtype
     (args.dst / "config.json").write_text(json.dumps(cfg, indent=2) + "\n")
     for p in args.src.iterdir():
         # .cache holds the source's download metadata (hf_hub), not model files.
@@ -702,9 +868,17 @@ def main() -> None:
             shutil.copytree(p, dst, dirs_exist_ok=True)
         else:
             shutil.copy2(p, dst)
+    if args.calib is not None and prod.layer_stats:
+        (args.dst / "quant_diagnostics.json").write_text(json.dumps({
+            "shrink_k": args.shrink_k,
+            "smooth": smooth,
+            "h_scale": not args.no_h_scale,
+            "hadamard": args.hadamard,
+            "layers": {str(k): prod.layer_stats[k] for k in sorted(prod.layer_stats)},
+        }, indent=2) + "\n")
     log(
-        f"done in {time.time() - t_start:.0f} s: {total / 1e9:.2f} GB, stats "
-        f"{prod.stats}, n-gram row absmax min {prod.ngram_amax_min:.4g}"
+        f"done in {time.time() - t_start:.0f} s: {total / 1e9:.2f} GB written, "
+        f"stats {prod.stats}, n-gram row absmax min {prod.ngram_amax_min:.4g}"
     )
 
 

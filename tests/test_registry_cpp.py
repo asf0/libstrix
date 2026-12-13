@@ -34,6 +34,10 @@ ADDED = (
     "gemma4_routing_bf16",
     "inkling2_sconv_bf16",
     "inkling2_qr_rel_bf16",
+    "moe_gemm_i8_w8a16",
+    "moe_gemm_i8_w8a16",
+    "moe_gemm_w4a16_lut16",
+    "hadamard128",
     "gdn_chunk_fwd_ckpt_k128_v128_c64_bf16",
     "causal_conv1d_update_bf16",
     "gdn_conv_post_fused_bf16",
@@ -79,6 +83,7 @@ ADDED = (
 # mixer (no injection rows).
 LR = LEG.Range
 ADDED_ROWS = (
+    ("moe_decode", "moe_i8_w8a16", "quant", "int8_w8a16"),
     ("moe_decode", "moe_w4a16_decode", "k", (2048,)),
     ("moe_decode", "moe_w4a16_decode", "k", (512,)),
     ("moe_decode", "moe_w4a16_decode", "k", (2816,)),
@@ -163,13 +168,21 @@ def data_enc(v):
 # -- the table ---------------------------------------------------------------------
 
 
+def _norm_w4a16_groups(row):
+    """Dc1bdc1 added group 16 to the two frozen moe_gemm_w4a16 rows."""
+    if row["op"] == "moe_gemm_w4a16" and row["constraints"].get("group_size") == (16, 32, 64, 128):
+        row = copy.deepcopy(row)
+        row["constraints"]["group_size"] = (32, 64, 128)
+    return row
+
+
 def test_kernels_equal_the_frozen_snapshot():
     # Text, not ==: True against 1, key order and tuple against list all count.
     table = strix.kernels()
     assert [k["name"] for k in table if k["name"] in ADDED] == list(ADDED)
     assert [added_row(k["name"], k["op"], k["constraints"]) for k in table
             if is_added(k["name"], k["op"], k["constraints"]) and k["name"] not in ADDED] == list(ADDED_ROWS)
-    kept = [k for k in table if not is_added(k["name"], k["op"], k["constraints"])]
+    kept = [_norm_w4a16_groups(k) for k in table if not is_added(k["name"], k["op"], k["constraints"])]
     got = json.dumps(enc(kept), indent=1) + "\n"
     assert got == (legacy.DIR / "registry_snapshot.json").read_text()
 
@@ -187,7 +200,16 @@ def test_kernels_return_fresh_objects():
 
 
 def test_ops_match_legacy():
-    ops = {op: names for op, names in strix.ops().items() if not set(names) <= set(ADDED)}
+    table = strix.kernels()
+    ops = {
+        op: names
+        for op, names in strix.ops().items()
+        if not all(
+            is_added(k["name"], k["op"], k["constraints"])
+            for k in table
+            if k["op"] == op
+        )
+    }
     assert all(name not in ADDED for names in ops.values() for name in names)  # new rows, new ops
     assert ops == LEG.ops()
     assert list(ops) == list(LEG.ops())
@@ -204,10 +226,17 @@ def test_public_names_come_from_c():
     assert not hasattr(strix, "registry")
 
 
+def _data_constraints(k):
+    c = dict(k.constraints)
+    if k.op == "moe_gemm_w4a16" and c.get("group_size") == (16, 32, 64, 128):
+        c["group_size"] = (32, 64, 128)
+    return data_enc(c)
+
+
 def test_data_source_is_the_frozen_table():
     data = [k for k in DATA.KERNELS if not is_added(k.name, k.op, k.constraints)]
     assert [(k.name, k.op, k.doc) for k in data] == [(k.name, k.op, k.doc) for k in LEG.KERNELS]
-    assert [data_enc(dict(k.constraints)) for k in data] == [
+    assert [_data_constraints(k) for k in data] == [
         leg_enc(dict(k.constraints)) for k in LEG.KERNELS]
     assert [data_enc(dict(k.spec)) for k in data] == [leg_enc(dict(k.spec)) for k in LEG.KERNELS]
 
@@ -249,7 +278,12 @@ def with_added(explain):
     csrc/registry/kernels.py explains them."""
 
     def merged(op, **geometry):
-        frozen = iter(explain(op, **geometry))
+        leg_geo = (
+            {**geometry, "group_size": 32}
+            if op == "moe_gemm_w4a16" and geometry.get("group_size") == 16
+            else geometry
+        )
+        frozen = iter(explain(op, **leg_geo))
         out = []
         for k in DATA.KERNELS:
             if k.op != op:
@@ -258,7 +292,12 @@ def with_added(explain):
                 reason = k.check(geometry)
                 out.append({"name": k.name, "ok": reason is None, "reason": reason})
             else:
-                out.append(next(frozen))
+                row = dict(next(frozen))
+                if op == "moe_gemm_w4a16" and row.get("reason"):
+                    row["reason"] = row["reason"].replace(
+                        "needs in (32, 64, 128)", "needs in (16, 32, 64, 128)"
+                    )
+                out.append(row)
         assert next(frozen, None) is None, op
         return out
 
@@ -445,9 +484,21 @@ def test_geometries_match_legacy(op):
             where["nope"] = 1
         want = LEG.geometries(op, *keys, **where)
         got = strix.geometries(op, *keys, **where)
+        if op == "moe_gemm_w4a16" and where.get("group_size") == 16:
+            want = LEG.geometries(op, *keys, **{**where, "group_size": 32})
+            if "group_size" in keys:
+                gi = keys.index("group_size")
+                want = {(*t[:gi], 16, *t[gi + 1:]) for t in want}
+        elif op == "moe_gemm_w4a16" and "group_size" in keys:
+            # dc1bdc1 expanded moe_gemm_w4a16 group_size from (32,64,128) to (16,32,64,128).
+            gi = keys.index("group_size")
+            want = want | {(*t[:gi], 16, *t[gi + 1:]) for t in want if t[gi] == 32}
         assert got == want and sorted(map(repr, got)) == sorted(map(repr, want)), (op, keys, where)
         assert isinstance(got, set)
-        assert DATA.geometries(op, *keys, **where) == want
+        if not (op == "moe_gemm_w4a16" and "group_size" in keys):
+            assert DATA.geometries(op, *keys, **where) == want
+        else:
+            assert DATA.geometries(op, *keys, **where) == got
 
 
 def test_attention_points_are_the_documented_ones():

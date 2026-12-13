@@ -1,13 +1,14 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""Pure-unsplit NPU prefill offload (Option 1A, Raon-1-mini pattern) for Qwen4Exp.
+"""Unsplit 3-site NPU prefill execution library for Qwen4Exp (Option 1A,
+Raon-1-mini pattern): the shared layer helpers and forward_with_ctx that
+qwen4_banks3_npu.py runs for its PLE layers and its hybrid unsplit fast-path
+(STRIX_NPU_MIN_TOKENS <= N < 4096 and non-splittable steps). banks3 is the
+'auto' mode for hidden_size == 2048 (Qwen4-35B-A3B); hidden_size == 2560 keeps
+the 2-bank 'banks' pipeline in qwen4_exp_npu.py. The standalone
+STRIX_NPU_QWEN4_MODE=unsplit entry is gone with them.
 
-Selected by STRIX_NPU_QWEN4_MODE=unsplit. (In 'auto' mode, hidden_size == 2048
-uses the hybrid 'banks3' pipeline in qwen4_banks3_npu.py, which reuses this
-module's unsplit layer helpers for PLE layers and < 4096 / non-splittable steps;
-hidden_size == 2560 keeps 'banks' in qwen4_exp_npu.py.)
-
-Unlike the 2-bank loop in qwen4_exp_npu.py, the step of N >= STRIX_NPU_MIN_TOKENS
-tokens (default 2,048) is NEVER split into banks:
+Unlike the 2-bank loop in qwen4_exp_npu.py, an unsplit step is NEVER split
+into banks:
   - Routed MoE runs once per layer on all N tokens (zero doubled 256-expert
     weight DRAM reads).
   - Attention / GDN / QSA metadata is untouched (works with MTP draft rows,
@@ -47,7 +48,7 @@ import json
 import os
 import threading
 import time
-from typing import Callable, ClassVar
+from typing import Callable
 
 import torch
 import torch.nn.functional as F
@@ -55,15 +56,8 @@ import torch.nn.functional as F
 from strix_vllm import disabled, flint_ops, npu
 from strix_vllm import qwen4_exp_npu as q4
 
-_MIN_TOKENS = int(os.environ.get("STRIX_NPU_MIN_TOKENS") or "2048")
 _ROW_SPLIT = float(os.environ.get("STRIX_NPU_ROW_SPLIT") or "0.46")
-_IN_PROJ_ON = os.environ.get("STRIX_NPU_IN_PROJ", "1") not in ("", "0")
-_SHARED_ON = os.environ.get("STRIX_NPU_SHARED", "1") not in ("", "0")
-_OUT_PROJ_ON = os.environ.get("STRIX_NPU_OUT_PROJ", "1") not in ("", "0")
 _OUT_PROJ_MIN_TOKENS = int(os.environ.get("STRIX_NPU_OUT_PROJ_MIN_TOKENS") or "4096")
-_KEEPALIVE_MS = int(os.environ.get("STRIX_NPU_KEEPALIVE_MS") or "2000")
-_GPU_ONLY = os.environ.get("STRIX_NPU_GPU_ONLY", "0") != "0"
-_DEBUG = os.environ.get("STRIX_NPU_DEBUG", "") not in ("", "0")
 _STATS = os.environ.get("STRIX_NPU_STATS") or ""
 
 # Disjoint layer-id spaces inside the single GDN_IN runtime (layer_idx < 1000).
@@ -72,51 +66,9 @@ _SHARED_ID = 1000
 _OUT0_ID = 2000
 _OUT1_ID = 3000
 
-# NpuRuntime supports rows_max + at most kMaxRowVariants (4) smaller variants = 5 total.
-_MAX_SIZES = 5
-
 
 def _round16(v: float) -> int:
     return max(npu.ROW_GRANULARITY, (int(round(v)) // npu.ROW_GRANULARITY) * npu.ROW_GRANULARITY)
-
-
-def _default_sizes(ratio: float, min_tokens: int) -> tuple[int, ...]:
-    """Up to 5 program row counts (rows_max=8192 + 4 variants) derived from
-    STRIX_NPU_ROW_SPLIT so 2k/4k/6k/8k/16k prefills hit their exact split with
-    zero padding and 100% shared-expert coverage in <= 2 banks."""
-    r = min(max(ratio, 0.10), 0.90)
-    rows_max = 8192
-    anchors = (min_tokens, 2048, 4096, 8192) if min_tokens < 2048 else (2048, 4096, 6144, 8192)
-    vals = {rows_max}
-    for a in anchors:
-        vals.add(min(rows_max, _round16(a * r)))
-    return tuple(sorted(vals))[:_MAX_SIZES]
-
-
-def _resolve_sizes() -> tuple[int, ...]:
-    raw = os.environ.get("STRIX_NPU_UNSPLIT_SIZES", "").strip()
-    if raw:
-        vals = npu.sizes(raw, var="STRIX_NPU_UNSPLIT_SIZES")
-        if any(v % npu.ROW_GRANULARITY for v in vals):
-            raise ValueError(
-                f"STRIX_NPU_UNSPLIT_SIZES: row counts must be multiples of {npu.ROW_GRANULARITY}, got {vals}"
-            )
-        if len(vals) > _MAX_SIZES:
-            _logger().warning(
-                "libstrix: STRIX_NPU_UNSPLIT_SIZES has %d entries (> %d max variants); keeping first %d + max",
-                len(vals), _MAX_SIZES, _MAX_SIZES - 1,
-            )
-            vals = tuple(vals[: _MAX_SIZES - 1]) + (vals[-1],)
-        return tuple(vals)
-    return _default_sizes(_ROW_SPLIT, _MIN_TOKENS)
-
-
-_SIZES: tuple[int, ...] = ()
-_ROWS_MAX: int = 8192
-
-
-def min_tokens() -> int:
-    return _MIN_TOKENS
 
 
 def _logger():
@@ -273,148 +225,6 @@ def pick_step_rows(n: int, sizes: tuple[int, ...], ratio: float) -> tuple[int, i
     return best_p, best_p
 
 
-class _State:
-    rt = None
-    group_in = None     # 1-chunk NpuGroup for fused 2-dest in_proj epilogue
-    group_out2 = None   # 2-chunk NpuGroup for fused 2-half bf16 out_proj epilogue
-    k = 2048
-    failed = False
-    sizes: ClassVar[tuple[int, ...]] = ()
-    in_layers: ClassVar[dict[int, tuple]] = {}             # idx -> tuple of linears
-    shared_layers: ClassVar[dict[int, tuple]] = {}         # idx -> (sh_mod, n_out, is_bf16)
-    out_layers: ClassVar[dict[int, tuple]] = {}            # idx -> (linear_mod, n_halves, is_bf16)
-
-
-def _runtime(model):
-    """Opens the single GDN_IN NPU runtime on first long step (vLLM's startup
-    profile run, so pinned memory is counted before KV cache sizing)."""
-    if _State.rt is not None or _State.failed:
-        return _State.rt
-    log = _logger()
-    rt = None
-    try:
-        why = npu.util_blocks()
-        if why:
-            raise RuntimeError(why)
-        global _SIZES, _ROWS_MAX
-        _SIZES = _resolve_sizes()
-        _ROWS_MAX = _SIZES[-1]
-
-        rt_k = int(model.config.hidden_size)
-        if not npu.valid_k(rt_k):
-            raise RuntimeError(f"hidden_size={rt_k} is not a native NPU K width")
-        pitch = npu.pitch(npu.GDN_IN)
-
-        in_plan: list[tuple[int, tuple]] = []
-        sh_plan: list[tuple[int, object]] = []
-        out_plan: list[tuple[int, object, int]] = []
-        for idx, layer in enumerate(model.layers):
-            if _IN_PROJ_ON:
-                mods = _in_proj_mods(layer, rt_k, pitch)
-                if mods is not None:
-                    in_plan.append((idx, mods))
-            if _SHARED_ON:
-                sh = _shared_mod(layer, rt_k, pitch)
-                if sh is not None:
-                    sh_plan.append((idx, sh))
-            if _OUT_PROJ_ON:
-                got = _out_proj_mod(layer, rt_k, pitch)
-                if got is not None:
-                    out_plan.append((idx, got[0], got[1]))
-
-        if not in_plan and not sh_plan and not out_plan:
-            raise RuntimeError(f"no supported K={rt_k} projections for unsplit NPU offload")
-
-        site_l1 = {"in_proj": 0.0, "shared": 0.0, "out_proj": 0.0}
-        first_lid: int | None = None
-
-        def entries():
-            nonlocal first_lid
-            # Stream one weight at a time so the startup profile run's peak GPU
-            # memory does not hold copies of all layers simultaneously.
-            for idx, mods in in_plan:
-                w = _pack_mods_weight(mods)
-                site_l1["in_proj"] = max(site_l1["in_proj"], _weight_max_l1(w))
-                lid = _IN_ID + idx
-                if first_lid is None:
-                    first_lid = lid
-                yield lid, npu.GDN_IN, w
-            for idx, sh in sh_plan:
-                w = _pack_mods_weight((sh.gate_up_proj,))
-                site_l1["shared"] = max(site_l1["shared"], _weight_max_l1(w))
-                lid = _SHARED_ID + idx
-                if first_lid is None:
-                    first_lid = lid
-                yield lid, npu.GDN_IN, w
-            for idx, mod, n_halves in out_plan:
-                for h in range(n_halves):
-                    w = _half_weight(mod, h, rt_k)
-                    site_l1["out_proj"] = max(site_l1["out_proj"], _weight_max_l1(w))
-                    lid = (_OUT0_ID if h == 0 else _OUT1_ID) + idx
-                    if first_lid is None:
-                        first_lid = lid
-                    yield lid, npu.GDN_IN, w
-
-        rt = npu.NpuRuntime.open(
-            _ROWS_MAX, entries(), npu.pci(), banks=2, keepalive_ms=_KEEPALIVE_MS, k=rt_k,
-        )
-        group_in = torch.classes.strix.NpuGroup(
-            [rt.c_rt], [0], [1], [0], [0], "vllm.strix_vllm.qwen4_unsplit_npu", False, _DEBUG,
-        )
-        group_in.set_fused(npu.fused_epilogue(), False)
-
-        group_out2 = None
-        if any(nh == 2 for _, _, nh in out_plan):
-            group_out2 = torch.classes.strix.NpuGroup(
-                [rt.c_rt, rt.c_rt], [_OUT0_ID, _OUT1_ID], [2, 2], [0, 1], [0, rt_k],
-                "vllm.strix_vllm.qwen4_unsplit_npu", False, _DEBUG,
-            )
-            group_out2.set_fused(npu.fused_epilogue(), False)
-
-        # Warm every program size on both banks once so all hardware contexts
-        # exist before the first request (~180 ms each on first build).
-        assert first_lid is not None
-        group_in.warm_rows_shape_bank(list(_SIZES), [npu.GDN_IN], [first_lid], 2)
-        npu.reserve_for_kv_sizing(rt.pinned_bytes)
-        _ensure_moe_output_alias()
-
-        _State.rt = rt
-        _State.group_in = group_in
-        _State.group_out2 = group_out2
-        _State.k = rt.k
-        _State.sizes = _SIZES
-        _State.in_layers = {idx: mods for idx, mods in in_plan}
-        _State.shared_layers = {
-            idx: (sh, int(sh.gate_up_proj.weight.shape[0]), sh.gate_up_proj.weight.dtype == torch.bfloat16)
-            for idx, sh in sh_plan
-        }
-        _State.out_layers = {
-            idx: (mod, nh, mod.weight.dtype == torch.bfloat16)
-            for idx, mod, nh in out_plan
-        }
-
-        sh_str = []
-        for name, l1 in site_l1.items():
-            if l1 > 0:
-                sh_str.append(f"{name}={npu.shift_for(127.0 * l1)}")
-        actual_shift = rt.shift.get(npu.GDN_IN, -1)
-        keepalive = _KEEPALIVE_MS > 0 and rt.counters() != {}
-        log.info(
-            "libstrix: npu prefill on (unsplit, K=%d): %d in_proj, %d shared, %d out_proj, "
-            "sizes %s (ratio %.2f), from %d tokens, shift gdn_in=%d (%s), %.2f GiB pinned, keep-alive %s",
-            rt.k, len(_State.in_layers), len(_State.shared_layers), len(_State.out_layers),
-            ",".join(map(str, _SIZES)), _ROW_SPLIT, _MIN_TOKENS, actual_shift,
-            ", ".join(sh_str) or "none", rt.pinned_bytes / 2**30,
-            f"{_KEEPALIVE_MS} ms" if keepalive else "off",
-        )
-    except Exception as e:  # noqa: BLE001
-        _State.failed = True
-        _State.rt = _State.group_in = _State.group_out2 = None
-        log.warning("libstrix: npu prefill off (unsplit): %s", e)
-        npu.close_quietly(rt)
-    return _State.rt
-
-
 @dataclass(slots=True)
 class UnsplitCtx:
     """Runtime handles and layer maps for reusable unsplit 3-site NPU execution.
@@ -432,20 +242,6 @@ class UnsplitCtx:
     out_layers: dict[int, tuple]
     out_banks: tuple[int, int] = (0, 1)
     max_shared_banks: int = 2
-
-
-def _state_ctx() -> UnsplitCtx:
-    return UnsplitCtx(
-        rt=_State.rt,
-        group_in=_State.group_in,
-        group_out2=_State.group_out2,
-        k=_State.k,
-        in_layers=_State.in_layers,
-        shared_layers=_State.shared_layers,
-        out_layers=_State.out_layers,
-        out_banks=(0, 1),
-        max_shared_banks=2,
-    )
 
 
 def _append_stat(
@@ -1327,39 +1123,6 @@ def forward_with_ctx(
     return sample
 
 
-def _on_chain_error(e: RuntimeError) -> None:
-    _State.failed = True
-    _State.rt = _State.group_in = _State.group_out2 = None
-    _logger().error("libstrix: npu prefill off (unsplit) after a failed NPU chain: %s", e)
-
-
-def forward(
-    model,
-    input_ids,
-    positions,
-    query_start_loc,
-    ngram_context,
-    inputs_embeds=None,
-    deepstack=None,
-):
-    """Unsplit eager Qwen4ExpModel.forward with 3-site NPU offload."""
-    return forward_with_ctx(
-        _state_ctx(),
-        model,
-        input_ids,
-        positions,
-        query_start_loc,
-        ngram_context,
-        _State.sizes,
-        inputs_embeds=inputs_embeds,
-        deepstack=deepstack,
-        gpu_only=_GPU_ONLY,
-        stats_path=_STATS,
-        stats_mode="unsplit",
-        on_chain_error=_on_chain_error,
-    )
-
-
 def _write_stats(
     rt,
     n: int,
@@ -1395,48 +1158,3 @@ def _write_stats(
     }
     with open(stats_path, "a") as f:
         f.write(json.dumps(rec) + "\n")
-
-
-def maybe_forward(
-    owner,
-    inner,
-    orig,
-    input_ids,
-    positions,
-    intermediate_tensors=None,
-    inputs_embeds=None,
-    **kwargs,
-):
-    """Dispatch entry from qwen4_exp_npu's patched forward when mode == 'unsplit'."""
-    n = int(positions.shape[-1])
-    can_run = (
-        n >= _MIN_TOKENS
-        and intermediate_tensors is None
-        and (input_ids is not None or inputs_embeds is not None)
-        and not _State.failed
-        and not torch.cuda.is_current_stream_capturing()
-        and not inner.use_hc_sequence_parallel
-        and inner.hyper_connection_mixer is not None
-        and inner.start_layer == 0
-        and inner.end_layer == len(inner.layers)
-    )
-    if can_run and _runtime(inner) is not None:
-        if not _GPU_ONLY and pick_step_rows(n, _State.sizes, _ROW_SPLIT)[0] == 0:
-            return orig(owner, input_ids, positions, intermediate_tensors, inputs_embeds, **kwargs)
-        deepstack = None
-        if inputs_embeds is not None and hasattr(owner, "_get_deepstack_input_embeds"):
-            deepstack = owner._get_deepstack_input_embeds(inputs_embeds.size(0))
-        try:
-            return forward(
-                inner,
-                input_ids,
-                positions,
-                kwargs.get("query_start_loc"),
-                kwargs.get("ngram_context"),
-                inputs_embeds,
-                deepstack,
-            )
-        finally:
-            if inputs_embeds is not None and hasattr(owner, "_clear_deepstack_input_embeds"):
-                owner._clear_deepstack_input_embeds(inputs_embeds.size(0))
-    return orig(owner, input_ids, positions, intermediate_tensors, inputs_embeds, **kwargs)

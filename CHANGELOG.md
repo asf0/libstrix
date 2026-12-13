@@ -1,5 +1,57 @@
 # Changelog
 
+## v0.3.4 (2026-12-13): Qwen4-35B-A3B H128/LUT16/G16, mixed W4/W8, native W8A16 int8 MoE, upstream vLLM sync
+
+Fork commit: `a56a791f4b` (branch `v0.3.x`, rebased onto upstream vLLM `02b583b271`).
+
+### Highlights
+
+- **Three calibrated Qwen4-35B-A3B checkpoints (`asf0/Qwen4-35B-A3B-Strix-*`) with bf16-parity quality:** Added `qwen4-35b-a3b-int4` (`Strix-W4-G16`), `qwen4-35b-a3b-mixed16` (`Strix-Mixed16`), and `qwen4-35b-a3b-int8` (`Strix-W8`), all passing the 4-suite gauntlet (HumanEval 164, IFEval 541, MATH-500 500, NIAH 15/15) and GSM8K (`244–245/250` vs. bf16 `240/250`, McNemar `p > 0.12`) with `0.0128–0.0249` depth-32k KLD vs. bf16.
+- **Hadamard-128, Gaussian LUT16, group-16 W4A16 & native W8A16 int8 MoE kernels:** Added `hadamard128`, 16-level Gaussian codebook (`w4_lut16`) + group-16 support across `moe_decode` / `moe_gemm_w4a16[_lut16]`, per-projection mixed W4/W8 routing (`moe_mixed_w4w8`), and `STRIX_MOE_INT8_W8A16=1` (`moe_decode` + `moe_gemm_i8_w8a16`), delivering **71.2–80.5 tok/s** single-request (`176.1–200.2 tok/s` at 8 concurrent requests) with `MTP=2` (`spec_speed.py`).
+- **Upstream vLLM sync (`02b583b271`):** Rebased `strix-vllm` onto upstream vLLM `02b583b271` (72 upstream commits), preserving `gdn_recoverssm` HIP kernels alongside upstream `#69180` (`gdn_replayssm.py`) and reducing the Inkling 2 Mini fork delta onto upstream `#70848`.
+
+### Performance & Efficiency
+
+Measured on `Qwen4-35B-A3B` (`MTP=2`, `GPU_UTIL=0.80`, `--kv-cache-dtype fp8`, `banks3` NPU on; KLD vs. bf16 and `gauntlet.py` / `gsm8k.py` / `spec_speed.py` from `profiles/qwen4-v2/paper/figs/data.json`, memory from `smoke.py`):
+
+| Checkpoint | Weights / KV (`0.80`) | KLD 8k / 32k | GSM8K (`n=250`) | Gauntlet (HE / IF / M500 / NIAH) | Served `n=1 / 4 / 8` |
+| --- | ---: | ---: | ---: | --- | ---: |
+| `Qwen/Qwen4-35B-A3B` (bf16) | 74.6 / 13.3 GiB | — | 240/250 | 151 / 426 / 343 / 15 | — |
+| `Qwen/Qwen4-35B-A3B-FP8` | 60.1 / 27.8 GiB | 0.0194 / 0.0156 | 239/250 | 152 / 435 / 344 / 15 | — |
+| `asf0/Qwen4-35B-A3B-Strix-W8` (`int8`) | 61.1 / 28.4 GiB | **0.0158 / 0.0128** | **245/250** | 150 / 433 / 338 / 15 | **71.2 / 124.4 / 176.1** |
+| `asf0/Qwen4-35B-A3B-Strix-Mixed16` (`mixed16`) | 53.8 / 35.5 GiB | 0.0229 / 0.0193 | **245/250** | 150 / 424 / 340 / 15 | **78.2 / 139.9 / 178.0** |
+| `asf0/Qwen4-35B-A3B-Strix-W4-G16` (`int4`) | 49.0 / 40.3 GiB | 0.0276 / 0.0249 | **244/250** | 152 / 430 / 337 / 15 | **80.5 / 149.1 / 200.2** |
+
+### New Models & Recipes
+
+- [qwen4-35b-a3b-int4.yaml](docker/recipes/qwen4-35b-a3b-int4.yaml): serves `asf0/Qwen4-35B-A3B-Strix-W4-G16` (`MTP=2`, `STRIX_LM_HEAD_W8=w4rescore`, `49.0 GiB` weights, `40.3 GiB` KV at `0.80`, `49.6 GiB` KV at `0.85`).
+- [qwen4-35b-a3b-mixed16.yaml](docker/recipes/qwen4-35b-a3b-mixed16.yaml): serves `asf0/Qwen4-35B-A3B-Strix-Mixed16` (`MTP=2`, `STRIX_MOE_INT8_W8A16=1`, `STRIX_LM_HEAD_W8=w4rescore`, `53.8 GiB` weights, `35.5 GiB` KV at `0.80`, `44.9 GiB` KV at `0.85`).
+- [qwen4-35b-a3b-int8.yaml](docker/recipes/qwen4-35b-a3b-int8.yaml): serves `asf0/Qwen4-35B-A3B-Strix-W8` (`MTP=2`, `STRIX_MOE_INT8_W8A16=1`, `61.1 GiB` weights, `28.4 GiB` KV at `0.80`, `37.7 GiB` KV at `0.85`).
+- Wired `STRIX_MOE_INT8_W8A16` in [common.yaml](docker/recipes/common.yaml).
+
+### Features
+
+- Added calibrated GPTQ H128 / Gaussian LUT16 / group-16 W4A16 and SmoothQuant / H128 W8A8 quantizers (`bench/model/quant_w4a16.py`, `gptq_experts.py`, `quant_w8a8.py`, `smooth_w8a8_experts.py`, `capture_moe_inputs.py`) with unit tests in `test_gptq_experts.py` and `test_quant_w8a8_calib.py`.
+- Added [gauntlet.py](bench/container/gauntlet.py) for paired multi-suite evaluation (HumanEval, IFEval, MATH-500, NIAH) with exact McNemar statistics.
+
+### Bug Fixes
+
+- Fixed the `moe_gemm_w4a16` w2 `op` name in `csrc/registry/kernels.py` and updated `test_registry_cpp.py` / `test_moe_common.py` for group-16 and the new MoE ops.
+
+### Trade-offs & Breaking Changes
+
+- Pruned 9 superseded/duplicate recipes from `docker/recipes/` (`34 → 25`): `qwen4-35b-a3b-gptq-int4.yaml` (use `qwen4-35b-a3b-int4.yaml`), `qwen4-35b-a3b-w8a8.yaml` (use `qwen4-35b-a3b-int8.yaml` with `STRIX_MOE_INT8_W8A16=0`), `qwen3.8-27b-uncensored-fp8-dflash2.yaml`, `qwen3.8-27b-awq-mxfp4.yaml` (use `qwen3.8-27b-awq-int4.yaml`), `qwen3.6-35b-a3b-w8a8.yaml` (use `qwen3.6-35b-a3b-fp8-dflash2.yaml`), `gemma-4-31b-mxfp4.yaml` (use `gemma-4-31b-qat-int4.yaml`), `sage-a1.5-fp8.yaml`, `bench-inkling-2-mini.yaml` (use `inkling-2-mini-dflash2.yaml`), and `raon-1-mini.yaml` (use `raon-1-mini-dflash2.yaml`).
+
+<details>
+<summary>Technical & kernel details</summary>
+
+- `csrc/moe/hadamard128.hip`, `csrc/moe/w4_lut16.h`, `csrc/moe/moe_decode.hip`, `csrc/moe/moe_gemm_w4a16.hip`, `csrc/moe/moe_gemm_w8a16.hip`: Hadamard-128 activation transform, 16-level Gaussian LUT decoding, group-16 W4A16 support, and native `i8_w8a16` decode + prefill WMMA kernels (`dc1bdc1`).
+- `csrc/dispatch/moe_bf16_wna16.cpp`, `csrc/dispatch/moe_fp8_int8.cpp`, `csrc/dispatch/meta_ops.cpp`, `csrc/torch_ops.cpp`, `csrc/registry/kernels.py`: C++ dispatch and Meta bindings for `hadamard128`, `moe_gemm_w4a16_lut16`, and `moe_i8_w8a16`.
+- `python/strix_vllm/{__init__.py,moe.py,moe_int8.py,moe_mixed.py,moe_wna16.py}`: `strix_expert_flags()`, `STRIX_MOE_INT8_W8A16` routing, and mixed W4/W8 `CompressedTensorsMoEMethod` dispatch (`e4e3877`).
+- `strix-vllm` fork rebased onto upstream `02b583b271` (`a56a791f4b` on `sync-1213`, preserving `gdn_recoverssm` alongside `#69180` and reducing the Inkling 2 Mini diff onto `#70848`).
+
+</details>
+
 ## v0.3.3 (2026-12-11): cross-family decode/prefill gains, quantized Qwen3.5 NPU prefill, upstream vLLM sync
 
 Fork commit: `732d4bd600` (branch `v0.3.x`, rebased onto upstream vLLM `962c5de108`).

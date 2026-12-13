@@ -320,6 +320,21 @@ def register() -> None:
                 if namespace.get("convert_to_int8_moe_kernel_format") is int8_convert_orig:
                     mod.convert_to_int8_moe_kernel_format = _int8_convert
 
+    if not disabled("moe_mixed_w4w8"):
+        from vllm.model_executor.layers.quantization.compressed_tensors.compressed_tensors_moe.compressed_tensors_moe import (
+            CompressedTensorsMoEMethod,
+        )
+
+        mixed_orig = CompressedTensorsMoEMethod.get_moe_method
+
+        def _get_moe_method(quant_config, layer, layer_name: str, _orig=mixed_orig):
+            m = maybe_mixed_w4w8_moe_method(quant_config, layer, layer_name)
+            if m is not None:
+                return m
+            return _orig(quant_config, layer, layer_name)
+
+        CompressedTensorsMoEMethod.get_moe_method = staticmethod(_get_moe_method)
+
 
 # The expert families live in their own modules; every name they define stays
 # importable (and patchable) here. Imported last: the family modules import this
@@ -339,4 +354,7 @@ from strix_vllm.moe_int8 import (  # noqa: E402,F401
 )
 from strix_vllm.moe_fp8 import (  # noqa: E402,F401
     _make_fp8_experts_cls,
+)
+from strix_vllm.moe_mixed import (  # noqa: E402,F401
+    maybe_mixed_w4w8_moe_method,
 )

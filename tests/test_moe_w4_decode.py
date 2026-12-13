@@ -47,8 +47,10 @@ pytestmark = pytest.mark.skipif(not strix.is_supported_device(), reason="needs g
 
 QFN = {"e": 64, "top_k": 10, "h": 2560, "i": 640, "group": 128, "act": "silu"}
 Q4 = {"e": 64, "top_k": 8, "h": 2048, "i": 512, "group": 128, "act": "silu"}
+Q4_G64 = {"e": 64, "top_k": 8, "h": 2048, "i": 512, "group": 64, "act": "silu"}
+Q4_G32 = {"e": 64, "top_k": 8, "h": 2048, "i": 512, "group": 32, "act": "silu"}
 GEMMA = {"e": 32, "top_k": 8, "h": 2816, "i": 704, "group": 32, "act": "gelu_tanh"}
-MODELS = pytest.mark.parametrize("m", [QFN, Q4, GEMMA], ids=["flash-next", "qwen4", "gemma4-26b"])
+MODELS = pytest.mark.parametrize("m", [QFN, Q4, Q4_G64, Q4_G32, GEMMA], ids=["flash-next", "qwen4", "qwen4-g64", "qwen4-g32", "gemma4-26b"])
 TOKENS = [1, 2, 3, 4, 5, 8, 11, 16, 24, 32, 64]
 # The kernel table's token range per shape (csrc/registry/kernels.py).
 GATE_TOKENS = {"flash-next": 48, "qwen4": 128, "gemma4-26b": 1}

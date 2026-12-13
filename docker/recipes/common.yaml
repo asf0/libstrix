@@ -47,6 +47,9 @@ services:
       STRIX_MOE_W4A8_BLOCK: ${STRIX_MOE_W4A8_BLOCK:-}
       STRIX_MOE_W4_DECODE_MAX_TOKENS: ${STRIX_MOE_W4_DECODE_MAX_TOKENS:-}
       STRIX_MOE_W4_DECODE_TB: ${STRIX_MOE_W4_DECODE_TB:-}
+      # Native bf16-activation W8A16 int8 MoE path (1 = on; used by calibrated
+      # Qwen4 int8 and mixed W4/W8 checkpoints).
+      STRIX_MOE_INT8_W8A16: ${STRIX_MOE_INT8_W8A16:-}
       # Raon-1-mini sweep experts (raon1_moe_sweep, on by default): the w13 K
       # chunk in 64-wide tiles (40, 20, 10, 8, 4, 2; empty: the built-in policy).
       STRIX_RAON_SWEEP_K13: ${STRIX_RAON_SWEEP_K13:-}

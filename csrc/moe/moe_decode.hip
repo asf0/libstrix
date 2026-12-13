@@ -62,6 +62,7 @@
 #include <utility>
 
 #include "../strix_common.h"
+#include "w4_lut16.h"
 
 namespace strix {
 namespace {
@@ -114,6 +115,30 @@ __device__ __forceinline__ void w4_pairs(const uint4& wv, uint32_t (&o)[16]) {
                                            0x07060302u);
     }
   }
+}
+
+__device__ __forceinline__ void w4_pairs_lut16(const uint4& wv, uint32_t (&o)[16]) {
+  const uint32_t w[4] = {wv.x, wv.y, wv.z, wv.w};
+#pragma unroll
+  for (int h = 0; h < 4; ++h) {
+    const uint32_t x = w[h];
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      const uint32_t lo = kLut16Bf16[(x >> (8 * i)) & 0xFu];
+      const uint32_t hi = kLut16Bf16[(x >> (8 * i + 4)) & 0xFu];
+      o[4 * h + i] = lo | (hi << 16);
+    }
+  }
+}
+
+// Two signed int8 bytes (bits 0-7, 8-15) -> exact bf16 pair (every int8
+// integer in [-128, 127] fits cleanly in bf16's 8-bit significand).
+__device__ __forceinline__ uint32_t i8x2_bf16_bits(uint32_t q) {
+  const int lo = static_cast<int8_t>(q & 0xFFu);
+  const int hi = static_cast<int8_t>((q >> 8) & 0xFFu);
+  return __builtin_amdgcn_perm(__float_as_uint(static_cast<float>(hi)),
+                               __float_as_uint(static_cast<float>(lo)),
+                               0x07060302u);
 }
 
 // Two e4m3 bytes (bits 0-7, 8-15) -> the fp16 pair holding value / 2^8, as
@@ -174,8 +199,8 @@ __device__ __forceinline__ float load_scale(const void* s, int type, int64_t i) 
   return float(__builtin_bit_cast(_Float16, raw));
 }
 
-// mode fp8_raw.
-template <bool BLOCK, int TB, int ACT, bool OUT_F16>
+// mode fp8_raw (I8=false) or i8_w8a16 (I8=true).
+template <bool BLOCK, int TB, int ACT, bool OUT_F16, bool I8 = false>
 __global__ __launch_bounds__(dec_waves<TB>() * kWave) void moe_decode_kernel(
     uint16_t* __restrict__ out, int64_t ldo,
     const uint16_t* __restrict__ act, int64_t lda, int act_cvt,  // bf16 in, fp16 staged
@@ -297,7 +322,7 @@ __global__ __launch_bounds__(dec_waves<TB>() * kWave) void moe_decode_kernel(
   if constexpr (!BLOCK) {
     for (int li = tid; li < kBlockRows; li += kThreads) {
       const int row = li < kHalfRows ? r0 + li : half_n + r0 + li - kHalfRows;
-      s_ws[li] = load_scale(w_scale, s_type, (int64_t)e * s_es + row) * 256.0f;
+      s_ws[li] = load_scale(w_scale, s_type, (int64_t)e * s_es + row) * (I8 ? 1.0f : 256.0f);
     }
   }
   if constexpr (BLOCK) {
@@ -319,14 +344,16 @@ __global__ __launch_bounds__(dec_waves<TB>() * kWave) void moe_decode_kernel(
     const int r = i / ku8, v = i % ku8;
     const int64_t arow = s_slot[r] / a_top_k;
     uint4 x = reinterpret_cast<const uint4*>(act + arow * lda)[v];
-    if (act_cvt) {  // bf16 -> fp16, round to nearest even (torch's .to(float16))
-      uint32_t* p = reinterpret_cast<uint32_t*>(&x);
+    if constexpr (!I8) {
+      if (act_cvt) {  // bf16 -> fp16, round to nearest even (torch's .to(float16))
+        uint32_t* p = reinterpret_cast<uint32_t*>(&x);
 #pragma unroll
-      for (int q = 0; q < 4; ++q) {
-        const _Float16 lo = static_cast<_Float16>(bf16_lo(p[q]));
-        const _Float16 hi = static_cast<_Float16>(bf16_hi(p[q]));
-        p[q] = uint32_t(__builtin_bit_cast(uint16_t, lo)) |
-               (uint32_t(__builtin_bit_cast(uint16_t, hi)) << 16);
+        for (int q = 0; q < 4; ++q) {
+          const _Float16 lo = static_cast<_Float16>(bf16_lo(p[q]));
+          const _Float16 hi = static_cast<_Float16>(bf16_hi(p[q]));
+          p[q] = uint32_t(__builtin_bit_cast(uint16_t, lo)) |
+                 (uint32_t(__builtin_bit_cast(uint16_t, hi)) << 16);
+        }
       }
     }
     reinterpret_cast<uint4*>(s_act + (int64_t)r * k)[v] = x;
@@ -355,18 +382,24 @@ __global__ __launch_bounds__(dec_waves<TB>() * kWave) void moe_decode_kernel(
     for (int i = 0; i < 32; ++i) acc[i] = 0.f;
   };
 
-  // Lane weight chunk -> kD dwords of fp16 pairs.
+  // Lane weight chunk -> kD dwords of 16-bit pairs.
   auto prep = [&](const uint4& wv, uint32_t (&o)[kD]) {
     const uint32_t q[4] = {wv.x, wv.y, wv.z, wv.w};
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
-      o[2 * i] = fp8x2_half_bits(q[i]);
-      o[2 * i + 1] = fp8x2_half_bits(q[i] >> 16);
+      if constexpr (I8) {
+        o[2 * i] = i8x2_bf16_bits(q[i]);
+        o[2 * i + 1] = i8x2_bf16_bits(q[i] >> 16);
+      } else {
+        o[2 * i] = fp8x2_half_bits(q[i]);
+        o[2 * i + 1] = fp8x2_half_bits(q[i] >> 16);
+      }
     }
   };
   auto dot = [&](const uint32_t (&wd)[kD], const uint32_t (&ad)[kD], float c) {
 #pragma unroll
-    for (int i = 0; i < kD; ++i) c = dot2_f16(wd[i], ad[i], c);
+    for (int i = 0; i < kD; ++i)
+      c = I8 ? dot2_bf16(wd[i], ad[i], c) : dot2_f16(wd[i], ad[i], c);
     return c;
   };
   auto load_act = [&](int t, int aidx, uint32_t (&ad)[kD]) {
@@ -543,20 +576,21 @@ __device__ __forceinline__ void reduce_stage_n(float (&a)[N], int lane) {
 // 158 VGPRs (9 per SIMD) left to itself.
 template <int TB, int ACT, int GRP>
 constexpr int w4s_waves_per_eu() {
-  if constexpr (GRP == 32 && ACT != kActNone) return TB == 1 ? 4 : TB == 2 ? 3 : 2;
+  if constexpr ((GRP == 16 || GRP == 32) && ACT != kActNone) return TB == 1 ? 4 : TB == 2 ? 3 : 2;
   return TB == 1 ? 10 : TB == 2 ? 8 : 5;
 }
 
-template <int KU, int ACT, int TB, int GRP = 128>
+template <int KU, int ACT, int TB, int GRP = 128, bool LUT16 = false>
 __global__ __launch_bounds__(kW4sWaves* kWave)
 __attribute__((amdgpu_waves_per_eu(w4s_waves_per_eu<TB, ACT, GRP>()))) void moe_w4_stream_kernel(
     uint16_t* __restrict__ out, int64_t ldo, const uint16_t* act, int64_t lda,
     const uint8_t* __restrict__ w, int64_t w_es, const uint16_t* __restrict__ w_scale,
     int s_f16, int64_t s_es, const int32_t* __restrict__ topk_ids, int slots, int a_top_k,
     const float* __restrict__ topk_w, int half_n, int num_experts) {
-  constexpr int kSPG = GRP / 32;                    // 32-k slices per scale group
-  constexpr int kLG = 32 / kSPG;                    // groups per 32-lane load
-  constexpr int G = KU / kSPG;                      // scale groups per row
+  constexpr bool kG16 = (GRP == 16);
+  constexpr int kSPG = kG16 ? 1 : GRP / 32;        // 32-k slices per scale group
+  constexpr int kLG = 32 / kSPG;                   // groups per 32-lane load
+  constexpr int G = kG16 ? 2 * KU : KU / kSPG;     // scale groups per row
   constexpr int kG = w4s_kg(KU);
   constexpr int PJ = KU / kG;   // loads per period
   constexpr int RPP = 32 / kG;  // rows per period
@@ -564,7 +598,8 @@ __attribute__((amdgpu_waves_per_eu(w4s_waves_per_eu<TB, ACT, GRP>()))) void moe_
   constexpr int HR = SILU ? kW4sRows / 2 : kW4sRows;  // rows per half
   constexpr int NPH = HR / RPP;                       // periods per half
   constexpr int NP = SILU ? 2 * NPH : NPH;
-  static_assert(HR % RPP == 0 && (NP == 1 || NP % 2 == 0) && KU % kSPG == 0 && GRP % 32 == 0);
+  static_assert(HR % RPP == 0 && (NP == 1 || NP % 2 == 0) &&
+                (kG16 ? (GRP == 16) : (KU % kSPG == 0 && GRP % 32 == 0)));
   constexpr int kHalves = SILU ? 2 : 1;
   constexpr int kBlkRows = kW4sWaves * HR;  // rows per half per block (= output columns)
   constexpr int kThreads = kW4sWaves * kWave;
@@ -576,7 +611,8 @@ __attribute__((amdgpu_waves_per_eu(w4s_waves_per_eu<TB, ACT, GRP>()))) void moe_
   static_assert((kBlkRows * G) % 2 == 0);
 
   __shared__ __attribute__((aligned(16))) uint4 s_act[kActU4];  // [t][piece i][slice]
-  __shared__ float s_sc[kHalves * kBlkRows * G];                // [half][row][group]
+  __shared__ float s_sc[kG16 ? 1 : kHalves * kBlkRows * G];     // [half][row][group]
+  __shared__ __attribute__((aligned(4))) uint32_t s_sc16[kG16 ? kScDw : 1];  // packed pair/slice
 
   const int tid = threadIdx.x, lane = tid % kWave;
   const int wave = __builtin_amdgcn_readfirstlane(tid / kWave);
@@ -678,12 +714,16 @@ __attribute__((amdgpu_waves_per_eu(w4s_waves_per_eu<TB, ACT, GRP>()))) void moe_
   for (int u = 0; u < kSL; ++u) {
     const int d = min(tid + u * kThreads, kScDw - 1);
     const uint32_t raw = sv[u];
-    const float lo = s_f16 ? float(__builtin_bit_cast(_Float16, uint16_t(raw)))
-                           : __uint_as_float(raw << 16);
-    const float hi = s_f16 ? float(__builtin_bit_cast(_Float16, uint16_t(raw >> 16)))
-                           : __uint_as_float(raw & 0xFFFF0000u);
-    s_sc[2 * d] = lo;
-    s_sc[2 * d + 1] = hi;
+    if constexpr (kG16) {
+      s_sc16[d] = raw;
+    } else {
+      const float lo = s_f16 ? float(__builtin_bit_cast(_Float16, uint16_t(raw)))
+                             : __uint_as_float(raw << 16);
+      const float hi = s_f16 ? float(__builtin_bit_cast(_Float16, uint16_t(raw >> 16)))
+                             : __uint_as_float(raw & 0xFFFF0000u);
+      s_sc[2 * d] = lo;
+      s_sc[2 * d + 1] = hi;
+    }
   }
   float tw[TB];
 #pragma unroll
@@ -712,16 +752,35 @@ __attribute__((amdgpu_waves_per_eu(w4s_waves_per_eu<TB, ACT, GRP>()))) void moe_
   };
 
   // One load: step J of period p (its half h, period pp within the half).
-  auto step = [&]<int J>(const uint4& wv, const float* sc, const uint4* act_lds) {
+  auto step = [&]<int J>(const uint4& wv, const auto* sc, const uint4* act_lds) {
     uint32_t wd[16];
-    w4_pairs(wv, wd);
-    const float s = sc[J * kLG + lane / kSPG];
+    if constexpr (LUT16)
+      w4_pairs_lut16(wv, wd);
+    else
+      w4_pairs(wv, wd);
     constexpr int r_lo = (32 * J) / KU, r_hi = (32 * J + 31) / KU;
-    float sm[r_hi - r_lo + 1];
+    float sm0[r_hi - r_lo + 1];
+    float sm1[kG16 ? r_hi - r_lo + 1 : 1];
+    if constexpr (kG16) {
+      const uint32_t raw = sc[J * 32 + lane];
+      const float s0 = s_f16 ? float(__builtin_bit_cast(_Float16, uint16_t(raw)))
+                             : __uint_as_float(raw << 16);
+      const float s1 = s_f16 ? float(__builtin_bit_cast(_Float16, uint16_t(raw >> 16)))
+                             : __uint_as_float(raw & 0xFFFF0000u);
 #pragma unroll
-    for (int r = r_lo; r <= r_hi; ++r) {
-      const int b0 = r * KU - 32 * J, b1 = (r + 1) * KU - 32 * J;  // lanes [b0, b1)
-      sm[r - r_lo] = (b0 <= 0 && b1 >= 32) || (lane >= b0 && lane < b1) ? s : 0.f;
+      for (int r = r_lo; r <= r_hi; ++r) {
+        const int b0 = r * KU - 32 * J, b1 = (r + 1) * KU - 32 * J;  // lanes [b0, b1)
+        const bool in_r = (b0 <= 0 && b1 >= 32) || (lane >= b0 && lane < b1);
+        sm0[r - r_lo] = in_r ? s0 : 0.f;
+        sm1[r - r_lo] = in_r ? s1 : 0.f;
+      }
+    } else {
+      const float s = sc[J * kLG + lane / kSPG];
+#pragma unroll
+      for (int r = r_lo; r <= r_hi; ++r) {
+        const int b0 = r * KU - 32 * J, b1 = (r + 1) * KU - 32 * J;  // lanes [b0, b1)
+        sm0[r - r_lo] = (b0 <= 0 && b1 >= 32) || (lane >= b0 && lane < b1) ? s : 0.f;
+      }
     }
     const uint4* ap = act_lds + aoff[J];
 #pragma unroll
@@ -733,27 +792,46 @@ __attribute__((amdgpu_waves_per_eu(w4s_waves_per_eu<TB, ACT, GRP>()))) void moe_
           const uint4 x = ap[(t * 4 + i) * KU];
           ad[4 * i] = x.x, ad[4 * i + 1] = x.y, ad[4 * i + 2] = x.z, ad[4 * i + 3] = x.w;
         }
-        float d = 0.f;
+        if constexpr (kG16) {
+          float d0 = 0.f, d1 = 0.f;
 #pragma unroll
-        for (int i = 0; i < 16; ++i) d = dot2_bf16(wd[i], ad[i], d);
+          for (int i = 0; i < 8; ++i) d0 = dot2_bf16(wd[i], ad[i], d0);
 #pragma unroll
-        for (int r = r_lo; r <= r_hi; ++r) {
-          float& a = acc[kW4sRows - RPP + r][t];
-          a = __builtin_fmaf(d, sm[r - r_lo], a);
-          asm volatile("" : "+v"(a));
+          for (int i = 8; i < 16; ++i) d1 = dot2_bf16(wd[i], ad[i], d1);
+#pragma unroll
+          for (int r = r_lo; r <= r_hi; ++r) {
+            float& a = acc[kW4sRows - RPP + r][t];
+            a = __builtin_fmaf(d0, sm0[r - r_lo], a);
+            a = __builtin_fmaf(d1, sm1[r - r_lo], a);
+            asm volatile("" : "+v"(a));
+          }
+        } else {
+          float d = 0.f;
+#pragma unroll
+          for (int i = 0; i < 16; ++i) d = dot2_bf16(wd[i], ad[i], d);
+#pragma unroll
+          for (int r = r_lo; r <= r_hi; ++r) {
+            float& a = acc[kW4sRows - RPP + r][t];
+            a = __builtin_fmaf(d, sm0[r - r_lo], a);
+            asm volatile("" : "+v"(a));
+          }
         }
       }
     }
   };
-  // The wave's scales of period p: [half][wave's rows][G], kLG groups per load.
+  // The wave's scales of period p: [half][wave's rows][G], kLG groups per load
+  // (or [half][wave's rows][KU] packed scale pairs when GRP == 16).
   auto scales = [&](int p) {
     const int h = SILU && p >= NPH;
     const int pp = h ? p - NPH : p;
-    return s_sc + (h * kBlkRows + wave * HR) * G + pp * PJ * kLG;
+    if constexpr (kG16)
+      return s_sc16 + (h * kBlkRows + wave * HR) * KU + pp * PJ * 32;
+    else
+      return s_sc + (h * kBlkRows + wave * HR) * G + pp * PJ * kLG;
   };
   auto period = [&]<bool REFILL>(uint4 (&buf)[PJ], int p) {
     shift();
-    const float* sc = scales(p);
+    const auto* sc = scales(p);
     // The activation reads are the same every period; an opaque offset keeps
     // the compiler from hoisting them out of the loop (80 VGPRs at TB = 1,
     // which spilled).
@@ -1088,38 +1166,40 @@ struct DecodeArgs {
   int n, k, num_experts;
 };
 
-template <bool BLOCK, int TB, int ACT, bool OUT_F16>
+template <bool BLOCK, int TB, int ACT, bool OUT_F16, bool I8 = false>
 void launch_one(const DecodeArgs& a, hipStream_t stream) {
   constexpr int kWaves = dec_waves<TB>();
   constexpr int kHalfRows = ACT != kActNone ? kWaves * 16 : kWaves * 32;
   const int cols = ACT != kActNone ? a.n / 2 : a.n;
   const dim3 grid(cols / kHalfRows, a.slots);
   const size_t lds = size_t(TB) * a.k * 2;
-  hipLaunchKernelGGL((moe_decode_kernel<BLOCK, TB, ACT, OUT_F16>), grid,
+  hipLaunchKernelGGL((moe_decode_kernel<BLOCK, TB, ACT, OUT_F16, I8>), grid,
                      dim3(kWaves * kWave), lds, stream, a.out, a.ldo, a.act, a.lda,
                      a.act_cvt, a.w, a.w_es, a.w_ld, a.w_scale, a.s_type, a.s_es, a.s_rs,
                      a.topk_ids, a.slots, a.a_top_k, a.topk_w, a.n, a.k, a.num_experts);
 }
 
-template <bool BLOCK, int TB>
+template <bool BLOCK, int TB, bool I8 = false>
 void launch_act(const DecodeArgs& a, int act, bool out_f16, hipStream_t stream) {
-  if (act == kActNone) return launch_one<BLOCK, TB, kActNone, false>(a, stream);
-  if (out_f16) {
-    if (act == kActSilu) return launch_one<BLOCK, TB, kActSilu, true>(a, stream);
-    return launch_one<BLOCK, TB, kActGeluTanh, true>(a, stream);
+  if (act == kActNone) return launch_one<BLOCK, TB, kActNone, false, I8>(a, stream);
+  if constexpr (!I8) {
+    if (out_f16) {
+      if (act == kActSilu) return launch_one<BLOCK, TB, kActSilu, true, false>(a, stream);
+      return launch_one<BLOCK, TB, kActGeluTanh, true, false>(a, stream);
+    }
   }
-  if (act == kActSilu) return launch_one<BLOCK, TB, kActSilu, false>(a, stream);
-  return launch_one<BLOCK, TB, kActGeluTanh, false>(a, stream);
+  if (act == kActSilu) return launch_one<BLOCK, TB, kActSilu, false, I8>(a, stream);
+  return launch_one<BLOCK, TB, kActGeluTanh, false, I8>(a, stream);
 }
 
-template <bool BLOCK>
+template <bool BLOCK, bool I8 = false>
 void launch_tb(const DecodeArgs& a, int tb, int act, bool out_f16, hipStream_t stream) {
   switch (tb) {
-    case 1: return launch_act<BLOCK, 1>(a, act, out_f16, stream);
-    case 2: return launch_act<BLOCK, 2>(a, act, out_f16, stream);
-    case 4: return launch_act<BLOCK, 4>(a, act, out_f16, stream);
-    case 8: return launch_act<BLOCK, 8>(a, act, out_f16, stream);
-    default: return launch_act<BLOCK, 16>(a, act, out_f16, stream);
+    case 1: return launch_act<BLOCK, 1, I8>(a, act, out_f16, stream);
+    case 2: return launch_act<BLOCK, 2, I8>(a, act, out_f16, stream);
+    case 4: return launch_act<BLOCK, 4, I8>(a, act, out_f16, stream);
+    case 8: return launch_act<BLOCK, 8, I8>(a, act, out_f16, stream);
+    default: return launch_act<BLOCK, 16, I8>(a, act, out_f16, stream);
   }
 }
 
@@ -1165,31 +1245,31 @@ bool aligned16(const torch::Tensor& t) {
   return reinterpret_cast<uintptr_t>(t.data_ptr()) % 16 == 0;
 }
 
-template <int KU, int ACT, int TB, int GRP = 128>
+template <int KU, int ACT, int TB, int GRP = 128, bool LUT16 = false>
 void launch_w4_stream(const DecodeArgs& a, hipStream_t stream) {
   constexpr int kBlkRows = kW4sWaves * (ACT != kActNone ? kW4sRows / 2 : kW4sRows);
   const int cols = ACT != kActNone ? a.n / 2 : a.n;
   const dim3 grid(cols / kBlkRows, a.slots);
-  hipLaunchKernelGGL((moe_w4_stream_kernel<KU, ACT, TB, GRP>), grid, dim3(kW4sWaves * kWave), 0,
-                     stream, a.out, a.ldo, a.act, a.lda, a.w, a.w_es,
+  hipLaunchKernelGGL((moe_w4_stream_kernel<KU, ACT, TB, GRP, LUT16>), grid, dim3(kW4sWaves * kWave),
+                     0, stream, a.out, a.ldo, a.act, a.lda, a.w, a.w_es,
                      static_cast<const uint16_t*>(a.w_scale), int(a.s_type == kScaleF16),
                      a.s_es, a.topk_ids, a.slots, a.a_top_k, a.topk_w, a.n / 2,
                      a.num_experts);
 }
 
-template <int KU, int ACT, int GRP = 128>
+template <int KU, int ACT, int GRP = 128, bool LUT16 = false>
 void launch_w4_stream_tb(const DecodeArgs& a, int tb, hipStream_t stream) {
-  if (tb == 1) return launch_w4_stream<KU, ACT, 1, GRP>(a, stream);
-  if (tb == 2) return launch_w4_stream<KU, ACT, 2, GRP>(a, stream);
-  return launch_w4_stream<KU, ACT, 4, GRP>(a, stream);
+  if (tb == 1) return launch_w4_stream<KU, ACT, 1, GRP, LUT16>(a, stream);
+  if (tb == 2) return launch_w4_stream<KU, ACT, 2, GRP, LUT16>(a, stream);
+  return launch_w4_stream<KU, ACT, 4, GRP, LUT16>(a, stream);
 }
 
 }  // namespace
 
 // out[slot] = epilogue(act[slot / a_top_k] @ w[topk_ids[slot]]^T) for every
-// routed slot of <= 16 tokens (mode "w4": <= 128). mode: "fp8_raw" or "w4" (see the top of the
-// file); activation: "silu" / "gelu_tanh" (w13: out is [slots, N/2]) or "none"
-// (w2: out is [slots, N], times topk_weights when given).
+// routed slot of <= 16 tokens (mode "w4" / "w4_lut16": <= 128). mode:
+// "fp8_raw", "w4" or "w4_lut16"; activation: "silu" / "gelu_tanh" (w13: out is
+// [slots, N/2]) or "none" (w2: out is [slots, N], times topk_weights when given).
 void moe_decode(torch::Tensor& out, const torch::Tensor& act, const torch::Tensor& w,
                 const std::optional<torch::Tensor>& w_scale, const torch::Tensor& topk_ids,
                 const std::optional<torch::Tensor>& topk_weights, int64_t a_top_k,
@@ -1198,8 +1278,11 @@ void moe_decode(torch::Tensor& out, const torch::Tensor& act, const torch::Tenso
                   topk_ids.is_contiguous(),
               "topk_ids: contiguous int32 [T, top_k]");
   const int64_t tokens = topk_ids.size(0), slots = tokens * topk_ids.size(1);
-  TORCH_CHECK(mode == "fp8_raw" || mode == "w4", "mode must be fp8_raw or w4, got ", mode);
-  const bool w4 = mode == "w4";
+  TORCH_CHECK(mode == "fp8_raw" || mode == "w4" || mode == "w4_lut16" || mode == "i8_w8a16",
+              "mode must be fp8_raw, w4, w4_lut16 or i8_w8a16, got ", mode);
+  const bool w4_lut16 = mode == "w4_lut16";
+  const bool w4 = mode == "w4" || w4_lut16;
+  const bool i8 = mode == "i8_w8a16";
   TORCH_CHECK(tokens <= (w4 ? kW4DecMaxTokens : kDecMaxTokens), "moe_decode takes at most ",
               w4 ? kW4DecMaxTokens : kDecMaxTokens, " tokens in mode ", mode);
   if (slots == 0) return;
@@ -1208,10 +1291,14 @@ void moe_decode(torch::Tensor& out, const torch::Tensor& act, const torch::Tenso
                  : activation == "gelu_tanh" ? kActGeluTanh
                                              : -1;
   TORCH_CHECK(ac >= 0, "activation must be none, silu or gelu_tanh, got ", activation);
-  TORCH_CHECK(w.scalar_type() == (w4 ? at::kByte : at::kFloat8_e4m3fn) && w.dim() == 3 &&
+  const at::ScalarType w_type = w4 ? at::kByte : i8 ? at::kChar : at::kFloat8_e4m3fn;
+  TORCH_CHECK(w.scalar_type() == w_type && w.dim() == 3 &&
                   w.stride(2) == 1 && w.stride(1) % 16 == 0 && w.stride(0) % 16 == 0 &&
                   aligned16(w),
-              "w: ", w4 ? "uint8 [E, N, K/2]" : "float8_e4m3fn [E, N, K]",
+              "w: ",
+              w4   ? "uint8 [E, N, K/2]"
+              : i8 ? "int8 [E, N, K]"
+                   : "float8_e4m3fn [E, N, K]",
               ", unit last stride, 16-byte aligned rows");
   const int64_t e = w.size(0), n = w.size(1), k = w4 ? 2 * w.size(2) : w.size(2);
   TORCH_CHECK(k % 16 == 0, "K must be a multiple of 16");
@@ -1220,13 +1307,13 @@ void moe_decode(torch::Tensor& out, const torch::Tensor& act, const torch::Tenso
                   out.size(1) == (ac != kActNone ? n / 2 : n),
               "out: [>= T * top_k, activation ? N / 2 : N] with unit column stride");
   const bool out_f16 = out.scalar_type() == at::kHalf;
-  TORCH_CHECK(out.scalar_type() == at::kBFloat16 || (out_f16 && !w4 && ac != kActNone),
+  TORCH_CHECK(out.scalar_type() == at::kBFloat16 || (out_f16 && !w4 && !i8 && ac != kActNone),
               "out: bf16 (fp16 only for an fp8_raw w13 GEMM)");
   TORCH_CHECK(act.dim() == 2 && act.stride(1) == 1 && act.size(1) == k && aligned16(act) &&
                   act.stride(0) % 8 == 0,
               "act: [rows, K], unit column stride, 16-byte aligned rows");
   const bool act_f16 = act.scalar_type() == at::kHalf;
-  TORCH_CHECK(act.scalar_type() == at::kBFloat16 || (act_f16 && !w4),
+  TORCH_CHECK(act.scalar_type() == at::kBFloat16 || (act_f16 && !w4 && !i8),
               "act: bf16 (fp16 only in fp8_raw mode)");
   TORCH_CHECK(a_top_k >= 1 && (slots - 1) / a_top_k < act.size(0),
               "act has fewer rows than T * top_k / a_top_k");
@@ -1242,24 +1329,44 @@ void moe_decode(torch::Tensor& out, const torch::Tensor& act, const torch::Tenso
 
   if (w4) {
     // The streaming kernel's shapes: group 128 (w13 K = 2560 / 2048 silu, w2
-    // K = 640 / 512) or group 32 (w13 K = 2816 gelu_tanh, w2 K = 704), 16-bit
-    // scales, contiguous weight and scale rows.
+    // K = 640 / 512), group 64 (w13 K = 2048 silu, w2 K = 512), group 32
+    // (w13 K = 2048 silu / 2816 gelu_tanh, w2 K = 704 / 512) or group 16
+    // (w13 K = 2048 silu, w2 K = 512), 16-bit scales, contiguous weight and
+    // scale rows.
+    const int64_t grp =
+        (s.dim() == 3 && s.size(2) > 0 && k % s.size(2) == 0) ? (k / s.size(2)) : 0;
     const bool g128_silu =
-        ac == kActSilu && (k == 2560 || k == 2048) && (n / 2) % (kW4sWaves * 8) == 0;
-    const bool g128_none = ac == kActNone && (k == 640 || k == 512) && n % (kW4sWaves * 16) == 0;
-    const bool g32_gelu = ac == kActGeluTanh && k == 2816 && (n / 2) % (kW4sWaves * 8) == 0;
-    const bool g32_none = ac == kActNone && k == 704 && n % (kW4sWaves * 16) == 0;
-    const int grp = (g32_gelu || g32_none) ? 32 : 128;
-    const bool shape_ok = g128_silu || g128_none || g32_gelu || g32_none;
+        grp == 128 && ac == kActSilu && (k == 2560 || k == 2048) && (n / 2) % (kW4sWaves * 8) == 0;
+    const bool g128_none =
+        grp == 128 && ac == kActNone && (k == 640 || k == 512) && n % (kW4sWaves * 16) == 0;
+    const bool g64_silu =
+        grp == 64 && ac == kActSilu && k == 2048 && (n / 2) % (kW4sWaves * 8) == 0;
+    const bool g64_none =
+        grp == 64 && ac == kActNone && k == 512 && n % (kW4sWaves * 16) == 0;
+    const bool g32_silu =
+        grp == 32 && ac == kActSilu && k == 2048 && (n / 2) % (kW4sWaves * 8) == 0;
+    const bool g32_gelu =
+        grp == 32 && ac == kActGeluTanh && k == 2816 && (n / 2) % (kW4sWaves * 8) == 0;
+    const bool g32_none =
+        grp == 32 && ac == kActNone && (k == 704 || k == 512) && n % (kW4sWaves * 16) == 0;
+    const bool g16_silu =
+        grp == 16 && ac == kActSilu && k == 2048 && (n / 2) % (kW4sWaves * 8) == 0;
+    const bool g16_none =
+        grp == 16 && ac == kActNone && k == 512 && n % (kW4sWaves * 16) == 0;
+    const bool shape_ok = w4_lut16
+                            ? (g32_silu || (g32_none && k == 512) || g16_silu || g16_none)
+                            : (g128_silu || g128_none || g64_silu || g64_none || g32_silu ||
+                               g32_gelu || g32_none || g16_silu || g16_none);
     TORCH_CHECK(shape_ok &&
                     (s.scalar_type() == at::kBFloat16 || s.scalar_type() == at::kHalf) &&
                     s.dim() == 3 && s.size(0) == e && s.size(1) == n && s.size(2) == k / grp &&
                     s.stride(2) == 1 && s.stride(1) == k / grp && s.stride(0) % 2 == 0 &&
                     reinterpret_cast<uintptr_t>(s.data_ptr()) % 4 == 0 &&
                     w.stride(1) == k / 2,
-                "w4: w13 K = 2560 / 2048 with silu (group 128) or 2816 with gelu_tanh (group "
-                "32), w2 K = 640 / 512 (group 128) or 704 (group 32), bf16 / fp16 scales "
-                "[E, N, K / group] with contiguous rows, contiguous weight rows");
+                "w4: w13 K = 2560 / 2048 with silu (group 16 / 32 / 64 / 128) or 2816 with "
+                "gelu_tanh (group 32), w2 K = 640 / 512 (group 16 / 32 / 64 / 128) or 704 "
+                "(group 32), bf16 / fp16 scales [E, N, K / group] with contiguous rows, "
+                "contiguous weight rows");
     const DecodeArgs a{reinterpret_cast<uint16_t*>(out.data_ptr()),
                        out.stride(0),
                        reinterpret_cast<const uint16_t*>(act.data_ptr()),
@@ -1294,14 +1401,37 @@ void moe_decode(torch::Tensor& out, const torch::Tensor& act, const torch::Tenso
       tbs = tokens <= 1 ? 1 : tokens <= 2 ? 2 : 4;
       while (tbs > 1 && c > 0 && tbs > c) tbs /= 2;
     }
+    if (w4_lut16) {
+      if (g32_silu)
+        launch_w4_stream_tb<64, kActSilu, 32, true>(a, tbs, stream);
+      else if (g16_silu)
+        launch_w4_stream_tb<64, kActSilu, 16, true>(a, tbs, stream);
+      else if (g16_none)
+        launch_w4_stream_tb<16, kActNone, 16, true>(a, tbs, stream);
+      else
+        launch_w4_stream_tb<16, kActNone, 32, true>(a, tbs, stream);
+      return;
+    }
     if (g128_silu && k == 2560)
       launch_w4_stream_tb<80, kActSilu>(a, tbs, stream);
     else if (g128_silu)
       launch_w4_stream_tb<64, kActSilu>(a, tbs, stream);
+    else if (g64_silu)
+      launch_w4_stream_tb<64, kActSilu, 64>(a, tbs, stream);
+    else if (g32_silu)
+      launch_w4_stream_tb<64, kActSilu, 32>(a, tbs, stream);
+    else if (g16_silu)
+      launch_w4_stream_tb<64, kActSilu, 16>(a, tbs, stream);
     else if (g32_gelu)
       launch_w4_stream_tb<88, kActGeluTanh, 32>(a, tbs, stream);
-    else if (g32_none)
+    else if (g32_none && k == 704)
       launch_w4_stream_tb<22, kActNone, 32>(a, tbs, stream);
+    else if (g32_none)
+      launch_w4_stream_tb<16, kActNone, 32>(a, tbs, stream);
+    else if (g16_none)
+      launch_w4_stream_tb<16, kActNone, 16>(a, tbs, stream);
+    else if (g64_none)
+      launch_w4_stream_tb<16, kActNone, 64>(a, tbs, stream);
     else if (k == 640)
       launch_w4_stream_tb<20, kActNone>(a, tbs, stream);
     else
@@ -1312,6 +1442,7 @@ void moe_decode(torch::Tensor& out, const torch::Tensor& act, const torch::Tenso
   int s_type = kScaleF32;
   int64_t s_es = 0, s_rs = 0;
   const bool block = s.dim() == 3 && s.size(1) != n;
+  TORCH_CHECK(!(i8 && block), "i8_w8a16 takes per-channel scales, not block scales");
   if (block) {
     TORCH_CHECK(s.scalar_type() == at::kFloat && s.is_contiguous() && s.size(0) == e &&
                     s.size(1) == n / kScaleBlock && s.size(2) == k / kScaleBlock &&
@@ -1358,6 +1489,10 @@ void moe_decode(torch::Tensor& out, const torch::Tensor& act, const torch::Tenso
                      int(n),
                      int(k),
                      int(e)};
+  if (i8) {
+    launch_tb<false, true>(a, tb, ac, false, stream);
+    return;
+  }
   if (fp8_stream_ok(tokens, ac, k, n)) {
     const int stb = tokens <= 1 ? 1 : tokens <= 2 ? 2 : 4;
     if (ac == kActSilu) {

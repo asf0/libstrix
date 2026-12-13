@@ -67,7 +67,19 @@ jobs:
             echo "$ref exists"; exit 0
           fi
           sudo rm -rf /usr/share/dotnet /opt/ghc /usr/local/lib/android /opt/hostedtoolcache
-          docker buildx build -f docker/Dockerfile --target toolchain --push -t "$ref" .
+          # Docker Hub metadata lookups for the Ubuntu base can time out
+          # ("failed to authorize: DeadlineExceeded"); retry so a transient
+          # registry hiccup does not fail the build.
+          attempt=1
+          until docker buildx build -f docker/Dockerfile --target toolchain --push -t "$ref" .; do
+            if [ "$attempt" -ge 3 ]; then
+              echo "toolchain build failed after $attempt attempts" >&2
+              exit 1
+            fi
+            echo "toolchain build attempt $attempt failed; retrying in 15 s" >&2
+            sleep 15
+            attempt=$((attempt + 1))
+          done
   image:
     needs: toolchain
     runs-on: ubuntu-latest
@@ -108,14 +120,27 @@ jobs:
           fi
           echo "tag=$tag" >> "$GITHUB_OUTPUT"
           echo "fork=$fork" >> "$GITHUB_OUTPUT"
-          docker buildx build -f docker/Dockerfile --push "${tags[@]}" \
+          # Docker Hub metadata lookups for the Ubuntu base (the runtime-base
+          # stage) can time out ("failed to authorize: DeadlineExceeded");
+          # retry so a transient registry hiccup does not fail a tag build.
+          # BuildKit resumes from cached layers, so retries are cheap.
+          attempt=1
+          until docker buildx build -f docker/Dockerfile --push "${tags[@]}" \
             --build-arg TOOLCHAIN="$TOOLCHAIN_IMAGE:${{ needs.toolchain.outputs.tag }}" \
             --build-arg STRIX_VLLM_REF="$fork" \
             --build-arg LIBSTRIX_REF="$GITHUB_SHA" \
             --build-arg BUILD_DATE="$(date -u +%Y-%m-%dT%H:%M:%SZ)" \
             --build-arg MAX_JOBS=4 \
             --cache-from "type=registry,ref=$CACHE_IMAGE" \
-            --cache-to "type=registry,ref=$CACHE_IMAGE,mode=max,image-manifest=true,oci-mediatypes=true" .
+            --cache-to "type=registry,ref=$CACHE_IMAGE,mode=max,image-manifest=true,oci-mediatypes=true" .; do
+            if [ "$attempt" -ge 3 ]; then
+              echo "docker buildx build failed after $attempt attempts" >&2
+              exit 1
+            fi
+            echo "docker buildx build attempt $attempt failed; retrying in 15 s" >&2
+            sleep 15
+            attempt=$((attempt + 1))
+          done
           echo "pushed $IMAGE:$tag"
       - name: Release with the CHANGELOG.md entry
         if: github.ref_type == 'tag'
