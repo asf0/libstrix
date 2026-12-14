@@ -12,12 +12,13 @@ cp .env.example .env              # set MODELS=/path/to/your/models
 docker compose -f qwen3.6-35b-a3b-fp8-dflash2.yaml up -d
 ```
 
-First-time host setup (memory cap, BIOS) is in [Docker](#docker).
+First-time host setup (memory cap, BIOS) is in [Docker](#docker). Interactive benchmarks, install guide and model browser are at **[asf0.dev/libstrix](https://asf0.dev/libstrix/)**.
 
 Under the hood, libstrix swaps gfx1151 HIP kernels and an optional **XDNA2 NPU**
 prefill path into vLLM through a plugin with no vLLM source edits. Each kernel
 rejects shapes outside its compiled geometry (`strix.select(op, **geometry)`),
-leaving uncovered shapes on vLLM's own path.
+leaving uncovered shapes on vLLM's own path. The Qwen4-35B-A3B 4-bit, mixed-precision
+and W8A16 quantization kernels are written up in [Pushing Scalar Quantization Quality Without Unpacking Overhead](https://asf0.dev/research/scalar-quantization-strix-halo/).
 
 ## Results
 
