@@ -261,6 +261,10 @@ class Server:
         }
         return self.post("/v1/chat/completions", body)
 
+    def embed(self, inputs, **extra) -> dict:
+        body = {"model": self.model, "input": inputs, **extra}
+        return self.post("/v1/embeddings", body)
+
     def metric(self, name: str) -> float:
         """Sum of a Prometheus counter/gauge over its label sets."""
         with urllib.request.urlopen(self.base + "/metrics", timeout=30) as r:

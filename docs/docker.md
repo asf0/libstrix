@@ -11,6 +11,7 @@ Multimodal checkpoints serve images via `--mm-encoder-attn-backend=TRITON_ATTN`.
 
 | recipe | model | weights | KV cache | KV tokens | 131k requests | images |
 | --- | --- | ---: | ---: | ---: | ---: | :---: |
+| `qwen3-embedding-4b` | Qwen/Qwen3-Embedding-4B (`--runner=pooling`, bf16 KV) | 7.57 GiB | 95.1 GiB | 692,544 | 21.1 (32k) | embedding |
 | `qwen3.6-35b-a3b` | Qwen/Qwen3.6-35B-A3B + incoai/Qwen3.6-35B-A3B-DFlash2 (7 draft tokens) | 70.5 GiB | 26.0 GiB | 2,259,431 | 17.2 | ✓ |
 | `qwen3.6-35b-a3b-fp8-dflash2` | Qwen/Qwen3.6-35B-A3B-FP8 + incoai/Qwen3.6-35B-A3B-DFlash2 (7 draft tokens) | 36.3 GiB | 64.1 GiB | 5,571,600 | 42.5 | ✓ |
 | `minicpm-v-4.7-35b-a3b-fp8` | openbmb/MiniCPM-V-4.7-35B-A3B-FP8 + openbmb/MiniCPM-V-4.7-35B-A3B-DSpark (4 draft tokens) | 39.7 GiB | 54.8 GiB | 3,544,360 | 27.0 | ✓ |
@@ -36,6 +37,7 @@ Multimodal checkpoints serve images via `--mm-encoder-attn-backend=TRITON_ATTN`.
 | `gemma-4-31b-fp8` | RedHatAI/gemma-4-31B-it-FP8-dynamic + z-lab/gemma-4-31B-it-DFlash (7 draft tokens) | 34.8 GiB | 67.4 GiB | 720,490 | 5.5 | ✓ |
 | `gemma-4-31b-qat-int4` | google/gemma-4-31B-it-qat-w4a16-ct + z-lab/gemma-4-31B-it-DFlash (3 draft tokens) | 26.6 GiB | 75.4 GiB | 806,026 | 6.1 | ✓ |
 | `raon-1-mini-dflash2` | KRAFTON/Raon-1-mini + KRAFTON/Raon-1-mini-dflash2 (3 draft tokens, int4 draft head) | 35.2 GiB | 66.4 GiB | 11,602,299 | 88.5 | text model |
+| `nemotron-3.5-bolt-e4b` | nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16 (int4 LM head, text-only, 64k context) | 14.7 GiB | 89.2 GiB | 5,058,910 | 77.2 (64k) | text only |
 
 ### Overrides & cache
 
@@ -44,6 +46,8 @@ Multimodal checkpoints serve images via `--mm-encoder-attn-backend=TRITON_ATTN`.
 
 ### Per-family notes
 
+- **`qwen3-embedding-4b`:** Text embedding model (`--runner=pooling`, `--convert=embed`, `--kv-cache-dtype=auto` bf16 KV, 32,768-token context, `/v1/embeddings`). Lower `GPU_UTIL` (e.g. `0.20`) when sharing memory alongside another service since weights take only `7.57 GiB`.
+
 - **`qwen3.8-flash-next-dflash2`:** Needs the `strix-vllm` fork to stream its 102 GB n-gram table from disk (must use AWQ W4A16; `GPU_UTIL=0.85` leaves page cache). Uses `MAX_BATCHED_TOKENS=16384`, `--kv-cache-dtype=fp8`, `REPLAYSSM=0`, and requires `gdn_conv` enabled (`STRIX_DISABLE=all` fails at startup).
 - **`qwen4-35b-a3b*`:** Needs the `strix-vllm` fork (`qwen4_moe` architecture, native `qwen4` tokenizer via `--trust-remote-code` without Jinja templates; pass `reasoning_effort: "none"` to disable thinking). All five recipes default to `GPU_UTIL=0.80` (XDNA2 NPU prefill auto-on), `MTP=2`, and `--kv-cache-dtype=fp8`; `int4` and `mixed16` also default `STRIX_LM_HEAD_W8=w4rescore`, while `int8` (`asf0/Qwen4-35B-A3B-Strix-W8`, calibrated H128 + FP8 PLE; pass `STRIX_MOE_INT8_W8A16=0` for W8A8) and `mixed16` (`asf0/Qwen4-35B-A3B-Strix-Mixed16`, 16 layers int8 + 24 layers W4-G16) set `STRIX_MOE_INT8_W8A16=1` (`int4` serves `asf0/Qwen4-35B-A3B-Strix-W4-G16`, GPTQ group-16 + H128 + Gaussian LUT16). At `GPU_UTIL=0.85` (NPU off), KV grows to `37.7 / 44.9 / 49.6 GiB` (`19.4 / 23.1 / 25.6` 131k reqs) on `int8` / `mixed16` / `int4`. The n-gram table is FP8 (~20 GB) in GPU memory with full graphs, or streamed from disk for bf16 (`"table_dtype": "int8"` fits bf16 weights + int8 table in GPU memory at ~19.4 GiB without MTP).
   - Quantization from `Qwen/Qwen4-35B-A3B`: `Strix-W8` via `bench/model/quant_w8a8.py`; `Strix-W4-G16` via `bench/model/quant_w4a16.py` + `bench/model/capture_moe_inputs.py`.
@@ -51,6 +55,7 @@ Multimodal checkpoints serve images via `--mm-encoder-attn-backend=TRITON_ATTN`.
 - **`gemma-4*`:** All three `gemma-4-26b-a4b*` recipes (`gemma-4-26b-a4b`, `gemma-4-26b-a4b-awq-int4`, `gemma-4-26b-a4b-fp8`) use Google's assistant drafter (`SPEC_TOKENS=4`) + `STRIX_DRAFT_HEAD_W4=128` (`132 MB`). `STRIX_ENABLE=dense_w8` opts into int8 decode copies (up to `STRIX_DENSE_W8_MAX_GB`, default 12 GB).
 - **`inkling-2-mini-dflash2`:** Uses `int8_per_token_head` KV (`STRIX_DISABLE=all` or `inkling2_moe` fails at load), `GPU_UTIL=0.75`, `MAX_BATCHED_TOKENS=8192`, and `INKLING2_CONV_STATE_TAIL=1`.
 - **`raon-1-mini-dflash2`:** Needs the fork (`Raon1MiniForCausalLM`) and ships `--kv-cache-dtype=int8_per_token_head` on its 7 MLA layers (`584` B/token); `RAON_REASONING_EFFORT` (`none|low|medium|high|xhigh|max`) sets steering globally (`none` also needs `"chat_template_kwargs": {"enable_thinking": false}`). Sets `SPEC_TOKENS=3` and `STRIX_DRAFT_HEAD_W4=128` (327 MB).
+- **`nemotron-3.5-bolt-e4b`:** Gemma-4-E4B post-train (`Gemma4ForConditionalGeneration`) served text-only (`--language-model-only`), 64k context (`65536`), `gemma4` tool/reasoning parsers, and `STRIX_LM_HEAD_W8=w4rescore` (`346 MB` int4 LM head). `STRIX_ENABLE=dense_w8` opts into int8 decode copies.
 
 ### Parsers and default sampling
 
@@ -61,7 +66,7 @@ Recipes configure matching tool-call and reasoning parsers (`minicpm-v-4.7-35b-a
 | Qwen3.6-35B-A3B (all) | 1.0 | 0.95 | 20 | presence_penalty 1.5 |
 | MiniCPM-V-4.7, Qwen3.8-27B (all), Flash-Next, Qwen4-35B-A3B (all), Flint | 1.0 | 0.95 | 20 | |
 | LFM2.5-24B-A2B (all) | 0.1 | | 50 | repetition_penalty 1.05 |
-| gemma-4 (all) | 1.0 | 0.95 | 64 | |
+| gemma-4 (all), Nemotron-3.5-Bolt-E4B | 1.0 | 0.95 | 64 | |
 | Raon-1-mini | 1.0 | 0.95 | 20 | presence_penalty 1.5 |
 
 ## NPU prefill

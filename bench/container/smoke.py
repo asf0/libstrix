@@ -17,6 +17,7 @@ from __future__ import annotations
 import argparse
 import base64
 import json
+import math
 import struct
 import sys
 import zlib
@@ -114,6 +115,46 @@ def npu_state(log: str, asked: bool) -> str:
     return "off (GPU_UTIL)" if util_gate else ("off (checkpoint)" if no_weights else "-")
 
 
+def _cos(a: list[float], b: list[float]) -> float:
+    return sum(x * y for x, y in zip(a, b)) / (
+        math.sqrt(sum(x * x for x in a)) * math.sqrt(sum(y * y for y in b))
+    )
+
+
+def _is_pooling(cmd: str) -> bool:
+    tokens = cmd.split()
+    return "--runner=pooling" in tokens or (
+        "--runner" in tokens
+        and tokens[tokens.index("--runner") + 1 : tokens.index("--runner") + 2] == ["pooling"]
+    )
+
+
+def _check_embedding(s: Server) -> str:
+    r = s.embed([
+        "Instruct: Given a web search query, retrieve relevant passages\n"
+        "Query: What is the capital of China?",
+        "The capital of China is Beijing.",
+        "Gravity is a fundamental interaction in physics.",
+    ])
+    data = r.get("data") or []
+    if len(data) != 3:
+        return f"FAIL: {json.dumps(r)[:120]}"
+    embs = [item.get("embedding") or [] for item in data]
+    dim = len(embs[0])
+    if dim == 0 or any(len(e) != dim for e in embs):
+        return f"FAIL: dims {[len(e) for e in embs]}"
+    for e in embs:
+        if not all(isinstance(x, (int, float)) and math.isfinite(x) for x in e):
+            return "FAIL: non-finite embedding"
+        norm = math.sqrt(sum(x * x for x in e))
+        if not 0.99 <= norm <= 1.01:
+            return f"FAIL: norm {norm:.4f}"
+    sim_pos, sim_neg = _cos(embs[0], embs[1]), _cos(embs[0], embs[2])
+    if not sim_pos > sim_neg + 0.2:
+        return f"FAIL: cos(pos)={sim_pos:.4f} <= cos(neg)={sim_neg:.4f} + 0.2"
+    return "ok"
+
+
 def check(target: str) -> dict:
     recipe, env = parse_target(target)
     cmd = " ".join(recipe_command(recipe))
@@ -122,44 +163,47 @@ def check(target: str) -> dict:
         with Server(recipe, env) as s:
             res.update(s.startup_numbers())
             res["kernels"] = s.kernels()
-            # 1024 tokens for every request: a checkpoint that always reasons first
-            # (Muse-Glimmer has no switch to turn it off) needs room before its
-            # answer, and Qwen3.6-35B-A3B FP8 thinks for ~600 tokens before a
-            # tool call.
-            t = text_of(s.chat("Reply with one word: hello.", max_tokens=1024))
-            res["text"] = "ok" if "hello" in t.lower() else f"FAIL: {t[:80]!r}"
-            if "--language-model-only" in cmd:
-                res["image"] = "text only"
+            if _is_pooling(cmd):
+                res["embedding"] = _check_embedding(s)
             else:
-                r = s.chat([{"type": "image_url", "image_url": {"url": red_square_png()}},
-                            {"type": "text", "text": "What color is the square? Answer in one word."}],
-                           max_tokens=1024)
-                if "error" in r and r["error"]["code"] == 400:
-                    res["image"] = "text model"
+                # 1024 tokens for every request: a checkpoint that always reasons first
+                # (Muse-Glimmer has no switch to turn it off) needs room before its
+                # answer, and Qwen3.6-35B-A3B FP8 thinks for ~600 tokens before a
+                # tool call.
+                t = text_of(s.chat("Reply with one word: hello.", max_tokens=1024))
+                res["text"] = "ok" if "hello" in t.lower() else f"FAIL: {t[:80]!r}"
+                if "--language-model-only" in cmd:
+                    res["image"] = "text only"
                 else:
-                    t = text_of(r)
-                    res["image"] = "ok" if "red" in t.lower() else f"FAIL: {t[:80]!r}"
-            if "--tool-call-parser" in cmd:
-                # The recipe's sampling defaults, as a chat client gets them:
-                # Sage-A1.5 greedy reasons in circles and never calls the tool.
-                # Sampled, a thinking model sometimes still runs out of tokens
-                # first (Sage: 1 in 8), so up to 3 tries.
-                for _ in range(3):
-                    r = s.chat("What is the weather in Paris right now? Use the tool.",
-                               max_tokens=1024, thinking=True, recipe_sampling=True,
-                               tools=TOOLS, tool_choice="auto")
-                    calls = r["choices"][0]["message"].get("tool_calls") if "choices" in r else None
-                    good = bool(calls) and calls[0]["function"]["name"] == "get_weather" \
-                        and "paris" in calls[0]["function"]["arguments"].lower()
-                    if good:
-                        break
-                res["tool_call"] = "ok" if good else f"FAIL: {json.dumps(r)[:120]}"
-            if "--reasoning-parser" in cmd:
-                r = s.chat("What is 17 * 23?", max_tokens=1024, thinking=True)
-                m = r["choices"][0]["message"] if "choices" in r else {}
-                reasoning = m.get("reasoning_content") or m.get("reasoning") or ""
-                res["reasoning"] = "ok" if reasoning and "391" in (m.get("content") or "") \
-                    else f"FAIL: {json.dumps(m)[:120]}"
+                    r = s.chat([{"type": "image_url", "image_url": {"url": red_square_png()}},
+                                {"type": "text", "text": "What color is the square? Answer in one word."}],
+                               max_tokens=1024)
+                    if "error" in r and r["error"]["code"] == 400:
+                        res["image"] = "text model"
+                    else:
+                        t = text_of(r)
+                        res["image"] = "ok" if "red" in t.lower() else f"FAIL: {t[:80]!r}"
+                if "--tool-call-parser" in cmd:
+                    # The recipe's sampling defaults, as a chat client gets them:
+                    # Sage-A1.5 greedy reasons in circles and never calls the tool.
+                    # Sampled, a thinking model sometimes still runs out of tokens
+                    # first (Sage: 1 in 8), so up to 3 tries.
+                    for _ in range(3):
+                        r = s.chat("What is the weather in Paris right now? Use the tool.",
+                                   max_tokens=1024, thinking=True, recipe_sampling=True,
+                                   tools=TOOLS, tool_choice="auto")
+                        calls = r["choices"][0]["message"].get("tool_calls") if "choices" in r else None
+                        good = bool(calls) and calls[0]["function"]["name"] == "get_weather" \
+                            and "paris" in calls[0]["function"]["arguments"].lower()
+                        if good:
+                            break
+                    res["tool_call"] = "ok" if good else f"FAIL: {json.dumps(r)[:120]}"
+                if "--reasoning-parser" in cmd:
+                    r = s.chat("What is 17 * 23?", max_tokens=1024, thinking=True)
+                    m = r["choices"][0]["message"] if "choices" in r else {}
+                    reasoning = m.get("reasoning_content") or m.get("reasoning") or ""
+                    res["reasoning"] = "ok" if reasoning and "391" in (m.get("content") or "") \
+                        else f"FAIL: {json.dumps(m)[:120]}"
             # After the requests: a failed chain turns the NPU off mid-run.
             res["npu"] = npu_state(s.logs(), npu_asked({**recipe_env(recipe), **env}))
     except RuntimeError as e:

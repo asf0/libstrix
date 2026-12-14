@@ -1,0 +1,23 @@
+# Qwen3-Embedding-4B bf16 text embedding model (Qwen/Qwen3-Embedding-4B).
+# Serves /v1/embeddings with 32,768-token context (2560-dim normalized vectors).
+#
+#   docker compose -f qwen3-embedding-4b.yaml up -d
+#
+# Overrides go in .env (see .env.example) or the shell.
+services:
+  qwen3-embedding-4b:
+    extends:
+      file: common.yaml
+      service: strix
+    environment:
+      HF_REPO: Qwen/Qwen3-Embedding-4B
+    command:
+      - /models/Qwen3-Embedding-4B
+      - --runner=pooling
+      - --convert=embed
+      - --attention-backend=TRITON_ATTN
+      - --kv-cache-dtype=auto
+      - --gpu-memory-utilization=${GPU_UTIL:-0.85}
+      - --max-model-len=${MAX_MODEL_LEN:-32768}
+      - --max-num-batched-tokens=${MAX_BATCHED_TOKENS:-32768}
+      - --max-num-seqs=${MAX_NUM_SEQS:-16}

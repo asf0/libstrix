@@ -1,0 +1,31 @@
+# NVIDIA-Nemotron-3.5-Bolt-E4B-BF16 (Gemma-4-E4B post-train, text-only).
+# Context caps at 65,536.
+#
+#   docker compose -f nemotron-3.5-bolt-e4b.yaml up -d
+#
+# Overrides go in .env (see .env.example) or the shell.
+services:
+  nemotron-3.5-bolt-e4b:
+    extends:
+      file: common.yaml
+      service: strix
+    environment:
+      MTP: ${MTP:-0}
+      # Int4 LM head with exact bf16 top-K rescore.
+      STRIX_LM_HEAD_W8: ${STRIX_LM_HEAD_W8:-w4rescore}
+      HF_REPO: nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16
+    command:
+      - /models/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16
+      - --language-model-only
+      - --attention-backend=TRITON_ATTN
+      - --kv-cache-dtype=int8_per_token_head
+      - --gpu-memory-utilization=${GPU_UTIL:-0.85}
+      - --max-model-len=${MAX_MODEL_LEN:-65536}
+      - --max-num-batched-tokens=${MAX_BATCHED_TOKENS:-8192}
+      - --max-num-seqs=${MAX_NUM_SEQS:-8}
+      # Tool calls and reasoning come back parsed, as chat clients expect.
+      - --enable-auto-tool-choice
+      - --tool-call-parser=gemma4
+      - --reasoning-parser=gemma4
+      # Sampling defaults (generation_config.json); a request's own values win.
+      - '--override-generation-config={"temperature": 1.0, "top_p": 0.95, "top_k": 64}'
