@@ -45,9 +45,9 @@ run with XDNA2 NPU prefill on (`STRIX_NPU=1`):
 | Qwen3.8-27B FP8 | 661 / 608 / 539 | 8.3 / 8.0 / 7.7 | 31.0 / 137.6 | 3.73× / 2.49× |
 | Qwen3.8-Flash-Next AWQ | 1,532 / 1,940 / 1,906 | 29.8 / 31.2 / 30.9 | 39.9 / 96.5 | 1.94× / 1.66× |
 | Qwen4-35B-A3B | 2,626 / 3,957 / 3,633 | 40.1 / 39.1 / 39.1 | 49.6 / 92.8 | 1.45× / 1.14× |
-| Qwen4-35B-A3B Strix-W8 | — | — | 71.2 / 176.1 | — |
-| Qwen4-35B-A3B Strix-Mixed16 | — | — | 78.2 / 178.0 | — |
-| Qwen4-35B-A3B Strix-W4-G16 | — | — | 80.5 / 200.2 | — |
+| Qwen4-35B-A3B Strix-W8 | 3,442 / 4,173 / 3,742 | 50.0 / 49.4 / 49.0 | 71.6 / 179.4 | 1.47× / 1.35× |
+| Qwen4-35B-A3B Strix-Mixed16 | 3,225 / 3,914 / 3,569 | 53.6 / 52.9 / 52.5 | 78.2 / 177.0 | 1.50× / 1.23× |
+| Qwen4-35B-A3B Strix-W4-G16 | 3,103 / 3,764 / 3,443 | 55.3 / 54.7 / 54.2 | 80.2 / 193.7 | 1.49× / 1.26× |
 | Qwen4-35B-A3B FP8 | 3,631 / 4,243 / 3,844 | 51.7 / 51.1 / 50.6 | 73.1 / 185.9 | 1.45× / 1.38× |
 | LFM2.5-24B-A2B | 5,389 / 5,356 / 4,231 | 39.7 / 37.3 / 35.1 | no draft | no draft |
 | LFM2.5-24B-A2B FP8 | 5,769 / 5,023 / 4,045 | 55.2 / 50.7 / 46.9 | 68.0 / 231.3 | 1.31× / 1.45× |
@@ -62,10 +62,10 @@ run with XDNA2 NPU prefill on (`STRIX_NPU=1`):
 | gemma-4-31B QAT W4A16 | 536 / 457 / 385 | 11.0 / 10.2 / 9.5 | 15.9 / 89.7 | 1.61× / 1.36× |
 | Raon-1-mini | 4,154 / 3,294 / 2,497 | 47.9 / 45.3 / 43.0 | 70.0 / 159.5 | 1.48× / 1.26× |
 
-- **Prefill:** 3.6–5.8k tok/s at 2k on MoE models (`2.3–4.2k` at 64k), `3,957–4,243 tok/s` across Qwen4 (`bf16` / `FP8`) at 32k depth with `banks3` NPU prefill, 2.7k on Inkling 2 Mini, `1.5–1.9k` on Flash-Next (`1,940 / 1,906` at 32k/64k with NPU), and `540–801` on dense 27B/31B (`761 / 658` at 32k/64k on 27B bf16 with NPU).
-- **Decode & KV dtype:** Quantized MoEs gain 1.2–1.6× over bf16 (`65.9 tok/s` at 2k on Flint FP8, `51.7 tok/s` on Qwen4 FP8; Raon-1-mini 128k `1,684` prefill / `39.0` decode) and quantized dense models gain 1.8–3.2× (Qwen3.8-27B `4.5 -> 14.5`, gemma-4-31B `3.8 -> 11.0`). Default `int8_per_token_head` KV doubles capacity and lifts 64k decode over bf16 KV (Qwen3.6 FP8 `45.0` vs `40.9`, Inkling 2 Mini `39.2` vs `31.2`, Flint `51.4` vs `43.3`).
-- **NPU & memory settings:** Depth sweeps ran with `STRIX_NPU=1` on `Qwen4-35B-A3B` (`bf16`, `FP8`, `GPU_UTIL=0.80`), `Qwen3.8-Flash-Next AWQ` (`0.75`), and `Qwen3.8-27B` (`0.60`), and GPU-only at `0.60` elsewhere (`Qwen4` bf16 with disk-offloaded n-gram table).
-- **Speculation:** Speeds every recipe (`1.20–4.13×` at 1 request, `1.14–2.49×` at 8), with Qwen3.6 FP8 `94.6 / 229.1`, Qwen4 Strix-W4-G16 `80.5 / 200.2` (`MTP=2`), and gemma-4-26B AWQ `82.2 / 317.6 tok/s`.
+- **Prefill:** 3.6–5.8k tok/s at 2k on MoE models (`2.3–4.2k` at 64k), `3,764–4,243 tok/s` across Qwen4 (`bf16` / `Strix-*` / `FP8`) at 32k depth with `banks3` NPU prefill, 2.7k on Inkling 2 Mini, `1.5–1.9k` on Flash-Next (`1,940 / 1,906` at 32k/64k with NPU), and `540–801` on dense 27B/31B (`761 / 658` at 32k/64k on 27B bf16 with NPU).
+- **Decode & KV dtype:** Quantized MoEs gain 1.2–1.6× over bf16 (`65.9 tok/s` at 2k on Flint FP8, `55.3 tok/s` on Qwen4 Strix-W4-G16, `51.7 tok/s` on Qwen4 FP8; Raon-1-mini 128k `1,684` prefill / `39.0` decode) and quantized dense models gain 1.8–3.2× (Qwen3.8-27B `4.5 -> 14.5`, gemma-4-31B `3.8 -> 11.0`). Default `int8_per_token_head` KV doubles capacity and lifts 64k decode over bf16 KV (Qwen3.6 FP8 `45.0` vs `40.9`, Inkling 2 Mini `39.2` vs `31.2`, Flint `51.4` vs `43.3`).
+- **NPU & memory settings:** Depth sweeps ran with `STRIX_NPU=1` on `Qwen4-35B-A3B` (all variants, `GPU_UTIL=0.80`), `Qwen3.8-Flash-Next AWQ` (`0.75`), and `Qwen3.8-27B` (`0.60`), and GPU-only at `0.60` elsewhere (`Qwen4` bf16 with disk-offloaded n-gram table).
+- **Speculation:** Speeds every recipe (`1.20–4.13×` at 1 request, `1.14–2.49×` at 8), with Qwen3.6 FP8 `94.6 / 229.1`, Qwen4 Strix-W4-G16 `80.2 / 193.7` (`MTP=2`), and gemma-4-26B AWQ `82.2 / 317.6 tok/s`.
 
 ## Speculative decoding
 
@@ -82,6 +82,9 @@ Served `spec_equiv.py` (1 / 4 / 8 concurrent requests; diverges only on baseline
 | Qwen3.8-27B FP8 | 8.3 / 30.4 / 55.3 | 31.0 / 104.8 / 137.6 | 4.72 | 0.125 | 12 % |
 | Qwen3.8-Flash-Next AWQ | 20.6 / 49.4 / 58.3 | 39.9 / 72.9 / 96.5 | 3.11 | 0.625 | 16 % |
 | Qwen4-35B-A3B | 34.3 / - / 81.7 | 49.6 / - / 92.8 | 2.41 | 0.625 | 38 % |
+| Qwen4-35B-A3B Strix-W8 | 48.7 / 101.0 / 132.8 | 71.6 / 135.3 / 179.4 | 2.52 | 2.0 | 26 % |
+| Qwen4-35B-A3B Strix-Mixed16 | 52.3 / 103.6 / 144.2 | 78.2 / 142.4 / 177.0 | 2.50 | 2.625 | 24 % |
+| Qwen4-35B-A3B Strix-W4-G16 | 53.9 / 109.1 / 153.5 | 80.2 / 155.4 / 193.7 | 2.48 | 0.75 | 23 % |
 | Qwen4-35B-A3B FP8 | 50.4 / 99.9 / 134.9 | 73.1 / 143.5 / 185.9 | 2.57 | 0.875 | 27 % |
 | LFM2.5-24B-A2B FP8 | 51.9 / 111.2 / 159.6 | 68.0 / 134.1 / 231.3 | 3.06 | 0.125 | 35 % |
 | Muse-Glimmer-30B FP8 | 7.9 / 29.7 / 60.3 | 32.6 / 77.7 / 117.6 | 7.08 | 0.062 | 18 % |
