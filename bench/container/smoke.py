@@ -1,11 +1,13 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Start each recipe in the image and check it answers.
 
-Per recipe: one text request; one image request (a red square) unless the
-recipe is `--language-model-only` or the model takes no images; a tool call
-when the recipe sets `--tool-call-parser`, and parsed reasoning when it sets
-`--reasoning-parser`; the NPU state (`npu_state`). Prints the startup memory
-numbers that go into docs/docker.md. Run before pushing an image.
+Per recipe: one text request; one long-prompt prefill request (>= 4096 tokens,
+exercising served multimodal inputs_embeds + NPU prefill paths); one image
+request (a red square) unless the recipe is `--language-model-only` or the
+model takes no images; a tool call when the recipe sets `--tool-call-parser`,
+and parsed reasoning when it sets `--reasoning-parser`; the NPU state
+(`npu_state`). Prints the startup memory numbers that go into docs/docker.md.
+Run before pushing an image.
 
     python bench/container/smoke.py                       # every recipe
     python bench/container/smoke.py --fast                # the fast tier (one recipe per coverage cell)
@@ -74,6 +76,39 @@ def red_square_png(n: int = 512) -> str:
     png = (b"\x89PNG\r\n\x1a\n" + chunk(b"IHDR", struct.pack(">IIBBBBB", n, n, 8, 2, 0, 0, 0))
            + chunk(b"IDAT", zlib.compress(raw)) + chunk(b"IEND", b""))
     return "data:image/png;base64," + base64.b64encode(png).decode()
+
+
+LONG_PREFILL_NEEDLE = "COBALT-7429"
+LONG_PREFILL_MIN_TOKENS = 4096
+
+
+def long_prefill_prompt(n_lines: int = 260) -> str:
+    """~5k-token needle-in-a-haystack prompt (>= 4096 and <= 8192 across
+    BPE/tiktoken/SPM) so served smoke exercises every NPU prefill path
+    (banks3/banks2/unsplit/dense) with full multimodal inputs_embeds active."""
+    lines = [
+        f"Entry {i:04d}: sector north-{i % 19:02d}, reading steady, archive pending."
+        for i in range(1, n_lines + 1)
+    ]
+    lines.insert(len(lines) // 2, f"Audit notice: the verification code is {LONG_PREFILL_NEEDLE}.")
+    return (
+        "Read the entries below and find the verification code from the audit notice.\n"
+        + "\n".join(lines)
+        + "\nReply with only the verification code."
+    )
+
+
+def check_long_prefill(s: Server) -> str:
+    r = s.chat(long_prefill_prompt(), max_tokens=1024)
+    if "error" in r:
+        return f"FAIL: {json.dumps(r)[:120]}"
+    ptoks = int((r.get("usage") or {}).get("prompt_tokens") or 0)
+    if ptoks < LONG_PREFILL_MIN_TOKENS:
+        return f"FAIL: prompt_tokens={ptoks} < {LONG_PREFILL_MIN_TOKENS}"
+    t = text_of(r)
+    if LONG_PREFILL_NEEDLE.lower() not in t.lower():
+        return f"FAIL: {t[:80]!r} (prompt_tokens={ptoks})"
+    return f"ok ({ptoks} tok)"
 
 
 def text_of(r: dict) -> str:
@@ -176,6 +211,7 @@ def check(target: str) -> dict:
                 # tool call.
                 t = text_of(s.chat("Reply with one word: hello.", max_tokens=1024))
                 res["text"] = "ok" if "hello" in t.lower() else f"FAIL: {t[:80]!r}"
+                res["long_prefill"] = check_long_prefill(s)
                 if "--language-model-only" in cmd:
                     res["image"] = "text only"
                 else:

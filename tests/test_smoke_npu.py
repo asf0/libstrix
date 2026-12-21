@@ -79,3 +79,43 @@ def test_not_asked(log, want):
 def test_a_failed_npu_fails_the_smoke():
     res = {"recipe": "x", "text": "ok", "npu": smoke.npu_state(PATCH + OFF_DEVICE, True)}
     assert any(str(v).startswith("FAIL") for v in res.values())
+
+
+def test_long_prefill_prompt_contains_needle_and_length():
+    p = smoke.long_prefill_prompt()
+    assert smoke.LONG_PREFILL_NEEDLE in p
+    assert len(p.splitlines()) >= 260
+
+
+def test_check_long_prefill_paths():
+    class _StubServer:
+        def __init__(self, resp):
+            self._resp = resp
+
+        def chat(self, content, max_tokens=512, **_kw):
+            assert smoke.LONG_PREFILL_NEEDLE in content
+            assert max_tokens == 1024
+            return self._resp
+
+    ok = smoke.check_long_prefill(_StubServer({
+        "choices": [{"message": {"content": smoke.LONG_PREFILL_NEEDLE}}],
+        "usage": {"prompt_tokens": 5120},
+    }))
+    assert ok == "ok (5120 tok)"
+
+    too_short = smoke.check_long_prefill(_StubServer({
+        "choices": [{"message": {"content": smoke.LONG_PREFILL_NEEDLE}}],
+        "usage": {"prompt_tokens": 1024},
+    }))
+    assert too_short.startswith("FAIL: prompt_tokens=1024")
+
+    wrong_text = smoke.check_long_prefill(_StubServer({
+        "choices": [{"message": {"content": "garbage"}}],
+        "usage": {"prompt_tokens": 5120},
+    }))
+    assert wrong_text.startswith("FAIL:")
+
+    err = smoke.check_long_prefill(_StubServer({
+        "error": {"code": 500, "message": "TypeError: _clear_deepstack_input_embeds"},
+    }))
+    assert err.startswith("FAIL:")

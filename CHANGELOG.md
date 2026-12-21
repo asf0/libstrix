@@ -1,5 +1,27 @@
 # Changelog
 
+## v0.3.5.1 (2026-12-21): Fix Qwen4 & Qwen3.8-Flash-Next NPU prefill crash on long prompts
+
+Fork commit: `3ffc4c0b67` (unchanged from `v0.3.5`).
+
+### Highlights
+
+- **Fixed `TypeError` crash on long prompts (`>= 2,048` tokens) with XDNA2 NPU prefill on Qwen4-35B-A3B and Qwen3.8-Flash-Next:** Updated both Qwen4 NPU prefill hooks to match upstream vLLM's 0-argument `_clear_deepstack_input_embeds()` signature introduced in the `v0.3.5` rebase.
+- **Hardened default smoke testing against this regression:** `bench/container/smoke.py` now runs a `>= 4,096`-token needle-in-a-haystack prefill check on every served recipe so multimodal `inputs_embeds` + NPU prefill paths are exercised before release.
+
+### Bug Fixes
+
+- Fixed `TypeError: Qwen3VLForConditionalGeneration._clear_deepstack_input_embeds() takes 1 positional argument but 2 were given` on served Qwen4-35B-A3B (`>= 2,048` tokens, `banks3` / `unsplit` NPU) and Qwen3.8-Flash-Next (`>= 4,096` tokens, `banks` NPU) prefill steps, including text-only prompts where vLLM's multimodal runner still supplies `inputs_embeds`.
+- Allowed 4-part hotfix release tags (`vX.Y.Z.W`) in `.github/workflows/image.yml` to update `:latest` when they are the highest final release tag.
+
+<details>
+<summary>Technical & kernel details</summary>
+
+- Updated `python/strix_vllm/models/qwen4/banks3_npu.py` (`maybe_forward`) and `python/strix_vllm/models/qwen4/npu.py` (`patched`) to call `_clear_deepstack_input_embeds()` with no arguments and guard both `_get_deepstack_input_embeds` / `_clear_deepstack_input_embeds` with `hasattr`.
+- Added unit regression tests (`tests/test_qwen4_npu_deepstack.py`, `tests/test_smoke_npu.py`) and the `long_prefill` served check in `bench/container/smoke.py`.
+
+</details>
+
 ## v0.3.5 (2026-12-20): Mistral 5 / NemoChonk-Nano-95B, Muse-Glimmer-1.5-30B, auto-NPU across all 5 families, per-model plugins, upstream vLLM sync
 
 Fork commit: `3ffc4c0b67` (branch `dev`, rebased onto upstream vLLM `895ce66e29`).

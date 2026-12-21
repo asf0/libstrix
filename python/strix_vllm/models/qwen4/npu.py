@@ -908,7 +908,7 @@ def register() -> None:
             and _runtime(inner) is not None
         ):
             deepstack = None
-            if inputs_embeds is not None:
+            if inputs_embeds is not None and hasattr(self, "_get_deepstack_input_embeds"):
                 deepstack = self._get_deepstack_input_embeds(inputs_embeds.size(0))
             try:
                 return forward(
@@ -916,8 +916,8 @@ def register() -> None:
                     kwargs.get("ngram_context"), inputs_embeds, deepstack,
                 )
             finally:
-                if inputs_embeds is not None:
-                    self._clear_deepstack_input_embeds(inputs_embeds.size(0))
+                if inputs_embeds is not None and hasattr(self, "_clear_deepstack_input_embeds"):
+                    self._clear_deepstack_input_embeds()
         return orig(self, input_ids, positions, intermediate_tensors, inputs_embeds, **kwargs)
 
     cls.forward = npu.releases_kv_reserve(patched)

@@ -105,10 +105,10 @@ jobs:
             tag="${GITHUB_REF_NAME#v}"
             tags=(-t "$IMAGE:$tag")
             latest=false
-            if [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+$ ]]; then
+            if [[ "$GITHUB_REF_NAME" =~ ^v[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$ ]]; then
               top=$({ git ls-remote --tags --refs origin 'v*' | sed 's|.*refs/tags/||'
                       echo "$GITHUB_REF_NAME"; } \
-                    | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+$' | sort -V | tail -1)
+                    | grep -E '^v[0-9]+\.[0-9]+\.[0-9]+(\.[0-9]+)?$' | sort -V | tail -1)
               [ "$top" = "$GITHUB_REF_NAME" ] && latest=true
             fi
             [ "$latest" = true ] && tags+=(-t "$IMAGE:latest")

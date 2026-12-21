@@ -1248,4 +1248,4 @@ def maybe_forward(
         )
     finally:
         if inputs_embeds is not None and hasattr(owner, "_clear_deepstack_input_embeds"):
-            owner._clear_deepstack_input_embeds(inputs_embeds.size(0))
+            owner._clear_deepstack_input_embeds()
