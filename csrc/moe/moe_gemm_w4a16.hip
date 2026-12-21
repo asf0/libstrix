@@ -377,7 +377,7 @@ __global__ __launch_bounds__(WAVES_M* WAVES_N* kWave) void moe_gemm_w4a16_kernel
 // row skipped, and the occupancy its LDS allows asked for (w4_v2_waves).
 // group_shift = log2(group) (V2 runs power-of-two groups only): V1's runtime
 // division (k0 + k) / group was a VALU division sequence per chunk.
-template <int BM, int BN, int WAVES_M, int WAVES_N, int ACT>
+template <int BM, int BN, int WAVES_M, int WAVES_N, int ACT, bool LUT16 = false>
 __global__ __launch_bounds__(WAVES_M* WAVES_N* kWave)
 __attribute__((amdgpu_waves_per_eu(w4_v2_waves<BM, BN, WAVES_M, WAVES_N>())))
 void moe_gemm_w4a16_v2_kernel(
@@ -488,7 +488,8 @@ void moe_gemm_w4a16_v2_kernel(
       const uint32_t sb = rsb[i];
       const float sc = s_f16 ? __half2float(*reinterpret_cast<const __half*>(&sb))
                              : __uint_as_float(sb << 16);
-      const float c136 = -136.0f * sc;  // exact: 136 = 17 * 2^3
+      float c136 = 0.0f;
+      if constexpr (!LUT16) c136 = -136.0f * sc;  // exact: 136 = 17 * 2^3
       uint32_t o[8];
 #pragma unroll
       for (int h = 0; h < 2; ++h) {
@@ -497,9 +498,13 @@ void moe_gemm_w4a16_v2_kernel(
         float g[8];
 #pragma unroll
         for (int j = 0; j < 8; ++j) {
-          // Nibble j into bits 16-19 of 0x43000000 (128.0f): the fp32 128 + q.
-          const uint32_t sh = j < 4 ? wd << (16 - 4 * j) : wd >> (4 * j - 16);
-          g[j] = __builtin_fmaf(__uint_as_float((sh & 0x000F0000u) | 0x43000000u), sc, c136);
+          if constexpr (LUT16) {
+            g[j] = kLut16F32[(wd >> (4 * j)) & 15u] * sc;
+          } else {
+            // Nibble j into bits 16-19 of 0x43000000 (128.0f): the fp32 128 + q.
+            const uint32_t sh = j < 4 ? wd << (16 - 4 * j) : wd >> (4 * j - 16);
+            g[j] = __builtin_fmaf(__uint_as_float((sh & 0x000F0000u) | 0x43000000u), sc, c136);
+          }
         }
 #pragma unroll
         for (int p = 0; p < 4; ++p) o[4 * h + p] = pack_bf16x2(g[2 * p], g[2 * p + 1]);
@@ -627,8 +632,8 @@ struct MoeW4Launch {
 template <int BM, int BN, int WM, int WN, int ACT, bool DEFER, bool V2, bool LUT16 = false>
 inline void launch_moe_w4(const MoeW4Launch& m) {
   if constexpr (V2) {
-    static_assert(!DEFER && !LUT16, "V2 is the per-weight uniform staging only");
-    moe_gemm_w4a16_v2_kernel<BM, BN, WM, WN, ACT>
+    static_assert(!DEFER, "V2 is the per-weight staging only");
+    moe_gemm_w4a16_v2_kernel<BM, BN, WM, WN, ACT, LUT16>
         <<<m.grid, WM * WN * kWave, 0, m.stream>>>(
             m.c, m.a, m.w, m.scales, m.sorted_ids, m.expert_ids,
             m.num_post_padded, m.topk_w, m.num_valid, m.top_k, m.k_dim,
@@ -672,8 +677,8 @@ void moe_gemm_w4a16_impl(torch::Tensor& c, const torch::Tensor& a,
               "activation must be silu or gelu_tanh, got ", activation);
   TORCH_CHECK(k % kBK == 0 && n % block_n == 0, "K % ", kBK,
               " and N % block_n");
-  TORCH_CHECK(group_size % 16 == 0 && k % group_size == 0,
-              "group_size % 16 and K % group_size");
+  TORCH_CHECK(group_size > 0 && group_size % 16 == 0 && k % group_size == 0,
+              "group_size > 0, group_size % 16 and K % group_size");
   TORCH_CHECK(scales.size(1) == n && scales.size(2) == k / group_size,
               "scales must be [E, N, K / group]");
   TORCH_CHECK(a.stride(0) % 8 == 0 && w.stride(1) % 8 == 0 &&
@@ -753,6 +758,15 @@ void moe_gemm_w4a16_impl(torch::Tensor& c, const torch::Tensor& a,
 #define STRIX_MOE_W4(BM, BN, WM, WN)                                          \
   do {                                                                        \
     if (lut16) {                                                              \
+      if constexpr (!(BM == 128 && BN == 64) && !(BM == 64 && BN == 256)) {   \
+        if (v2) {                                                             \
+          if (act == kActNone)                                                \
+            launch_moe_w4<BM, BN, WM, WN, kActNone, false, true, true>(m);    \
+          else                                                                \
+            launch_moe_w4<BM, BN, WM, WN, kActSilu, false, true, true>(m);    \
+          break;                                                              \
+        }                                                                     \
+      }                                                                       \
       if (act == kActNone)                                                    \
         launch_moe_w4<BM, BN, WM, WN, kActNone, false, false, true>(m);       \
       else                                                                    \

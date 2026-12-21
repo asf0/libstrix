@@ -109,6 +109,7 @@ def _wrap_conv(orig):
             silu,
         ).t()
 
+    causal_conv1d_fn.strix_wrapped = True
     return causal_conv1d_fn
 
 
@@ -619,6 +620,107 @@ def _wrap_recoverssm_verify(verify):
     return gdn_recoverssm_verify
 
 
+def _wrap_packed_decode(orig):
+    def fused_recurrent_gated_delta_rule_packed_decode(
+        mixed_qkv: torch.Tensor,
+        a: torch.Tensor,
+        b: torch.Tensor,
+        A_log: torch.Tensor,
+        dt_bias: torch.Tensor,
+        scale: float,
+        initial_state: torch.Tensor,
+        out: torch.Tensor,
+        ssm_state_indices: torch.Tensor,
+        use_qk_l2norm_in_kernel: bool = False,
+    ):
+        dev = mixed_qkv.device
+        state_shape = initial_state.shape
+        hv = state_shape[1] if initial_state.ndim == 4 else 0
+        key_width = mixed_qkv.size(1) - hv * 128 if mixed_qkv.ndim == 2 else 0
+        h = key_width // 256 if key_width > 0 and key_width % 256 == 0 else 0
+        align_bytes = 16 if initial_state.dtype == torch.float32 else 8
+        supported = (
+            mixed_qkv.is_cuda
+            and a.device == dev
+            and b.device == dev
+            and A_log.device == dev
+            and dt_bias.device == dev
+            and initial_state.device == dev
+            and out.device == dev
+            and ssm_state_indices.device == dev
+            and mixed_qkv.dtype == torch.bfloat16
+            and mixed_qkv.ndim == 2
+            and mixed_qkv.stride(1) == 1
+            and a.dtype == torch.bfloat16
+            and b.dtype == torch.bfloat16
+            and a.ndim == 2
+            and b.ndim == 2
+            and a.stride(1) == 1
+            and b.stride(1) == 1
+            and A_log.dtype == torch.float32
+            and A_log.ndim == 1
+            and A_log.is_contiguous()
+            and dt_bias.dtype in (torch.float32, torch.bfloat16, torch.float16)
+            and dt_bias.ndim == 1
+            and dt_bias.is_contiguous()
+            and initial_state.dtype in (torch.float32, torch.bfloat16, torch.float16)
+            and initial_state.ndim == 4
+            and state_shape[2] == 128
+            and state_shape[3] == 128
+            and initial_state.stride()[1:] == (128 * 128, 128, 1)
+            and initial_state.data_ptr() % align_bytes == 0
+            and initial_state.stride(0) % 4 == 0
+            and out.dtype == torch.bfloat16
+            and out.is_contiguous()
+            and out.shape == (mixed_qkv.size(0), 1, hv, 128)
+            and ssm_state_indices.dtype in (torch.int32, torch.int64)
+            and ssm_state_indices.ndim == 1
+            and ssm_state_indices.size(0) == mixed_qkv.size(0)
+            and a.shape == (mixed_qkv.size(0), hv)
+            and b.shape == (mixed_qkv.size(0), hv)
+            and A_log.numel() == hv
+            and dt_bias.numel() == hv
+            and h > 0
+            and hv % h == 0
+        )
+        _log_once(
+            "libstrix: gdn_decode -> %s",
+            f"strix ({initial_state.dtype}, HV={hv})"
+            if supported
+            else f"vLLM Triton (mixed={tuple(mixed_qkv.shape)}, "
+            f"state={tuple(state_shape)} {initial_state.dtype})",
+        )
+        if not supported:
+            return orig(
+                mixed_qkv,
+                a,
+                b,
+                A_log,
+                dt_bias,
+                scale,
+                initial_state,
+                out,
+                ssm_state_indices,
+                use_qk_l2norm_in_kernel,
+            )
+        torch.ops.strix.gdn_decode_bf16(
+            mixed_qkv,
+            a,
+            b,
+            A_log,
+            dt_bias,
+            initial_state,
+            out,
+            ssm_state_indices,
+            float(scale),
+            bool(use_qk_l2norm_in_kernel),
+        )
+        return out, initial_state
+
+    fused_recurrent_gated_delta_rule_packed_decode.strix_wrapped = True
+    return fused_recurrent_gated_delta_rule_packed_decode
+
+
 def register() -> None:
     import vllm.model_executor.layers.mamba.gdn.qwen_gdn_linear_attn as gdn_layer
 
@@ -634,6 +736,19 @@ def register() -> None:
     if not disabled("gdn_recoverssm") and hasattr(gdn_layer, "gdn_recoverssm_verify"):
         gdn_layer.gdn_recoverssm_verify = _wrap_recoverssm_verify(
             gdn_layer.gdn_recoverssm_verify
+        )
+    if (
+        not disabled("gdn_decode")
+        and hasattr(torch.ops.strix, "gdn_decode_bf16")
+        and hasattr(gdn_layer, "fused_recurrent_gated_delta_rule_packed_decode")
+        and not getattr(
+            gdn_layer.fused_recurrent_gated_delta_rule_packed_decode,
+            "strix_wrapped",
+            False,
+        )
+    ):
+        gdn_layer.fused_recurrent_gated_delta_rule_packed_decode = _wrap_packed_decode(
+            gdn_layer.fused_recurrent_gated_delta_rule_packed_decode
         )
 
     if not disabled("gdn_conv"):

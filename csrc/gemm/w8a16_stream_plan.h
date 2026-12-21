@@ -108,6 +108,10 @@ constexpr int w8st_depth(int fm) {
 // split) whose blocks * S fill the WGPs to 90 %, else the best such fill,
 // ties to more splits.
 inline int w8st_pick_split(int64_t blocks, int nst, int wgps) {
+  // When every WGP already owns a full 128-column block and K is short
+  // (<= 1536, e.g. NemoChonk GDN o_proj 3072x1536: 24 blocks, 12 stages),
+  // split-K atomic reduction doubles latency (52 vs 28 us on gfx1151).
+  if (blocks >= wgps && nst <= 12) return 1;
   int best = 1;
   int64_t best_num = 0, best_den = 1;
   for (int sp = 1; sp <= kW8stMaxSplit; ++sp) {

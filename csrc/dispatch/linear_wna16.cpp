@@ -111,13 +111,15 @@ int64_t w4_stream_min_rows(int64_t group_size) {
 // busy, and the skinny / W4A8 ops keep those shapes.
 constexpr int64_t kW4StreamMinN = 2048;
 
-// W8A16 rows kW8StreamMinRows..64 (batched decode, speculative verify) on
+// W8A16 rows kW8StreamMinRows..32 (batched decode, speculative verify) on
 // strix::w8a16_stream_gemm instead of the W8A8 WMMA op: bf16 activations and
 // the exact dequantized weight on the WMMA, every weight byte read once for
 // all rows (the W8A8 op quantizes the activations to int8 per (row,
-// 128-group) first). Not measured on a model yet, so opt-in:
-// STRIX_ENABLE=w8a16_stream; STRIX_W8A16_STREAM_MIN moves the lower bound.
-constexpr int64_t kW8StreamMaxRows = 64;
+// 128-group) first). Measured +4.6% at n=4 on Qwen3.8-27B-INT8 (capturing the
+// 9..32-row regime while avoiding the -0.9% dip at 64 rows). Default on;
+// STRIX_DISABLE=w8a16_stream disables; STRIX_W8A16_STREAM_MIN moves the lower
+// bound.
+constexpr int64_t kW8StreamMaxRows = 32;
 
 // ---- first-call environment -------------------------------------------------
 
@@ -150,10 +152,9 @@ FlagVar kW4StreamOn{"STRIX_DISABLE", [] {
                       return !env::disabled("w4a16_stream") &&
                              op_registered("strix::w4a16_stream_gemm");
                     }};
-// "w8a16_stream" in _env_names("STRIX_ENABLE") and not disabled("w8a16_stream"),
-// and the op exists
-FlagVar kW8StreamOn{"STRIX_ENABLE", [] {
-                      return env::enabled("w8a16_stream") && !env::disabled("w8a16_stream") &&
+// not disabled("w8a16_stream") and hasattr(torch.ops.strix, "w8a16_stream_gemm")
+FlagVar kW8StreamOn{"STRIX_DISABLE", [] {
+                      return !env::disabled("w8a16_stream") &&
                              op_registered("strix::w8a16_stream_gemm");
                     }};
 // int(os.environ.get("STRIX_W8A16_STREAM_MIN", "") or 9), 9 on ValueError
@@ -217,16 +218,17 @@ bool w4a16_stream_ok(CT x, CT w_q, CT w_s, int64_t group_size) {
   return w_q.size(0) >= kW4StreamMinN && (2 * w_q.size(1)) % 256 == 0 &&
          w_s.scalar_type() == x.scalar_type() && w_s.dim() == 2 && w_s.stride(1) == 1 &&
          w_s.stride(0) % gps == 0 &&
-         reinterpret_cast<uintptr_t>(w_s.data_ptr()) % static_cast<uintptr_t>(2 * gps) == 0;
+         (w_s.is_meta() ||
+          reinterpret_cast<uintptr_t>(w_s.data_ptr()) % static_cast<uintptr_t>(2 * gps) == 0);
 }
 
 // ---- choices ------------------------------------------------------------------
 
 // `x.stride(1) != 1 or x.stride(0) % 8 or x.data_ptr() % 16`: the activation
-// layout the stream and W4 skinny ops need.
+// layout the stream and W4 skinny ops need (is_meta has no storage to align).
 bool x_needs_copy(CT x) {
   return x.stride(1) != 1 || x.stride(0) % 8 != 0 ||
-         reinterpret_cast<uintptr_t>(x.data_ptr()) % 16 != 0;
+         (!x.is_meta() && reinterpret_cast<uintptr_t>(x.data_ptr()) % 16 != 0);
 }
 
 void check_2d(const char* op, CT x, CT w_q) {
@@ -258,6 +260,24 @@ W8Plan plan_w8a16(CT x, CT w_q, CT w_s, int64_t group_size) {
 
 Tensor add_bias(Tensor out, COT bias) { return bias ? out + *bias : out; }
 
+// add_bias(at::linear(x, w)): the hipBLASLt GEMM on a decoded weight, in
+// kSliceRows-row slices when K >= kSliceMinK and M > kSliceRows (hipBLASLt
+// drops from ~41 to ~29 TFLOPS past ~1K rows on the long-K linears, e.g. the
+// group-32 gemma-4-31B MLP down; the rule of linear_fp8, dispatch/common.h).
+// The bias is added once, on the whole output.
+Tensor dequant_linear(CT x, CT w, COT bias) {
+  const int64_t m = x.size(0);
+  Tensor out;
+  if (slice_gemm(m, x.size(1))) {
+    out = x.new_empty({m, w.size(0)});
+    for (int64_t i = 0; i < m; i += kSliceRows)
+      out.slice(0, i, i + kSliceRows).copy_(at::linear(x.slice(0, i, i + kSliceRows), w));
+  } else {
+    out = at::linear(x, w);
+  }
+  return add_bias(std::move(out), bias);
+}
+
 [[noreturn]] void w8_error(CT w_q, int64_t group_size) {
   std::ostringstream s;
   s << "strix W8A16: W8A8 path cannot run N=" << w_q.size(0) << " K=" << w_q.size(1)
@@ -280,7 +300,7 @@ Tensor linear_w8a16(CT x_in, CT w_q, CT w_s, COT bias, int64_t cu_count, int64_t
       const int64_t n = w_q.size(0), k = w_q.size(1);
       Tensor w = w_q.view({n, k / 32, 32}).to(x.scalar_type());
       w.sub_(128).mul_(w_s.to(x.scalar_type()).reshape({n, k / 32, 1}));
-      return add_bias(at::linear(x, w.reshape({n, k})), bias);
+      return dequant_linear(x, w.reshape({n, k}), bias);
     }
     case W8Kind::kWmma:
       return add_bias(kW8a8Wmma(w_q, x.contiguous(), *p.scales), bias);
@@ -355,7 +375,7 @@ Tensor linear_w4a16(CT x_in, CT w_q, CT w_s, COT bias, int64_t cu_count, int64_t
     case W4Kind::kWvSplitK:
       return kWvSplitKInt4G(w_q, x, w_s, std::nullopt, bias, cu_count, group_size);
     case W4Kind::kDequant:
-      return add_bias(at::linear(x, kW4Dequant(w_q, w_s, 32)), bias);
+      return dequant_linear(x, kW4Dequant(w_q, w_s, 32), bias);
     case W4Kind::kWmma:
       return kW4Wmma(x.contiguous(), w_q, w_s, bias, 32);
     case W4Kind::kW4a8:

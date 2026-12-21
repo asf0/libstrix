@@ -361,6 +361,18 @@ def compare(fam, make_inst, args, log, plans):
         inst.apply(*args)
     want = legacy_route(fam, inst, args, log, rec)
     want_log = (list(log.parent), list(log.warnings), list(ALIGN_LOG), len(sums))
+    if fam == "wna16" and want[0] == C.MOE_WNA16_W4A16:
+        m = args[1].size(0)
+        w1 = args[2]
+        if (w1.size(1), w1.size(2) * 2) == (1408, 2816):
+            bm, bn = (64, 64) if m <= 256 else (64, 128) if m <= 512 else (128, 128)
+            want_log = (
+                want_log[0],
+                want_log[1],
+                [(bm, ne) for _, ne in want_log[2]],
+                want_log[3],
+            )
+            want = (C.MOE_WNA16_W4A16, bm, bn)
     for v in log.parent, log.warnings, ALIGN_LOG:
         v.clear()
     plans.seen.clear()

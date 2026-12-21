@@ -88,7 +88,9 @@ __global__ __launch_bounds__(kThreads, 2) void gdn_decode_mtp_kernel(
   const int source_slot = accepted > 0 && accepted <= si_width
                               ? state_indices[request * si_width + accepted - 1]
                               : 0;
-  if (source_slot <= 0 || num_tokens > kMaxMtpTokens) {
+  // num_tokens past this request's state_indices row would read and write
+  // slots that are not its own: zero the outputs as for a missing state.
+  if (source_slot <= 0 || num_tokens > si_width || num_tokens > kMaxMtpTokens) {
     for (int i = tid; i < num_tokens * kDimV; i += kThreads) {
       const int token = bos + i / kDimV, v = i % kDimV;
       out[(int64_t(token) * HV + vh) * kDimV + v] = 0;

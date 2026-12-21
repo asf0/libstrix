@@ -80,11 +80,14 @@ W4_DECODE_Q4_K = {2048: 2560, 512: 640}  # Qwen4-35B-A3B K -> Flash-Next K
 
 
 def snapshot_of(L):
-    """The copy's environment snapshot with the live w4 decode cap."""
+    """The copy's environment snapshot with the live w4 decode cap and w8a8 prefill min."""
     vals = [getattr(L, name) for name in SNAPSHOT]
     raw = os.environ.get("STRIX_MOE_W4_DECODE_MAX_TOKENS")
     vals[SNAPSHOT.index("_W4_DECODE_MAX_TOKENS")] = min(W4_DECODE_KERNEL_MAX,
                                                         int(raw or W4_DECODE_KERNEL_MAX))
+    vals[SNAPSHOT.index("_W8A8_PREFILL_MIN_TOKENS")] = int(
+        os.environ.get("STRIX_MOE_W8A8_PREFILL_MIN_TOKENS", "128")
+    )
     return vals
 
 
@@ -175,15 +178,29 @@ def fp8_raw_blocks_want(L, t, n, k):
     return L.fp8_raw_blocks(t, n, k)
 
 
+def wna16_blocks_want(L, t, n, k):
+    """Frozen legacy wna16_blocks plus the Gemma-4-26B-A4B AWQ (1408, 2816) tiles."""
+    if (n, k) == (1408, 2816):
+        if t <= 256:
+            return (64, 64)
+        if t <= 512:
+            return (64, 128)
+        return (128, 128)
+    return L.wna16_blocks(t, n, k)
+
+
 def test_fp8_raw_and_wna16_blocks():
     L = leg()
     for t, (n, k) in itertools.product(TOKENS, shapes()):
         assert tuple(OPS.moe_fp8_raw_blocks(t, n, k)) == fp8_raw_blocks_want(L, t, n, k), (t, n, k)
-        assert tuple(OPS.moe_wna16_blocks(t, n, k)) == L.wna16_blocks(t, n, k), (t, n, k)
+        assert tuple(OPS.moe_wna16_blocks(t, n, k)) == wna16_blocks_want(L, t, n, k), (t, n, k)
     assert moe.fp8_raw_blocks(4096, 1408, 2816) == (128, 128)
     assert moe.fp8_raw_blocks(4096, 1024, 2048) == (128, 128)
     assert moe.fp8_raw_blocks(4096, 2048, 512) == (128, 128)
     assert moe.wna16_blocks(100, 1280, 2560) == L.wna16_blocks(100, 1280, 2560)
+    assert moe.wna16_blocks(4, 1408, 2816) == (64, 64)
+    assert moe.wna16_blocks(512, 1408, 2816) == (64, 128)
+    assert moe.wna16_blocks(1024, 1408, 2816) == (128, 128)
 
 
 def test_min_rows_ok():

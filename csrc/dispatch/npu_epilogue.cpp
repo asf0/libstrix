@@ -27,7 +27,7 @@ namespace strix::npu_epi {
 namespace {
 
 using FusedFn = void(at::IntArrayRef, at::IntArrayRef, at::IntArrayRef, at::IntArrayRef, at::TensorList,
-                     at::TensorList, at::TensorList, at::IntArrayRef);
+                     at::TensorList, at::TensorList, at::IntArrayRef, double);
 const OpHandle<FusedFn> kFused{"strix::npu_chain_epilogue_fused"};
 
 // The value through memory, so no FMA can join the product before it with
@@ -49,7 +49,10 @@ float bf16_float(uint16_t bits) {
 uint16_t to_bf16(float f) { return c10::BFloat16(f).x; }
 
 void fused_cpu(at::IntArrayRef c_ptrs, at::IntArrayRef c_lens, at::IntArrayRef pitches, at::IntArrayRef shifts,
-               at::TensorList a_scales, at::TensorList b_scales, at::TensorList outs, at::IntArrayRef tiles) {
+               at::TensorList a_scales, at::TensorList b_scales, at::TensorList outs, at::IntArrayRef tiles,
+               double clamp_scale) {
+  TORCH_CHECK(clamp_scale >= 0.0 && std::isfinite(clamp_scale),
+              "npu_chain_epilogue_fused: clamp_scale must be finite and >= 0");
   const Plan p = plan(c_ptrs, c_lens, pitches, shifts, a_scales, b_scales, outs, tiles, "npu_chain_epilogue_fused");
   TORCH_CHECK(p.device.is_cpu(), "npu_chain_epilogue_fused: CPU kernel with tensors on ", p.device);
   for (const Tile& t : p.tiles)
@@ -70,12 +73,22 @@ void fused_cpu(at::IntArrayRef c_ptrs, at::IntArrayRef c_lens, at::IntArrayRef p
             y = bf16_float(*o) + v;
           bits = to_bf16(y);
         }
+        if (clamp_scale > 0.0) {
+          const float v = bf16_float(bits);
+          if (v <= 0.0f) {
+            bits = 0;
+          } else {
+            const float s = static_cast<float>(clamp_scale);
+            const float c = s * std::tanh(v / s);
+            bits = to_bf16(c * c);
+          }
+        }
         *o = bits;
       }
 }
 
 void fused_meta(at::IntArrayRef, at::IntArrayRef, at::IntArrayRef, at::IntArrayRef, at::TensorList, at::TensorList,
-                at::TensorList, at::IntArrayRef) {}
+                at::TensorList, at::IntArrayRef, double) {}
 
 }  // namespace
 
@@ -98,7 +111,7 @@ void fused_epilogue(const std::vector<npu_api::EpiSource>& srcs, const std::vect
     as.push_back(s.a_scale);
     bs.push_back(s.b_scale);
   }
-  kFused(ptrs, lens, pitches, shifts, as, bs, outs, tiles);
+  kFused(ptrs, lens, pitches, shifts, as, bs, outs, tiles, 0.0);
 }
 
 namespace {
@@ -117,7 +130,7 @@ STRIX_PY_REGISTER(strix::npu_epi::add_npu_epilogue);
 TORCH_LIBRARY_FRAGMENT(strix, m) {
   m.def(
       "npu_chain_epilogue_fused(int[] c_ptrs, int[] c_lens, int[] pitches, int[] shifts, "
-      "Tensor[] a_scales, Tensor[] b_scales, Tensor(a!)[] outs, int[] tiles) -> ()");
+      "Tensor[] a_scales, Tensor[] b_scales, Tensor(a!)[] outs, int[] tiles, float clamp_scale=0.0) -> ()");
 }
 
 TORCH_LIBRARY_IMPL(strix, CPU, m) { m.impl("npu_chain_epilogue_fused", &strix::npu_epi::fused_cpu); }

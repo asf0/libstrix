@@ -30,13 +30,27 @@ BF16, FP16 = torch.bfloat16, torch.float16
 ENV_VARS = ("STRIX_DISABLE", "STRIX_ENABLE", "STRIX_W8A16_STREAM_MIN")
 
 
+def _sync_w8_stream(L):
+    """Post-freeze update: w8a16_stream is default-on (disable with
+    STRIX_DISABLE=w8a16_stream) and caps at 32 rows instead of 64."""
+    L.W8_STREAM_MAX_ROWS = 32
+    on = not L.disabled("w8a16_stream")
+    if on:
+        try:
+            torch.ops.strix.w8a16_stream_gemm  # noqa: B018
+        except (AttributeError, RuntimeError):
+            on = False
+    L._W8_STREAM["on"] = on
+    return L
+
+
 def set_env(monkeypatch, env):
     for v in ENV_VARS:
         monkeypatch.delenv(v, raising=False)
     for k, v in (env or {}).items():
         monkeypatch.setenv(k, v)
     OPS.dispatch_init("linear")
-    return legacy.load("linear", fresh=True)
+    return _sync_w8_stream(legacy.load("linear", fresh=True))
 
 
 @pytest.fixture
@@ -86,12 +100,12 @@ def bias_of(n, dtype=BF16):
 
 # --------------------------------------------------------------------- bitwise
 
-W8_ENVS = [None, {"STRIX_ENABLE": "w8a16_stream"},
-           {"STRIX_ENABLE": "w8a16_stream", "STRIX_W8A16_STREAM_MIN": "4"}]
-W8_MS = [1, 3, 5, 6, 8, 9, 16, 33, 64, 65, 200, 2048]
+W8_ENVS = [None, {"STRIX_DISABLE": "w8a16_stream"},
+           {"STRIX_W8A16_STREAM_MIN": "4"}]
+W8_MS = [1, 3, 5, 6, 8, 9, 16, 32, 33, 64, 65, 200, 2048]
 
 
-@pytest.mark.parametrize("env", W8_ENVS, ids=["default", "stream", "stream_min4"])
+@pytest.mark.parametrize("env", W8_ENVS, ids=["default", "no_stream", "stream_min4"])
 @pytest.mark.parametrize("n,k", [(256, 1024), (5120, 2048), (640, 1152)])
 def test_w8a16_bitwise(clean_env, env, n, k):
     L = clean_env(env)
@@ -202,10 +216,10 @@ def test_compile_equals_eager_no_recompile(w4, group):
 
 @pytest.mark.parametrize("w4", [False, True], ids=["w8a16", "w4a16"])
 def test_scale_cache_hits_on_repeated_compiled_calls(w4):
-    # W8A16: 16 rows take the W8A8 WMMA op (per-channel and 128-groups), W4A16:
+    # W8A16: 40 rows (past kW8StreamMaxRows=32) take the W8A8 WMMA op, W4A16:
     # 100 rows the W4A8 op; both read the cached fp32 scales.
     n = k = 2048
-    group, m = 128, (100 if w4 else 16)
+    group, m = 128, (100 if w4 else 40)
     stack = W8Stack(n, k, group, w4=w4)
     OPS.w8a8_scales_cache(True)
     torch._dynamo.reset()
@@ -244,7 +258,7 @@ def capture(fn, x_static):
 @pytest.mark.parametrize("group", [128, 32])
 @pytest.mark.parametrize("m", [1, 4, 8, 16, 40, 100])
 def test_cuda_graph_replay_equals_eager(clean_env, w4, group, m):
-    clean_env({"STRIX_ENABLE": "w8a16_stream"})
+    clean_env()
     n = k = 2048
     w, s = (w4_weights if w4 else w8_weights)(n, k, group)
     b = bias_of(n)

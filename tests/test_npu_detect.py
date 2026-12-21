@@ -9,7 +9,14 @@ import types
 
 import pytest
 
-from strix_vllm import npu, qwen3_5_npu, qwen4_exp_npu
+from strix_vllm import npu
+from strix_vllm.models.mistral5 import npu as mistral5_npu
+from strix_vllm.models.muse_glimmer import npu as muse_glimmer_npu
+from strix_vllm.models.qwen3_5 import npu as qwen3_5_npu
+from strix_vllm.models.qwen4 import npu as qwen4_exp_npu
+from strix_vllm.models.raon1 import npu as raon1_npu
+
+_AUTO_NPU_MODS = [qwen4_exp_npu, qwen3_5_npu, mistral5_npu, muse_glimmer_npu, raon1_npu]
 
 
 @pytest.fixture
@@ -31,13 +38,13 @@ def _util(monkeypatch, util):
     monkeypatch.setattr(vllm.config, "get_current_vllm_config_or_none", lambda: cfg)
 
 
-@pytest.mark.parametrize("mod", [qwen4_exp_npu, qwen3_5_npu])
+@pytest.mark.parametrize("mod", _AUTO_NPU_MODS)
 def test_on_when_the_device_is_there(device, mod):
     assert npu.unavailable() is None
     assert mod.enabled()
 
 
-@pytest.mark.parametrize("mod", [qwen4_exp_npu, qwen3_5_npu])
+@pytest.mark.parametrize("mod", _AUTO_NPU_MODS)
 def test_off_without_the_device_unless_forced(device, monkeypatch, mod):
     monkeypatch.setattr(npu, "DEVICE", str(device) + ".missing")
     assert "no " in npu.unavailable()
@@ -46,7 +53,7 @@ def test_off_without_the_device_unless_forced(device, monkeypatch, mod):
     assert mod.enabled()
 
 
-@pytest.mark.parametrize("mod", [qwen4_exp_npu, qwen3_5_npu])
+@pytest.mark.parametrize("mod", _AUTO_NPU_MODS)
 def test_disable_wins(device, monkeypatch, mod):
     monkeypatch.setenv("STRIX_ENABLE", "npu")
     monkeypatch.setenv("STRIX_DISABLE", "npu")

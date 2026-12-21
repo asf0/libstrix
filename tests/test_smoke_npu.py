@@ -23,7 +23,7 @@ OFF_DEVICE = PRE + "libstrix: npu prefill off: device id must be non-negative!-1
 OFF_CHAIN = PRE + "libstrix: npu prefill off after a failed NPU chain: strix-npu wait: timeout\n"
 OFF_UTIL = PRE + ("libstrix: npu prefill off: --gpu-memory-utilization 0.85 leaves too little host "
                   "memory for its pinned memory (<= 0.82, or STRIX_ENABLE=npu to force it)\n")
-OFF_FP8 = PRE + "libstrix: npu prefill off: no bf16 GDN projection weights\n"
+OFF_FP8 = PRE + "libstrix: npu prefill off: no supported GDN projection weights\n"
 
 
 def asked(target: str) -> bool:
@@ -32,7 +32,8 @@ def asked(target: str) -> bool:
 
 
 def test_what_asks_for_the_npu():
-    assert asked("qwen3.8-flash-next-dflash2.yaml")  # the recipe's STRIX_ENABLE default
+    assert not asked("qwen3.8-flash-next-dflash2.yaml")  # auto-NPU at GPU_UTIL=0.80
+    assert asked("qwen3.8-flash-next-dflash2.yaml:STRIX_ENABLE=npu")
     assert not asked("qwen3.8-flash-next-dflash2.yaml:STRIX_ENABLE=")
     assert not asked("qwen3.8-flash-next-dflash2.yaml:STRIX_DISABLE=npu")
     assert not asked("qwen3.8-flash-next-dflash2.yaml:STRIX_DISABLE=all")
@@ -44,8 +45,8 @@ def test_what_asks_for_the_npu():
 
 
 def test_recipe_env_resolves_defaults_over_common():
-    env = recipe_env("qwen3.8-flash-next-dflash2.yaml")
-    assert env["STRIX_ENABLE"] == "npu"
+    env = recipe_env("muse-glimmer-1.5-30b-dflash2.yaml")
+    assert env["STRIX_ENABLE"] == "dense_w8,dense_w8_verify"
     assert env["STRIX_NPU_DIAG"] == ""  # from common.yaml
 
 
@@ -67,6 +68,7 @@ def test_asked(log, want):
     (PATCH + ON, "on"),  # the 27B at GPU_UTIL <= 0.82
     (PATCH + OFF_UTIL, "off (GPU_UTIL)"),  # the 27B at its 0.85 default
     (PATCH + OFF_FP8, "off (checkpoint)"),  # an FP8 Qwen GDN model at GPU_UTIL <= 0.82
+    (PATCH + PRE + "libstrix: npu prefill off (MuseGlimmer): no eligible BF16/fq4 layers\n", "off (checkpoint)"),
     (PATCH + OFF_DEVICE, "FAIL"),  # tried on its own and broke
     (PATCH + ON + OFF_CHAIN, "FAIL"),
 ])

@@ -46,10 +46,10 @@ def _unfused(srcs, shifts, out, rows, n, c_col, accumulate):
                                    accumulate or k > 0)
 
 
-def _fused(srcs, shifts, outs, tiles):
+def _fused(srcs, shifts, outs, tiles, clamp_scale=0.0):
     OPS.npu_chain_epilogue_fused([c.data_ptr() for c, _, _ in srcs], [c.numel() * 2 for c, _, _ in srcs],
                                  [c.shape[1] for c, _, _ in srcs], list(shifts), [a for _, a, _ in srcs],
-                                 [b for _, _, b in srcs], outs, tiles)
+                                 [b for _, _, b in srcs], outs, tiles, clamp_scale=clamp_scale)
 
 
 def _bits_equal(x, y):
@@ -123,6 +123,45 @@ def test_shared_expert_shape():
         lo += r
     _fused(srcs, [12] * 3, outs, tiles)
     _bits_equal(want[:lo], got[:lo])
+
+
+def test_fused_clamped_relu2_matches_unfused_plus_op():
+    """Fused clamp_scale=16.0 matches unfused epilogue + clamped_relu2_bf16 bit-for-bit."""
+    g = torch.Generator().manual_seed(321)
+    clamp_scale = 16.0
+    # 1) Aligned + odd/unaligned tiles with multi-chunk folding.
+    rows, pitch = 37, 256
+    srcs = [_src(g, rows, pitch, lo=-6, hi=4) for _ in range(2)]
+    shifts = [8, 9]
+    tiles_spec = [(0, 128, 0, 0), (128, 13, 1, 3), (141, 100, 0, 8), (241, 11, 2, 1)]
+    base = [torch.zeros(rows + 4, n + 16, dtype=torch.bfloat16, device="cuda") for _, n, _, _ in tiles_spec]
+    want = [t.clone() for t in base]
+    got = [t.clone() for t in base]
+    outs, tiles = [], []
+    for j, (c_col, n, ro, co) in enumerate(tiles_spec):
+        unfused_dst = want[j][ro:ro + rows, co:co + n]
+        _unfused(srcs, shifts, unfused_dst, rows, n, c_col, False)
+        unfused_dst.copy_(OPS.clamped_relu2_bf16(unfused_dst.contiguous(), clamp_scale, False))
+        outs.append(got[j][ro:ro + rows, co:co + n])
+        tiles += [j, rows, n, c_col, 0, 0, 2]
+    _fused(srcs, shifts, outs, tiles, clamp_scale=clamp_scale)
+    for x, y in zip(want, got):
+        _bits_equal(x, y)
+
+    # 2) Three-chunk shared-expert stacked layout.
+    chunk_rows = [1664, 1664, 1000]
+    sh_srcs = [_src(g, r, 2176, lo=-6, hi=4) for r in chunk_rows]
+    sh_want = torch.empty(sum(chunk_rows), 2176, dtype=torch.bfloat16, device="cuda")
+    sh_got = torch.empty_like(sh_want)
+    lo, sh_outs, sh_tiles = 0, [], []
+    for i, ((c, a, b), r) in enumerate(zip(sh_srcs, chunk_rows)):
+        OPS.npu_chain_epilogue_ptr(c.data_ptr(), c.numel() * 2, 2176, 12, a, b, sh_want[lo:lo + r], r, 2176)
+        sh_outs.append(sh_got[lo:lo + r])
+        sh_tiles += [i, r, 2176, 0, 0, i, 1]
+        lo += r
+    sh_want = OPS.clamped_relu2_bf16(sh_want, clamp_scale, False)
+    _fused(sh_srcs, [12] * 3, sh_outs, sh_tiles, clamp_scale=clamp_scale)
+    _bits_equal(sh_want, sh_got)
 
 
 def test_kernel_is_registered():

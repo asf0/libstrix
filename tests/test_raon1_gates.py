@@ -12,7 +12,8 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from strix_vllm import raon1_decode, raon1_mini
+from strix_vllm.models.raon1 import decode as raon1_decode
+from strix_vllm.models.raon1 import mini as raon1_mini
 
 
 @pytest.mark.parametrize(

@@ -596,7 +596,12 @@ __global__ __launch_bounds__(D) void inkling_rel_verify_reduce_kernel(
     l += w * ml_part[2 * r + 1];
     acc += w * o_part[r * D + d];
   }
-  const float f = sigmoid((m + log2f(l)) * kLN2 - bf16_lo(b.sink[u * b.ss_t + h])) / l;
+  // l == 0: the row saw no key (every segment empty), so log2f / the divide
+  // are skipped and the row zeroes instead of turning into NaN.
+  const float ls = l > 0.f ? log2f(l) : 0.f;
+  const float f = l > 0.f
+                      ? sigmoid((m + ls) * kLN2 - bf16_lo(b.sink[u * b.ss_t + h])) / l
+                      : 0.f;
   *o = static_cast<uint16_t>(
       pack_bf16x2(acc * f * sigmoid(bf16_lo(b.gate[u * b.sg_t + h * D + d])), 0.f) & 0xffffu);
 }

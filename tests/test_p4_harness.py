@@ -146,7 +146,7 @@ def test_weight_builders():
 
 def test_catalogue_covers_every_kernel():
     for c in P.CASES.values():
-        assert (ROOT / "python" / "strix_vllm" / f"{c.module}.py").is_file(), c.name
+        assert (ROOT / "python" / "strix_vllm" / f"{c.module.replace('.', '/')}.py").is_file(), c.name
         assert c.kernels, c.name
         assert c.points and c.cost is not None and c.calls_per_token
 

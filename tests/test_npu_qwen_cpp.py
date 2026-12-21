@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""The Qwen bank loops' NPU calls (strix_vllm.qwen4_exp_npu and qwen3_5_npu on
+"""The Qwen bank loops' NPU calls (strix_vllm.models.qwen4.npu and qwen3_5_npu on
 torch.classes.strix.NpuGroup) against the frozen Python versions
 (tests/legacy_npu/qwen4_exp_npu.py, qwen3_5_npu.py): the same opens, warm-ups,
 kicks and assemblies through the copies on fakelib.FakeLib and through the live
@@ -21,8 +21,8 @@ import torch
 import legacy_npu
 import strix
 from npu_fake_cpp import CppFake, cpp_fake_device
-from strix_vllm import qwen3_5_npu as live35
-from strix_vllm import qwen4_exp_npu as live4
+from strix_vllm.models.qwen3_5 import npu as live35
+from strix_vllm.models.qwen4 import npu as live4
 
 K = 2560
 SIZES = (16, 32, 48)
@@ -259,7 +259,7 @@ def scenario4(monkeypatch, debug=False, indexer=True):
 @pytest.mark.parametrize("indexer", [True, False])
 def test_flash_next_parity(monkeypatch, indexer):
     log, got, rec = both(monkeypatch, "qwen4_exp_npu", scenario4(monkeypatch, indexer=indexer),
-                         loggers=("vllm.strix_vllm.qwen4_exp_npu",))
+                         loggers=("vllm.strix_vllm.qwen4_exp_npu", "vllm.strix_vllm.models.qwen4.npu"))
     assert got[1] == {2: 0, 3: 0, 4: 1, 5: 0, 6: 1}
     assert ("gpu", 12) in got
     assert any("npu prefill on: 5 layers resident" in m for _, m in rec)
@@ -269,7 +269,7 @@ def test_flash_next_parity(monkeypatch, indexer):
 
 def test_flash_next_debug_log(monkeypatch):
     _, _, rec = both(monkeypatch, "qwen4_exp_npu", scenario4(monkeypatch, debug=True),
-                     loggers=("vllm.strix_vllm.qwen4_exp_npu",))
+                     loggers=("vllm.strix_vllm.qwen4_exp_npu", "vllm.strix_vllm.models.qwen4.npu"))
     assert any(m.startswith("libstrix: npu layer 2 bank 0 rows 48: NPU ") for _, m in rec)
 
 
@@ -278,7 +278,12 @@ def test_flash_next_failed_open(monkeypatch):
         fake.fail["open"] = "no such device"
         return scenario4(monkeypatch)(mod, fake)
 
-    _, got, rec = both(monkeypatch, "qwen4_exp_npu", run, loggers=("vllm.strix_vllm.qwen4_exp_npu",))
+    _, got, rec = both(
+        monkeypatch,
+        "qwen4_exp_npu",
+        run,
+        loggers=("vllm.strix_vllm.qwen4_exp_npu", "vllm.strix_vllm.models.qwen4.npu"),
+    )
     assert got[0] is None
     assert (logging.WARNING, "libstrix: npu prefill off: strix-npu open: no such device") in rec
 

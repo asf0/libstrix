@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""Raon-1-mini NPU prefill (strix_vllm.raon1_npu), host side: the opt-in, the
+"""Raon-1-mini NPU prefill (strix_vllm.models.raon1.npu), host side: the opt-in, the
 row-split choice, the assembly of a split projection and of the overlapped
 shared expert (torch.classes.strix.NpuRaon on strix_testing's C++ fake, which
 computes the chain's columns exactly as the NPU's int8 arithmetic), and the
@@ -14,7 +14,9 @@ import types
 import pytest
 import torch
 from npu_fake_cpp import CppFake, cpp_fake_device
-from strix_vllm import npu, raon1_mini, raon1_npu
+from strix_vllm import npu
+from strix_vllm.models.raon1 import mini as raon1_mini
+from strix_vllm.models.raon1 import npu as raon1_npu
 
 K = npu.K
 

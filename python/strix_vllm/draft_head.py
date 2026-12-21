@@ -41,13 +41,17 @@ import os
 
 import torch
 
-from strix_vllm import disabled
+from strix_vllm import _env_names, disabled
 
 W4_GROUPS = (32, 64, 128)
 DEFAULT_W4_K = 64
-# Rows w4a16_skinny_gemm takes (k draft tokens x requests); more rows keep
-# the draft's own path.
+# Rows w4a16_skinny_gemm takes (k draft tokens x requests); when K % 256 == 0,
+# rows in (W4_STREAM_MIN_ROWS - 1, W4_STREAM_MAX_ROWS] route to
+# w4a16_stream_gemm (measured faster from M=12 onward: 3.05 vs 3.42-4.43 ms
+# on [202752, 6656], and 7.65 vs 12.09 ms BF16 shortlist at M=64).
 W4_MAX_ROWS = 16
+W4_STREAM_MIN_ROWS = 10
+W4_STREAM_MAX_ROWS = 64
 # Head rows quantized per pass (fp32 temporaries of a 260k-row head would
 # take ~2.7 GB at once).
 _CHUNK_ROWS = 8192
@@ -114,7 +118,13 @@ def _fp8_head_copy(model, target_model, vllm_config):
         quantized_lm_head_copy,
     )
 
-    model.lm_head = quantized_lm_head_copy(head, "fp8")
+    try:
+        from vllm.config.quantization import QuantizationConfigArgs
+
+        quant = QuantizationConfigArgs(lm_head="fp8_per_channel").lm_head
+    except ImportError:
+        quant = "fp8"
+    model.lm_head = quantized_lm_head_copy(head, quant)
     return model
 
 
@@ -199,6 +209,61 @@ def pack_w4(w: torch.Tensor, group: int, chunk_rows: int = _CHUNK_ROWS):
     return out_p, out_s
 
 
+@torch.no_grad()
+def quantize_w2(w: torch.Tensor, group: int = 64) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor]:
+    """bf16/fp16 [N, K] -> (uint2 values [N, K] uint8 in 0..3, scale [N, K/group],
+    min_val [N, K/group]) in w's dtype. Asymmetric per-group quantization."""
+    n, k = w.shape
+    if group not in (64, 128) or k % group:
+        raise ValueError(f"K={k} must be a multiple of group={group} (64 or 128)")
+    wf = w.float().view(n, k // group, group)
+    wmin = wf.amin(-1)
+    wmax = wf.amax(-1)
+    m = wmin.to(w.dtype)
+    s = ((wmax - wmin) / 3.0).to(w.dtype)
+    s_safe = torch.where(s == 0, torch.ones_like(s), s)
+    q = torch.round((wf - m.float()[..., None]) / s_safe.float()[..., None]).clamp_(0, 3)
+    return q.to(torch.uint8).view(n, k), s.contiguous(), m.contiguous()
+
+
+def dequantize_w2(
+    q: torch.Tensor, s: torch.Tensor, m: torch.Tensor, group: int = 64
+) -> torch.Tensor:
+    """fp32 [N, K] weights matching quantize_w2's output."""
+    n, k = q.shape
+    return (
+        q.float().view(n, k // group, group) * s.float()[..., None]
+        + m.float()[..., None]
+    ).view(n, k)
+
+
+@torch.no_grad()
+def pack_w2(w: torch.Tensor, group: int = 64, chunk_rows: int = _CHUNK_ROWS):
+    """(packed uint8 [N, K/4], packed int32 scales_mins [N, K/group]) for
+    strix::w2a16_skinny_gemm, quantized `chunk_rows` rows at a time."""
+    n, k = w.shape
+    if k % 64 != 0 or group not in (64, 128) or k % group != 0:
+        raise ValueError(f"K={k} must be a multiple of 64 and group={group} (64 or 128)")
+    out_p = torch.empty((n, k // 4), dtype=torch.uint8, device=w.device)
+    out_sm = torch.empty((n, k // group), dtype=torch.int32, device=w.device)
+    for r0 in range(0, n, chunk_rows):
+        r1 = min(n, r0 + chunk_rows)
+        q, s, m = quantize_w2(w[r0:r1], group)
+        qv = q.view(r1 - r0, k // 16, 16)
+        b = [
+            qv[..., 2 * i]
+            | (qv[..., 2 * i + 1] << 2)
+            | (qv[..., 8 + 2 * i] << 4)
+            | (qv[..., 9 + 2 * i] << 6)
+            for i in range(4)
+        ]
+        out_p[r0:r1].copy_(torch.stack(b, dim=-1).view(r1 - r0, k // 4))
+        s_u = s.view(torch.uint16).to(torch.int32)
+        m_u = m.view(torch.uint16).to(torch.int32)
+        out_sm[r0:r1].copy_(s_u | (m_u << 16))
+    return out_p, out_sm
+
+
 def shortlist_topk(
     x: torch.Tensor,
     approx_logits,
@@ -274,9 +339,19 @@ def install_w4_head(model, head, group: int, k_short: int, rescore: bool = True)
     else:
         packed, scales = pack_w4(w.data, group)
 
+    can_stream = (w.size(1) % 256 == 0) and hasattr(
+        torch.ops.strix, "w4a16_stream_gemm"
+    )
+    max_rows = W4_STREAM_MAX_ROWS if can_stream else W4_MAX_ROWS
+
     def approx(x):
-        return torch.ops.strix.w4a16_skinny_gemm(
-            _aligned_rows(x), packed, scales, None, group, -1
+        xa = _aligned_rows(x)
+        if not can_stream or xa.shape[0] < W4_STREAM_MIN_ROWS:
+            return torch.ops.strix.w4a16_skinny_gemm(
+                xa, packed, scales, None, group, -1
+            )
+        return torch.ops.strix.w4a16_stream_gemm(
+            xa, packed, scales, None, group, -1
         )
 
     # One random row against the dequantized int4 weights.
@@ -295,9 +370,29 @@ def install_w4_head(model, head, group: int, k_short: int, rescore: bool = True)
     if not err < _MAX_ERR_W4:
         log.warning("libstrix: draft head int4 skipped: check error %.3g", err)
         return None
+    if can_stream:
+        xs = torch.zeros(
+            (W4_STREAM_MIN_ROWS + 7, w.size(1)), device=w.device, dtype=w.dtype
+        )
+        xs[0].copy_(x[0])
+        try:
+            got_s = approx(xs).float()[0]
+        except RuntimeError as e:
+            log.warning("libstrix: draft head int4 stream disabled: %s", e)
+            can_stream = False
+            max_rows = W4_MAX_ROWS
+        else:
+            err_s = float((got_s - want).norm() / want.norm().clamp_min(1e-6))
+            if not err_s < _MAX_ERR_W4:
+                log.warning(
+                    "libstrix: draft head int4 stream disabled: check error %.3g",
+                    err_s,
+                )
+                can_stream = False
+                max_rows = W4_MAX_ROWS
 
     def compute_candidates(hidden_states):
-        if hidden_states.shape[0] == 0 or hidden_states.shape[0] > W4_MAX_ROWS:
+        if hidden_states.shape[0] == 0 or hidden_states.shape[0] > max_rows:
             return orig(hidden_states)
         return shortlist_topk(
             hidden_states, approx, w, vocab, k_short, top_k, lp.scale, lp.soft_cap,
@@ -308,11 +403,13 @@ def install_w4_head(model, head, group: int, k_short: int, rescore: bool = True)
     model.compute_candidates = compute_candidates
     model._strix_draft_head_w4 = (packed, scales)
     log.info(
-        "libstrix: draft LM head int4 group %d, %s top %d (%.0f MB)",
+        "libstrix: draft LM head int4 group %d, %s top %d (%.0f MB, max %d rows%s)",
         group,
         "bf16 rescore of the" if rescore else "no rescore,",
         k_short,
         (packed.numel() + scales.numel() * scales.element_size()) / 2**20,
+        max_rows,
+        f", stream from {W4_STREAM_MIN_ROWS}" if can_stream else "",
     )
 
     def undo():
@@ -359,9 +456,19 @@ def install_w4_logits(model, group: int, k_short: int):
     k_short = min(int(k_short), vocab)
     packed, scales = pack_w4(w.data, group)
 
+    can_stream = (w.size(1) % 256 == 0) and hasattr(
+        torch.ops.strix, "w4a16_stream_gemm"
+    )
+    max_rows = W4_STREAM_MAX_ROWS if can_stream else W4_MAX_ROWS
+
     def approx(x):
-        return torch.ops.strix.w4a16_skinny_gemm(
-            _aligned_rows(x), packed, scales, None, group, -1
+        xa = _aligned_rows(x)
+        if not can_stream or xa.shape[0] < W4_STREAM_MIN_ROWS:
+            return torch.ops.strix.w4a16_skinny_gemm(
+                xa, packed, scales, None, group, -1
+            )
+        return torch.ops.strix.w4a16_stream_gemm(
+            xa, packed, scales, None, group, -1
         )
 
     g = torch.Generator(device=w.device).manual_seed(0)
@@ -379,10 +486,30 @@ def install_w4_logits(model, group: int, k_short: int):
     if not err < _MAX_ERR_W4:
         log.warning("libstrix: draft head int4 skipped: check error %.3g", err)
         return None
+    if can_stream:
+        xs = torch.zeros(
+            (W4_STREAM_MIN_ROWS + 7, w.size(1)), device=w.device, dtype=w.dtype
+        )
+        xs[0].copy_(x[0])
+        try:
+            got_s = approx(xs).float()[0]
+        except RuntimeError as e:
+            log.warning("libstrix: draft head int4 stream disabled: %s", e)
+            can_stream = False
+            max_rows = W4_MAX_ROWS
+        else:
+            err_s = float((got_s - want).norm() / want.norm().clamp_min(1e-6))
+            if not err_s < _MAX_ERR_W4:
+                log.warning(
+                    "libstrix: draft head int4 stream disabled: check error %.3g",
+                    err_s,
+                )
+                can_stream = False
+                max_rows = W4_MAX_ROWS
     suppress = getattr(model, "_suppress_idx", None)
 
     def compute_logits(hidden_states, *args, **kwargs):
-        if hidden_states.shape[0] == 0 or hidden_states.shape[0] > W4_MAX_ROWS:
+        if hidden_states.shape[0] == 0 or hidden_states.shape[0] > max_rows:
             return orig(hidden_states, *args, **kwargs)
         x = hidden_states
         a = approx(x)[..., :vocab]
@@ -437,8 +564,12 @@ def _after_load(model, target_model, vllm_config, before: set[int]):
     drop_orphan_w8(model, before)
     if disabled("draft_head"):
         return model
-    model = _fp8_head_copy(model, target_model, vllm_config)
-    return _w4_head(model, target_model)
+    # The int4 shortlist first: it reads the target's bf16 head, and an FP8
+    # copy on top would give the draft a second one-byte copy of it.
+    model = _w4_head(model, target_model)
+    if getattr(model, "_strix_draft_head_w4", None) is not None:
+        return model
+    return _fp8_head_copy(model, target_model, vllm_config)
 
 
 def _register_gemma4_mtp() -> None:
@@ -452,7 +583,10 @@ def _register_gemma4_mtp() -> None:
         return
 
     def wrapped(self, target_model, target_attn_layer_names, _load=load):
+        before = _w8_keys()
         model = _load(self, target_model, target_attn_layer_names)
+        # The MTP drafter replaces its own LM head with the target's too.
+        drop_orphan_w8(model, before)
         group = w4_group()
         if group and not disabled("draft_head"):
             install_w4_logits(model, group, w4_k())
@@ -462,8 +596,69 @@ def _register_gemma4_mtp() -> None:
     Gemma4Speculator.load_draft_model = wrapped
 
 
+def _wrap_skip_rescore_load(cls) -> None:
+    """Wrap `cls.load_draft_model` to skip bf16 rescoring on shared heads."""
+    load = getattr(cls, "load_draft_model", None)
+    if load is None or getattr(load, "strix_wrapped", False):
+        return
+
+    def wrapped(self, target_model, target_attn_layer_names, _load=load):
+        before = _w8_keys()
+        model = _load(self, target_model, target_attn_layer_names)
+        drop_orphan_w8(model, before)
+        if (
+            "draft_head_skip_rescore" in _env_names("STRIX_ENABLE")
+            and not disabled("draft_head")
+            and not disabled("draft_head_skip_rescore")
+        ):
+            head = getattr(model, "lm_head", None)
+            lp = getattr(model, "logits_processor", None)
+            st = getattr(head, "_strix_lm_w8", None)
+            inner = (
+                target_model.get_language_model()
+                if hasattr(target_model, "get_language_model")
+                else target_model
+            )
+            target_lps = (
+                getattr(target_model, "logits_processor", None),
+                getattr(inner, "logits_processor", None),
+            )
+            if (
+                lp is not None
+                and all(lp is not t for t in target_lps)
+                and st is not None
+                and ((len(st) > 6 and st[6] == "w4") or st[5] > 0)
+            ):
+                lp._strix_skip_rescore = True
+                _log().info("libstrix: draft LM head skips bf16 rescore (target verifies)")
+        return model
+
+    wrapped.strix_wrapped = True
+    cls.load_draft_model = wrapped
+
+
+def _register_eagle_mtp() -> None:
+    """Skip redundant bf16 rescoring on Eagle/MTP drafts sharing a rescored head."""
+    for mod_name, cls_name in (
+        ("vllm.v1.worker.gpu.spec_decode.eagle.speculator", "EagleSpeculator"),
+        ("vllm.v1.worker.gpu.spec_decode.mtp.speculator", "MTPSpeculator"),
+        (
+            "vllm.v1.worker.gpu.spec_decode.multi_module_mtp.speculator",
+            "MultiModuleMTPSpeculator",
+        ),
+    ):
+        try:
+            mod = __import__(mod_name, fromlist=[cls_name])
+            cls = getattr(mod, cls_name, None)
+        except ImportError:
+            continue
+        if cls is not None:
+            _wrap_skip_rescore_load(cls)
+
+
 def register() -> None:
     _register_gemma4_mtp()
+    _register_eagle_mtp()
     from vllm.v1.worker.gpu.spec_decode.dflash import utils as dflash
     from vllm.v1.worker.gpu.spec_decode.dspark import utils as dspark
 

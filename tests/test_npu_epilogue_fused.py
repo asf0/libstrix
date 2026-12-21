@@ -30,8 +30,8 @@ import strix
 import test_npu_qwen_cpp as tq
 from npu_fake_cpp import CppFake, cpp_fake_device
 from strix_vllm import npu
-from strix_vllm import qwen3_5_npu as live35
-from strix_vllm import qwen4_exp_npu as live4
+from strix_vllm.models.qwen3_5 import npu as live35
+from strix_vllm.models.qwen4 import npu as live4
 
 OPS = torch.ops.strix
 TILE = 7
@@ -68,10 +68,11 @@ def _unfused(c, shift, a, b, out, rows, n, c_col, accumulate):
                                      out=out, accumulate=accumulate)
 
 
-def _fused(srcs, outs, tiles):
+def _fused(srcs, outs, tiles, clamp_scale=0.0):
     OPS.npu_chain_epilogue_fused([c.data_ptr() for c, *_ in srcs], [c.numel() * 2 for c, *_ in srcs],
                                  [c.shape[1] for c, *_ in srcs], [s for _, s, _, _ in srcs],
-                                 [a for *_, a, _ in srcs], [b for *_, b in srcs], outs, tiles)
+                                 [a for *_, a, _ in srcs], [b for *_, b in srcs], outs, tiles,
+                                 clamp_scale=clamp_scale)
 
 
 def _same(x, y):
@@ -160,6 +161,7 @@ def test_empty_tiles_are_skipped(unfused):
     (lambda a: a.update(outs=[torch.zeros(4, 16)]), "bf16 2-D tensor"),
     (lambda a: a.update(b_scales=[torch.ones(16, dtype=torch.float64)]), "b_scale must be"),
     (lambda a: a.update(c_ptrs=[1]), "2-byte aligned"),
+    (lambda a: a.update(clamp_scale=-1.0), "clamp_scale must be finite and >= 0"),
 ])
 def test_argument_checks(change, msg):
     c = torch.zeros(4, 16, dtype=torch.int16)
@@ -169,6 +171,25 @@ def test_argument_checks(change, msg):
     change(args)
     with pytest.raises(RuntimeError, match=re.escape(msg)):
         OPS.npu_chain_epilogue_fused(**args)
+
+
+def test_fused_clamped_relu2_cpu(unfused):
+    g = torch.Generator().manual_seed(123)
+    rows, pitch = 19, 43
+    c, a, b = _src(g, rows, pitch, scale_lo=-4, scale_hi=4)
+    # Force negative, zero, moderate positive, and saturated outputs.
+    c[0, :4] = torch.tensor([-5000, 0, 300, 32767], dtype=torch.int16)
+    a[0] = 1.0
+    b[:4] = torch.tensor([1.0 / 1024.0, 1.0, 10.0 / 1024.0, 200.0 / 1024.0])
+    srcs = [(c, 10, a, b)]
+    want = torch.zeros(rows, pitch, dtype=torch.bfloat16)
+    got = torch.zeros(rows, pitch, dtype=torch.bfloat16)
+    clamp_scale = 16.0
+    _unfused(c, 10, a, b, want, rows, pitch, 0, False)
+    _fused(srcs, [got], [0, rows, pitch, 0, 0, 0, 1], clamp_scale=clamp_scale)
+    ref = (clamp_scale * torch.tanh(want.float() / clamp_scale).clamp_min(0.0)).square().to(torch.bfloat16)
+    _same(got, ref)
+    assert torch.equal(got[want.float() <= 0], torch.zeros_like(got[want.float() <= 0]))
 
 
 def test_meta_kernel_is_a_noop():
@@ -254,7 +275,7 @@ def test_27b_fused_equals_unfused(monkeypatch, tmp_path, half_runtimes):
 def test_flash_next_fused_equals_unfused(monkeypatch, indexer):
     monkeypatch.setenv("STRIX_NPU_PCI", "p")
     runs = [_run_live(monkeypatch, live4, tq.scenario4(monkeypatch, indexer=indexer), fused,
-                      loggers=("vllm.strix_vllm.qwen4_exp_npu",)) for fused in (False, True)]
+                      loggers=("vllm.strix_vllm.models.qwen4.npu",)) for fused in (False, True)]
     lo, ln = runs[0][0], runs[1][0]
     if indexer:
         _compare(*runs)

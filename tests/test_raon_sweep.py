@@ -75,7 +75,7 @@ def test_sweep_cfg_k13_env(monkeypatch):
 
 @gpu
 def test_sweep_tb_policy():
-    from strix_vllm import raon1_mini_kernels as K
+    from strix_vllm.models.raon1 import kernels as K
 
     assert K.sweep_tb(6, 1, True) == 1 and K.sweep_tb(8, 2, True) == 2
     assert K.sweep_tb(24, 4, True) == 2 and K.sweep_tb(48, 8, True) == 2
@@ -206,7 +206,7 @@ def _mxfp8(e, n, k, seed):
 
 
 def _ktile(w):
-    from strix_vllm import raon1_moe_layout as layout
+    from strix_vllm.models.raon1 import moe_layout as layout
 
     c = w.clone()
     layout.pack_(c)
@@ -255,7 +255,7 @@ def weights():
 @gpu
 @pytest.mark.parametrize("tokens,per", [(1, 1), (4, 4), (8, 4), (8, 8), (16, 4), (2, 1)])
 def test_sweep_whole_k_is_the_ktile_kernel(weights, tokens, per):
-    from strix_vllm import raon1_mini_kernels as K
+    from strix_vllm.models.raon1 import kernels as K
 
     k13, s13, k2, s2 = weights
     ids = _ids(tokens, per, seed=tokens * 31 + per)
@@ -303,7 +303,7 @@ def test_grouped_verify_rows(weights, reqs, experts):
     """k = 3 verify: reqs x 4 rows sharing experts, up to 64 tokens (384
     slots); with 16 experts an expert collects more than 16 slots (several
     passes at tb 16)."""
-    from strix_vllm import raon1_mini_kernels as K
+    from strix_vllm.models.raon1 import kernels as K
 
     k13, s13, k2, s2 = weights
     tokens = 4 * reqs
@@ -356,7 +356,7 @@ def test_family_op_is_the_kernels_in_order(weights, tokens, tb):
     parts = torch.empty(ops.raon_route_partials(tokens, HIDDEN, EXPERTS), device="cuda")
     ops.raon_route_bf16(ids, w, parts, torch.zeros(64, dtype=torch.int32, device="cuda"), x,
                         router, bias, None, TOPK, 2.5)
-    from strix_vllm import raon1_mini_kernels as K
+    from strix_vllm.models.raon1 import kernels as K
 
     t13, t2 = K.sweep_tb(ids.numel(), tb, True), K.sweep_tb(ids.numel(), tb, False)
     b13, c13 = ops.raon_moe_sweep_cfg(ids.numel(), t13, _cu(), True)
@@ -373,7 +373,7 @@ def test_family_op_is_the_kernels_in_order(weights, tokens, tb):
 def test_family_op_against_step_by_step_hip(weights, tokens, per):
     """`raon_moe_decode` (sweep) against step-by-step HIP (`route_hip`,
     `expert_mxfp8`, `combine_hip`) at Raon-1-mini's shapes."""
-    from strix_vllm import raon1_mini_kernels as K
+    from strix_vllm.models.raon1 import kernels as K
 
     k13, s13, k2, s2 = weights
     g = torch.Generator(device="cuda").manual_seed(91 + tokens)

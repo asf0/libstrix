@@ -26,6 +26,21 @@
 
 #include "../strix_common.h"
 
+#ifndef STRIX_MX4_FRAG_V2
+#define STRIX_MX4_FRAG_V2 1
+#endif
+#ifndef STRIX_MX4_WAVES_ATTR
+#define STRIX_MX4_WAVES_ATTR 1
+#endif
+#ifndef STRIX_MX4_SWIZZLE
+#define STRIX_MX4_SWIZZLE 1
+#endif
+#ifndef STRIX_MX4_SWIZZLE_G
+#define STRIX_MX4_SWIZZLE_G 8
+#endif
+static_assert(!STRIX_MX4_SWIZZLE || STRIX_MX4_SWIZZLE_G > 0,
+              "the swizzle panel needs at least one M block");
+
 namespace strix {
 namespace {
 
@@ -56,12 +71,101 @@ __device__ __forceinline__ uint32_t mxfp4_pair(uint32_t byte, uint32_t base,
          (mxfp4_nibble(byte >> 4, base, keep) << 16);
 }
 
+// Exact bf16 LUT for {0, 0.5, 1, 1.5, 2, 3, 4, 6} * 2^(s - 127), built once
+// per 32-element block so 8 nibbles decode in 14 v_perm_b32/bitops instead
+// of ~80 scalar ops (mxfp4_dequant_kernel keeps mxfp4_pair for exact +0.0).
+__device__ __forceinline__ void mxfp4_scale_lut(
+    uint32_t s, uint32_t& hiLo, uint32_t& hiHi, uint32_t& loLo,
+    uint32_t& loHi, uint32_t& sign_mask) {
+  if (s == 0u) {
+    hiLo = hiHi = loLo = loHi = sign_mask = 0u;
+    return;
+  }
+  sign_mask = 0x80808080u;
+  if (s & 1u) {
+    const uint32_t h0 = ((s - 1u) >> 1) & 0xffu;
+    const uint32_t h1 = (h0 + 1u) & 0xffu;
+    hiLo = (h0 << 24) | (h0 << 16) | (h0 << 8);
+    hiHi = (h1 << 24) | (h1 << 16) | (h1 << 8) | h1;
+    loLo = 0xC0800000u;
+    loHi = 0xC0804000u;
+  } else {
+    const uint32_t h0 = ((s >> 1) - 1u) & 0xffu;
+    const uint32_t h1 = (h0 + 1u) & 0xffu;
+    const uint32_t h2 = (h0 + 2u) & 0xffu;
+    hiLo = (h1 << 24) | (h1 << 16) | (h0 << 8);
+    hiHi = (h2 << 24) | (h2 << 16) | (h1 << 8) | h1;
+    loLo = 0x40008000u;
+    loHi = 0x4000C080u;
+  }
+}
+
+__device__ __forceinline__ void decode_fp4x8_lut(
+    uint32_t word, uint32_t hiLo, uint32_t hiHi, uint32_t loLo,
+    uint32_t loHi, uint32_t sign_mask, uint32_t& w0, uint32_t& w1,
+    uint32_t& w2, uint32_t& w3) {
+  const uint32_t sel_e = word & 0x07070707u;
+  const uint32_t sel_o = (word >> 4) & 0x07070707u;
+  const uint32_t hi_e = __builtin_amdgcn_perm(hiHi, hiLo, sel_e) |
+                        ((word << 4) & sign_mask);
+  const uint32_t lo_e = __builtin_amdgcn_perm(loHi, loLo, sel_e);
+  const uint32_t hi_o = __builtin_amdgcn_perm(hiHi, hiLo, sel_o) |
+                        (word & sign_mask);
+  const uint32_t lo_o = __builtin_amdgcn_perm(loHi, loLo, sel_o);
+  const uint32_t e02 = __builtin_amdgcn_perm(hi_e, lo_e, 0x05010400u);
+  const uint32_t e46 = __builtin_amdgcn_perm(hi_e, lo_e, 0x07030602u);
+  const uint32_t o13 = __builtin_amdgcn_perm(hi_o, lo_o, 0x05010400u);
+  const uint32_t o57 = __builtin_amdgcn_perm(hi_o, lo_o, 0x07030602u);
+  w0 = __builtin_amdgcn_perm(o13, e02, 0x05040100u);
+  w1 = __builtin_amdgcn_perm(o13, e02, 0x07060302u);
+  w2 = __builtin_amdgcn_perm(o57, e46, 0x05040100u);
+  w3 = __builtin_amdgcn_perm(o57, e46, 0x07060302u);
+}
+
+#if STRIX_MX4_FRAG_V2
+__device__ __forceinline__ bf16x16 load_frag_v2(const uint16_t* base, int64_t ld,
+                                                int lane) {
+  typedef uint32_t u32x8 __attribute__((ext_vector_type(8)));
+  const uint4* p = reinterpret_cast<const uint4*>(base + (lane % 16) * ld);
+  const uint4 lo = p[0], hi = p[1];
+  const u32x8 v = {lo.x, lo.y, lo.z, lo.w, hi.x, hi.y, hi.z, hi.w};
+  return __builtin_bit_cast(bf16x16, v);
+}
+#endif
+
+__device__ __forceinline__ bf16x16 mx4_load_frag(const uint16_t* base,
+                                                 int64_t ld, int lane) {
+#if STRIX_MX4_FRAG_V2
+  return load_frag_v2(base, ld, lane);
+#else
+  return load_frag_bf16(base, ld, lane);
+#endif
+}
+
+template <int BM, int BN, int WAVES_M, int WAVES_N, int BK>
+constexpr int mx4_wmma_waves() {
+  constexpr int kLds = ((((BM + BN) * (BK + kPad) * 2) + 511) / 512) * 512;
+  constexpr int kBlocks = 131072 / kLds;
+  constexpr int kTotalWaves = WAVES_M * WAVES_N;
+  constexpr int kWaves = kBlocks * kTotalWaves / 4;
+  constexpr int kCap = kTotalWaves > 8 ? 8 : 12;
+  return kWaves < 1 ? 1 : kWaves > kCap ? kCap : kWaves;
+}
+
+#if STRIX_MX4_WAVES_ATTR
+#define MX4_WAVES_ATTR(...) __attribute__((amdgpu_waves_per_eu(__VA_ARGS__)))
+#else
+#define MX4_WAVES_ATTR(...)
+#endif
+
 // BK is the K staged per main-loop step. 64 is two MX blocks per row; 128 puts
 // twice the weight bytes in flight per thread, which is what decode wants: one
 // 16-byte load per thread per step ran the 21504x5376 stream at 139 GB/s, two
 // at 155, and BK 256 halves occupancy (LDS) instead of helping.
 template <int BM, int BN, int WAVES_M, int WAVES_N, int BK, bool STAGGER>
-__global__ __launch_bounds__(WAVES_M* WAVES_N* kWave) void mxfp4_gemm_kernel(
+__global__ __launch_bounds__(WAVES_M* WAVES_N* kWave)
+    MX4_WAVES_ATTR(mx4_wmma_waves<BM, BN, WAVES_M, WAVES_N, BK>())
+void mxfp4_gemm_kernel(
     uint16_t* __restrict__ c, const uint16_t* __restrict__ a,
     const uint8_t* __restrict__ w, const uint8_t* __restrict__ scales,
     const uint16_t* __restrict__ bias, int M, int N, int K, int64_t lda,
@@ -78,8 +182,18 @@ __global__ __launch_bounds__(WAVES_M* WAVES_N* kWave) void mxfp4_gemm_kernel(
   __shared__ __attribute__((aligned(16))) uint16_t s_a[BM * kPitch];
   __shared__ __attribute__((aligned(16))) uint16_t s_b[BN * kPitch];
 
-  // N tiles fastest: blocks running together share the A rows of one M tile.
-  const int n0 = blockIdx.x * BN, m0 = blockIdx.y * BM;
+  // M-panel CTA swizzle when launching multiple M blocks (prefill) so blocks
+  // running together share W tiles in L2/MALL.
+  int bx = blockIdx.x, by = blockIdx.y;
+  if (STRIX_MX4_SWIZZLE && gridDim.y > 1) {
+    const int G = STRIX_MX4_SWIZZLE_G;
+    const int py0 = (int(blockIdx.y) / G) * G;
+    const int ph = min(G, int(gridDim.y) - py0);
+    const int lin = (int(blockIdx.y) - py0) * int(gridDim.x) + int(blockIdx.x);
+    by = py0 + lin % ph;
+    bx = lin / ph;
+  }
+  const int n0 = bx * BN, m0 = by * BM;
   const int tid = threadIdx.x, lane = tid % kWave, wave = tid / kWave;
   const int wm = wave % WAVES_M, wn = wave / WAVES_M;
 
@@ -120,18 +234,14 @@ __global__ __launch_bounds__(WAVES_M* WAVES_N* kWave) void mxfp4_gemm_kernel(
     for (int i = 0; i < kLoadsB; ++i) {
       const int ch = tid + i * kThreads, r = ch / (BK / kBlock);
       const int k32 = (ch % (BK / kBlock)) * kBlock;
-      const uint32_t keep = rs[i] ? 0xffffu : 0u;
-      // e8m0 -> bf16 exponent: 0.5 * 2^(s - 127) is 0x3F00 shifted by s - 127.
-      // Signed so that s < 127 subtracts; the uint32 add wraps correctly.
-      const uint32_t base = 0x3F00u + uint32_t((rs[i] - 127) * 128);
+      uint32_t hiLo, hiHi, loLo, loHi, sign_mask;
+      mxfp4_scale_lut(uint32_t(rs[i]), hiLo, hiHi, loLo, loHi, sign_mask);
       const uint32_t word[4] = {rb[i].x, rb[i].y, rb[i].z, rb[i].w};
       uint32_t o[16];
 #pragma unroll
       for (int h = 0; h < 4; ++h) {
-        o[4 * h] = mxfp4_pair(word[h] & 0xffu, base, keep);
-        o[4 * h + 1] = mxfp4_pair((word[h] >> 8) & 0xffu, base, keep);
-        o[4 * h + 2] = mxfp4_pair((word[h] >> 16) & 0xffu, base, keep);
-        o[4 * h + 3] = mxfp4_pair(word[h] >> 24, base, keep);
+        decode_fp4x8_lut(word[h], hiLo, hiHi, loLo, loHi, sign_mask,
+                         o[4 * h], o[4 * h + 1], o[4 * h + 2], o[4 * h + 3]);
       }
       // 32 values = 4 uint4 stores; the row pitch keeps them 16-byte aligned.
       uint32_t* dst = reinterpret_cast<uint32_t*>(s_b + r * kPitch + k32);
@@ -155,7 +265,7 @@ __global__ __launch_bounds__(WAVES_M* WAVES_N* kWave) void mxfp4_gemm_kernel(
   // the same DRAM channel for the whole loop - measured 21 GB/s at x1 against
   // 138 GB/s for the non-aliasing K = 5376 (bench/kernels/mxfp4_gemm.py).
   const int nch = K / BK;
-  const int stagger = STAGGER ? (blockIdx.x * 7 + blockIdx.y * 3) % nch : 0;
+  const int stagger = STAGGER ? (bx * 7 + by * 3) % nch : 0;
   int k0 = stagger * BK;
   int knext = k0 + BK < K ? k0 + BK : 0;
   load(k0);
@@ -169,10 +279,10 @@ __global__ __launch_bounds__(WAVES_M* WAVES_N* kWave) void mxfp4_gemm_kernel(
       bf16x16 fb[FN];
 #pragma unroll
       for (int j = 0; j < FN; ++j)
-        fb[j] = load_frag_bf16(s_b + (wn * TN + j * 16) * kPitch + kk, kPitch, lane);
+        fb[j] = mx4_load_frag(s_b + (wn * TN + j * 16) * kPitch + kk, kPitch, lane);
 #pragma unroll
       for (int i = 0; i < FM; ++i) {
-        const bf16x16 fa = load_frag_bf16(s_a + (wm * TM + i * 16) * kPitch + kk, kPitch, lane);
+        const bf16x16 fa = mx4_load_frag(s_a + (wm * TM + i * 16) * kPitch + kk, kPitch, lane);
 #pragma unroll
         for (int j = 0; j < FN; ++j) acc[i][j] = wmma_bf16(fa, fb[j], acc[i][j]);
       }
@@ -205,8 +315,34 @@ __global__ __launch_bounds__(WAVES_M* WAVES_N* kWave) void mxfp4_gemm_kernel(
     }
 }
 
+// Exact-+0.0 variant for mxfp4_dequant_kernel: masks sign bit off zero nibbles
+// (0x8) so output is bit-identical to mxfp4_pair for all (byte, scale) pairs.
+__device__ __forceinline__ void decode_fp4x8_lut_poszero(
+    uint32_t word, uint32_t hiLo, uint32_t hiHi, uint32_t loLo,
+    uint32_t loHi, uint32_t sign_mask, uint32_t& w0, uint32_t& w1,
+    uint32_t& w2, uint32_t& w3) {
+  const uint32_t sel_e = word & 0x07070707u;
+  const uint32_t sel_o = (word >> 4) & 0x07070707u;
+  const uint32_t nz_e = ((sel_e + 0x07070707u) & 0x08080808u) << 4;
+  const uint32_t nz_o = ((sel_o + 0x07070707u) & 0x08080808u) << 4;
+  const uint32_t hi_e = __builtin_amdgcn_perm(hiHi, hiLo, sel_e) |
+                        ((word << 4) & sign_mask & nz_e);
+  const uint32_t lo_e = __builtin_amdgcn_perm(loHi, loLo, sel_e);
+  const uint32_t hi_o = __builtin_amdgcn_perm(hiHi, hiLo, sel_o) |
+                        (word & sign_mask & nz_o);
+  const uint32_t lo_o = __builtin_amdgcn_perm(loHi, loLo, sel_o);
+  const uint32_t e02 = __builtin_amdgcn_perm(hi_e, lo_e, 0x05010400u);
+  const uint32_t e46 = __builtin_amdgcn_perm(hi_e, lo_e, 0x07030602u);
+  const uint32_t o13 = __builtin_amdgcn_perm(hi_o, lo_o, 0x05010400u);
+  const uint32_t o57 = __builtin_amdgcn_perm(hi_o, lo_o, 0x07030602u);
+  w0 = __builtin_amdgcn_perm(o13, e02, 0x05040100u);
+  w1 = __builtin_amdgcn_perm(o13, e02, 0x07060302u);
+  w2 = __builtin_amdgcn_perm(o57, e46, 0x05040100u);
+  w3 = __builtin_amdgcn_perm(o57, e46, 0x07060302u);
+}
+
 // Whole-matrix decode to bf16 [N, K]: one thread per 16-byte chunk (32
-// values, one e8m0 scale), the same exact nibble decode as the GEMM staging.
+// values, one e8m0 scale), bit-identical to mxfp4_pair via the exact-+0.0 LUT.
 // For large M the plugin decodes each weight once and hands it to hipBLASLt
 // (~40 TF) instead of re-decoding every weight tile once per 128-row M block.
 __global__ __launch_bounds__(256) void mxfp4_dequant_kernel(
@@ -217,17 +353,16 @@ __global__ __launch_bounds__(256) void mxfp4_dequant_kernel(
   if (ch >= int64_t(N) * per_row) return;
   const int r = int(ch / per_row), b = int(ch % per_row);
   const uint4 v = *reinterpret_cast<const uint4*>(w + int64_t(r) * ldw + int64_t(b) * 16);
-  const int sc = scales[int64_t(r) * lds_n + b];
-  const uint32_t keep = sc ? 0xffffu : 0u;
-  const uint32_t base = 0x3F00u + uint32_t((sc - 127) * 128);
+  const uint32_t sc = scales[int64_t(r) * lds_n + b];
+  uint32_t hiLo, hiHi, loLo, loHi, sign_mask;
+  mxfp4_scale_lut(sc, hiLo, hiHi, loLo, loHi, sign_mask);
   const uint32_t word[4] = {v.x, v.y, v.z, v.w};
   uint32_t o[16];
 #pragma unroll
   for (int h = 0; h < 4; ++h) {
-    o[4 * h] = mxfp4_pair(word[h] & 0xffu, base, keep);
-    o[4 * h + 1] = mxfp4_pair((word[h] >> 8) & 0xffu, base, keep);
-    o[4 * h + 2] = mxfp4_pair((word[h] >> 16) & 0xffu, base, keep);
-    o[4 * h + 3] = mxfp4_pair(word[h] >> 24, base, keep);
+    decode_fp4x8_lut_poszero(word[h], hiLo, hiHi, loLo, loHi, sign_mask,
+                             o[4 * h], o[4 * h + 1], o[4 * h + 2],
+                             o[4 * h + 3]);
   }
   uint4* dst = reinterpret_cast<uint4*>(out + int64_t(r) * K + int64_t(b) * kBlock);
   dst[0] = make_uint4(o[0], o[1], o[2], o[3]);
@@ -346,7 +481,10 @@ static torch::Tensor mxfp4_gemm_impl(const torch::Tensor& w,
   // the 32/64-row and prefill tiles too). Past M 64 the bf16 WMMA math is the
   // cost instead: 128 x 128 with a 2 x 4 wave split runs 28 TFLOPS at M 512,
   // where hipBLASLt bf16 reaches 43.
-  if (m <= 16) STRIX_MXK(16, 32, 1, 2, 128);
+  if (m <= 16) {
+    if (n >= 8192) STRIX_MXK(16, 64, 1, 4, 128);
+    else STRIX_MXK(16, 32, 1, 2, 128);
+  }
   else if (m <= 32) STRIX_MX(32, 64, 1, 4);
   else if (m <= 64) STRIX_MX(64, 64, 1, 4);
   else STRIX_MX(128, 128, 2, 4);

@@ -2,13 +2,14 @@
 // FP8 (float8_e4m3fn) skinny GEMM for 1-16 activation rows: decode and
 // speculative verify on block-scaled (128 x 128) or per-channel checkpoints.
 // C[M, N] = A[M, K] x W[N, K]^T, W one e4m3 byte per weight (rows may be
-// padded), activations fp16/bf16 staged as fp16 (bf16 -> fp16 rounds to
-// nearest, as the kernel this replaces did).
+// padded), activations kept in their own dtype: fp16 staged and dotted as
+// fp16, bf16 staged and dotted as bf16 (v_dot2_f32_bf16), so an activation
+// past the fp16 range stays exact.
 //
 // The arithmetic is the one of the original skinny kernel (the FP8 variant of
 // w8a16_skinny_gemm.hip's wvSplitK_int8_hf_sml_, which this replaced): lane l
 // of a wave owns k = 16 l + 512 j, j = 0, 1, ...; each 16-k slice decodes to
-// fp16 lanes of value / 2^8 (shifts and masks, exact), its eight v_dot2
+// lanes of value / 2^8 (shifts and masks, exact), its eight v_dot2
 // results (each from a zero accumulator) are summed in order, the slice sum
 // is scaled by its 128-k block scale times 2^8 and added to the lane's fp32
 // sum in k order; per channel the scale is applied once at the end; the wave
@@ -45,7 +46,7 @@ namespace {
 
 constexpr int kLaneK = 16;              // e4m3 bytes (= k) per lane per pass
 constexpr int kPassK = kWave * kLaneK;  // 512 k per wave pass
-constexpr int kPieces = kPassK / 8;     // 16-byte fp16 activation pieces per pass
+constexpr int kPieces = kPassK / 8;     // 16-byte activation pieces per pass
 constexpr int kWaves = 8;
 constexpr int kThreads = kWaves * kWave;
 constexpr int kMaxRows = 16;
@@ -62,6 +63,28 @@ __device__ __forceinline__ uint32_t fp8x2_bits(uint32_t qa) {
 __device__ __forceinline__ float dot2(uint32_t a, uint32_t w) {
   return __builtin_amdgcn_fdot2(*reinterpret_cast<const half2*>(&a),
                                 *reinterpret_cast<const half2*>(&w), 0.0f, false);
+}
+
+// bf16 activations dot in bf16 (v_dot2_f32_bf16 on gfx11/gfx12): nothing of
+// theirs rounds through fp16, so an activation past the fp16 range is exact.
+typedef __bf16 bf16x2 __attribute__((ext_vector_type(2)));
+
+__device__ __forceinline__ float dot2_bf16(uint32_t a, uint32_t w) {
+  return __builtin_amdgcn_fdot2_f32_bf16(__builtin_bit_cast(bf16x2, a),
+                                         __builtin_bit_cast(bf16x2, w), 0.0f,
+                                         false);
+}
+
+// e4m3 byte pair -> bf16 pair of value / 2^8. fp8x2_bits's fp16 pair is exact,
+// and fp16 -> fp32 -> bf16 keeps it exact for every e4m3 value - three
+// mantissa bits against bf16's seven, and the smallest (2^-17) is a normal
+// bf16 - so the bf16 weight carries the value the fp16 one does and the same
+// kFp8Rescale applies.
+__device__ __forceinline__ uint32_t fp8x2_to_bf16(uint32_t qa) {
+  const uint32_t h = fp8x2_bits(qa);
+  const half lo = __ushort_as_half(static_cast<unsigned short>(h));
+  const half hi = __ushort_as_half(static_cast<unsigned short>(h >> 16));
+  return pack_bf16x2(__half2float(lo), __half2float(hi));
 }
 
 // The original's wave reduction; the total lands in lane 31.
@@ -90,8 +113,9 @@ struct Args {
 
 // Workgroup: kWaves waves, wave v owns rows n0 = (block * kWaves + v) * YT ..
 // + YT. A step is UNRL passes. s_act holds the chunk [kb, kb + span) of all M
-// rows as fp16: per row, per 512-k pass, 64 pieces of 16 B, piece p of lane
-// l at p * 32 + l, so a lane's two reads of its 16 k hit consecutive banks.
+// rows in their own dtype: per row, per 512-k pass, 64 pieces of 16 B, piece
+// p of lane l at p * 32 + l, so a lane's two reads of its 16 k hit
+// consecutive banks.
 template <int M, int YT, int UNRL>
 __global__ __launch_bounds__(kThreads) void fp8_skinny_kernel(const Args g) {
   extern __shared__ u32x4 s_act[];
@@ -159,17 +183,6 @@ __global__ __launch_bounds__(kThreads) void fp8_skinny_kernel(const Args g) {
       for (int j = 0; j < kBatch; ++j) {
         const int i = i0 + j * kThreads;
         if (i >= total) break;
-        if (g.bf16) {
-          // bf16 -> fp32 (exact) -> fp16 (round to nearest), per element.
-          uint32_t o[4];
-#pragma unroll
-          for (int e = 0; e < 4; ++e) {
-            const half lo = __float2half(__uint_as_float(v[j][e] << 16));
-            const half hi = __float2half(__uint_as_float(v[j][e] & 0xffff0000u));
-            o[e] = uint32_t(__half_as_ushort(lo)) | (uint32_t(__half_as_ushort(hi)) << 16);
-          }
-          v[j] = u32x4{o[0], o[1], o[2], o[3]};
-        }
         s_act[i] = v[j];  // row m's slot r is m * ppr + r = i
       }
     }
@@ -181,14 +194,22 @@ __global__ __launch_bounds__(kThreads) void fp8_skinny_kernel(const Args g) {
     for (int u = 0; u < UNRL; ++u) {
       const int kp = ks + u * kPassK;
       if (kp >= K) break;  // uniform: a whole pass past K
-      uint32_t wv[YT][8];
+      uint32_t wv[YT][8];  // the weight slice as packed fp16 / bf16 pairs
 #pragma unroll
       for (int y = 0; y < YT; ++y) {
         const uint32_t q[4] = {src[u][y].x, src[u][y].y, src[u][y].z, src[u][y].w};
+        if (g.bf16) {
 #pragma unroll
-        for (int i = 0; i < 4; ++i) {
-          wv[y][2 * i] = fp8x2_bits(q[i]);
-          wv[y][2 * i + 1] = fp8x2_bits(q[i] >> 16);
+          for (int i = 0; i < 4; ++i) {
+            wv[y][2 * i] = fp8x2_to_bf16(q[i]);
+            wv[y][2 * i + 1] = fp8x2_to_bf16(q[i] >> 16);
+          }
+        } else {
+#pragma unroll
+          for (int i = 0; i < 4; ++i) {
+            wv[y][2 * i] = fp8x2_bits(q[i]);
+            wv[y][2 * i + 1] = fp8x2_bits(q[i] >> 16);
+          }
         }
       }
       const u32x4* ap = s_act + ((kp - kb) / kPassK) * kPieces + lane;
@@ -199,10 +220,18 @@ __global__ __launch_bounds__(kThreads) void fp8_skinny_kernel(const Args g) {
 #pragma unroll
         for (int y = 0; y < YT; ++y) {
           float partial = 0;
+          if (g.bf16) {
 #pragma unroll
-          for (int i = 0; i < 4; ++i) {
-            partial += dot2(av[2 * i], wv[y][2 * i]);
-            partial += dot2(av[2 * i + 1], wv[y][2 * i + 1]);
+            for (int i = 0; i < 4; ++i) {
+              partial += dot2_bf16(av[2 * i], wv[y][2 * i]);
+              partial += dot2_bf16(av[2 * i + 1], wv[y][2 * i + 1]);
+            }
+          } else {
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+              partial += dot2(av[2 * i], wv[y][2 * i]);
+              partial += dot2(av[2 * i + 1], wv[y][2 * i + 1]);
+            }
           }
           if (g.block)
             acc[m][y] += partial * ssc[u][y] * kFp8Rescale;

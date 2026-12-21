@@ -1,0 +1,37 @@
+# Muse-Glimmer-1.5-30B INT4 (fractional_q4) + DFlash2 draft + XDNA2 NPU prefill.
+# Context caps at 131,072 (model supports 1M; GPU_UTIL defaults to 0.80 to leave
+# host headroom alongside the ~10.46 GiB pinned NPU prefill runtime).
+# SPEC_TOKENS defaults to 7 (best balance: 41.3 tok/s n=1, 122.8 n=4, 156.7 n=8; prefill
+# 8k 982 tok/s, 32k 891 tok/s); override SPEC_TOKENS=15 for max single-stream
+# or SPEC_TOKENS=3 for max n=8. Requires meta-models/Muse-Glimmer-1.5-30B-INT4
+# and meta-models/Muse-Glimmer-1.5-30B-INT4-assistant mounted under /models.
+#
+#   docker compose -f muse-glimmer-1.5-30b-int4-dflash2.yaml up -d
+#
+# Overrides go in .env (see .env.example) or the shell.
+services:
+  muse-glimmer-1.5-30b-int4-dflash2:
+    extends:
+      file: common.yaml
+      service: strix
+    environment:
+      MTP: ${MTP:-0}
+      # XDNA2 NPU prefill overlap (auto-enabled at GPU_UTIL=0.80; 3x2304, banks=3, gate_up + output_gate +
+      # down_proj): 8k 8.34s (982 tok/s), 32k 36.84s (891 tok/s) with ~10.46 GiB
+      # pinned. Set STRIX_DISABLE=npu to turn off, or
+      # STRIX_NPU_MUSE=gate_up,out_gate to drop down_proj (~2.41 GiB pinned).
+      HF_REPO: meta-models/Muse-Glimmer-1.5-30B-INT4
+    command:
+      - /models/Muse-Glimmer-1.5-30B-INT4
+      - '--speculative-config={"method": "dflash", "model": "/models/Muse-Glimmer-1.5-30B-INT4-assistant", "num_speculative_tokens": ${SPEC_TOKENS:-7}}'
+      - --mm-encoder-attn-backend=TRITON_ATTN
+      - --attention-backend=TRITON_ATTN
+      - --kv-cache-dtype=int8_per_token_head
+      - --gpu-memory-utilization=${GPU_UTIL:-0.80}
+      - --max-model-len=${MAX_MODEL_LEN:-131072}
+      - --max-num-batched-tokens=${MAX_BATCHED_TOKENS:-8192}
+      - --max-num-seqs=${MAX_NUM_SEQS:-8}
+      - --reasoning-parser=muse_glimmer
+      - --tool-call-parser=muse_glimmer
+      - --enable-auto-tool-choice
+      - '--override-generation-config={"temperature": 1.0, "top_p": 0.95, "top_k": 64}'

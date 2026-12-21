@@ -74,9 +74,11 @@ env::Var<int64_t> kW8a8DecodeMaxTokens{"moe", "STRIX_MOE_W8A8_DECODE_MAX_TOKENS"
 // int32 sums on the iu8 WMMA, Triton's roundings around silu_and_mul), no
 // per-weight ALU in the K loop. 2k / 8k prefill 0.487 / 2.16 s against 0.521
 // / 2.16 s for a W8A16 GEMM (bf16 activations, bf16(q * s) weights) and
-// 0.630 / 2.41 s on Triton. 0 turns the route off (as
-// STRIX_DISABLE=moe_w8a8_prefill does).
-env::Var<int64_t> kW8a8PrefillMinTokens{"moe", "STRIX_MOE_W8A8_PREFILL_MIN_TOKENS", 1024,
+// 0.630 / 2.41 s on Triton. On gfx1151 (E=256, top-8, H=2048, I=512), Triton
+// wins at 16..64 tokens (0.60x-0.67x), while moe_gemm_w8a8 beats Triton from
+// 128 tokens onward (1.27x at 128, 1.07x at 256/512, 1.09x at 1024). 0 turns
+// the route off (as STRIX_DISABLE=moe_w8a8_prefill does).
+env::Var<int64_t> kW8a8PrefillMinTokens{"moe", "STRIX_MOE_W8A8_PREFILL_MIN_TOKENS", 128,
                                         Parse::kStrict, When::kImport};
 // moe_fp8_decode (moe_decode mode "fp8_raw") takes batches of up to this many
 // tokens (the kernel's limit is 16) of FP8 experts whose two GEMMs both run
@@ -144,6 +146,11 @@ constexpr ShapeTiles kFp8RawBlocks[] = {
 // takes 3.26 s of expert GEMM against 3.40 s for 64x256.
 constexpr ShapeTiles kWna16Blocks[] = {
     {1280, 2560, {{256, 16, 64}, {1024, 32, 64}, {2048, 64, 256}, {kAnyTokens, 128, 128}}},
+    // Gemma-4-26B-A4B AWQ (E=128, top-8, inter 704, group 32): full-block
+    // sweep showed 64x64 beats 32x64/64x128 by 1.22x at T=2, 1.21x at T=4,
+    // 1.12x at T=8, 1.07x-1.08x at T=16-32, and 1.02x-1.05x at T=64-256;
+    // 64x128 wins at T=512; 128x128 wins at T>=1024.
+    {1408, 2816, {{256, 64, 64}, {512, 64, 128}, {kAnyTokens, 128, 128}}},
 };
 
 // (n, k) -> the fewest rows at which moe_gemm_bf16 beat vLLM's Triton expert

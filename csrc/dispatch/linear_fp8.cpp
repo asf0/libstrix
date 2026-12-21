@@ -16,8 +16,8 @@
 //   scales read from the checkpoint's [ceil(N/128), K/128] table. kSkinny
 //   holds, per measured shape, the fastest tile at each row count for as
 //   long as it beats the WMMA tile; other shapes take it up to 5 rows with
-//   the op's own tile rule. On fp16-unsafe models the skinny kernel (fp16-
-//   staged activations) stops at 5.
+//   the op's own tile rule. On fp16-unsafe models it runs on bf16
+//   activations, which the kernel stages and accumulates natively.
 // - M < kDequantMinM: strix::fp8_wmma_gemm_raw up to kRawMaxM rows (fp16
 //   activations, integer-only FP8 decode, the block scale folded into the
 //   fp32 accumulator), strix::fp8_wmma_gemm above (decodes to bf16 as it
@@ -25,7 +25,8 @@
 //   kernel), then one per m-block of the tile.
 // - Larger M: strix::fp8_dequant decodes the weight to bf16 (exact) and
 //   hipBLASLt runs the GEMM, as for MXFP4: 1.1-1.3x the fused tile from M 768
-//   on the 27B shapes (bench/kernels/fp8_gemm.py).
+//   on the 27B shapes (bench/kernels/fp8_gemm.py), in kSliceRows-row slices
+//   when K >= kSliceMinK.
 //
 // Per-output-channel checkpoints (compressed-tensors "channel" weights with
 // dynamic per-token activations: Sage-A1.5, MiniCPM-V-4.7, gemma-4
@@ -55,17 +56,11 @@ using CT = const at::Tensor&;
 using COT = const std::optional<at::Tensor>&;
 
 // Rows the skinny kernel takes on a shape the table below does not list (the
-// op's own tile rule, cfg -1), and its cap on fp16-unsafe models (it stages
-// activations as fp16, like fp8_wmma_gemm_raw).
+// op's own tile rule, cfg -1).
 constexpr int64_t kMaxSkinnyRows = 5;
-// The op's row limit on fp16-safe models.
+// The op's row limit where its fp16-activation gate is open.
 constexpr int64_t kMaxSkinnyRowsRaw = 16;
 constexpr int64_t kDequantMinM = 768;
-// hipBLASLt drops from ~41 to ~29 TFLOPS on the 27B MLP down (K = 17408) past
-// ~1K rows; 1K-row slices keep it up (python/strix_vllm/gemm.py, same rule).
-// Longer-K only: at K = 5120/6144 slicing measured slower.
-constexpr int64_t kSliceMinK = 16384;
-constexpr int64_t kSliceRows = 1024;
 // The mid-size tile kernel with fp16 activations and the scale folded into the
 // accumulator (fp8_wmma_gemm_raw): 20-29 % faster than the bf16-staging one at
 // 24-128 rows, level at 256 and ~6 % slower from 768 (bench/kernels/fp8_gemm.py).
@@ -134,10 +129,11 @@ constexpr SkinnyShape kSkinny[] = {
 // skinny_cfg: the fp8_skinny_gemm cfg for an [m, k] x [n, k] call (-1: the
 // op's own tile rule), or nullopt when the WMMA tile is the faster path.
 // table[m - 1] indexes like the Python tuple does: m = 0 reads the last
-// entry, and an index before the first raises IndexError.
+// entry, and an index before the first raises IndexError. `raw` is the
+// caller's fp16-activation gate (STRIX_DISABLE=fp8_raw / FP16_ACT_UNSAFE);
+// linear_fp8 opens it for bf16 activations, which the kernel now stages and
+// accumulates natively (see skinny_gate below).
 std::optional<int64_t> skinny_cfg(int64_t m, int64_t n, int64_t k, bool block, bool raw) {
-  // fp8_skinny_gemm converts bf16 activations to fp16; skip it whenever
-  // fp16-activation kernels are disallowed (FP16_ACT_UNSAFE / STRIX_DISABLE=fp8_raw).
   if (!raw || m <= 0) return std::nullopt;
   const int64_t cap = kMaxSkinnyRowsRaw;
   const SkinnyShape* table = nullptr;
@@ -152,6 +148,14 @@ std::optional<int64_t> skinny_cfg(int64_t m, int64_t n, int64_t k, bool block, b
   return static_cast<int64_t>(table->cfg[static_cast<size_t>(i)]);
 }
 
+// Whether fp8_skinny_gemm may run: `raw` (STRIX_DISABLE=fp8_raw off, and the
+// model's activations fit fp16), or a bf16 activation. The kernel stages bf16
+// activations as they are and accumulates with the native bf16 dot2, so no
+// fp16 rounding is left in it and FP16_ACT_UNSAFE no longer reaches it; the
+// gate still covers fp8_wmma_gemm_raw, which converts to fp16 inside the op
+// (route_for), and any non-bf16 activation.
+bool skinny_gate(bool raw, at::ScalarType x_dtype) { return raw || x_dtype == at::kBFloat16; }
+
 // The kernel an [m, k] call runs, given skinny_cfg's answer: the branch
 // order of linear_fp8 (and of fp8._apply_impl).
 struct Route {
@@ -163,7 +167,7 @@ struct Route {
 Route route_for(int64_t m, int64_t k, bool raw, std::optional<int64_t> cfg) {
   if (cfg.has_value()) return {Route::kSkinnyGemm, *cfg, false};
   if (m < kDequantMinM) return {raw && m <= kRawMaxM ? Route::kWmmaRaw : Route::kWmma, 0, false};
-  return {Route::kDequant, 0, k >= kSliceMinK && m > kSliceRows};
+  return {Route::kDequant, 0, slice_gemm(m, k)};
 }
 
 const char* kernel_name(Route::Kind kind) {
@@ -199,13 +203,16 @@ std::optional<int64_t> skinny_cfg_op(int64_t m, int64_t n, int64_t k, bool block
 // linear_fp8(x_2d [M, K], w [N, K] e4m3 (rows may be padded), scale (block
 // [ceil(N/128), K/128] or per-channel [N], fp32), bias, cu_count, raw) ->
 // [M, N] in x's dtype. `raw`: the fp16-activation kernels are allowed
-// (STRIX_DISABLE=fp8_raw is off and the model's activations fit fp16).
+// (STRIX_DISABLE=fp8_raw is off and the model's activations fit fp16). A bf16
+// activation keeps fp8_skinny_gemm either way (skinny_gate).
 Tensor linear_fp8(CT x_2d, CT w, CT block_scale, COT bias, int64_t cu_count, bool raw) {
   TORCH_CHECK(x_2d.dim() == 2, "linear_fp8: expected 2-D x, got ", x_2d.dim(), "-D");
   const int64_t m = x_2d.size(0);
   const int64_t n = w.size(0), k = w.size(1);
   if (m == 0) return at::empty({0, n}, x_2d.options());
-  const Route r = route_for(m, k, raw, kSkinnyCfg(m, n, k, block_scale.dim() == 2, raw));
+  const Route r =
+      route_for(m, k, raw,
+                kSkinnyCfg(m, n, k, block_scale.dim() == 2, skinny_gate(raw, x_2d.scalar_type())));
   if (r.kind == Route::kSkinnyGemm)
     return kSkinnyGemm(w, x_2d.contiguous(), block_scale, bias, cu_count, r.cfg);
   Tensor out;
@@ -238,10 +245,14 @@ Tensor linear_fp8_meta(CT x_2d, CT w, CT, COT, int64_t, bool) {
 
 // linear_fp8_choose(int m, int n, int k, bool block, bool raw) ->
 // (str kernel, int cfg): the kernel linear_fp8 calls for these sizes and the
-// cfg it passes (the skinny kernel's; 0 for the others).
+// cfg it passes (the skinny kernel's; 0 for the others). Sizes only: the
+// skinny gate is asked for a bf16 activation, the dtype every one of these
+// kernels runs (Fp8BlockLinearKernel.can_implement requires bf16 activations)
+// and the one linear_fp8 lets past `raw`. An fp16 activation keeps raw's
+// answer, which linear_fp8 itself applies.
 std::tuple<std::string, int64_t> linear_fp8_choose(int64_t m, int64_t n, int64_t k, bool block,
                                                    bool raw) {
-  const Route r = route_for(m, k, raw, kSkinnyCfg(m, n, k, block, raw));
+  const Route r = route_for(m, k, raw, kSkinnyCfg(m, n, k, block, true));
   return {kernel_name(r.kind), r.cfg};
 }
 

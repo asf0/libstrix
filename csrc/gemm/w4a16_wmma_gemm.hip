@@ -195,14 +195,18 @@ torch::Tensor w4a16_wmma_gemm(const torch::Tensor& x, const torch::Tensor& w,
               "w must be int8 [N, K/2] with 8-byte aligned rows");
   const int64_t m = x.size(0), k = x.size(1), n = w.size(0);
   TORCH_CHECK(w.size(1) * 2 == k && k % kBK == 0, "K mismatch or K % 64");
-  TORCH_CHECK(group_size % 16 == 0 && k % group_size == 0, "group_size % 16 and K % group");
+  TORCH_CHECK(group_size > 0 && group_size % 16 == 0 && k % group_size == 0,
+              "group_size > 0, group_size % 16 and K % group");
   TORCH_CHECK(scales.scalar_type() == at::kBFloat16 && scales.dim() == 2 &&
                   scales.size(0) == n && scales.size(1) == k / group_size &&
                   scales.stride(1) == 1,
               "scales must be bf16 [N, K / group]");
-  if (bias) TORCH_CHECK(bias->scalar_type() == at::kBFloat16 && bias->numel() == n, "bias");
+  if (bias)
+    TORCH_CHECK(bias->scalar_type() == at::kBFloat16 && bias->is_contiguous() &&
+                    bias->numel() == n,
+                "bias must be contiguous bf16 [N]");
   auto c = torch::empty({m, n}, x.options());
-  if (m == 0) return c;
+  if (m == 0 || n == 0) return c;
   auto stream = at::hip::getCurrentHIPStream();
 #define STRIX_W4(BM, BN, WM, WN)                                             \
   w4a16_gemm_kernel<BM, BN, WM, WN>                                          \
@@ -228,8 +232,8 @@ torch::Tensor w4a16_dequant(const torch::Tensor& w, const torch::Tensor& scales,
                   w.stride(0) % 8 == 0,
               "w must be int8 [N, K/2] with 8-byte aligned rows");
   const int64_t n = w.size(0), k = w.size(1) * 2;
-  TORCH_CHECK(k % 16 == 0 && group_size % 16 == 0 && k % group_size == 0,
-              "K % 16, group_size % 16 and K % group");
+  TORCH_CHECK(k % 16 == 0 && group_size > 0 && group_size % 16 == 0 && k % group_size == 0,
+              "K % 16, group_size > 0, group_size % 16 and K % group");
   TORCH_CHECK(scales.scalar_type() == at::kBFloat16 && scales.dim() == 2 &&
                   scales.size(0) == n && scales.size(1) == k / group_size &&
                   scales.stride(1) == 1,

@@ -29,7 +29,7 @@
 // pybind name the Python side calls is added, removed or changes signature,
 // so new Python on an old _C.so (or the reverse) fails at import with a clear
 // message instead of at the first call.
-#define STRIX_ABI_VERSION 12
+#define STRIX_ABI_VERSION 19
 
 namespace strix {
 
@@ -243,6 +243,17 @@ inline at::Tensor with_last_dim(const at::Tensor& x, const c10::SymInt& n,
 inline constexpr int64_t kWeightCliffBytes = 1024;
 inline constexpr int64_t kStridePadBytes = 128;
 at::Tensor pack_w8_rows(const at::Tensor& unpacked);
+
+// hipBLASLt row slicing of the decoded-weight (fp8_dequant, mxfp4_dequant,
+// w4a16_dequant) and bf16 (dense_w8 prefill) GEMMs: hipBLASLt drops from ~41
+// to ~29 TFLOPS on the 27B MLP down (K = 17408) past ~1K rows, and 1K-row
+// slices keep it up (python/strix_vllm/gemm.py, same rule). Longer-K only: at
+// K = 5120/6144 slicing measured slower. The bias is added once, outside the
+// slices (linear_fp8 / linear_mxfp4 / linear_wna16) or by the GEMM itself
+// (vllm::rocm_unquantized_gemm).
+inline constexpr int64_t kSliceMinK = 16384;
+inline constexpr int64_t kSliceRows = 1024;
+inline bool slice_gemm(int64_t m, int64_t k) { return k >= kSliceMinK && m > kSliceRows; }
 
 // linear._w8a8_scales: the fp32 scales the W8A8 / W4A8 WMMA ops take ([N]
 // per channel, [G, N] grouped), or nullopt when the layout does not fit

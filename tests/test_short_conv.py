@@ -413,7 +413,7 @@ def test_matches_vllm(name, md):
 
 def test_plugin_conv_stage_matches_vllm():
     pytest.importorskip("vllm")
-    from strix_vllm.short_conv import conv_stage, metadata_supported
+    from strix_vllm.models.lfm2.short_conv import conv_stage, metadata_supported
 
     md = metadata(nd_tok=2, idx_d=[6, 7], lens_p=[40, 300, 3], idx_p=[1, 2, 3],
                   init_p=[True, False, True])  # fmt: skip

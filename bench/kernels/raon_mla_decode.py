@@ -16,7 +16,7 @@ pool, causal verify rows. Times are CUDA-graph replays, median of --iters.
     # workgroup, as before round 7):
     ... --lib <so> --verify-block-rows 48 --verify-blocks-per-cu 2
 
-Split counts follow the plugin (strix_vllm/raon1_decode.py, this checkout's):
+Split counts follow the plugin (strix_vllm/models/raon1/decode.py, this checkout's):
 48-row workgroups, 2 per CU for plain decode; VERIFY_BLOCK_ROWS (32) and
 VERIFY_BLOCKS_PER_CU (3) for verify rows.
 """
@@ -63,11 +63,11 @@ def _op(lib: str | None):
 
 
 def _decode_module():
-    """This checkout's strix_vllm/raon1_decode.py, by path (an image's plugin
-    may predate it)."""
+    """This checkout's models/raon1/decode.py, by path (an image's plugin may
+    predate it)."""
     import importlib.util
 
-    path = Path(__file__).resolve().parents[2] / "python/strix_vllm/raon1_decode.py"
+    path = Path(__file__).resolve().parents[2] / "python/strix_vllm/models/raon1/decode.py"
     spec = importlib.util.spec_from_file_location("strix_bench_raon1_decode", path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)

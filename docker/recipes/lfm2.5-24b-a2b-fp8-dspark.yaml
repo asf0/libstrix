@@ -22,7 +22,7 @@ services:
       - '--speculative-config={"method": "dspark", "model": "/models/LFM2.5-24B-A2B-DSpark", "num_speculative_tokens": ${SPEC_TOKENS:-4}}'
       - --attention-backend=TRITON_ATTN
       - --kv-cache-dtype=int8_per_token_head
-      - --gpu-memory-utilization=${GPU_UTIL:-0.85}
+      - --gpu-memory-utilization=${GPU_UTIL:-0.80}
       - --max-model-len=${MAX_MODEL_LEN:-131072}
       - --max-num-batched-tokens=${MAX_BATCHED_TOKENS:-8192}
       - --max-num-seqs=${MAX_NUM_SEQS:-8}

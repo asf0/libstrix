@@ -60,6 +60,8 @@
 
 #include <cstdint>
 
+#include "../strix_common.h"
+
 namespace strix {
 namespace {
 
@@ -225,7 +227,7 @@ __global__ __launch_bounds__(waves_for<TB>() * kWave) void moe_w8a8_decode_kerne
       s_info[1] = rank % TB == 0;
     }
   }
-  __syncthreads();
+  strix::barrier();
   if (!s_info[1]) return;
   const int nrows = s_info[0];
 
@@ -274,7 +276,7 @@ __global__ __launch_bounds__(waves_for<TB>() * kWave) void moe_w8a8_decode_kerne
       if (lane == 0) s_as[r] = __fdiv_rn(amax, 127.f);
     }
   }
-  __syncthreads();
+  strix::barrier();
 
   // This wave's 32 rows (silu: 16 gate rows and their up rows) in NB batches
   // of R; batch order, row order inside a batch and chunk order are rotated

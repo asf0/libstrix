@@ -26,7 +26,7 @@ def _fresh_w4_copies():
     """`_w4_copy` caches by data pointer; a later test's weight can reuse a
     freed one's address."""
     yield
-    from strix_vllm import inkling2
+    from strix_vllm.models.inkling2 import model as inkling2
 
     inkling2._W4_COPIES.clear()
 
@@ -39,7 +39,7 @@ def _qkvr(seed=0):
 
 
 def test_w4_skinny_matches_vllm_kernel(monkeypatch):
-    from strix_vllm import inkling2
+    from strix_vllm.models.inkling2 import model as inkling2
 
     weight = _qkvr()
     w_q, w_s, cu = inkling2._w4_copy(weight)
@@ -59,7 +59,7 @@ def test_w4_skinny_matches_vllm_kernel(monkeypatch):
 def test_w4_rows_do_not_change_a_rows_output(monkeypatch):
     """A decode step (1 row) and a verify step (up to 16 rows) give a token
     the same projection: every row of a batch is the bits of its own call."""
-    from strix_vllm import inkling2
+    from strix_vllm.models.inkling2 import model as inkling2
 
     monkeypatch.setenv("STRIX_DISABLE", "")
     weight = _qkvr(seed=4)
@@ -75,7 +75,7 @@ def test_w4_rows_do_not_change_a_rows_output(monkeypatch):
 
 @pytest.mark.parametrize("tokens", [1, 2, 5])
 def test_w4_stacked_rows_are_separate_calls(tokens, monkeypatch):
-    from strix_vllm import inkling2
+    from strix_vllm.models.inkling2 import model as inkling2
 
     monkeypatch.setenv("STRIX_DISABLE", "")
     weight = _qkvr(seed=2)
@@ -100,7 +100,7 @@ def test_w4_stacked_rows_are_separate_calls(tokens, monkeypatch):
 def test_qkv_rows_project_matches_port(monkeypatch):
     """The installed `_project` against the port's three projections (on the
     same strix int4 kernel), on a stand-in attention layer."""
-    from strix_vllm import inkling2
+    from strix_vllm.models.inkling2 import model as inkling2
 
     monkeypatch.setenv("STRIX_DISABLE", "")
     weight = _qkvr(seed=3)

@@ -51,7 +51,16 @@ def corpus_text(corpus: Path) -> str:
 def build_sequences(
     tok, corpus: Path, depth: int, tail: int, samples: int
 ) -> list[list[int]]:
-    ids = tok.encode(corpus_text(corpus))
+    text = corpus_text(corpus)
+    try:
+        ids = tok.encode(text)
+    except TypeError:
+        # Mistral tekken tokenizers do not take encode(text); the tokenizer
+        # call itself is the way in, and returns a BatchEncoding.
+        ids = tok(text)["input_ids"]
+    if not isinstance(ids, list):  # transformers 5: a BatchEncoding
+        ids = ids["input_ids"]
+    ids = list(ids)
     need = depth + tail
     # wikitext-2 is ~250k tokens; a 128k context needs repeats to get more
     # than one sample (documented: the corpus is cycled, not disjoint).
@@ -127,6 +136,10 @@ def main() -> None:
         action="store_true",
         help="pass trust_remote_code=True to vLLM (needed by Qwen4Tokenizer)",
     )
+    p.add_argument("--tokenizer-mode", default=None)
+    p.add_argument("--config-format", default=None)
+    p.add_argument("--load-format", default=None)
+    p.add_argument("--safetensors-load-strategy", default=None)
     p.add_argument("--kv-cache-dtype", default="auto")
     p.add_argument("--gpu-memory-utilization", type=float, default=0.80)
     p.add_argument(
@@ -175,6 +188,22 @@ def main() -> None:
         attention_backend=args.attention_backend or None,
         **engram,
         **({"tokenizer": args.tokenizer} if args.tokenizer else {}),
+        **(
+            {"tokenizer_mode": args.tokenizer_mode}
+            if args.tokenizer_mode is not None
+            else {}
+        ),
+        **(
+            {"config_format": args.config_format}
+            if args.config_format is not None
+            else {}
+        ),
+        **({"load_format": args.load_format} if args.load_format is not None else {}),
+        **(
+            {"safetensors_load_strategy": args.safetensors_load_strategy}
+            if args.safetensors_load_strategy is not None
+            else {}
+        ),
         trust_remote_code=args.trust_remote_code,
         mamba_ssm_cache_dtype=args.mamba_ssm_cache_dtype,
         kv_cache_dtype=args.kv_cache_dtype,

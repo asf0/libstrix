@@ -69,9 +69,9 @@ def cases(layers: list[Layer], opts: Options) -> Iterator[Timing]:
     setup = None
     try:
         import strix  # noqa: F401
-        from strix_vllm import inkling2  # noqa: F401
+        from strix_vllm.models.inkling2 import model as inkling2  # noqa: F401
     except Exception as e:  # noqa: BLE001
-        setup = f"cannot import strix / strix_vllm.inkling2: {_err(e)}"
+        setup = f"cannot import strix / strix_vllm.models.inkling2.model: {_err(e)}"
     for layer in layers:
         if not layer.in_budget:
             yield Timing(layer.key, INKLING, 0, note="not in the step budget (block mixing weights, no GEMM): not timed")
@@ -157,7 +157,7 @@ def _rel_attn_cases(layer: Layer, opts: Options) -> Iterator[Timing]:
 
 def _rel_attn(geo: dict, kv: str, depth: int, kind: str, seqs: int, qps: int, opts: Options) -> Timing:
     from strix_vllm import disabled
-    from strix_vllm import inkling2 as p
+    from strix_vllm.models.inkling2 import model as p
 
     hq, hkv, hd, window, extent = geo["hq"], geo["hkv"], geo["hd"], geo["window"], geo["extent"]
     local = window is not None
@@ -311,7 +311,7 @@ def _kv_conv_cases(layer: Layer, opts: Options) -> Iterator[Timing]:
 def _kv_conv(ch: int, width: int, hd: int, dynamic: bool, kv: str, kind: str, seqs: int, qps: int,
              opts: Options) -> Timing:
     from strix_vllm import disabled
-    from strix_vllm import inkling2 as p
+    from strix_vllm.models.inkling2 import model as p
 
     rows = seqs * qps
     int8 = kv == INT8_KV
@@ -402,7 +402,7 @@ def _controller_cases(layer: Layer, opts: Options) -> Iterator[Timing]:
 
 def _controllers(rank: int, d: int, rows: int, opts: Options) -> Timing:
     from strix_vllm import disabled
-    from strix_vllm import inkling2_loop as p
+    from strix_vllm.models.inkling2 import loop as p
 
     t = Timing("", INKLING, rows, extra={"rank": rank, "hidden": d})
     notes = ["one layer visit: blend of the 3 attention streams + the MLP stream"]

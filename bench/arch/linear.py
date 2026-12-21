@@ -221,7 +221,7 @@ def _w8_rows_ok(rows: int, numel: int) -> bool:
 
 def _w4_rows_ok(rows: int, k: int) -> bool:
     """inkling2_linear's int4 branch."""
-    from strix_vllm import inkling2 as p
+    from strix_vllm.models.inkling2 import model as p
 
     return p._W4 and k % p._W4_GROUP == 0 and rows <= p._W4_MAX_ROWS
 
@@ -291,7 +291,7 @@ def _w8_bytes(n: int, k: int) -> int:
 
 
 def _w4_bytes(n: int, k: int) -> int:
-    from strix_vllm import inkling2 as p
+    from strix_vllm.models.inkling2 import model as p
 
     return n * k // 2 + 2 * n * (k // p._W4_GROUP)
 
@@ -457,13 +457,13 @@ def _strix_bf16(s: _Spec, copies: int, cu: int, opts: Options) -> _Path:
 
 
 def _strix_inkling(s: _Spec, copies: int, cu: int, opts: Options) -> _Path:
-    """The plugin's inkling2_linear (strix_vllm/inkling2.py _register_linear)
+    """The plugin's inkling2_linear (strix_vllm/models/inkling2/model.py _register_linear)
     on a row slice of the merged weight [inkling_base_n, K]: int4-g32 copy
     (inkling2._w4_gemm: w4a16_skinny_gemm, or vLLM's wvSplitK_int4_g with
     STRIX_DISABLE=inkling2_w4_skinny) up to _W4_MAX_ROWS rows, dense_w8's
     int8 copy while dense_w8_skinny_ok on the whole merged copy, else the
     port's bf16 F.linear."""
-    from strix_vllm import inkling2 as p_ink
+    from strix_vllm.models.inkling2 import model as p_ink
 
     if not s.w8 or _disabled("inkling2_linear"):
         raise _NotTaken("inkling2_linear needs dense_w8 (off or disabled): the port's bf16 F.linear")

@@ -32,7 +32,7 @@ TOKENS = (1, 2, 3, 4, 5, 8, 9, 15, 16, 17, 31, 33, 48, 49, 63, 64)
 
 @pytest.fixture(scope="module")
 def mods():
-    from strix_vllm import inkling2_loop as live
+    from strix_vllm.models.inkling2 import loop as live
 
     return types.SimpleNamespace(live=live)
 

@@ -37,6 +37,8 @@ Modes (unset or empty = off; STRIX_DISABLE=lm_head_w8 also turns it off):
   the copy. STRIX_LM_HEAD_W4_MISS=1 (diagnostics, one extra bf16 head pass a
   step) counts the rows whose bf16 argmax is outside the int4 top-K, and
   logs the rate every 256 head calls and at exit.
+- `w2rescore`: `rescore` on an asymmetric int2 copy (group 64,
+  strix::w2a16_skinny_gemm, built by draft_head.pack_w2). Keeps bf16.
 
 Only the target model's ParallelLMHead converts (vLLM's model tag
 "backbone"): a draft with its own head keeps it, a draft that shares the
@@ -66,9 +68,11 @@ MODES = {
     "replace64": (64, False),
     "rescore": (128, True),
     "w4rescore": (128, True),
+    "w2rescore": (64, True),
 }
-# Modes on the int4 copy.
+# Modes on the int4 / int2 copies.
 W4_MODES = frozenset({"w4rescore"})
+W2_MODES = frozenset({"w2rescore"})
 W4_MAX_ROWS = strix._C.LM_HEAD_W4_MAX_ROWS
 # STRIX_LM_HEAD_W4_MISS: head calls between two log lines.
 _MISS_LOG_EVERY = 256
@@ -117,15 +121,15 @@ def _is_target_model() -> bool:
 
 def wants(layer: torch.nn.Module) -> bool:
     """Whether this module is an LM head this feature converts."""
-    from strix_vllm import disabled, fp16_activations_ok
+    from strix_vllm import disabled
 
     m = mode()
     if m is None or disabled("lm_head_w8"):
         return False
-    # w8a16_skinny_gemm stages activations in fp16; skip FP16_ACT_UNSAFE models
-    # for the int8 modes (w4rescore runs bf16 w4a16 kernels).
-    if m not in W4_MODES and not fp16_activations_ok("lm_head_w8"):
-        return False
+    # No fp16-activation gate: head_logits runs w8a16_skinny_gemm (bf16
+    # activations staged and dotted as bf16) up to 8 rows and w8a8_wmma_gemm
+    # (per-group int8 activations) above, and the w4rescore modes run the bf16
+    # w4a16 kernels, so an FP16_ACT_UNSAFE model is served too.
     from vllm.model_executor.layers.vocab_parallel_embedding import ParallelLMHead
 
     return isinstance(layer, ParallelLMHead) and _is_target_model()
@@ -153,12 +157,55 @@ head_logits = torch.ops.strix.lm_head_w8
 rescore_logits = torch.ops.strix.lm_head_w8_rescore
 rescore_with_top = torch.ops.strix.lm_head_w8_rescore_top
 check = torch.ops.strix.lm_head_w8_check
+#   w4_logits(x_2d, w_q4, w_s4, bias, group, n) -> [M, n]
 #   w4_rescore_with_top(x_2d, w_q4, w_s4, weight, bias, group, k, out_fp32,
 #                       stats=None) -> ([M, N], [M, k] indices)
 #   select_top(logits, k) / apply_top(logits, top, weight, x, bias)
+w4_logits = torch.ops.strix.lm_head_w4
 w4_rescore_with_top = torch.ops.strix.lm_head_w4_rescore_top
 select_top = torch.ops.strix.lm_head_rescore_select
 apply_top = torch.ops.strix.lm_head_rescore_apply
+
+
+def w2_logits(x, w_q2, w_sm2, bias, group: int, n: int) -> torch.Tensor:
+    return torch.ops.strix.lm_head_w2(x, w_q2, w_sm2, bias, group, n)
+
+
+def w2_rescore_with_top(
+    x, w_q2, w_sm2, weight, bias, group: int, k: int, out_fp32: bool, stats=None
+):
+    return torch.ops.strix.lm_head_w2_rescore_top(
+        x, w_q2, w_sm2, weight, bias, group, k, out_fp32, stats
+    )
+
+
+@torch.no_grad()
+def check_w2(weight, w_q2, w_sm2, group: int, k: int) -> str | None:
+    """None if the int2 head matches its dequantized weights on one seeded
+    random row and the rescored argmax is the bf16 one on 16, else why."""
+    from strix_vllm import draft_head as dh
+
+    g = torch.Generator(device=weight.device).manual_seed(0)
+    x = torch.randn(16, weight.size(1), device=weight.device, dtype=weight.dtype, generator=g)
+    try:
+        got = torch.ops.strix.w2a16_skinny_gemm(x[:1], w_q2, w_sm2, None, group)
+        got = got.float()[0, : weight.size(0)]
+        out, _ = w2_rescore_with_top(x, w_q2, w_sm2, weight, None, group, k, False)
+    except RuntimeError as e:
+        return f"kernel refused it ({e})"
+    want = torch.empty(weight.size(0), device=weight.device)
+    for r0 in range(0, weight.size(0), dh._CHUNK_ROWS):
+        q, s, m = dh.quantize_w2(weight[r0 : r0 + dh._CHUNK_ROWS], group)
+        want[r0 : r0 + q.size(0)] = dh.dequantize_w2(q, s, m, group) @ x[0].float()
+    err = float((got - want).norm() / want.norm().clamp_min(1e-6))
+    if not err < dh._MAX_ERR_W4:
+        return f"relative error {err:.4f} (int2, 1 row)"
+    ref = torch.nn.functional.linear(x, weight).float()
+    top = ref.amax(-1)
+    picked = ref.gather(1, out.argmax(-1, keepdim=True)).squeeze(1)
+    if bool(((top - picked) > top.abs() * 2**-7).any()):
+        return "rescored argmax differs from bf16"
+    return None
 
 
 @torch.no_grad()
@@ -220,6 +267,22 @@ def convert(
     if w.size(1) % 128:
         return f"K={w.size(1)} is not a multiple of 128"
     before = torch.cuda.memory_allocated(w.device)
+    if mode_name in W2_MODES:
+        from strix_vllm import draft_head as dh
+
+        w_q, w_sm = dh.pack_w2(w.data, group)
+        added = torch.cuda.memory_allocated(w.device) - before
+        why = check_w2(w.data, w_q, w_sm, group, k)
+        if why is not None:
+            return why
+        stats = (
+            torch.zeros(3, dtype=torch.int64, device=w.device) if w4_miss_on() else None
+        )
+        max_rows = _w4_max_rows(w.size(1))
+        layer._strix_lm_w8 = (
+            w_q, w_sm, w.dtype, group, cu_count, k, "w2", stats, [0], max_rows
+        )
+        return added, 0
     if mode_name in W4_MODES:
         from strix_vllm import draft_head as dh
 
@@ -231,7 +294,12 @@ def convert(
         stats = (
             torch.zeros(3, dtype=torch.int64, device=w.device) if w4_miss_on() else None
         )
-        layer._strix_lm_w8 = (w_q, w_s, None, group, cu_count, k, "w4", stats, [0])
+        # The row cap is read once, here: forward() runs per step and inside
+        # CUDA graphs, where the environment cannot change under it.
+        max_rows = _w4_max_rows(w.size(1))
+        layer._strix_lm_w8 = (
+            w_q, w_s, None, group, cu_count, k, "w4", stats, [0], max_rows
+        )
         return added, 0
     w_q, w_s, w_s32 = quantize(w.data, group)
     added = torch.cuda.memory_allocated(w.device) - before
@@ -258,26 +326,54 @@ def forward(
     x: torch.Tensor,
     bias: torch.Tensor | None,
     out_dtype: torch.dtype | None = None,
+    *,
+    skip_rescore: bool = False,
 ) -> torch.Tensor:
     """Logits of a converted head; out_dtype None = x's dtype."""
     st = layer._strix_lm_w8
     w_q, w_s, w_s32, group, cu, k = st[:6]
     x_2d = x.reshape(-1, x.shape[-1])
-    if x_2d.dtype != w_s.dtype:
-        x_2d = x_2d.to(w_s.dtype)
+    in_dt = w_s32 if len(st) > 6 and st[6] == "w2" else w_s.dtype
+    if x_2d.dtype != in_dt:
+        x_2d = x_2d.to(in_dt)
     out_fp32 = out_dtype == torch.float32
-    if len(st) > 6 and st[6] == "w4":
+    if len(st) > 6 and st[6] == "w2":
         stats = st[7]
-        max_rows = _w4_max_rows(layer.weight.size(1))
-        if stats is None and max_rows > 0 and x_2d.size(0) > max_rows:
-            out = torch.nn.functional.linear(x_2d, layer.weight, bias)
+        max_rows = st[9]
+        if skip_rescore and stats is None:
+            if max_rows > 0 and x_2d.size(0) > max_rows:
+                fb = bias if bias is None or bias.dtype == x_2d.dtype else bias.to(x_2d.dtype)
+                out = torch.nn.functional.linear(x_2d, layer.weight, fb)
+            else:
+                out = w2_logits(x_2d, w_q, w_s, bias, group, layer.weight.size(0))
+        elif stats is None and max_rows > 0 and x_2d.size(0) > max_rows:
+            fb = bias if bias is None or bias.dtype == x_2d.dtype else bias.to(x_2d.dtype)
+            out = torch.nn.functional.linear(x_2d, layer.weight, fb)
+        else:
+            out, _ = w2_rescore_with_top(
+                x_2d, w_q, w_s, layer.weight, bias, group, k, out_fp32, stats
+            )
+            if stats is not None:
+                _log_miss(st, k)
+    elif len(st) > 6 and st[6] == "w4":
+        stats = st[7]
+        max_rows = st[9]
+        if skip_rescore and stats is None:
+            if max_rows > 0 and x_2d.size(0) > max_rows:
+                fb = bias if bias is None or bias.dtype == x_2d.dtype else bias.to(x_2d.dtype)
+                out = torch.nn.functional.linear(x_2d, layer.weight, fb)
+            else:
+                out = w4_logits(x_2d, w_q, w_s, bias, group, layer.weight.size(0))
+        elif stats is None and max_rows > 0 and x_2d.size(0) > max_rows:
+            fb = bias if bias is None or bias.dtype == x_2d.dtype else bias.to(x_2d.dtype)
+            out = torch.nn.functional.linear(x_2d, layer.weight, fb)
         else:
             out, _ = w4_rescore_with_top(
                 x_2d, w_q, w_s, layer.weight, bias, group, k, out_fp32, stats
             )
             if stats is not None:
                 _log_miss(st, k)
-    elif k:
+    elif k and not skip_rescore:
         out = torch.ops.strix.lm_head_w8_rescore(
             x_2d, w_q, w_s, w_s32, layer.weight, bias, cu, group, k, out_fp32
         )
@@ -347,40 +443,52 @@ def register() -> None:
 
     def convert_logged(layer: torch.nn.Module) -> None:
         res = convert(layer, name, num_compute_units(), k)
-        bits = "int4" if name in W4_MODES else "int8"
+        bits = "int2" if name in W2_MODES else ("int4" if name in W4_MODES else "int8")
         if isinstance(res, str):
             logger.warning("libstrix: lm_head %s %s not applied: %s", bits, name, res)
             return
         added, freed = res
         extra = f", top {k} rescored from bf16" if MODES[name][1] else ""
+        s_lbl = "scales/mins" if name in W2_MODES else "scales"
         logger.info(
-            "libstrix: lm_head %s %s (%.0f MB %s + scales, %.0f MB bf16 freed%s)",
+            "libstrix: lm_head %s %s (%.0f MB %s + %s, %.0f MB bf16 freed%s)",
             bits,
             name,
             added / 1e6,
             bits,
+            s_lbl,
             freed / 1e6,
             extra,
         )
-        if name in W4_MODES and w4_miss_on():
+        if (name in W4_MODES or name in W2_MODES) and w4_miss_on():
             import atexit
 
+            # Only the 3-int stats tensor: closing over the layer would keep
+            # the head's weights (and the draft's) alive for the whole process.
+            st = getattr(layer, "_strix_lm_w8", None)
+            stats = st[7] if st is not None and len(st) > 7 else None
+
             def log_at_exit():
+                if stats is None:
+                    return
                 try:
-                    c = miss_stats(layer)
+                    c = tuple(int(v) for v in stats.tolist())
                 except RuntimeError:  # the device is gone
                     return
-                if c is not None:
-                    logger.info(_miss_line(c, k))
+                logger.info(_miss_line(c, k))
 
             atexit.register(log_at_exit)
 
     # The head's unquantized method is the embedding one, or the linear one
     # when a quantization config excludes lm_head. Wrapped after dense_w8, so
-    # these run outside its hooks (dense_w8 skips a head this converts).
+    # these run outside its hooks (dense_w8 skips a head this converts). A class
+    # already wrapped (a second register()) is left alone: wrapping a wrapper
+    # would make it its own fallback.
     for cls in (UnquantizedEmbeddingMethod, UnquantizedLinearMethod):
         orig_process = cls.process_weights_after_loading
         orig_apply = cls.apply
+        if getattr(orig_apply, "strix_lm_head_w8_wrapped", False):
+            continue
 
         def process(self, layer, _orig=orig_process):
             _orig(self, layer)
@@ -392,6 +500,8 @@ def register() -> None:
                 return forward(layer, x, bias)
             return _orig(self, layer, x, bias)
 
+        process.strix_lm_head_w8_wrapped = True
+        apply.strix_lm_head_w8_wrapped = True
         cls.process_weights_after_loading = process
         cls.apply = apply
 
@@ -404,6 +514,9 @@ def register() -> None:
             return head_apply(self, lm_head, hidden_states, embedding_bias)
         hd = self.head_dtype
         out_dtype = None if hd is None or hd == hidden_states.dtype else hd
-        return forward(lm_head, hidden_states, embedding_bias, out_dtype)
+        skip_rescore = bool(getattr(self, "_strix_skip_rescore", False))
+        return forward(lm_head, hidden_states, embedding_bias, out_dtype, skip_rescore=skip_rescore)
 
-    LogitsProcessor._apply_head = apply_head
+    if not getattr(head_apply, "strix_lm_head_w8_wrapped", False):
+        apply_head.strix_lm_head_w8_wrapped = True
+        LogitsProcessor._apply_head = apply_head

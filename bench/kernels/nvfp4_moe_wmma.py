@@ -10,7 +10,7 @@ import argparse
 
 import torch
 
-from strix_vllm.inkling2_moe import pretile_nvfp4
+from strix_vllm.models.inkling2.moe import pretile_nvfp4
 
 E2M1 = torch.tensor([0, 0.5, 1, 1.5, 2, 3, 4, 6, -0.0, -0.5, -1, -1.5, -2, -3, -4, -6])
 

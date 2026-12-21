@@ -25,6 +25,8 @@
 
 #include <cstdint>
 
+#include "../strix_common.h"
+
 namespace strix {
 namespace {
 
@@ -103,14 +105,14 @@ __global__ __launch_bounds__(kThreads) void nvfp4_moe_gemv_kernel(
   for (int c0 = 0; c0 < k; c0 += kChunk) {
     const int cols = min(kChunk, k - c0);
     const int vec_per_row = cols / 8;
-    __syncthreads();
+    strix::barrier();
     for (int i = tid; i < num_rows * vec_per_row; i += kThreads) {
       const int r = i / vec_per_row, v = i % vec_per_row;
       const int64_t src = row_token ? row_token[row0 + r] : row0 + r;
       a_lds[r * (kChunk / 8) + v] =
           *reinterpret_cast<const uint4*>(act + src * k + c0 + v * 8);
     }
-    __syncthreads();
+    strix::barrier();
     const int kt0 = c0 / 64;
     const int kt_end = kt0 + cols / 64;
     for (int kt = kt0 + half; kt < kt_end; kt += 2) {
@@ -149,13 +151,13 @@ __global__ __launch_bounds__(kThreads) void nvfp4_moe_gemv_kernel(
   }
 
   // Combine the two K halves.
-  __syncthreads();
+  strix::barrier();
   if (half == 1) {
 #pragma unroll
     for (int r = 0; r < kMaxRows; ++r)
       if (r < num_rows) red[r][wrow] = acc[r];
   }
-  __syncthreads();
+  strix::barrier();
   if (half == 0) {
     const float outer = amax[expert] / denominator[0];
     const int col = n_blk * 128 + wrow;

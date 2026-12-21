@@ -312,13 +312,13 @@ def main() -> None:
         old_mod = legacy_npu.load(name)
         old_mod.npu = frozen
         if halves:
-            from strix_vllm import qwen3_5_npu as live_mod
+            from strix_vllm.models.qwen3_5 import npu as live_mod
 
             legacy_npu.load("qwen4_exp_npu").npu = frozen  # its shared helpers
             ho = hooks_27b(old_mod, f"legacy {name}", layers, rows_list, pci)
             hn = hooks_27b(live_mod, f"live {name}", layers, rows_list, pci)
         else:
-            from strix_vllm import qwen4_exp_npu as live_mod
+            from strix_vllm.models.qwen4 import npu as live_mod
 
             sm = stand_in_model(model, sorted(layers), a.indexer)
             ho = hooks_flash(old_mod, f"legacy {name}", sm, rows_list, a.indexer)

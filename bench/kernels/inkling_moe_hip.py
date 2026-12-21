@@ -50,7 +50,7 @@ ROUTER = E * H * 2
 
 
 def build(fmt, dev):
-    from strix_vllm.inkling2_moe import pretile_nvfp4
+    from strix_vllm.models.inkling2.moe import pretile_nvfp4
     from vllm.models.inkling2.amd.ops import triton_bmm
 
     g = torch.Generator(device=dev).manual_seed(0)
@@ -128,7 +128,7 @@ def floor_us(fmt, tokens, ids):
 
 
 def layer_bench(a, dev):
-    from strix_vllm import inkling2_moe
+    from strix_vllm.models.inkling2 import moe as inkling2_moe
 
     layer = build(a.fmt, dev)
     arms = a.arms.split(",")
@@ -167,7 +167,7 @@ def layer_bench(a, dev):
 def gemm_bench(a, dev):
     """GEMM v2 (each config) against nvfp4_moe_wmma / mxfp8_moe_wmma on the
     w13 (+ SwiGLU) and w2 GEMMs of a routed batch."""
-    from strix_vllm import inkling2_moe
+    from strix_vllm.models.inkling2 import moe as inkling2_moe
 
     layer = build(a.fmt, dev)
     ex = layer.experts

@@ -6,7 +6,7 @@ and vLLM's per-stream kernel, plus hook routing and CUDA-graph capture."""
 import pytest
 import torch
 
-from strix_vllm import qwen4_exp
+from strix_vllm.models.qwen4 import exp as qwen4_exp
 
 try:
     import strix

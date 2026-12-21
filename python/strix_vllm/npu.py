@@ -55,7 +55,7 @@ torch.ops.strix.dispatch_init("npu")
 DEVICE = "/dev/accel/accel0"
 # Above this GPU_UTIL the NPU's pinned memory (weight panels and arenas) leaves
 # the host under the memory guard (docs/docker.md#npu-prefill).
-MAX_UTIL = float(os.environ.get("STRIX_NPU_MAX_UTIL", "0.82"))
+MAX_UTIL = float(os.environ.get("STRIX_NPU_MAX_UTIL") or "0.82")
 
 
 def forced() -> bool:

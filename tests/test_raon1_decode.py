@@ -116,7 +116,7 @@ def _verify_input(requests: int, per_request: int, norm_w, seed: int) -> torch.T
 
 
 def _hip_routed(experts, gate, x, tb=None):
-    from strix_vllm import raon1_mini_kernels as K
+    from strix_vllm.models.raon1 import kernels as K
 
     tokens = x.shape[0]
     tb = K.expert_tb(tokens) if tb is None else tb
@@ -133,7 +133,7 @@ def test_route_decode_row_blocks(moe_weights, tokens):
     """The HIP route kernel past 16 tokens (16-token row blocks, a counter each)
     against the fork's select_experts; repeated calls give the same bits."""
     import test_raon1_mini as T
-    from strix_vllm import raon1_mini_kernels as K
+    from strix_vllm.models.raon1 import kernels as K
     from vllm.models.raon1_mini.amd.ops import moe as ops
 
     _, gate, norm_w, _ = moe_weights
@@ -191,7 +191,7 @@ def test_moe_hip_token_width_invariant(moe_weights, shape):
     """The sum order depends on the lane mapping only: every token width gives
     the same bits, and a token's rows do not change with the batch around it
     (here: alone vs inside a verify batch that shares its experts)."""
-    from strix_vllm import raon1_mini_kernels as K
+    from strix_vllm.models.raon1 import kernels as K
 
     experts, gate, norm_w, _ = moe_weights
     requests, per = shape
@@ -211,7 +211,7 @@ def test_moe_hip_token_width_invariant(moe_weights, shape):
 def test_moe_hip_padding_slots(moe_weights):
     """Slots with id -1 (CUDA-graph padding tokens) give zero rows and do not
     disturb the others."""
-    from strix_vllm import raon1_mini_kernels as K
+    from strix_vllm.models.raon1 import kernels as K
 
     experts, gate, norm_w, _ = moe_weights
     x = _verify_input(2, 4, norm_w, seed=11)
@@ -292,7 +292,7 @@ def _kda_reference(qkv, raw_g, raw_beta, v_scale, a_log, dt_bias, state0):
 
 
 def _fork_kda():
-    from strix_vllm import raon1_mini
+    from strix_vllm.models.raon1 import mini as raon1_mini
     from vllm.models.raon1_mini.amd import rda
 
     return (
@@ -741,12 +741,12 @@ needs_mla_op = pytest.mark.skipif(
 
 
 def _decode_module():
-    """This checkout's strix_vllm/raon1_decode.py by path (an image's plugin
-    may predate it), routed to MLA_OP."""
+    """This checkout's models/raon1/decode.py by path (an image's plugin may
+    predate it), routed to MLA_OP."""
     import importlib.util
     from pathlib import Path
 
-    path = Path(__file__).resolve().parents[1] / "python/strix_vllm/raon1_decode.py"
+    path = Path(__file__).resolve().parents[1] / "python/strix_vllm/models/raon1/decode.py"
     spec = importlib.util.spec_from_file_location("strix_test_raon1_decode", path)
     mod = importlib.util.module_from_spec(spec)
     spec.loader.exec_module(mod)
@@ -924,7 +924,7 @@ def test_mla_decode_rows_independent():
 
 @needs_mla_op
 def test_mla_decode_plugin_wrapper():
-    """strix_vllm.raon1_decode's forward_mqa: the strix path for Raon's
+    """strix_vllm.models.raon1.decode's forward_mqa: the strix path for Raon's
     geometry, the fork's for a marked-off impl, and the tuple query the fork
     passes."""
     from types import SimpleNamespace

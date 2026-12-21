@@ -537,8 +537,10 @@ PREFILL_SHAPES = [
     [
         (12, 2, 256, False),
         (16, 2, 256, False),
+        (8, 2, 256, False),
         (4, 2, 256, False),
         (16, 2, 512, False),
+        (8, 2, 512, False),
         (8, 2, 64, False),
         (32, 2, 128, False),
         (16, 2, 128, False),
@@ -571,7 +573,18 @@ DECODE_CTX = [2111, 2600, 4307, 30, 1222]
 
 @pytest.mark.parametrize(
     "hq,hkv,hd",
-    [(4, 2, 256), (12, 2, 256), (16, 2, 256), (16, 2, 512), (16, 2, 128), (32, 2, 128), (8, 2, 64)],
+    [
+        (4, 2, 256),
+        (8, 2, 256),
+        (12, 2, 256),
+        (16, 2, 256),
+        (8, 2, 512),
+        (16, 2, 512),
+        (8, 2, 128),
+        (16, 2, 128),
+        (32, 2, 128),
+        (8, 2, 64),
+    ],
 )
 @pytest.mark.parametrize("page", DECODE_PAGES)
 @pytest.mark.parametrize("window", DECODE_WINDOWS)
@@ -587,7 +600,18 @@ def test_decode_planted(hq, hkv, hd, page, window, int8):
 # to fp16, where the weights of these keys would be subnormal.
 @pytest.mark.parametrize(
     "hq,hkv,hd",
-    [(4, 2, 256), (12, 2, 256), (16, 2, 256), (16, 2, 512), (16, 2, 128), (32, 2, 128), (8, 2, 64)],
+    [
+        (4, 2, 256),
+        (8, 2, 256),
+        (12, 2, 256),
+        (16, 2, 256),
+        (8, 2, 512),
+        (16, 2, 512),
+        (8, 2, 128),
+        (16, 2, 128),
+        (32, 2, 128),
+        (8, 2, 64),
+    ],
 )
 @pytest.mark.parametrize("v_gain", [2**-10, 2**-13])
 def test_decode_small_values(hq, hkv, hd, v_gain):
@@ -604,8 +628,10 @@ def test_decode_small_values(hq, hkv, hd, v_gain):
 PREFILL_GEOMETRIES = [
     (12, 2, 256),
     (16, 2, 256),
+    (8, 2, 256),
     (4, 2, 256),
     (16, 2, 512),
+    (8, 2, 512),
     (8, 2, 64),
     (32, 2, 128),
     (16, 2, 128),

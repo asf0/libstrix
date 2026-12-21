@@ -67,7 +67,7 @@ def _replicated(k, n):
 
 
 def test_hc_hook_on_upstream_module(monkeypatch):
-    from strix_vllm import qwen4_exp
+    from strix_vllm.models.qwen4 import exp as qwen4_exp
     from vllm.model_executor.layers.linear import ReplicatedLinear
 
     calls = []

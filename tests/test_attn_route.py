@@ -100,12 +100,14 @@ MODELS = {
 RECIPE_LAYERS = {r: layers for layers, rs in MODELS.items() for r in rs}
 
 # Recipes whose attention does not go through attn.py: fp8 KV (no strix kernel
-# takes it), the qwen4_exp QSA layers (Flash-Next, Qwen4-35B-A3B: sparse
-# attention through strix_vllm/qwen4_exp.py), Inkling 2's own attention, and
-# Raon-1-mini (MLA layers on vLLM's
-# MLA backends, prefill on mla_prefill_bf16 through strix_vllm/raon1_prefill.py;
-# RDA layers keep a recurrent state, no KV; its DFlash 2 draft's attention runs
-# on ROCM_ATTN).
+# takes it), bf16 KV (`qwen3-embedding-4b`), the qwen4_exp QSA layers
+# (Flash-Next, Qwen4-35B-A3B: sparse attention through
+# strix_vllm/models/qwen4/exp.py), Inkling 2's own attention, Raon-1-mini (MLA
+# layers on vLLM's MLA backends, prefill on mla_prefill_bf16 through
+# strix_vllm/models/raon1/prefill.py; RDA layers keep a recurrent state, no KV;
+# its DFlash 2 draft's attention runs on ROCM_ATTN), and
+# `nemotron-3.5-bolt-e4b`, whose Gemma-4-E4B layers (head dims and GQA this
+# table has no route entry for) are not measured here.
 OTHER_RECIPES = {
     "qwen3.8-flash-next-dflash2",
     "qwen4-35b-a3b",
@@ -115,6 +117,8 @@ OTHER_RECIPES = {
     "qwen4-35b-a3b-fp8",
     "inkling-2-mini-dflash2",
     "raon-1-mini-dflash2",
+    "nemotron-3.5-bolt-e4b",
+    "qwen3-embedding-4b",
 }
 
 BATCHES = (1, 2, 4, 8)
@@ -146,10 +150,25 @@ NO_CALLER = "attn.py never calls it"
 NO_PROMPT = "a draft has no prompt pass and no single-query step"
 ROWS = "strix.attn_rows takes these int8 batches"
 LONG_DRAFT = "the 27B drafts 7 tokens: 8 rows, past attn_rows' range"
+OTHER_RECIPE = "nemotron-3.5-bolt-e4b (not in RECIPE_LAYERS) or draft decode"
 UNREACHED = {
     (P, 128, 4, "bf16"): BF16_KV,
     (P, 128, 4, "int8"): NO_PROMPT,
     (V, 128, 4, "bf16"): BF16_KV,
+    (D, 128, 4, "bf16"): OTHER_RECIPE,
+    (D, 128, 4, "int8"): OTHER_RECIPE,
+    (P, 256, 4, "bf16"): BF16_KV,
+    (P, 256, 4, "int8"): OTHER_RECIPE,
+    (V, 256, 4, "bf16"): BF16_KV,
+    (V, 256, 4, "int8"): OTHER_RECIPE,
+    (D, 256, 4, "bf16"): BF16_KV,
+    (D, 256, 4, "int8"): OTHER_RECIPE,
+    (P, 512, 4, "bf16"): BF16_KV,
+    (P, 512, 4, "int8"): OTHER_RECIPE,
+    (V, 512, 4, "bf16"): BF16_KV,
+    (V, 512, 4, "int8"): OTHER_RECIPE,
+    (D, 512, 4, "bf16"): BF16_KV,
+    (D, 512, 4, "int8"): OTHER_RECIPE,
     (P, 64, 4, "bf16"): BF16_KV,
     (P, 128, 8, "bf16"): BF16_KV,
     (P, 128, 16, "bf16"): BF16_KV,
@@ -280,7 +299,9 @@ def test_unreached_kernels():
     # The reasons hold: without a draft the int8 decode rows are reached, and
     # on bf16 KV every row but prefill32 is.
     for (kernel, head, gqa, kv), why in UNREACHED.items():
-        if why in (NO_CALLER, NO_PROMPT, LONG_DRAFT):
+        if why in (NO_CALLER, NO_PROMPT, LONG_DRAFT, OTHER_RECIPE):
+            continue
+        if (head, gqa) in ((256, 4), (512, 4)) and why == BF16_KV:
             continue
         if why == ROWS:  # reached once attn_rows is off
             with pytest.MonkeyPatch.context() as mp:
@@ -419,9 +440,8 @@ def test_verify_split_counts(monkeypatch, rows_off):
     assert splits("flint-sliding", 4) == [7, 7, 7, 5, 5]
     assert splits("qwen3.6-35b", 8) == [30, 15, 15, 7, 7]
     assert splits("lfm2.5", 5) == [15, 20, 20, 15, 5]
-    # The 27B's splits follow max_seq_len alone.
-    assert splits("qwen3.8-27b", 8) == [32] * 5
-    assert splits("qwen3.8-27b", 8, batches=(1,), max_seq_len=4096) == [4]
+    assert splits("qwen3.8-27b", 8) == [20, 20, 10, 10, 5]
+    assert splits("qwen3.8-27b", 8, batches=(1,), max_seq_len=512) == [8]
     assert splits("muse-full", 16, batches=(1,), max_seq_len=100) == [2]
     assert run("qwen3.8-27b", 8192, 1) == (P, 1)
 
@@ -537,7 +557,10 @@ def test_verify_table_scope(monkeypatch):
     monkeypatch.setenv("STRIX_DISABLE", "attn_verify_fill")
     assert not kernels_of("qwen3.8-27b").fill
     assert attn.verify_args(kernels_of("qwen3.8-27b"), V, "int8", 8, 1, 4, -1) == {}
-    assert run("qwen3.8-27b", 8, 1) == (V, 32)
+    assert run("qwen3.8-27b", 8, 1) == (V, 20)
+    assert run("qwen3.8-27b", 8, 4) == (V, 10)
+    assert run("qwen3.8-27b", 8, 8) == (V, 10)
+    assert run("qwen3.8-27b", 8, 16) == (V, 5)
 
 
 def test_verify_overrides(monkeypatch, rows_off):

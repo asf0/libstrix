@@ -32,7 +32,9 @@
 // decode + hipBLASLt reaches 37-44 TF on the 31B's qkv / o / gate_up shapes
 // at M 2048-8192 (1.16-1.40x). The 21504-K down projection wins too up to M
 // 2048 but keeps the fused tile from kDequantLongKMaxM up: hipBLASLt itself
-// drops to 26 TF there at M 8192.
+// drops to 26 TF there at M 8192. Where the decode runs on a K >= kSliceMinK
+// shape (that down projection) it runs hipBLASLt in kSliceRows-row slices,
+// the rule of linear_fp8 (dispatch/common.h).
 //
 // Ops (torch.ops.strix):
 //   linear_mxfp4(x, w_q, w_s, bias) -> Tensor
@@ -70,6 +72,18 @@ const char* name_of(Kernel k) {
   return "";
 }
 
+// Post-LUT mxfp4_wmma_gemm reaches 38-40 TF:
+// - K <= 2048 (e.g. 3072x1536): dequant+hipBLASLt wins from M >= 512.
+// - K == 4096 or K >= 8192 (3072x4096, 3072x12288, 5376x21504): fused WMMA
+//   wins across all M (1.10-2.72x).
+// - Other K (3072, 5376): fused WMMA wins up to M <= 2048 (1.04-2.26x);
+//   dequant+hipBLASLt reaches 40-44 TF from M >= 4096.
+inline bool mxfp4_linear_use_dequant(int64_t m, int64_t k) {
+  if (k <= 2048) return m >= 512;
+  if (k == 4096 || k >= 8192) return false;
+  return m > 4096;
+}
+
 // Decode and small verify (M <= 8) are weight-stream bound; the v_dot2 GEMV
 // reads each byte once with register decoding and beats the WMMA tile across
 // M=1..8 (1.10-3.92x on Gemma-4-31B shapes). Past M=8 the WMMA tile wins.
@@ -79,7 +93,7 @@ Kernel choose(CT x, CT w_q, COT bias) {
       w_q.stride(0) % 16 == 0) {
     return Kernel::kGemv;
   }
-  if (mxfp4_use_dequant(x.size(0), x.size(1))) return Kernel::kDequant;
+  if (mxfp4_linear_use_dequant(x.size(0), x.size(1))) return Kernel::kDequant;
   return Kernel::kWmma;
 }
 
@@ -88,7 +102,21 @@ Tensor linear_mxfp4(CT x_2d, CT w_q, CT w_s, COT bias) {
     case Kernel::kGemv:
       return kGemv(x_2d, w_q, w_s);
     case Kernel::kDequant: {
-      Tensor out = at::linear(x_2d, kDequant(w_q, w_s));
+      // K >= kSliceMinK in kSliceRows-row slices: hipBLASLt drops from ~41 to
+      // ~29 TFLOPS past ~1K rows on the long-K linears (the 21504-K down
+      // projection; same rule as linear_fp8). The bias is added once, on the
+      // whole output.
+      Tensor w_bf16 = kDequant(w_q, w_s);
+      const int64_t m = x_2d.size(0);
+      Tensor out;
+      if (slice_gemm(m, x_2d.size(1))) {
+        out = x_2d.new_empty({m, w_q.size(0)});
+        for (int64_t i = 0; i < m; i += kSliceRows)
+          out.slice(0, i, i + kSliceRows)
+              .copy_(at::linear(x_2d.slice(0, i, i + kSliceRows), w_bf16));
+      } else {
+        out = at::linear(x_2d, w_bf16);
+      }
       return bias.has_value() ? out + *bias : out;
     }
     case Kernel::kWmma:

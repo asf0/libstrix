@@ -55,19 +55,24 @@ def test_attention_geometry_comes_from_the_table():
         (128, 8),
         (128, 16),
         (256, 2),
+        (256, 4),
         (256, 6),
         (256, 8),
+        (512, 4),
         (512, 8),
     }
     # Every decode geometry takes bf16 and int8 KV.
     for kv in ("bf16", "int8"):
         assert strix.geometries("attn_decode", "head_dim", "gqa", kv_dtype=kv) == {
             (64, 4),
+            (128, 4),
             (128, 8),
             (128, 16),
             (256, 2),
+            (256, 4),
             (256, 6),
             (256, 8),
+            (512, 4),
             (512, 8),
         }
     # Split-KV (speculative verify) takes every geometry, but head 64 GQA 4
@@ -158,6 +163,9 @@ def test_missing_geometry_is_reported():
         "head_dim=256, needs == 64",
         "head_dim=256, needs == 128",
         "head_dim=256, needs == 128",
+        "head_dim=256, needs == 128",
+        "gqa not given",
+        "head_dim=256, needs == 512",
     ]
 
 

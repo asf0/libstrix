@@ -30,6 +30,7 @@ The tests that run the HIP kernels are tests/test_dispatch_moe_fp8_int8_gpu.py.
 
 import contextlib
 import itertools
+import os
 import re
 import sys
 import types
@@ -75,6 +76,13 @@ def leg():
     return legacy.load("moe")
 
 
+def _sync_w8a8_min(L):
+    """Post-freeze update: default STRIX_MOE_W8A8_PREFILL_MIN_TOKENS lowered from 1024 to 128."""
+    if "STRIX_MOE_W8A8_PREFILL_MIN_TOKENS" not in os.environ:
+        L._W8A8_PREFILL_MIN_TOKENS = 128
+    return L
+
+
 @pytest.fixture
 def clean_env(monkeypatch):
     """No STRIX_MOE_* / STRIX_DISABLE set; afterwards the C++ snapshot and the
@@ -82,11 +90,11 @@ def clean_env(monkeypatch):
     for v in (*ENV_VARS, "STRIX_MOE_W8A8_BLOCK", "STRIX_DISABLE", "STRIX_ENABLE"):
         monkeypatch.delenv(v, raising=False)
     OPS.moe_init()
-    legacy.load("moe", fresh=True)
+    _sync_w8a8_min(legacy.load("moe", fresh=True))
     yield monkeypatch
     monkeypatch.undo()
     OPS.moe_init()
-    legacy.load("moe", fresh=True)
+    _sync_w8a8_min(legacy.load("moe", fresh=True))
 
 
 def set_env(mp, **values):
@@ -99,7 +107,7 @@ def set_env(mp, **values):
         else:
             mp.setenv(var, value)
     OPS.moe_init()
-    return legacy.load("moe", fresh=True)
+    return _sync_w8a8_min(legacy.load("moe", fresh=True))
 
 
 def fake_align(topk_ids, block_size, num_experts, *args, **kwargs):

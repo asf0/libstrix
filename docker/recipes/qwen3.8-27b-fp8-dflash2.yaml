@@ -2,6 +2,8 @@
 # Speculative decoding with the DFlash 2 block-diffusion draft
 # (incoai/Qwen3.8-27B-DFlash2, mounted next to the target under /models). SPEC_TOKENS
 # sets the draft tokens per step (the draft's block size minus one at most).
+# Defaults to GPU_UTIL=0.80 so XDNA2 NPU prefill turns on automatically where
+# available (STRIX_DISABLE=npu to turn off).
 #
 #   docker compose -f qwen3.8-27b-fp8-dflash2.yaml up -d
 #
@@ -14,8 +16,10 @@ services:
     environment:
       MTP: ${MTP:-0}
       REPLAYSSM: ${REPLAYSSM:-1}
-      # Int4 LM head with exact bf16 top-K rescore (STRIX_LM_HEAD_W8=0 for bf16).
+      # Int4 LM head with exact bf16 top-K rescore (STRIX_LM_HEAD_W8=0 for bf16);
+      # the draft's head the same way (STRIX_DRAFT_HEAD_W4=0 keeps int8).
       STRIX_LM_HEAD_W8: ${STRIX_LM_HEAD_W8:-w4rescore}
+      STRIX_DRAFT_HEAD_W4: ${STRIX_DRAFT_HEAD_W4:-128}
       HF_REPO: Qwen/Qwen3.8-27B-FP8
     command:
       - /models/Qwen3.8-27B-FP8
@@ -23,7 +27,7 @@ services:
       - --mm-encoder-attn-backend=TRITON_ATTN
       - --attention-backend=TRITON_ATTN
       - --kv-cache-dtype=int8_per_token_head
-      - --gpu-memory-utilization=${GPU_UTIL:-0.85}
+      - --gpu-memory-utilization=${GPU_UTIL:-0.80}
       - --max-model-len=${MAX_MODEL_LEN:-262144}
       - --max-num-batched-tokens=${MAX_BATCHED_TOKENS:-8192}
       - --max-num-seqs=${MAX_NUM_SEQS:-8}

@@ -1,8 +1,9 @@
 # libstrix
 
 **Fast vLLM on AMD Strix Halo** (Ryzen AI Max, Radeon 8060S, gfx1151).
-One `docker compose` command serves Qwen3.6, Qwen3.8, Qwen4, gemma-4, LFM2.5,
-MiniCPM-V, Muse-Glimmer, Flint, Inkling 2 Mini and Raon-1-mini behind an
+One `docker compose` command serves Qwen4, NemoChonk-Nano-95B (Mistral 5),
+Muse-Glimmer 1.5, gemma-4, Nemotron-3.5-Bolt-E4B, Qwen3.6, MiniCPM-V, Qwen3.8,
+Raon-1-mini, Inkling 2 Mini, LFM2.5, Flint, Muse-Glimmer 1.0, and Qwen3-Embedding-4B behind an
 OpenAI-compatible API, with prefill 11–31x faster than stock vLLM at 64k and
 decode up to 2.4x faster (more on gemma-4 and FP8 27B).
 
@@ -22,23 +23,26 @@ and W8A16 quantization kernels are written up in [Pushing Scalar Quantization Qu
 
 ## Results
 
-One AMD Strix Halo (`gfx1151`) APU, default quantized KV (25-recipe roster in [docs/docker.md](docs/docker.md); benchmark tables in [docs/performance.md](docs/performance.md)):
+One AMD Strix Halo (`gfx1151`) APU, default quantized KV (32-recipe roster in [docs/docker.md](docs/docker.md); benchmark tables in [docs/performance.md](docs/performance.md)):
 
-| Model | Prefill (2k / 64k) | Served decode (1 / 8 req) |
+| Model | Served decode w/ draft (1 / 8 req) | Prefill (2k / 64k) |
 | --- | ---: | ---: |
-| **Qwen3.6-35B-A3B FP8** | 3,793 / 2,380 tok/s | **94.6 / 229.1 tok/s** |
-| **Qwen4-35B-A3B Strix-W4-G16** | — | **80.5 / 200.2 tok/s** |
-| **gemma-4-26B-A4B AWQ-Int4** | 3,938 / 2,338 tok/s | **82.2 / 317.6 tok/s** |
-| **Inkling 2 Mini** | 2,663 / 2,285 tok/s | **74.2 / 183.5 tok/s** |
-| **Flint FP8** | 4,763 / 2,545 tok/s | **72.6 / 194.2 tok/s** |
-| **Raon-1-mini** | 4,154 / 2,497 tok/s | **70.0 / 159.5 tok/s** |
-| **LFM2.5-24B-A2B FP8** | 5,769 / 4,045 tok/s | **68.0 / 231.3 tok/s** |
-| **Qwen3.8-27B AWQ-Int4** | 688 / 517 tok/s | **44.5 / 167.1 tok/s** |
-| **Qwen3.8-Flash-Next AWQ** | 1,532 / 1,906 tok/s | **39.9 / 96.5 tok/s** |
+| **Qwen4-35B-A3B Strix-W4-G16** | **85.4 / 199.1 tok/s** | 3,525 / 3,768 tok/s |
+| **NemoChonk-Nano-95B Strix-W4** | **56.7 / 139.6 tok/s** | 2,632 / 2,959 tok/s |
+| **Muse-Glimmer-1.5-30B INT4** | **44.6 / 155.4 tok/s** | 912 / 810 tok/s |
+| **gemma-4-26B-A4B AWQ-Int4** | **107.6 / 343.8 tok/s** | 4,032 / 2,376 tok/s |
+| **Qwen3.6-35B-A3B FP8** | **103.0 / 222.9 tok/s** | 4,080 / 2,690 tok/s |
+| **MiniCPM-V-4.7 FP8** | **107.0 / 230.3 tok/s** | 4,339 / 2,782 tok/s |
+| **Qwen3.8-Flash-Next AWQ** | **51.1 / 107.2 tok/s** | 1,519 / 1,587 tok/s |
+| **Qwen3.8-27B AWQ-Int4** | **51.0 / 180.8 tok/s** | 698 / 545 tok/s |
+| **Raon-1-mini** | **68.3 / 158.8 tok/s** | 4,339 / 2,542 tok/s |
+| **Inkling 2 Mini** | **72.1 / 187.8 tok/s** | 2,702 / 2,200 tok/s |
+| **LFM2.5-24B-A2B FP8** | **90.6 / 226.0 tok/s** | 5,802 / 3,989 tok/s |
+| **Flint FP8** | **83.5 / 195.0 tok/s** | 4,741 / 2,570 tok/s |
 
 - **vs. stock vLLM:** Prefill 11–31× faster at 64k and decode up to 2.4–13.5× faster (256k Qwen3.6-35B-A3B: 241 s vs. 7,568 s stock).
 - **Quality:** Noise-floor KLD vs. stock (95–99% top-1 agreement) and unchanged GSM8K (McNemar `p > 0.05`); speculative drafts match no-draft outputs.
-- **XDNA2 NPU prefill:** Automatic where supported (kernel 7.4+), cutting long-prompt TTFT by ~5–8% at parity accuracy ([docs/docker.md#npu-prefill](docs/docker.md#npu-prefill)).
+- **XDNA2 NPU prefill:** Automatic across all 5 NPU families (18 recipes, `GPU_UTIL=0.80`, kernel 7.4+), cutting long-prompt TTFT by ~3–23% at parity accuracy ([docs/docker.md#npu-prefill](docs/docker.md#npu-prefill)).
 
 ## Docker
 

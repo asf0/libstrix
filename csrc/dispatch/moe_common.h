@@ -57,7 +57,7 @@ inline constexpr int64_t kW4DecodeKernelMaxTokens = 128;
 //   STRIX_MOE_W4A8_MIN_TOKENS         int(get(X, "1024"))            strict
 //   STRIX_MOE_W4_DECODE_MAX_TOKENS    min(128, int(get(X) or 128))   empty = 128
 //   STRIX_MOE_W8A8_DECODE_MAX_TOKENS  min(16, int(get(X, "16")))     strict
-//   STRIX_MOE_W8A8_PREFILL_MIN_TOKENS int(get(X, "1024"))            strict
+//   STRIX_MOE_W8A8_PREFILL_MIN_TOKENS int(get(X, "128"))             strict
 //   STRIX_MOE_FP8_DECODE_MAX_TOKENS   min(16, int(get(X, "8")))      strict
 // Group "moe" of env::Var (dispatch_init("moe") re-reads it too). Nothing
 // read means read at first use. STRIX_MOE_W4A8_BLOCK is read on every

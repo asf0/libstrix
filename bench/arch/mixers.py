@@ -32,7 +32,7 @@ QSA (Qwen3.8-Flash-Next) is not parameterized here (its cost depends on the
 real token selections): one Timing per layer, rows 0, no times, the note and
 `extra["commands"]` naming the scripts that measure it.
 
-Inkling 2 (the ROCm port with the plugin, python/strix_vllm/inkling2*.py), on
+Inkling 2 (the ROCm port with the plugin, python/strix_vllm/models/inkling2/), on
 synthetic tensors in the served layouts:
 
     rel attention  per KV dtype and depth like attn.py: decode / verify on

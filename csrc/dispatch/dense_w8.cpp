@@ -159,8 +159,10 @@ const OpHandle<Tensor(CT, CT, CT, COT, int64_t, int64_t)> kStream{"strix::w8a16_
 const OpHandle<Tensor(CT, CT, CT)> kWmma{"strix::w8a8_wmma_gemm"};
 const OpHandle<Tensor(CT, CT, COT)> kBf16Gemm{"vllm::rocm_unquantized_gemm"};
 const OpHandle<Tensor(CT, CT, CT, COT, int64_t, int64_t)> kW4Skinny{"strix::w4a16_skinny_gemm"};
+const OpHandle<Tensor(CT, CT, CT, COT, int64_t)> kW2Skinny{"strix::w2a16_skinny_gemm"};
 const OpHandle<Tensor(CT, CT, CT, COT, int64_t, int64_t)> kW4Stream{"strix::w4a16_stream_gemm"};
 const OpHandle<Tensor(CT, int64_t)> kSelect{"strix::lm_head_rescore_select"};
+const OpHandle<Tensor(CT, int64_t)> kSelectHip{"strix::lm_head_rescore_select_hip"};
 const OpHandle<Tensor(CT, CT, CT, CT, COT)> kApply{"strix::lm_head_rescore_apply"};
 const OpHandle<bool(int64_t, int64_t)> kSkinnyOk{"strix::dense_w8_skinny_ok"};
 const OpHandle<bool(int64_t, int64_t, int64_t, bool)> kStreamOk{"strix::dense_w8_stream_ok"};
@@ -232,6 +234,18 @@ Tensor dense_w8(CT x_2d, CT weight, CT w_q, CT w_s, COT bias, int64_t cu_count, 
       return kStream(stream_rows(x_2d), w_q, w_s, bias, group, -1);
     case Kernel::kBf16:
       break;
+  }
+  // The bf16 GEMM (vLLM's rocm_unquantized_gemm, hipBLASLt under the hood) in
+  // kSliceRows-row slices when K >= kSliceMinK: hipBLASLt drops from ~41 to
+  // ~29 TFLOPS past ~1K rows on the long-K linears (the rule of linear_fp8,
+  // dispatch/common.h). The bias is the GEMM's own, so every slice gets it.
+  const int64_t m = x_2d.size(0);
+  if (slice_gemm(m, x_2d.size(1))) {
+    Tensor out = x_2d.new_empty({m, weight.size(0)});
+    for (int64_t i = 0; i < m; i += kSliceRows)
+      out.slice(0, i, i + kSliceRows)
+          .copy_(kBf16Gemm(x_2d.slice(0, i, i + kSliceRows), weight, bias));
+    return out;
   }
   return kBf16Gemm(x_2d, weight, bias);
 }
@@ -396,6 +410,12 @@ Tensor select_top(CT logits, int64_t k) {
   k = std::min(k, n);
   const auto i64 = logits.options().dtype(at::kLong);
   if (m == 0 || k <= 0) return at::zeros({m, std::max<int64_t>(k, 0)}, i64);
+  if (logits.is_cuda() && logits.stride(1) == 1 && k <= 128 &&
+      (logits.scalar_type() == at::kBFloat16 || logits.scalar_type() == at::kHalf ||
+       logits.scalar_type() == at::kFloat) &&
+      op_registered("strix::lm_head_rescore_select_hip")) {
+    return kSelectHip(logits, k);
+  }
   // Replace NaNs with -inf so a stray NaN does not poison kth -> NaN and
   // collapse every selected index in the row to 0.
   const Tensor clean = at::where(at::isnan(logits),
@@ -522,6 +542,23 @@ Tensor w4_logits(CT x, CT w_q4, CT w_s4, int64_t group, int64_t n) {
   return out;
 }
 
+// Pure int4 logits without bf16 rescoring (used by shared-head MTP drafts;
+// the target verifies every token with the full rescored head).
+Tensor lm_head_w4(CT x_in, CT w_q4, CT w_s4, COT bias, int64_t group, int64_t n) {
+  const bool aligned = x_in.is_contiguous() &&
+                       reinterpret_cast<uintptr_t>(x_in.data_ptr()) % 16 == 0;
+  const Tensor x = aligned ? x_in : x_in.clone(at::MemoryFormat::Contiguous);
+  const int64_t m = x.size(0);
+  if (m == 0) return at::empty({0, n}, x.options());
+  Tensor logits = w4_logits(x, w_q4, w_s4, group, n);
+  if (bias.has_value()) logits = logits + *bias;
+  return logits;
+}
+
+Tensor lm_head_w4_meta(CT x, CT, CT, COT, int64_t, int64_t n) {
+  return meta::new_empty(x, {x.sym_size(0), c10::SymInt(n)});
+}
+
 // lm_head_w4_rescore_top: logits of the int4 head with each row's top k
 // recomputed from the bf16 `weight` (rescore_det: deterministic), and the
 // [M, k] indices. Greedy argmax is the bf16 head's whenever that argmax is in
@@ -561,6 +598,77 @@ std::tuple<Tensor, Tensor> w4_rescore_top(CT x_in, CT w_q4, CT w_s4, CT weight, 
 }
 
 std::tuple<Tensor, Tensor> w4_rescore_top_meta(CT x, CT, CT, CT weight, COT, int64_t,
+                                               int64_t k, bool out_fp32,
+                                               const std::optional<Tensor>&) {
+  const c10::SymInt n = weight.sym_size(0);
+  Tensor logits = meta::new_empty(x, {x.sym_size(0), n},
+                                  out_fp32 ? std::optional<at::ScalarType>(at::kFloat)
+                                           : std::nullopt);
+  Tensor top = meta::new_empty(x, {x.sym_size(0), n.min(c10::SymInt(k))}, at::kLong);
+  return {logits, top};
+}
+
+// ---- lm_head w2rescore -----------------------------------------------------------
+
+Tensor w2_logits(CT x, CT w_q2, CT w_sm2, int64_t group, int64_t n) {
+  const int64_t m = x.size(0);
+  const int64_t step = kW4SkinnyMaxRows;
+  auto one = [&](CT xs) {
+    Tensor l = kW2Skinny(xs, w_q2, w_sm2, std::nullopt, group);
+    return l.size(1) > n ? l.narrow(1, 0, n) : l;
+  };
+  if (m <= step) return one(x);
+  Tensor out = at::empty({m, n}, x.options());
+  for (int64_t r0 = 0; r0 < m; r0 += step)
+    out.slice(0, r0, r0 + step).copy_(one(x.slice(0, r0, r0 + step)));
+  return out;
+}
+
+Tensor lm_head_w2(CT x_in, CT w_q2, CT w_sm2, COT bias, int64_t group, int64_t n) {
+  const bool aligned = x_in.is_contiguous() &&
+                       reinterpret_cast<uintptr_t>(x_in.data_ptr()) % 16 == 0;
+  const Tensor x = aligned ? x_in : x_in.clone(at::MemoryFormat::Contiguous);
+  const int64_t m = x.size(0);
+  if (m == 0) return at::empty({0, n}, x.options());
+  Tensor logits = w2_logits(x, w_q2, w_sm2, group, n);
+  if (bias.has_value()) logits = logits + *bias;
+  return logits;
+}
+
+Tensor lm_head_w2_meta(CT x, CT, CT, COT, int64_t, int64_t n) {
+  return meta::new_empty(x, {x.sym_size(0), c10::SymInt(n)});
+}
+
+std::tuple<Tensor, Tensor> w2_rescore_top(CT x_in, CT w_q2, CT w_sm2, CT weight, COT bias,
+                                          int64_t group, int64_t k, bool out_fp32,
+                                          const std::optional<Tensor>& stats) {
+  const bool aligned = x_in.is_contiguous() &&
+                       reinterpret_cast<uintptr_t>(x_in.data_ptr()) % 16 == 0;
+  const Tensor x = aligned ? x_in : x_in.clone(at::MemoryFormat::Contiguous);
+  const int64_t m = x.size(0), n = weight.size(0);
+  k = std::min(k, n);
+  const auto i64 = x.options().dtype(at::kLong);
+  if (m == 0) {
+    return {at::empty({0, n}, out_fp32 ? x.options().dtype(at::kFloat) : x.options()),
+            at::empty({0, k}, i64)};
+  }
+  Tensor logits = w2_logits(x, w_q2, w_sm2, group, n);
+  if (bias.has_value()) logits = logits + *bias;
+  if (out_fp32) logits = logits.to(at::kFloat);
+  auto [out, top] = rescore_det(logits, x, weight, bias, k);
+  if (stats.has_value()) {
+    const Tensor best = at::linear(x, weight, bias).argmax(-1);
+    const Tensor miss = at::eq(top, best.unsqueeze(1)).any(-1).logical_not().sum();
+    const Tensor diff = at::ne(out.argmax(-1), best).sum();
+    Tensor st = *stats;
+    st.narrow(0, 0, 1).add_(m);
+    st.narrow(0, 1, 1).add_(miss);
+    st.narrow(0, 2, 1).add_(diff);
+  }
+  return {out, top};
+}
+
+std::tuple<Tensor, Tensor> w2_rescore_top_meta(CT x, CT, CT, CT weight, COT, int64_t,
                                                int64_t k, bool out_fp32,
                                                const std::optional<Tensor>&) {
   const c10::SymInt n = weight.sym_size(0);
@@ -760,11 +868,20 @@ TORCH_LIBRARY_FRAGMENT(strix, m) {
   m.def(
       "lm_head_rescore_apply(Tensor logits, Tensor top, Tensor weight, Tensor x, Tensor? bias) "
       "-> Tensor");
+  m.def(
+      "lm_head_w4(Tensor x, Tensor w_q4, Tensor w_s4, Tensor? bias, "
+      "int group, int n) -> Tensor");
   // STRIX_LM_HEAD_W8=w4rescore: the int4 head (w4a16 skinny / stream) with
   // each row's top k recomputed from the bf16 weight; stats (int64 [3],
   // optional): rows, bf16 argmax outside the top k, returned argmax differs.
   m.def(
       "lm_head_w4_rescore_top(Tensor x, Tensor w_q4, Tensor w_s4, Tensor weight, Tensor? bias, "
+      "int group, int k, bool out_fp32, Tensor(a!)? stats=None) -> (Tensor, Tensor)");
+  m.def(
+      "lm_head_w2(Tensor x, Tensor w_q2, Tensor w_sm2, Tensor? bias, "
+      "int group, int n) -> Tensor");
+  m.def(
+      "lm_head_w2_rescore_top(Tensor x, Tensor w_q2, Tensor w_sm2, Tensor weight, Tensor? bias, "
       "int group, int k, bool out_fp32, Tensor(a!)? stats=None) -> (Tensor, Tensor)");
 }
 
@@ -784,7 +901,10 @@ TORCH_LIBRARY_IMPL(strix, CompositeExplicitAutograd, m) {
   m.impl("lm_head_w8_check", &d::head_check);
   m.impl("lm_head_rescore_select", &d::select_top);
   m.impl("lm_head_rescore_apply", &d::apply_top);
+  m.impl("lm_head_w4", &d::lm_head_w4);
   m.impl("lm_head_w4_rescore_top", &d::w4_rescore_top);
+  m.impl("lm_head_w2", &d::lm_head_w2);
+  m.impl("lm_head_w2_rescore_top", &d::w2_rescore_top);
 }
 
 // FakeTensor / Inductor: the outputs with the token dimension left symbolic.
@@ -796,5 +916,8 @@ TORCH_LIBRARY_IMPL(strix, Meta, m) {
   m.impl("lm_head_w8_rescore_top", &d::rescore_top_meta);
   m.impl("lm_head_rescore_select", &d::select_top_meta);
   m.impl("lm_head_rescore_apply", &d::apply_top_meta);
+  m.impl("lm_head_w4", &d::lm_head_w4_meta);
   m.impl("lm_head_w4_rescore_top", &d::w4_rescore_top_meta);
+  m.impl("lm_head_w2", &d::lm_head_w2_meta);
+  m.impl("lm_head_w2_rescore_top", &d::w2_rescore_top_meta);
 }

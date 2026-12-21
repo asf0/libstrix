@@ -375,7 +375,8 @@ __global__ __launch_bounds__(KT) void attn_decode_kernel(
         ml_part[2 * r + 1] = s_l[oh];
       }
     } else {
-      float inv = 1.f / s_l[oh];
+      // l == 0 (no visible key): the row is zero rather than NaN.
+      float inv = s_l[oh] > 0.f ? 1.f / s_l[oh] : 0.f;
       if (sinks != nullptr) {
         // The sink is one more (unscaled, natural-log) logit in the softmax.
         const float s2 = sinks[h] * 1.4426950408889634f, m = s_m[oh];
@@ -646,7 +647,8 @@ __global__ __launch_bounds__(D / DW * kWave) void attn_decode_wmma_kernel(
       ml_part[2 * r + 1] = l_run;
     }
   } else {
-    float inv = 1.f / l_run;
+    // l == 0 (no visible key): the row is zero rather than NaN.
+    float inv = l_run > 0.f ? 1.f / l_run : 0.f;
     if (sinks != nullptr) {
       // The sink is one more (unscaled, natural-log) logit in the softmax.
       const float s2 = sinks[h] * 1.4426950408889634f;
@@ -788,32 +790,41 @@ void attn_decode_bf16(torch::Tensor& out, const torch::Tensor& q,
   // STRIX_DECODE_WMMA(D, G, BN, DW), int8 KV: BN keys per step, DW dims per
   // wave.
   //   (256, 2)   Gemma-4 sliding layers
+  //   (256, 4)   Nemotron-3.5-Bolt / Gemma-4-E4B
   //   (256, 6)   Qwen3.8-27B
   //   (256, 8)   Qwen3.6-35B-A3B
+  //   (512, 4)   Nemotron-3.5-Bolt / Gemma-4-E4B
   //   (512, 8)   Gemma-4 full layers
+  //   (128, 4)   DFlash drafts
   //   (128, 8)   Flint
   //   (128, 16)  Muse-Glimmer
   //   (64, 4)    LFM2.5
   if (q8) {
     if (d == 256 && g == 2) STRIX_DECODE(256, 2, 16, true, 256);
+    else if (d == 256 && g == 4) STRIX_DECODE_WMMA(256, 4, 32, 64);
     else if (d == 256 && g == 8) STRIX_DECODE_WMMA(256, 8, 32, 64);
     else if (d == 256 && g == 6) STRIX_DECODE_WMMA(256, 6, 32, 64);
+    else if (d == 512 && g == 4) STRIX_DECODE_WMMA(512, 4, 16, 64);
     else if (d == 512 && g == 8) STRIX_DECODE_WMMA(512, 8, 16, 64);
+    else if (d == 128 && g == 4) STRIX_DECODE_WMMA(128, 4, 32, 32);
     else if (d == 128 && g == 8) STRIX_DECODE_WMMA(128, 8, 32, 32);
     else if (d == 128 && g == 16) STRIX_DECODE_WMMA(128, 16, 32, 32);
     else if (d == 64 && g == 4) STRIX_DECODE_WMMA(64, 4, 32, 32);
     else TORCH_CHECK(false, "attn_decode_bf16 int8: head_dim ", d, " GQA ", g,
-                     " not built (64: 4; 128: 8, 16; 256: 2, 6, 8; 512: 8)");
+                     " not built (64: 4; 128: 4, 8, 16; 256: 2, 4, 6, 8; 512: 4, 8)");
   } else {
     if (d == 256 && g == 2) STRIX_DECODE(256, 2, 16, false, 256);
+    else if (d == 256 && g == 4) STRIX_DECODE(256, 4, 32, false, 256);
     else if (d == 256 && g == 8) STRIX_DECODE(256, 8, 32, false, 256);
     else if (d == 256 && g == 6) STRIX_DECODE(256, 6, 16, false, 192);
+    else if (d == 512 && g == 4) STRIX_DECODE(512, 4, 16, false, 128);
     else if (d == 512 && g == 8) STRIX_DECODE(512, 8, 16, false, 256);
+    else if (d == 128 && g == 4) STRIX_DECODE(128, 4, 32, false, 256);
     else if (d == 128 && g == 8) STRIX_DECODE(128, 8, 32, false, 256);
     else if (d == 128 && g == 16) STRIX_DECODE(128, 16, 16, false, 256);
     else if (d == 64 && g == 4) STRIX_DECODE(64, 4, 32, false, 128);
     else TORCH_CHECK(false, "attn_decode_bf16: head_dim ", d, " GQA ", g,
-                     " not built (64: 4; 128: 8, 16; 256: 2, 6, 8; 512: 8)");
+                     " not built (64: 4; 128: 4, 8, 16; 256: 2, 4, 6, 8; 512: 4, 8)");
   }
 #undef STRIX_DECODE
 #undef STRIX_DECODE_WMMA

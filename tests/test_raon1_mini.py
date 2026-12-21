@@ -259,7 +259,7 @@ def _fp32_routed(experts, gate, x, top):
 
 @pytest.mark.parametrize("tokens", [1, 3, 8, 16])
 def test_route_decode_matches_fork(moe_weights, tokens):
-    from strix_vllm import raon1_mini_kernels as K
+    from strix_vllm.models.raon1 import kernels as K
     from vllm.models.raon1_mini.amd.ops import moe as ops
 
     _, gate, norm_w, _ = moe_weights
@@ -285,8 +285,9 @@ def test_route_decode_matches_fork(moe_weights, tokens):
 
 @pytest.mark.parametrize("tokens", [1, 3, 8, 16, 64, 2048])
 def test_moe_against_fp32(moe_weights, tokens):
-    from strix_vllm import raon1_mini, raon1_prefill
-    from strix_vllm import raon1_mini_kernels as K
+    from strix_vllm.models.raon1 import kernels as K
+    from strix_vllm.models.raon1 import mini as raon1_mini
+    from strix_vllm.models.raon1 import prefill as raon1_prefill
 
     experts, gate, norm_w, real = moe_weights
     x = _moe_input(tokens, norm_w, seed=100 + tokens)
@@ -327,7 +328,7 @@ def test_moe_against_fp32(moe_weights, tokens):
 
 
 def test_combine_folds_shared_and_steering():
-    from strix_vllm import raon1_mini_kernels as K
+    from strix_vllm.models.raon1 import kernels as K
 
     torch.manual_seed(0)
     tokens = 5
@@ -435,7 +436,7 @@ def test_rda_value_scale(tokens):
     """The write-gate value scale on the b / rda_w column slices of the
     merged in_proj output, and v (a column slice of the conv output) times
     it: strix's two launches against the fork's torch ops and fp64."""
-    from strix_vllm import raon1_mini_kernels as K
+    from strix_vllm.models.raon1 import kernels as K
     from vllm.models.raon1_mini.amd import rda
 
     torch.manual_seed(0)
@@ -524,7 +525,7 @@ def _mhc_sites():
 
 @pytest.fixture(scope="module")
 def mhc_sites():
-    from strix_vllm import raon1_mini
+    from strix_vllm.models.raon1 import mini as raon1_mini
 
     if not raon1_mini._has_mhc_ops():
         pytest.skip("strix built without mhc_bf16")
@@ -585,7 +586,7 @@ def _streams(tokens: int, seed: int):
 
 
 def _mhc_call(op, *args):
-    from strix_vllm import raon1_mini
+    from strix_vllm.models.raon1 import mini as raon1_mini
 
     return getattr(raon1_mini, op)(*args)
 
@@ -658,7 +659,7 @@ def test_mhc_token_kernel_matches_split(mhc_sites, tokens, monkeypatch):
 
 
 def test_mhc_counters_left_zeroed(mhc_sites):
-    from strix_vllm import raon1_mini
+    from strix_vllm.models.raon1 import mini as raon1_mini
 
     sites, norms, _ = mhc_sites
     stream, _ = _streams(5, seed=7)
@@ -670,7 +671,7 @@ def test_mhc_counters_left_zeroed(mhc_sites):
 
 
 def test_mhc_params_layout(mhc_sites):
-    from strix_vllm import raon1_mini
+    from strix_vllm.models.raon1 import mini as raon1_mini
 
     site = mhc_sites[0][0]
     p = raon1_mini.mhc_params(site)

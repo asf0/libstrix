@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Raon-1-mini routed experts in the ktile layout (strix_vllm/
-raon1_moe_layout.py) and the round-9 expert kernels.
+models/raon1/moe_layout.py) and the round-9 expert kernels.
 
 CPU (always):
 - the in-place repack: the 5-D view addresses exactly the checkpoint's
@@ -43,7 +43,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from strix_vllm import raon1_moe_layout as layout
+from strix_vllm.models.raon1 import moe_layout as layout
 
 GATE_CAP, UP_CAP = 4.0, 25.0
 HIDDEN, INTER, TOPK = 2560, 1088, 6
@@ -125,7 +125,8 @@ def test_experts_ok_shapes():
 def swaps(monkeypatch):
     """The raon1_moe and raon1_moe_prefill swaps as registered, the WMMA's
     weight check passing."""
-    from strix_vllm import raon1_mini, raon1_prefill
+    from strix_vllm.models.raon1 import mini as raon1_mini
+    from strix_vllm.models.raon1 import prefill as raon1_prefill
 
     monkeypatch.delenv("STRIX_DISABLE", raising=False)
     monkeypatch.setitem(raon1_mini._FORK, "moe", object())
@@ -188,7 +189,7 @@ def test_load_weights_restores_then_repacks(swaps, monkeypatch):
 
 
 def test_ktile_plan_tiles_at_least_64(monkeypatch):
-    from strix_vllm import raon1_prefill
+    from strix_vllm.models.raon1 import prefill as raon1_prefill
 
     def expert_plan(tokens, topk, experts, tile=None):
         tile = tile if tile is not None else (16 if tokens <= 128 else 128)
@@ -224,7 +225,7 @@ def forward_context(monkeypatch):
 
 
 def test_hip_tb_plain_and_verify(forward_context, monkeypatch):
-    from strix_vllm import raon1_mini
+    from strix_vllm.models.raon1 import mini as raon1_mini
 
     monkeypatch.delenv("STRIX_RAON_MOE_TB", raising=False)
     monkeypatch.setattr(raon1_mini, "HIP_DECODE_TB_CAP", 2)
@@ -327,7 +328,7 @@ def test_wmma_ktile_bitwise(side_libs, tokens, experts, tile):
 
 
 def _decode_case(tokens, per, seed, experts=128):
-    from strix_vllm import raon1_mini_kernels as K
+    from strix_vllm.models.raon1 import kernels as K
 
     w13, s13 = _mxfp8(experts, 2 * INTER, HIDDEN, seed=seed)
     w2, s2 = _mxfp8(experts, HIDDEN, INTER, seed=seed + 1)
@@ -343,7 +344,7 @@ def _decode_case(tokens, per, seed, experts=128):
 
 
 def _hip(x, ids, w13, s13, w2, s2, tb):
-    from strix_vllm import raon1_mini_kernels as K
+    from strix_vllm.models.raon1 import kernels as K
 
     act = K.expert_mxfp8(x, ids, w13, s13, TOPK, tb, (GATE_CAP, UP_CAP))
     return act, K.expert_mxfp8(act, ids, w2, s2, 1, tb)
@@ -365,7 +366,7 @@ def _fp32_slots(x, ids, w13, s13, w2, s2):
 @gpu
 @pytest.mark.parametrize("shape", [(1, 1), (2, 1), (8, 1), (1, 4), (2, 4), (4, 4), (1, 8), (8, 8)])
 def test_decode_ktile_against_fp32_and_rows(side_libs, shape):
-    from strix_vllm import raon1_mini_kernels as K
+    from strix_vllm.models.raon1 import kernels as K
 
     reqs, per = shape
     tokens = reqs * per
@@ -394,7 +395,7 @@ def test_decode_ktile_width_and_batch_invariant(side_libs, shape):
         assert torch.equal(outs[tb][0], outs[1][0]), f"w13 tb {tb}"
         assert torch.equal(outs[tb][1], outs[1][1]), f"w2 tb {tb}"
     w2_16 = _hip(x, ids, k13, s13, k2, s2, 8)[0]
-    from strix_vllm import raon1_mini_kernels as K
+    from strix_vllm.models.raon1 import kernels as K
 
     down16 = K.expert_mxfp8(w2_16, ids, k2, s2, 1, 16)
     assert torch.equal(down16, outs[1][1]), "w2 tb 16"
@@ -424,7 +425,7 @@ def test_decode_ktile_padding_slots(side_libs):
 def test_routed_layout_ktile_bitwise(side_libs, monkeypatch, tokens):
     """raon1_prefill.routed_layout on ktile experts (tile >= 64) against the
     same experts in rows on the same tile."""
-    from strix_vllm import raon1_prefill
+    from strix_vllm.models.raon1 import prefill as raon1_prefill
     from vllm.models.inkling2.amd.ops import triton_bmm
     from vllm.models.raon1_mini.amd.moe import Raon1MiniMoE
 

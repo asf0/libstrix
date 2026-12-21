@@ -5,7 +5,7 @@
 //
 //   npu_chain_epilogue_fused(int[] c_ptrs, int[] c_lens, int[] pitches,
 //       int[] shifts, Tensor[] a_scales, Tensor[] b_scales, Tensor(a!)[] outs,
-//       int[] tiles) -> ()
+//       int[] tiles, float clamp_scale=0.0) -> ()
 //
 // Sources s (one per chain): the C arena at c_ptrs[s] (c_lens[s] bytes, int16
 // rows of pitches[s]), its shift, per-row a_scales[s] and per-column

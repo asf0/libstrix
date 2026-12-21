@@ -38,6 +38,7 @@ rebase).
 """
 
 import hashlib
+import inspect
 import json
 import os
 import re
@@ -89,14 +90,25 @@ def fingerprint_extra(vllm_config) -> str:
         "env": {k: v for k, v in sorted(os.environ.items())
                 if k.startswith(("VLLM_", "STRIX_")) and v and not _ENV_SKIP.search(k)},
         # Plugin sources, _C.so build id and every STRIX_* switch.
-        "libstrix": os.environ.get(CACHE_FACTOR) or _cache_key(),
+        "libstrix": os.environ.get(CACHE_FACTOR) or _plugin_key(vllm_config),
         "image": refs,
         "npu": npu.unavailable() or "usable",
     }
     return hashlib.sha256(json.dumps(factors, sort_keys=True, default=str).encode()).hexdigest()
 
 
-def _cache_key() -> str:
+def _cache_key(vllm_config=None) -> str:
+    """The plugin's compile-cache key: `_cache_key_for_config` for
+    `vllm_config`'s families when the caller has the config, else whatever
+    vllm.envs evaluated (it evaluates CACHE_FACTOR once, after the config
+    exists)."""
+    if vllm_config is not None:
+        try:
+            from strix_vllm import _cache_key_for_config
+        except (ImportError, AttributeError):
+            pass
+        else:
+            return _cache_key_for_config(vllm_config)
     from vllm import envs
 
     from strix_vllm import CACHE_FACTOR
@@ -105,6 +117,16 @@ def _cache_key() -> str:
         return str(getattr(envs, CACHE_FACTOR))
     except AttributeError:
         return ""
+
+
+def _plugin_key(vllm_config) -> str:
+    """`_cache_key(vllm_config)`; a replacement that takes no argument (the
+    key's historical signature) still answers."""
+    try:
+        takes_config = bool(inspect.signature(_cache_key).parameters)
+    except (TypeError, ValueError):
+        takes_config = True
+    return _cache_key(vllm_config) if takes_config else _cache_key()
 
 
 _CONVERT = (torch.float16, torch.bfloat16, torch.float32)

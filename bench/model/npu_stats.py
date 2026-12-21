@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # Summarizes the JSONL written by STRIX_NPU_STATS (python/strix_vllm/
-# qwen4_exp_npu.py): per prefill step, one line with per-chain NPU busy,
+# models/qwen4/npu.py): per prefill step, one line with per-chain NPU busy,
 # kick-to-done, the GPU window the chain had and the time the GPU actually
 # spent waiting at the chain's wait (the true stall), plus per-bank GPU times.
 #

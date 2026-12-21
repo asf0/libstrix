@@ -313,6 +313,75 @@ def check_dense(args, on):
     return [c[0] for c in want_calls]
 
 
+# The bf16 prefill GEMM (vLLM's rocm_unquantized_gemm, hipBLASLt under the hood)
+# in 1024-row slices when K >= 16384 (strix::slice_gemm, dispatch/common.h: the
+# hipBLASLt cliff linear_fp8 already slices for). The bias is the GEMM's own, so
+# every slice gets it, and the last slice is partial.
+SLICED_N, SLICED_K = 16, 16384
+
+
+def _ref_bf16_gemm(x, weight, bias):
+    """The product vLLM's bf16 GEMM returns for these rows."""
+    out = (x.float() @ weight.float().t()).to(x.dtype)
+    return out if bias is None else out + bias
+
+
+def _run_dense_bf16(x, weight, w_q, w_s, bias):
+    """OPS.dense_w8 on a copy whose route is the bf16 GEMM, with that GEMM
+    replaced at the CPU key: (out, the rows each call took, the bias each got).
+    The int8 tensors are only sized; the routing reads their numel."""
+    rows, biases = [], []
+
+    def gemm(x, weight, bias=None):
+        rows.append(x.shape[0])
+        biases.append(bias)
+        return _ref_bf16_gemm(x, weight, bias)
+
+    ov = Override("vllm", "CPU")
+    ov.replace("rocm_unquantized_gemm", gemm)
+    try:
+        out = OPS.dense_w8(x, weight, w_q, w_s, bias, CU, 128, False)
+    finally:
+        ov.undo()
+    return out, rows, biases
+
+
+def _bf16_copy(n, k):
+    weight = (torch.randn(n, k) * 0.05).to(BF16)
+    w_q = torch.randint(0, 256, (n, k), dtype=torch.uint8)
+    w_s = torch.rand(n, k // 128).to(BF16)
+    return weight, w_q, w_s
+
+
+@pytest.mark.parametrize("m, slices", [(1025, [1024, 1]), (2050, [1024, 1024, 2])])
+@pytest.mark.parametrize("bias", [False, True])
+def test_bf16_prefill_slices_long_k(m, slices, bias):
+    k = SLICED_K
+    weight, w_q, w_s = _bf16_copy(SLICED_N, k)
+    b = (torch.randn(SLICED_N) * 0.1).to(BF16) if bias else None
+    x = (torch.randn(m, k) * 0.05).to(BF16)
+    got, rows, biases = _run_dense_bf16(x, weight, w_q, w_s, b)
+    assert rows == slices, rows
+    for seen in biases:
+        assert (seen is None) == (b is None)
+        if b is not None:
+            assert torch.equal(seen, b), "every slice carries the GEMM's bias"
+    assert (got.shape, got.dtype) == ((m, SLICED_N), BF16)
+    want = torch.cat([_ref_bf16_gemm(x[i : i + 1024], weight, b) for i in range(0, m, 1024)])
+    assert torch.equal(got, want)
+
+
+@pytest.mark.parametrize("m, k", [(1024, SLICED_K), (1025, 8192), (2050, 1024)])
+def test_bf16_prefill_one_gemm_at_or_below_the_thresholds(m, k):
+    """K < 16384 or M <= 1024 rows: one GEMM, no slices."""
+    weight, w_q, w_s = _bf16_copy(SLICED_N, k)
+    x = (torch.randn(m, k) * 0.05).to(BF16)
+    got, rows, biases = _run_dense_bf16(x, weight, w_q, w_s, None)
+    assert rows == [m], rows
+    assert biases == [None]
+    assert torch.equal(got, _ref_bf16_gemm(x, weight, None))
+
+
 @pytest.mark.parametrize("bias", [False, True])
 @pytest.mark.parametrize("on", [False, True])
 @pytest.mark.parametrize("stream_min", [None, "12"])
@@ -799,6 +868,39 @@ def test_register_convert_glue_equal_legacy(clean_env, kernel):
         # the listed K-major shape, converted
         assert new_layers[1]["w8"] is not None and new_layers[1]["weight_stride"] == (1, 2048)
         assert new_layers[0]["stream_on"] is True
+
+
+def test_register_converts_an_fp16_unsafe_model(clean_env):
+    """dense_w8 converts FP16_ACT_UNSAFE models (e.g. Gemma-4) now that both
+    w8a16_skinny_gemm and w8a16_stream_gemm handle bf16 activations natively.
+    Note: the frozen tests/legacy/dense_w8.py snapshot still retains the old
+    fp16_activations_ok gate and refuses Gemma-4, so only strix_vllm.dense_w8
+    is asserted here."""
+    import strix_vllm
+    from strix_vllm import dense_w8 as new
+
+    clean_env.setattr(strix_vllm, "_model_architectures",
+                      lambda: ["Gemma4ForConditionalGeneration"])
+    assert not strix_vllm.fp16_activations_ok("dense_w8")
+    clean_env.setenv("STRIX_ENABLE", "dense_w8,dense_w8_verify")
+    store = []
+    lin = _stub_vllm(clean_env, store)
+    clean_env.setattr(new, "_BY_WEIGHT", {})
+    clean_env.setattr(new, "_STREAM", {"on": False, "min": None})
+    new.register()
+    layer = _glue_layer(64, 256, 11)
+    ov = Override("strix", "CPU")
+    ov.replace("w8a16_skinny_gemm", _good_skinny)
+    try:
+        lin().process_weights_after_loading(layer)
+    finally:
+        ov.undo()
+    new_state = _glue_state(new, layer)
+    assert new_state["w8"] is not None, "the copy is built on an FP16_ACT_UNSAFE model"
+    assert new_state["stream_on"] is True
+    assert not strix_vllm.fp16_activations_ok("dense_w8")
+    # Confirm frozen legacy still refuses it (documenting the intentional divergence).
+    assert not L().fp16_activations_ok("dense_w8") if hasattr(L(), "fp16_activations_ok") else True
 
 
 def test_register_apply_calls_the_op(clean_env):

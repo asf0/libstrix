@@ -90,6 +90,9 @@ FP8_ROW_PAD = strix._C.MOE_FP8_ROW_PAD  # bytes added to fp8 / int8 expert rows
 
 # moe_gemm_w8a8's tiles (moe_int8's prefill route).
 _W8A8_TILES = ((64, 64), (64, 128), (128, 128))
+# register() ran: its OOT method class and the oracles' selectors are installed
+# once (register_oot() rejects a duplicate name).
+_registered = False
 
 
 def strix_blocks(num_tokens: int) -> tuple[int, int]:
@@ -123,6 +126,23 @@ def w4a8_blocks() -> tuple[int, int]:
 strix_moe_ok = torch.ops.strix.moe_min_rows_ok
 _w8a8_decode_geometry = torch.ops.strix.moe_w8a8_decode_geometry
 _decode_aligned = torch.ops.strix.moe_decode_aligned
+
+
+def _mxfp8_scales_ok(weight_scale) -> bool:
+    """Whether every e8m0 scale is in [105, 134], where the MXFP8 WMMA GEMMs
+    (`mxfp8_moe_wmma`, `inkling_moe_gemm`, `raon_moe_mxfp8_wmma`) apply them to
+    fp16 weights exactly (checked once, then cached on the tensor)."""
+    ok = getattr(weight_scale, "_strix_wmma_scales_ok", None)
+    if ok is None:
+        if torch.cuda.is_current_stream_capturing():
+            # The check syncs the host; a capture cannot, and a verdict reached
+            # here would cache a graph-time read on the weight. This capture
+            # keeps the kernels that do not need it.
+            return False
+        s = weight_scale.view(torch.uint8)
+        ok = bool((s.min() >= 105).item() and (s.max() <= 134).item())
+        weight_scale._strix_wmma_scales_ok = ok
+    return ok
 
 
 def _pad_rows(layer: torch.nn.Module, name: str) -> None:
@@ -182,10 +202,18 @@ def _run_decode(
 
 
 def register() -> None:
+    global _registered
+    if _registered:
+        return
     from vllm.model_executor.layers.fused_moe.experts.triton_moe import TritonExperts
     from vllm.model_executor.layers.fused_moe.unquantized_fused_moe_method import (
         UnquantizedFusedMoEMethod,
     )
+
+    # Set before the swaps below: register_oot() asserts its name is new, and the
+    # oracles are rebound in place, so a second pass would either raise or
+    # nest the selectors.
+    _registered = True
 
     pad = not disabled("moe_pad")
     gemm = not disabled("moe_gemm")

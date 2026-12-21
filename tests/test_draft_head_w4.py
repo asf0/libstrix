@@ -5,6 +5,7 @@ quantizer, the shortlist / rescore logic and the cleanup; the int4 kernel
 path on gfx1151 only."""
 
 import importlib.util
+import sys
 import types
 from pathlib import Path
 
@@ -127,6 +128,97 @@ def test_drop_orphan_w8(monkeypatch):
     freed = dh.drop_orphan_w8(model, before)
     assert freed == 16 * 32 + 16 * 2
     assert set(table) == {old.weight.data_ptr(), model.weight.data_ptr()}
+
+
+def _after_load_probe(monkeypatch, w4_installs: bool):
+    """_after_load with its three steps recorded, the two head paths faked."""
+    order: list[str] = []
+
+    def w4_head(model, target_model):
+        order.append("w4")
+        if w4_installs:
+            model._strix_draft_head_w4 = (None, None)
+        return model
+
+    def fp8_head_copy(model, target_model, vllm_config):
+        order.append("fp8")
+        return model
+
+    monkeypatch.setattr(dh, "disabled", lambda name: False)
+    monkeypatch.setattr(dh, "drop_orphan_w8", lambda m, b: order.append("drop") or 0)
+    monkeypatch.setattr(dh, "_w4_head", w4_head)
+    monkeypatch.setattr(dh, "_fp8_head_copy", fp8_head_copy)
+    return order
+
+
+def test_after_load_tries_the_int4_head_before_the_fp8_copy(monkeypatch):
+    """The int4 shortlist reads the target's bf16 head; an FP8 copy on top of
+    it would be a second one-byte copy of the same head."""
+    order = _after_load_probe(monkeypatch, w4_installs=True)
+    model = torch.nn.Module()
+    out = dh._after_load(model, torch.nn.Module(), types.SimpleNamespace(), set())
+    assert order == ["drop", "w4"]
+    assert out is model
+    assert model._strix_draft_head_w4 is not None
+
+
+def test_after_load_falls_back_to_the_fp8_copy(monkeypatch):
+    """STRIX_DRAFT_HEAD_W4 off (or a head that does not qualify): the FP8 copy
+    is still made, after the int4 attempt."""
+    order = _after_load_probe(monkeypatch, w4_installs=False)
+    model = torch.nn.Module()
+    dh._after_load(model, torch.nn.Module(), types.SimpleNamespace(), set())
+    assert order == ["drop", "w4", "fp8"]
+    assert not hasattr(model, "_strix_draft_head_w4")
+
+
+def test_after_load_cleans_orphans_even_when_draft_head_is_disabled(monkeypatch):
+    """STRIX_DISABLE=draft_head keeps the draft on the target's head, but the
+    dense_w8 copy of the head the loader replaced still has to go."""
+    order = _after_load_probe(monkeypatch, w4_installs=True)
+    monkeypatch.setattr(dh, "disabled", lambda name: name == "draft_head")
+    model = torch.nn.Module()
+    dh._after_load(model, torch.nn.Module(), types.SimpleNamespace(), set())
+    assert order == ["drop"]
+
+
+def _gemma4_speculator(monkeypatch, load):
+    """A stand-in for the fork's Gemma4Speculator module."""
+    module = types.ModuleType("vllm.v1.worker.gpu.spec_decode.gemma4.speculator")
+    module.Gemma4Speculator = type("Gemma4Speculator", (), {"load_draft_model": load})
+    monkeypatch.setitem(
+        sys.modules, "vllm.v1.worker.gpu.spec_decode.gemma4.speculator", module
+    )
+    return module
+
+
+def test_gemma4_mtp_wrapper_drops_the_head_it_replaced(monkeypatch):
+    """The MTP drafter swaps its own LM head for the target's inside the
+    loader, so the dense_w8 copy of the head vLLM allocated for it is orphaned
+    there, after the draft's parameters are what the model holds."""
+    from strix_vllm import dense_w8
+
+    table: dict[int, tuple] = {}
+    monkeypatch.setattr(dense_w8, "_BY_WEIGHT", table)
+    monkeypatch.setattr(dh, "w4_group", lambda: 0)
+    drafted = torch.nn.Module()
+    gone = torch.nn.Linear(8, 8)
+    entry = (torch.zeros(8, 8, dtype=torch.uint8), torch.zeros(8, 1, dtype=torch.bfloat16))
+
+    def load(self, target_model, target_attn_layer_names):
+        table[gone.weight.data_ptr()] = entry  # converted by dense_w8, then replaced
+        return drafted
+
+    module = _gemma4_speculator(monkeypatch, load)
+    dh._register_gemma4_mtp()
+    wrapped = module.Gemma4Speculator.load_draft_model
+    assert getattr(wrapped, "strix_wrapped", False)
+    out = module.Gemma4Speculator().load_draft_model(torch.nn.Module(), ())
+    assert out is drafted
+    assert gone.weight.data_ptr() not in table
+
+    dh._register_gemma4_mtp()  # a second register() wraps nothing twice
+    assert module.Gemma4Speculator.load_draft_model is wrapped
 
 
 def _fake_draft(w, top_k=16):

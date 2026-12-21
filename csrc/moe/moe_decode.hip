@@ -267,7 +267,7 @@ __global__ __launch_bounds__(dec_waves<TB>() * kWave) void moe_decode_kernel(
       s_info[1] = rank % TB == 0;
     }
   }
-  __syncthreads();
+  strix::barrier();
   if (!s_info[1]) return;
   const int nrows = s_info[0];
 
@@ -358,7 +358,7 @@ __global__ __launch_bounds__(dec_waves<TB>() * kWave) void moe_decode_kernel(
     }
     reinterpret_cast<uint4*>(s_act + (int64_t)r * k)[v] = x;
   }
-  __syncthreads();
+  strix::barrier();
 
   auto epilogue = [&](int b) {
     const float v0 = reduce_scatter32(acc, lane);

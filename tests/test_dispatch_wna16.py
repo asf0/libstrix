@@ -75,13 +75,27 @@ def ensure_rocm_op():
 ensure_rocm_op()
 
 
+def _sync_w8_stream(L):
+    """Post-freeze update: w8a16_stream is default-on (disable with
+    STRIX_DISABLE=w8a16_stream) and caps at 32 rows instead of 64."""
+    L.W8_STREAM_MAX_ROWS = 32
+    on = not L.disabled("w8a16_stream")
+    if on:
+        try:
+            torch.ops.strix.w8a16_stream_gemm  # noqa: B018
+        except (AttributeError, RuntimeError):
+            on = False
+    L._W8_STREAM["on"] = on
+    return L
+
+
 def set_env(monkeypatch, env):
     for v in ENV_VARS:
         monkeypatch.delenv(v, raising=False)
     for k, v in (env or {}).items():
         monkeypatch.setenv(k, v)
     OPS.dispatch_init("linear")
-    return legacy.load("linear", fresh=True)
+    return _sync_w8_stream(legacy.load("linear", fresh=True))
 
 
 @pytest.fixture
@@ -262,6 +276,8 @@ W8_ENVS = [
     {"STRIX_ENABLE": "all"},
     {"STRIX_ENABLE": "w8a16_streams"},
     {"STRIX_ENABLE": ""},
+    {"STRIX_DISABLE": "w8a16_stream"},
+    {"STRIX_W8A16_STREAM_MIN": "4"},
     {"STRIX_DISABLE": "all"},
     {"STRIX_DISABLE": "w8a16"},
 ]
@@ -275,13 +291,15 @@ def test_w8_choice_parity_env(clean_env, env):
         legacy_w8, new_w8, L)
 
 
-def test_w8_stream_is_off_unless_enabled(clean_env):
+def test_w8_stream_is_on_by_default(clean_env):
     L = clean_env()
-    x, w, s = mt((16, 5120), BF16), mt((4096, 5120), U8), mt((4096, 40), BF16)
-    assert new_w8(x, w, s, 128) == ("w8a8_wmma_gemm", 0)
-    L = clean_env({"STRIX_ENABLE": "w8a16_stream"})
-    assert new_w8(x, w, s, 128) == ("w8a16_stream_gemm", -1) == legacy_w8(L, x, w, s, 128)
+    w, s = mt((4096, 5120), U8), mt((4096, 40), BF16)
     assert new_w8(mt((8, 5120), BF16), w, s, 128) == ("w8a8_wmma_gemm", 0)
+    assert new_w8(mt((16, 5120), BF16), w, s, 128) == ("w8a16_stream_gemm", -1) == legacy_w8(L, mt((16, 5120), BF16), w, s, 128)
+    assert new_w8(mt((32, 5120), BF16), w, s, 128) == ("w8a16_stream_gemm", -1)
+    assert new_w8(mt((33, 5120), BF16), w, s, 128) == ("w8a8_wmma_gemm", 0)
+    L = clean_env({"STRIX_DISABLE": "w8a16_stream"})
+    assert new_w8(mt((16, 5120), BF16), w, s, 128) == ("w8a8_wmma_gemm", 0) == legacy_w8(L, mt((16, 5120), BF16), w, s, 128)
 
 
 # ------------------------------------------------------------ choice parity, W4A16
@@ -474,9 +492,9 @@ def real_x(m, k, dtype, layout, g):
 W8_REAL_M = [0, 1, 4, 5, 6, 8, 9, 16, 33, 64, 65, 200]
 
 
-@pytest.mark.parametrize("env", [None, {"STRIX_ENABLE": "w8a16_stream"},
-                                 {"STRIX_ENABLE": "w8a16_stream", "STRIX_W8A16_STREAM_MIN": "4"}],
-                         ids=["default", "stream", "stream_min4"])
+@pytest.mark.parametrize("env", [None, {"STRIX_DISABLE": "w8a16_stream"},
+                                 {"STRIX_W8A16_STREAM_MIN": "4"}],
+                         ids=["default", "no_stream", "stream_min4"])
 @pytest.mark.parametrize("n,k", [(256, 1024), (192, 384)])
 def test_w8a16_apply_matches_legacy(clean_env, env, n, k):
     clean_env(env)
@@ -565,17 +583,17 @@ def test_policy_overrides_reach_the_apply_ops(clean_env):
     assert dict(calls[0][1])["cfg"] == 99
     assert OPS.linear_w4a16_choose(x, w_q, w_s, b, 40, 128) == ("w4a16_skinny_gemm", 1)
 
-    # the W8 stream gate: forced on, 12 rows take the stream op with the
-    # built-in default environment
+    # the W8 stream gate: 12 rows take the stream op with the built-in default
+    # environment, and an override at COMPOSITE forces the W8A8 op instead
     x, w_q, w_s, b = real_w8(12, 256, 1024, 128)
-    assert OPS.linear_w8a16_choose(x, w_q, w_s, b, 40, 128)[0] == "w8a8_wmma_gemm"
+    assert OPS.linear_w8a16_choose(x, w_q, w_s, b, 40, 128) == ("w8a16_stream_gemm", -1)
     ov = Override("strix", COMPOSITE)
-    ov.wrap("w8a16_stream_ok", lambda orig, m, g, xb, sb: True)
+    ov.wrap("w8a16_stream_ok", lambda orig, m, g, xb, sb: False)
     try:
-        assert OPS.linear_w8a16_choose(x, w_q, w_s, b, 40, 128) == ("w8a16_stream_gemm", -1)
+        assert OPS.linear_w8a16_choose(x, w_q, w_s, b, 40, 128)[0] == "w8a8_wmma_gemm"
     finally:
         ov.undo()
-    assert OPS.linear_w8a16_choose(x, w_q, w_s, b, 40, 128)[0] == "w8a8_wmma_gemm"
+    assert OPS.linear_w8a16_choose(x, w_q, w_s, b, 40, 128) == ("w8a16_stream_gemm", -1)
 
     # the W4 stream gate, which takes tensors: an override at the backend key
     x, w_q, w_s, b = real_w4(9, 2048, 512, 128)

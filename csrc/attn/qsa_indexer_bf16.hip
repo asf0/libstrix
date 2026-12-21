@@ -121,7 +121,9 @@ __global__ __launch_bounds__(WM* WN* kWave) void qsa_indexer_kernel(
 #pragma unroll
       for (int j = 0; j < FN; ++j) {
         const int c = c0 + wn * TN + j * 16 + acc_col(lane);
-        if (c < vis) logits[int64_t(r) * ld_logits + c] = score[i][j][e] * inv_div;
+        // visible can exceed the logits width (a short logits buffer): never
+        // write past its columns.
+        if (c < vis && c < columns) logits[int64_t(r) * ld_logits + c] = score[i][j][e] * inv_div;
       }
     }
 }
@@ -151,7 +153,19 @@ void qsa_indexer_bf16(torch::Tensor& logits, torch::Tensor& visible,
   TORCH_CHECK(logits.dim() == 2 && logits.stride(1) == 1 && logits.size(0) == q.size(0),
               "logits [rows, columns]");
   TORCH_CHECK(q.stride(0) % 8 == 0 && q.stride(1) % 8 == 0, "16-byte aligned q rows");
+  TORCH_CHECK(k_cache.stride(0) % 8 == 0 && k_cache.stride(1) % 8 == 0,
+              "16-byte aligned k_cache rows");
   const int rows = int(q.size(0)), columns = int(logits.size(1));
+  TORCH_CHECK(visible.dim() == 1 && visible.is_contiguous() && visible.numel() >= rows,
+              "visible: contiguous int32 [rows]");
+  TORCH_CHECK(positions.dim() == 1 && positions.is_contiguous() && positions.numel() >= rows,
+              "positions: contiguous int64 [rows]");
+  TORCH_CHECK(block_table.dim() == 1 && block_table.is_contiguous() && block_table.numel() >= 1,
+              "block_table: contiguous int32 [max_blocks]");
+  TORCH_CHECK(seq_lens.dim() == 1 && seq_lens.is_contiguous() && seq_lens.numel() >= 1,
+              "seq_lens: contiguous int32 [1]");
+  TORCH_CHECK(compress_ratio > 0, "qsa_indexer_bf16: compress_ratio must be positive, got ",
+              compress_ratio);
   if (rows == 0 || columns == 0) return;
   // 64 x 64, 4 waves (4x1 M x N warp split): each wave loads one Q fragment per
   // K-step and reuses it across all four key fragments (11-14% faster than 2x2

@@ -116,6 +116,8 @@ VERIFY_SPLITS = {
     (128, 16, False): ((2, 15), (None, 5)),
     (128, 16, True): ((2, 15), (8, 5), (None, 2)),
     (256, 2, True): ((8, 5), (16, 3), (None, 2)),
+    # Qwen3.8-27B (24q/4kv, int8 KV 8 q/seq): measured 1.06x-1.53x vs s32 across seqs=2,4,8.
+    (256, 6, False): ((8, 20), (32, 10), (None, 5)),
     (256, 8, False): ((2, 30), (8, 15), (None, 7)),
     (512, 8, False): ((4, 10), (16, 5), (None, 3)),
 }
@@ -519,7 +521,7 @@ def _classes():
             # this layer's geometry allows is resolved once.
             self._kernels = layer_kernels(
                 self.head_size,
-                self.num_queries_per_kv,
+                self.num_heads // self.num_kv_heads,
                 sinks=self.sinks is not None,
                 window=self.sliding_window[0] >= 0,
             )
@@ -705,7 +707,13 @@ def _classes():
             super().__init__(kv_cache_spec, layer_names, vllm_config, device)
             max_seqs = vllm_config.scheduler_config.max_num_seqs
             old = self.seq_threshold_3D
-            if disabled("attn_decode") or old >= max_seqs or self.max_seqs_64_segments:
+            # old == 0 disables the 3D kernel in the fork: nothing to rescale.
+            if (
+                disabled("attn_decode")
+                or old <= 0
+                or old >= max_seqs
+                or self.max_seqs_64_segments
+            ):
                 return
             rows = self.softmax_segm_output.size(0) // min(old, max_seqs) * max_seqs
             self.seq_threshold_3D = max_seqs

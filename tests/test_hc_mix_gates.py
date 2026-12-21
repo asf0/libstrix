@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """The gates that send a hyper-connection combine_and_mix to strix
-(strix_vllm/qwen4_exp.py), on CPU: which GatedResidual modules hc_dec_mix
+(strix_vllm/models/qwen4/exp.py), on CPU: which GatedResidual modules hc_dec_mix
 takes (Qwen4-35B-A3B's low rank 256 and Flash-Next's 320, layer sites and the
 final mixer), which calls hc_prefill_mix_bf16 takes, which dense_w8 copies
 hc_dec_mix reads, and the module hook's handling of a final mixer (no
@@ -12,7 +12,7 @@ import pytest
 import torch
 
 linear = pytest.importorskip("vllm.model_executor.layers.linear")
-from strix_vllm import qwen4_exp  # noqa: E402
+from strix_vllm.models.qwen4 import exp as qwen4_exp  # noqa: E402
 
 HC = 4
 

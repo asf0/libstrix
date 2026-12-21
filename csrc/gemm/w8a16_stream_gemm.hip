@@ -233,11 +233,11 @@ __global__ __launch_bounds__(kW8Threads) void w8a16_stream_kernel(
       }
     __shared__ int s_last;
     __threadfence();
-    __syncthreads();
+    strix::barrier();
     if (threadIdx.x == 0)
       s_last = __hip_atomic_fetch_add(counters + blockIdx.x, 1, __ATOMIC_ACQ_REL,
                                       __HIP_MEMORY_SCOPE_AGENT) == nsplit - 1;
-    __syncthreads();
+    strix::barrier();
     if (!s_last) return;
     __threadfence();
 #pragma unroll
@@ -490,11 +490,11 @@ done:
       }
     __shared__ int s_last;
     __threadfence();
-    __syncthreads();
+    strix::barrier();
     if (threadIdx.x == 0)
       s_last = __hip_atomic_fetch_add(counters + blockIdx.x, 1, __ATOMIC_ACQ_REL,
                                       __HIP_MEMORY_SCOPE_AGENT) == nsplit - 1;
-    __syncthreads();
+    strix::barrier();
     if (!s_last) return;
     __threadfence();
 #pragma unroll

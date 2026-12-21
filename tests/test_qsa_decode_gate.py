@@ -5,7 +5,7 @@ heads) and GQA 8 (Qwen4-35B-A3B, 16 query heads) over head_dim 256."""
 
 import pytest
 import torch
-from strix_vllm import qwen4_exp
+from strix_vllm.models.qwen4 import exp as qwen4_exp
 
 
 def _shapes(hq, hkv=2, rows=5, dtype=torch.float8_e4m3fn, d=256):

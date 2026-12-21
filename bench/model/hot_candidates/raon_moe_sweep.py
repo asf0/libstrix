@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Raon-1-mini MoE on HIP (P4 T2) in a live engine: the opt-in paths of
-strix_vllm.raon1_mini switched on for the arm, plus the sweep's grid and
+strix_vllm.models.raon1.mini switched on for the arm, plus the sweep's grid and
 compile-time knobs. Needs an image built from this branch (the ops
 strix::raon_moe_decode / raon_moe_sweep / raon_route_bf16 /
 raon_combine_bf16 / raon_rda_* are compiled into its _C.so).
@@ -70,7 +70,7 @@ REACH_OPTIONAL = {
 def patch(sweep=1, shared_stream=0, grouped=0, route=0, combine=0, rda=0, blocks=None,
           per_cu=None, k13=None, k2=None, lib=None):
     from hot_swap_ext import counted
-    from strix_vllm import raon1_mini_kernels as K
+    from strix_vllm.models.raon1 import kernels as K
 
     names = {
         "raon1_moe_sweep": sweep, "raon1_shared_stream": shared_stream,

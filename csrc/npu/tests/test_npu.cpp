@@ -860,8 +860,10 @@ void relay_wait_scenario(bool block) {
   f.rt->wait_host(0, seq);
   CHECK_EQ(f.sys.submitted(), 1u);
   if (block) {
-    CHECK_EQ(f.gpu->synchronizes.load(), 1);
-    CHECK_EQ(f.gpu->queries.load(), queries0);  // no polling
+    // The blocking relay is bounded: no unbounded event_synchronize, a coarse
+    // poll under kHostWaitLimit instead.
+    CHECK_EQ(f.gpu->synchronizes.load(), 0);
+    CHECK(f.gpu->queries.load() - queries0 > 3);
   } else {
     CHECK_EQ(f.gpu->synchronizes.load(), 0);
     CHECK(f.gpu->queries.load() - queries0 > 10);

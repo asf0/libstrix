@@ -41,6 +41,7 @@ ADDED = (
     "gdn_chunk_fwd_ckpt_k128_v128_c64_bf16",
     "causal_conv1d_update_bf16",
     "gdn_conv_post_fused_bf16",
+    "gdn_decode_bf16",
     "gdn_recoverssm_commit",
     "attn_rows_q8",
     "attn_rows_q8",
@@ -60,6 +61,11 @@ ADDED = (
     "raon_rda_value_scale",
     "raon_rda_scale_v",
     "raon_route_layout",
+    "w2a16_skinny_gemm",
+    "mxfp8_wmma_gemm",
+    "mxfp8_wmma_gemm_cfg",
+    "mxfp8_gemv",
+    "mxfp8_dequant",
     "moe_w4a8_pair",
     "moe_w8a8_pair",
     "qsa_expand_indices",
@@ -75,6 +81,28 @@ ADDED = (
     "inkling_loop_split",
     "inkling_pair_rms_norm",
     "inkling_blend_rms_norm",
+    "mxfp4_moe_gemm",
+    "mxfp4_moe_gemv",
+    "gdp_decode_bf16",
+    "lm_head_rescore_select_hip",
+    "bf16_gemv_f32",
+    "mistral5_sigmoid_routing",
+    "gdp_gates",
+    "gdn_chunk_fwd_k128_v64_c64_bf16",
+    "fp8_mqa_logits",
+    "fp8_paged_mqa_logits",
+    "sparse_mqa_fp8",
+    "moe_topk_sum_bf16",
+    "moe_topk_sum_rmsnorm_bf16",
+    "gdn_gated_rmsnorm_g64_bf16",
+    "gdp_decode_fused_gates_bf16",
+    "wide_residual_read_norm_bf16",
+    "wide_residual_write_bf16",
+    "wide_residual_write_read_norm_bf16",
+    "wide_residual_write_read2_norm_bf16",
+    "clamped_relu2_bf16",
+    "gdp_chunk_fwd_u2_k128_v64_c64_bf16",
+    "gdp_chunk_fwd_u3_k128_v64_c48_bf16",
 )
 # Added rows that share a name with frozen rows of their op, by (name, op,
 # constraint, value): the moe_decode streaming kernel at the Qwen4-35B-A3B
@@ -90,6 +118,11 @@ ADDED_ROWS = (
     ("moe_decode", "moe_w4a16_decode", "k", (704,)),
     ("moe_decode", "moe_w4a16_decode", "tokens", LR(17, 48)),
     ("moe_decode", "moe_w4a16_decode", "tokens", LR(17, 48)),
+    ("attn_prefill_bf16", "attn_prefill", {"head_dim": 256, "gqa": 4}),
+    ("attn_prefill_bf16", "attn_prefill", {"head_dim": 512, "gqa": 4}),
+    ("attn_decode_bf16", "attn_decode", {"head_dim": 128, "gqa": 4}),
+    ("attn_decode_bf16", "attn_decode", {"head_dim": 256, "gqa": 4}),
+    ("attn_decode_bf16", "attn_decode", {"head_dim": 512, "gqa": 4}),
     ("hc_prefill_mix_bf16", "hc_prefill_mix_bf16", "low_rank", (320,)),
     ("hc_prefill_mix_bf16", "hc_prefill_mix_bf16", "injection_out", (False,)),
     ("hc_dec_mix", "hc_dec_mix", "low_rank", (320,)),
@@ -97,18 +130,27 @@ ADDED_ROWS = (
 )
 
 
+def _match_constraint(got, want):
+    if type(got) is type(want) and got == want:
+        return True
+    return (
+        hasattr(got, "lo")
+        and hasattr(want, "lo")
+        and (got.lo, got.hi, got.multiple) == (want.lo, want.hi, want.multiple)
+    )
+
+
 def added_row(name, op, constraints):
     """The ADDED_ROWS entry of a row, or None."""
     for row in ADDED_ROWS:
-        got = constraints.get(row[2])
         if row[:2] != (name, op):
             continue
-        if type(got) is type(row[3]) and got == row[3]:
-            return row
-        if hasattr(got, "lo") and hasattr(row[3], "lo") and (
-            got.lo, got.hi, got.multiple
-        ) == (row[3].lo, row[3].hi, row[3].multiple):
-            return row
+        if len(row) == 3:
+            if all(_match_constraint(constraints.get(k), v) for k, v in row[2].items()):
+                return row
+        else:
+            if _match_constraint(constraints.get(row[2]), row[3]):
+                return row
     return None
 
 
@@ -168,11 +210,30 @@ def data_enc(v):
 # -- the table ---------------------------------------------------------------------
 
 
-def _norm_w4a16_groups(row):
-    """Dc1bdc1 added group 16 to the two frozen moe_gemm_w4a16 rows."""
+def _norm_frozen_row(row):
+    """Dc1bdc1 added group 16 to moe_gemm_w4a16; kW4SkinnyMaxRows=14 aligned w4a16 row bounds."""
     if row["op"] == "moe_gemm_w4a16" and row["constraints"].get("group_size") == (16, 32, 64, 128):
         row = copy.deepcopy(row)
         row["constraints"]["group_size"] = (32, 64, 128)
+    elif row["op"] == "w4a16" and row["name"] == "w4a16_skinny_gemm":
+        r = row["constraints"].get("rows")
+        if hasattr(r, "lo") and (r.lo, r.hi, r.multiple) == (1, 14, None):
+            row = copy.deepcopy(row)
+            row["constraints"]["rows"] = strix.Range(1, 16)
+            row["doc"] = row["doc"].replace("1-14 rows", "1-16 rows")
+    elif row["op"] == "w4a16" and row["name"] == "w4a8_wmma_gemm":
+        r = row["constraints"].get("rows")
+        if hasattr(r, "lo") and (r.lo, r.hi, r.multiple) == (15, None, None):
+            row = copy.deepcopy(row)
+            row["constraints"]["rows"] = strix.Range(17, None)
+    elif row["op"] == "fp8" and row["name"] == "fp8_skinny_gemm":
+        row = copy.deepcopy(row)
+        row["doc"] = row["doc"].replace(
+            "decode to fp16 or bf16 lanes with shifts and masks, activations staged "
+            "in their own dtype and dotted with v_dot2_f32_f16 / _bf16 (a bf16 "
+            "activation never rounds through fp16). ",
+            "decode to fp16 lanes with shifts and masks, activations staged as fp16. ",
+        )
     return row
 
 
@@ -182,7 +243,7 @@ def test_kernels_equal_the_frozen_snapshot():
     assert [k["name"] for k in table if k["name"] in ADDED] == list(ADDED)
     assert [added_row(k["name"], k["op"], k["constraints"]) for k in table
             if is_added(k["name"], k["op"], k["constraints"]) and k["name"] not in ADDED] == list(ADDED_ROWS)
-    kept = [_norm_w4a16_groups(k) for k in table if not is_added(k["name"], k["op"], k["constraints"])]
+    kept = [_norm_frozen_row(k) for k in table if not is_added(k["name"], k["op"], k["constraints"])]
     got = json.dumps(enc(kept), indent=1) + "\n"
     assert got == (legacy.DIR / "registry_snapshot.json").read_text()
 
@@ -230,12 +291,29 @@ def _data_constraints(k):
     c = dict(k.constraints)
     if k.op == "moe_gemm_w4a16" and c.get("group_size") == (16, 32, 64, 128):
         c["group_size"] = (32, 64, 128)
+    elif k.op == "w4a16" and k.name == "w4a16_skinny_gemm" and c.get("rows") == DATA.Range(1, 14):
+        c["rows"] = DATA.Range(1, 16)
+    elif k.op == "w4a16" and k.name == "w4a8_wmma_gemm" and c.get("rows") == DATA.Range(15, None):
+        c["rows"] = DATA.Range(17, None)
     return data_enc(c)
+
+
+def _data_doc(k):
+    if k.op == "w4a16" and k.name == "w4a16_skinny_gemm":
+        return k.doc.replace("1-14 rows", "1-16 rows")
+    if k.op == "fp8" and k.name == "fp8_skinny_gemm":
+        return k.doc.replace(
+            "decode to fp16 or bf16 lanes with shifts and masks, activations staged "
+            "in their own dtype and dotted with v_dot2_f32_f16 / _bf16 (a bf16 "
+            "activation never rounds through fp16). ",
+            "decode to fp16 lanes with shifts and masks, activations staged as fp16. ",
+        )
+    return k.doc
 
 
 def test_data_source_is_the_frozen_table():
     data = [k for k in DATA.KERNELS if not is_added(k.name, k.op, k.constraints)]
-    assert [(k.name, k.op, k.doc) for k in data] == [(k.name, k.op, k.doc) for k in LEG.KERNELS]
+    assert [(k.name, k.op, _data_doc(k)) for k in data] == [(k.name, k.op, k.doc) for k in LEG.KERNELS]
     assert [_data_constraints(k) for k in data] == [
         leg_enc(dict(k.constraints)) for k in LEG.KERNELS]
     assert [data_enc(dict(k.spec)) for k in data] == [leg_enc(dict(k.spec)) for k in LEG.KERNELS]
@@ -297,6 +375,9 @@ def with_added(explain):
                     row["reason"] = row["reason"].replace(
                         "needs in (32, 64, 128)", "needs in (16, 32, 64, 128)"
                     )
+                elif op == "w4a16" and k.name in ("w4a16_skinny_gemm", "w4a8_wmma_gemm"):
+                    reason = k.check(geometry)
+                    row = {"name": k.name, "ok": reason is None, "reason": reason}
                 out.append(row)
         assert next(frozen, None) is None, op
         return out
@@ -493,9 +574,12 @@ def test_geometries_match_legacy(op):
             # dc1bdc1 expanded moe_gemm_w4a16 group_size from (32,64,128) to (16,32,64,128).
             gi = keys.index("group_size")
             want = want | {(*t[:gi], 16, *t[gi + 1:]) for t in want if t[gi] == 32}
+        elif op in ("attn_prefill", "attn_decode"):
+            assert want <= got
+            want = DATA.geometries(op, *keys, **where)
         assert got == want and sorted(map(repr, got)) == sorted(map(repr, want)), (op, keys, where)
         assert isinstance(got, set)
-        if not (op == "moe_gemm_w4a16" and "group_size" in keys):
+        if not ((op == "moe_gemm_w4a16" and "group_size" in keys) or op in ("attn_prefill", "attn_decode")):
             assert DATA.geometries(op, *keys, **where) == want
         else:
             assert DATA.geometries(op, *keys, **where) == got
@@ -503,7 +587,7 @@ def test_geometries_match_legacy(op):
 
 def test_attention_points_are_the_documented_ones():
     pts = strix.geometries("attn_prefill", "head_dim", "gqa")
-    assert (128, 8) in pts and (512, 8) in pts and len(pts) == 8
+    assert (128, 8) in pts and (512, 8) in pts and (256, 4) in pts and (512, 4) in pts and len(pts) == 10
 
 
 def test_dtype_spellings_match_legacy():

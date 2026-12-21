@@ -19,6 +19,9 @@ from typing import Any
 
 
 def register() -> None:
+    from strix_vllm import fractional_q4
+
+    fractional_q4.register()
     from vllm.model_executor.layers.quantization import (
         QUANTIZATION_METHODS,
         register_quantization_config,

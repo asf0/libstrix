@@ -885,7 +885,7 @@ def _with_shape(p, shape, fn):
 
 
 def _strix_raon(s: _Spec, nsets: int) -> _Path:
-    """strix_vllm.raon1_mini.moe_forward (the routed experts as serving runs
+    """strix_vllm.models.raon1.mini.moe_forward (the routed experts as serving runs
     them: strix route + raon_moe_mxfp8_decode or the Triton GEMVs at decode
     sizes, the fork's routing + raon_moe_mxfp8_wmma
     above) on a stand-in Raon1MiniMoE. The kernel column is the path
@@ -896,8 +896,8 @@ def _strix_raon(s: _Spec, nsets: int) -> _Path:
 
     if disabled("raon1_moe"):
         raise _NotTaken("STRIX_DISABLE=raon1_moe: the fork's routed experts")
-    from strix_vllm import raon1_mini as p
-    from strix_vllm import raon1_prefill as pp
+    from strix_vllm.models.raon1 import mini as p
+    from strix_vllm.models.raon1 import prefill as pp
 
     # raon1_prefill.register()'s expert swap only (its MLA / KDA wraps would
     # change the stock rows of bench/arch/raon.py).
@@ -1000,7 +1000,7 @@ def _inkling_gate(s: _Spec):
 
 def _inkling_label(s: _Spec, ex, rows: int) -> tuple[str, str]:
     """The HIP kernels inkling2_moe.moe_forward picks at `rows` tokens."""
-    from strix_vllm import inkling2_moe as p
+    from strix_vllm.models.inkling2 import moe as p
 
     plan = ex.plan(rows)
     kind = p.hip_path(ex, plan, rows)
@@ -1010,14 +1010,14 @@ def _inkling_label(s: _Spec, ex, rows: int) -> tuple[str, str]:
 
 
 def _strix_inkling(s: _Spec, nsets: int) -> _Path:
-    """strix_vllm.inkling2_moe.moe_forward on a stand-in Inkling2MoE."""
+    """strix_vllm.models.inkling2.moe.moe_forward on a stand-in Inkling2MoE."""
     import types
 
     from strix_vllm import disabled
 
     if disabled("inkling2_moe"):
         raise _NotTaken("STRIX_DISABLE=inkling2_moe: the checkpoint does not load without it")
-    from strix_vllm import inkling2_moe as p
+    from strix_vllm.models.inkling2 import moe as p
 
     if nsets == 0:
         return _Path(lambda rows, routes: [])

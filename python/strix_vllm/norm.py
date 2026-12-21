@@ -76,27 +76,69 @@ def register() -> None:
                 norm_before_gate=self.norm_before_gate,
                 activation=self.activation,
             )
+            self._strix_g64 = False
+            if (
+                self._strix_kernel is None
+                and self.group_size == 64
+                and hidden_size > 0
+                and hidden_size % 64 == 0
+                and torch.get_default_dtype() == torch.bfloat16
+                and self.weight.dtype in (torch.bfloat16, torch.float32)
+                and self.activation in ("silu", "swish", "sigmoid")
+                and hasattr(torch.ops.strix, "gdn_gated_rmsnorm_g64_bf16")
+            ):
+                self._strix_g64 = True
             from vllm.logger import init_logger
 
             # One line per geometry, for bench/container/smoke.py's kernel list.
+            if self._strix_kernel is not None:
+                impl_name = "strix gdn_gated_rmsnorm_h128_bf16"
+            elif self._strix_g64:
+                impl_name = "strix gdn_gated_rmsnorm_g64_bf16"
+            else:
+                impl_name = "vLLM"
             init_logger(f"vllm.{__name__}").info_once(
                 "libstrix: RMSNormGated(%d, %s) -> %s",
                 hidden_size,
                 self.activation,
-                "strix gdn_gated_rmsnorm_h128_bf16"
-                if self._strix_kernel is not None
-                else "vLLM",
+                impl_name,
             )
 
         def forward_hip(
             self, x: torch.Tensor, z: torch.Tensor | None = None
         ) -> torch.Tensor:
-            if self._strix_kernel is None or z is None or x.dtype != torch.bfloat16:
-                return super().forward_hip(x, z)
-            act = 1 if self.activation == "sigmoid" else 0
-            return torch.ops.strix.gdn_gated_rmsnorm_h128_bf16(
-                x, z, self.weight, self.eps, act
-            )
+            if self._strix_kernel is not None and z is not None and x.dtype == torch.bfloat16:
+                act = 1 if self.activation == "sigmoid" else 0
+                return torch.ops.strix.gdn_gated_rmsnorm_h128_bf16(
+                    x, z, self.weight, self.eps, act
+                )
+            if (
+                getattr(self, "_strix_g64", False)
+                and z is not None
+                and x.is_cuda
+                and x.dtype == torch.bfloat16
+                and z.dtype == torch.bfloat16
+                and x.dim() == 2
+                and z.shape == x.shape
+                and x.stride(1) == 1
+                and z.stride(1) == 1
+                and x.stride(0) % 8 == 0
+                and z.stride(0) % 8 == 0
+                and self.weight.is_contiguous()
+                and (
+                    torch.compiler.is_compiling()
+                    or (
+                        x.data_ptr() % 16 == 0
+                        and z.data_ptr() % 16 == 0
+                        and self.weight.data_ptr() % 16 == 0
+                    )
+                )
+            ):
+                act = 1 if self.activation == "sigmoid" else 0
+                return torch.ops.strix.gdn_gated_rmsnorm_g64_bf16(
+                    x, z, self.weight, self.eps, act, self.norm_before_gate
+                )
+            return super().forward_hip(x, z)
 
     _register_gdn_spec_norm()
     _register_qwen3_5_fused_norm()

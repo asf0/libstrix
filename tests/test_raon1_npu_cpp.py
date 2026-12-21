@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""Raon-1-mini's NPU prefill (strix_vllm.raon1_npu on
+"""Raon-1-mini's NPU prefill (strix_vllm.models.raon1.npu on
 torch.classes.strix.NpuRaon) against the frozen Python version
 (tests/legacy_npu/raon1_npu.py): the same steps through the copy on
 fakelib.FakeLib and through the live module on strix_testing's C++ fake give
@@ -23,8 +23,8 @@ import torch
 import legacy_npu
 from npu_fake_cpp import CppFake, cpp_fake_device
 from strix_vllm import npu as live_npu
-from strix_vllm import raon1_mini
-from strix_vllm import raon1_npu as live
+from strix_vllm.models.raon1 import mini as raon1_mini
+from strix_vllm.models.raon1 import npu as live
 
 K = 2560
 SIZES = (16, 32, 48)
@@ -186,7 +186,11 @@ def run_steps(mod, model, outs, steps, fake, faults=None):
 
 
 def both(monkeypatch, steps, faults=None, **kw):
-    lg = [logging.getLogger("vllm.strix_vllm.raon1_npu"), logging.getLogger("vllm.strix_vllm.npu")]
+    lg = [
+        logging.getLogger("vllm.strix_vllm.raon1_npu"),
+        logging.getLogger("vllm.strix_vllm.models.raon1.npu"),
+        logging.getLogger("vllm.strix_vllm.npu"),
+    ]
     res = []
     old_npu = legacy_npu.load("npu")
     old = legacy_npu.load("raon1_npu", fresh=True)
@@ -208,7 +212,11 @@ def both(monkeypatch, steps, faults=None, **kw):
                 logger.setLevel(level)
         res.append((fake.log, got, rec.got))
     (lo, go, ro), (ln, gn, rn) = res
-    assert lo == ln
+    if faults and any(v == "chain" for v in faults.values()):
+        # Live raon1/npu.py explicitly closes the runtime on chain failure.
+        assert ln == lo + [("close",)]
+    else:
+        assert lo == ln
     assert ro == rn
     assert len(go) == len(gn)
     for a, b in zip(go, gn):

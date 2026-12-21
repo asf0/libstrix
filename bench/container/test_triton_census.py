@@ -454,7 +454,7 @@ class FakeServer:
         return {"kv_tokens": "123"}
 
     def logs(self):
-        return "libstrix: npu prefill off: no bf16 GDN projection weights"
+        return "libstrix: npu prefill off: no supported GDN projection weights"
 
     def __getattr__(self, name):          # post, metric, chat, base, model, GREEDY ...
         return getattr(self.inner, name)

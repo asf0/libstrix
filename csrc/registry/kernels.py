@@ -1061,6 +1061,20 @@ KERNELS: list[Kernel] = [
         {"threads": 64, "features_per_thread": 8, "tokens_per_block": "8-32 (auto)"},
     ),
     Kernel(
+        "gdn_decode_bf16",
+        "gdn_decode",
+        "1-token GDN decode over packed mixed_qkv (replaces vLLM's Triton "
+        "fused_recurrent_gated_delta_rule_packed_decode): optional L2 norm, "
+        "softplus/sigmoid gating, and in-place state update",
+        {
+            "head_k": 128,
+            "head_v": 128,
+            **_BF16,
+            "state_dtype": ("fp32", "bf16", "fp16"),
+        },
+        {"threads": 128, "blocks_v": 4, "rows_per_wave": 8, "rows_in_flight": 8},
+    ),
+    Kernel(
         "gdn_decode_mtp_bf16",
         "gdn_mtp",
         "fused GDN decode for MTP/speculative batches (vLLM's CUDA-only "
@@ -1325,6 +1339,40 @@ KERNELS: list[Kernel] = [
         {"hpb": 16, "bn": 16},
     ),
     Kernel(
+        "attn_prefill_bf16",
+        "attn_prefill",
+        "head 256 GQA 4 (Nemotron-3.5-Bolt / Gemma-4-E4B sliding layers): two "
+        "waves per head, all four heads per block, two query tiles",
+        {
+            "head_dim": 256,
+            "gqa": 4,
+            **_BF16,
+            "kv_dtype": ("bf16", "int8"),
+            "split_kv": True,
+            "window": (True, False),
+            "causal": (True, False),
+            "sinks": False,
+        },
+        {"hpb": 4, "bn": 16, "q_tiles": 2},
+    ),
+    Kernel(
+        "attn_prefill_bf16",
+        "attn_prefill",
+        "head 512 GQA 4 (Nemotron-3.5-Bolt / Gemma-4-E4B full layers): four "
+        "waves per head, all four heads per block",
+        {
+            "head_dim": 512,
+            "gqa": 4,
+            **_BF16,
+            "kv_dtype": ("bf16", "int8"),
+            "split_kv": True,
+            "window": (True, False),
+            "causal": (True, False),
+            "sinks": False,
+        },
+        {"hpb": 4, "bn": 16},
+    ),
+    Kernel(
         "attn_prefill32_bf16",
         "attn_prefill32",
         "NOT ROUTED: D=512 prefill with 32 query columns per K/V stage. Warps "
@@ -1537,6 +1585,51 @@ KERNELS: list[Kernel] = [
             "sinks": False,
         },
         {"block": {"bf16": 16, "int8": 32}},
+    ),
+    Kernel(
+        "attn_decode_bf16",
+        "attn_decode",
+        "head 128 GQA 4 (DFlash drafts)",
+        {
+            "head_dim": 128,
+            "gqa": 4,
+            "queries": 1,
+            **_BF16,
+            "kv_dtype": ("bf16", "int8"),
+            "window": (True, False),
+            "sinks": False,
+        },
+        {"block": {"bf16": 32, "int8": 32}},
+    ),
+    Kernel(
+        "attn_decode_bf16",
+        "attn_decode",
+        "head 256 GQA 4 (Nemotron-3.5-Bolt / Gemma-4-E4B sliding layers)",
+        {
+            "head_dim": 256,
+            "gqa": 4,
+            "queries": 1,
+            **_BF16,
+            "kv_dtype": ("bf16", "int8"),
+            "window": (True, False),
+            "sinks": False,
+        },
+        {"block": {"bf16": 32, "int8": 32}},
+    ),
+    Kernel(
+        "attn_decode_bf16",
+        "attn_decode",
+        "head 512 GQA 4 (Nemotron-3.5-Bolt / Gemma-4-E4B full layers)",
+        {
+            "head_dim": 512,
+            "gqa": 4,
+            "queries": 1,
+            **_BF16,
+            "kv_dtype": ("bf16", "int8"),
+            "window": (True, False),
+            "sinks": False,
+        },
+        {"block": {"bf16": 16, "int8": 16}},
     ),
     # ---------------------------------------------------- Inkling 2 Mini
     Kernel(
@@ -2028,7 +2121,9 @@ KERNELS: list[Kernel] = [
         "decode and verify GEMM (1-16 rows) on float8_e4m3fn weights with the "
         "checkpoint's fp32 128x128 block scales [ceil(N/128), K/128] (or "
         "row-expanded [N, K/128]), or per-channel fp32 [N] scales; e4m3 bytes "
-        "decode to fp16 lanes with shifts and masks, activations staged as fp16. "
+        "decode to fp16 or bf16 lanes with shifts and masks, activations staged "
+        "in their own dtype and dotted with v_dot2_f32_f16 / _bf16 (a bf16 "
+        "activation never rounds through fp16). "
         "One workgroup per 8 x YT rows; the plugin picks the tile and whether to "
         "run it at all per shape and row count from a measured table "
         "(strix_vllm/fp8.py SKINNY_TABLE), cfg -1 by rows. The original "
@@ -2213,7 +2308,7 @@ KERNELS: list[Kernel] = [
     Kernel(
         "w4a16_skinny_gemm",
         "w4a16",
-        "decode and speculative-verify GEMM (1-16 rows) on vLLM's skinny int4 "
+        "decode and speculative-verify GEMM (1-14 rows) on vLLM's skinny int4 "
         "layout, fp16/bf16 activations (no int8 quantize): lanes run along K "
         "with 16-byte weight loads, so every weight byte is read once for all "
         "rows; activation rows staged in LDS per K chunk. Exact (q - 8) decode, "
@@ -2221,7 +2316,7 @@ KERNELS: list[Kernel] = [
         {
             "weight_bits": 4,
             "group_size": (0, 32, 64, 128),
-            "rows": Range(lo=1, hi=16),
+            "rows": Range(lo=1, hi=14),
             "dtype": ("bf16", "fp16"),
         },
         {
@@ -2264,6 +2359,20 @@ KERNELS: list[Kernel] = [
         {"rows": "3 x tokens (<= 5 tokens)"},
     ),
     Kernel(
+        "w2a16_skinny_gemm",
+        "w2a16",
+        "W2A16 asymmetric int2 skinny GEMM for 1-16 rows (packed uint8 [N, K/4], "
+        "int32 [N, K/group] packed (scale, min_val) in x dtype; group 64 or 128). "
+        "Zero-shift v_perm_b32 unpack with dot(a, 1) activation-sum trick.",
+        {
+            "weight_bits": 2,
+            "group_size": (64, 128),
+            "rows": Range(lo=1, hi=16),
+            "dtype": ("bf16", "fp16"),
+        },
+        {"notes": "csrc/gemm/w2a16_skinny_gemm.hip"},
+    ),
+    Kernel(
         "w4a8_wmma_gemm",
         "w4a16",
         "prefill GEMM: int4 weights unpacked into LDS (nibble + 120), int8 "
@@ -2272,7 +2381,7 @@ KERNELS: list[Kernel] = [
         {
             "weight_bits": 4,
             "group_size": (0, 32, 128),
-            "rows": Range(lo=17),
+            "rows": Range(lo=15),
             "dtype": ("bf16", "fp16"),
         },
     ),
@@ -2337,6 +2446,68 @@ KERNELS: list[Kernel] = [
         "plugin decodes once and runs hipBLASLt instead of re-decoding every "
         "weight tile once per 128-row M block",
         {"weight_bits": 4, "group_size": 32, "dtype": "bf16"},
+        {"threads": 256},
+    ),
+    Kernel(
+        "mxfp8_wmma_gemm",
+        "mxfp8",
+        "MXFP8 W8A16 GEMM (NemoChonk-Nano dense linears): the checkpoint's "
+        "e4m3 bytes [N, K] with e8m0 scales u8 [N, K/32] are decoded to bf16 "
+        "as they are staged into LDS (the block scale one exact power-of-two "
+        "multiply; s == 255 keeps its NaN) and the main loop is a plain bf16 "
+        "WMMA GEMM, so weights are read in place - no per-forward dequantized "
+        "copy and bf16 activations. K % 128 == 0",
+        {
+            "weight_bits": 8,
+            "group_size": 32,
+            "dtype": "bf16",
+            "scale_dtype": "e8m0",
+        },
+        {
+            "tile": "16/32/64/128 rows by batch x 32-256 cols (fp8_wmma_gemm's "
+            "tiles): up to 128 rows the smallest tile that still covers M in "
+            "one m-block, because a second m-block re-reads the whole weight "
+            "matrix; past it 128x128 (N >= 4096) or 128x256, with the CTA grid "
+            "swizzled in panels of eight M blocks so the blocks in flight share "
+            "one panel of W tiles",
+            "note": "M <= 8 dispatches to mxfp8_gemv instead; a K % 32 shape "
+            "the tile cannot take (or a pitched row) decodes once with "
+            "mxfp8_dequant and runs hipBLASLt (linear_mxfp8)",
+        },
+    ),
+    Kernel(
+        "mxfp8_wmma_gemm_cfg",
+        "mxfp8_tile_sweep",
+        "bench-only: the MXFP8 GEMM pinned to one tile config instead of the "
+        "tile-by-batch choice, for bench/kernels/mxfp8_gemm.py",
+        {"weight_bits": 8, "group_size": 32, "dtype": "bf16", "scale_dtype": "e8m0"},
+        {
+            "cfgs": "0 (16,32,1,2) BK128 | 1 (16,64,1,4) BK128 | "
+            "2 (32,64,1,4) BK128 | 3 (32,128,2,4) BK128 | 4 (64,64,1,4) BK128 | "
+            "5 (64,128,2,4) BK128 | 6 (128,128,2,4) BK64 | 7 (128,128,4,2) BK64 | "
+            "8 (128,256,4,4) BK64 | 9 (16,128,1,4) BK128 | 10 (64,256,2,4) BK64 | "
+            "11 (128,256,2,4) BK64"
+        },
+    ),
+    Kernel(
+        "mxfp8_gemv",
+        "mxfp8_gemv",
+        "MXFP8 W8A16 GEMV for M <= 8: one warp per output row, e4m3 bytes "
+        "decoded in registers straight from the stream (value / 2^8 as fp16, "
+        "exact), A staged in LDS and shared by eight rows, each 32-k block "
+        "scaled by its e8m0 byte in fp32 after the dot. Prototype for the "
+        "decode step, where the WMMA tile stages 16 A rows for one real row",
+        {"weight_bits": 8, "group_size": 32, "dtype": "bf16", "m_max": 8},
+        {"rows_per_block": 8, "k_chunk": "1024 (2048 for M <= 4)"},
+    ),
+    Kernel(
+        "mxfp8_dequant",
+        "mxfp8_dequant",
+        "MXFP8 e4m3 [N, K] + e8m0 [N, K/32] -> bf16 [N, K], the GEMM's exact "
+        "decode, one thread per 16-byte chunk. For the shapes the fused "
+        "kernels do not take (K % 128 != 0, pitched rows) linear_mxfp8 "
+        "decodes once and runs hipBLASLt",
+        {"weight_bits": 8, "group_size": 32, "dtype": "bf16", "scale_dtype": "e8m0"},
         {"threads": 256},
     ),
     Kernel(
@@ -2827,7 +2998,8 @@ KERNELS: list[Kernel] = [
         "each folding up to 4 C arenas in order (K chunks: the first written, "
         "the others added in fp32 with one bf16 rounding each, in registers), "
         "bit-equal to the npu_chain_epilogue_ptr calls it replaces "
-        "(STRIX_DISABLE=npu_epilogue_fused keeps those)",
+        "(STRIX_DISABLE=npu_epilogue_fused keeps those); optional "
+        "clamp_scale > 0 fuses clamped_relu2(s * tanh(x/s))^2 in registers",
         {**_BF16, "c_dtype": "int16", "shift": Range(lo=0, hi=31), "arena": "ptr",
          "tiles": Range(lo=1, hi=16), "sources_per_tile": Range(lo=1, hi=4)},
         {"threads": 256, "columns_per_thread": 8, "descriptors": "kernel arguments"},
@@ -2887,6 +3059,435 @@ KERNELS: list[Kernel] = [
             "hidden": Range(lo=1),
         },
         {"threads": 256, "vector_width": 4, "lds_cache_max_d": 2560},
+    ),
+    Kernel(
+        "mxfp4_moe_gemm",
+        "mxfp4_moe",
+        "MXFP4 W4A16 expert GEMM over vLLM's moe_align_block_size layout "
+        "(NemoChonk-Nano-95B-A7B routed experts): mxfp4_wmma_gemm's in-place "
+        "nibble decode and bf16 WMMA main loop on moe_gemm_w4a16's block "
+        "ownership, with the non-gated w1's clamped_relu2 (act_type 1, "
+        "PR #75400) fused into the epilogue or the w2's routing weights "
+        "(mul_routed_weight)",
+        {
+            "weight_bits": 4,
+            "group_size": 32,
+            "dtype": "bf16",
+            "scale_dtype": "e8m0",
+            "k": Range(lo=64, multiple=64),
+            "n": Range(lo=16, multiple=16),
+            "block_m": (16, 32, 64, 128),
+            "act": (0, 1),
+        },
+        {
+            "tile": "16x64 (1x4 waves) | 32x64 (2x2) | 64x128 (2x4) | "
+            "128x128 (4x2)",
+            "k_step": "64 K per main-loop step (a 128-K step halves the WGP "
+            "occupancy and measured slower at every token count; only the "
+            "benchmark configs stage 128)",
+            "note": "block_size_m picks the tile: one block owns BM sorted "
+            "ids of one expert and BN output columns, as moe_gemm_w4a16, and "
+            "runs only the 16-row fragments that hold a valid row; BM=16/32 "
+            "stage BK=128 on power-of-two ldw (K % 128 == 0)",
+        },
+    ),
+    Kernel(
+        "mxfp4_moe_gemv",
+        "mxfp4_moe_decode",
+        "MXFP4 W4A16 expert GEMV for <= 32 tokens routed straight from "
+        "topk_ids, without moe_align_block_size (one token's top-10 slots "
+        "would pad to 160 rows for 10 real ones): mxfp4_gemv's "
+        "warp-per-row decode per routed slot (and an 8-lane sub-warp path "
+        "for K in {256, 512, 768, 1024}), the same clamped_relu2 / "
+        "routing-weight epilogue as mxfp4_moe_gemm, zero rows for expert "
+        "ids outside [0, E)",
+        {
+            "weight_bits": 4,
+            "group_size": 32,
+            "dtype": "bf16",
+            "scale_dtype": "e8m0",
+            "k": Range(lo=32, multiple=32),
+            "tokens": Range(lo=1, hi=32),
+            "act": (0, 1),
+        },
+        {
+            "rows_per_block": "8 (32 lanes/row) or 32 (8 lanes/row, K in {256,512,768,1024})",
+            "k_chunk": "1024 when K <= 1024 (w1's 768: 2 KiB of LDS, one "
+            "step), else 2048 (4 KiB, two)",
+        },
+    ),
+    Kernel(
+        "gdp_decode_bf16",
+        "gdp_decode",
+        "Mistral 5 Gated DeltaProduct decode over ragged windows: the U "
+        "Householder updates of a token in one pass (replaces NemoChonk-Nano's "
+        "Triton gated_delta_net_decode, which expands them into U "
+        "fused_recurrent_gated_delta_rule steps), decay applied once per token "
+        "before the updates, l2-normalized q / k in kernel, each token's "
+        "post-update snapshot to its own pool slot (null slots unwritten, the "
+        "rows past query_start_loc[B] zeroed)",
+        {
+            "head_k": 128,
+            "head_v": 64,
+            "updates": Range(lo=1, hi=3),
+            **_BF16,
+            "state_dtype": ("fp32", "bf16"),
+        },
+        {
+            "threads": 256,
+            "rows_per_warp": 8,
+            "cols_per_lane": 4,
+            "note": "one block per (request, head); the whole [64, 128] head "
+            "state in registers",
+        },
+    ),
+    Kernel(
+        "lm_head_rescore_select_hip",
+        "lm_head_rescore_select",
+        "Wave32 two-stage streaming top-K selector for deterministic LM head "
+        "rescoring: maps NaN to -inf, canonicalizes -0.0f to +0.0f, breaks ties "
+        "at the k-th value toward the lower column index, and emits ascending "
+        "int64 [M, k] indices; CUDA-graph capture safe (grid depends only on M, N)",
+        {
+            "dtype": ("bf16", "fp16", "fp32"),
+            "k": Range(lo=1, hi=128),
+        },
+        {
+            "threads": 256,
+            "lds_bytes": 4096,
+            "note": "replaces ATen topk + two 64-bit cumsum scans for stride(1)==1, k<=128",
+        },
+    ),
+    Kernel(
+        "bf16_gemv_f32",
+        "mistral5_gate",
+        "Wave32 BF16 x BF16 -> FP32 GEMV for small-batch MoE routers (M <= 16, "
+        "K % 8 == 0, 16-byte aligned weights), streaming weights with stagger "
+        "and fp32 v_dot2_f32_bf16 accumulation, plus BF16 WMMA FP32-output "
+        "prefill kernel (M > 16, K % 64 == 0, M-panel swizzle and K-stagger); "
+        "falls back to at::mm(out_dtype=fp32) inside the same op for unaligned "
+        "shapes so torch.compile stays single-graph",
+        {
+            "dtype": "bf16",
+            "out_dtype": "fp32",
+            "k": Range(lo=8, multiple=8),
+        },
+        {
+            "rows_per_block": 4,
+            "threads": 128,
+            "note": "keeps native BF16 router weights (2x smaller than FP32)",
+        },
+    ),
+    Kernel(
+        "mistral5_sigmoid_routing",
+        "mistral5_routing",
+        "Wave32 Mistral 5 / NemoChonk sigmoid-bias MoE routing (E <= 512, "
+        "top_k <= 16): zero LDS / zero barriers, exact lower-expert-ID tie "
+        "breaking, renormalized unbiased sigmoid weights scaled by routed_scale, "
+        "and optional padding mask (-1 / 0.0)",
+        {
+            "dtype": ("fp32", "bf16", "fp16"),
+            "experts": Range(lo=1, hi=512),
+            "top_k": Range(lo=1, hi=16),
+        },
+        {
+            "threads": "32 (T<=160) | 128 (T>160)",
+            "lds_bytes": 0,
+            "note": "replaces torch.argsort(..., stable=True) + 8-op Python chain",
+        },
+    ),
+    Kernel(
+        "gdp_gates",
+        "gdp_gates",
+        "Mistral 5 / NemoChonk-Nano `MistralGDPAttention._gates`: the log "
+        "decay from the first HV columns of the packed gate logits "
+        "(-exp(A_log) * softplus(decay + dt_bias), clamped up to the layer's "
+        "decay_lower_bound when it sets one) and the Householder sigmoid "
+        "strengths from the HV * H columns after them, all in fp32 in one "
+        "launch in place of the fork's chain of elementwise ATen kernels "
+        "(compute_log_decay + sigmoid); one thread per (token, v head), any "
+        "row stride on the gate logits",
+        {
+            "dtype": ("bf16", "fp16", "fp32"),
+            "param_dtype": ("fp32", "bf16", "fp16"),
+            "num_householder": Range(lo=0),
+        },
+        {
+            "threads": 256,
+            "thread_per": "(token, v head)",
+            "lds_bytes": 0,
+        },
+    ),
+    Kernel(
+        "gdn_chunk_fwd_k128_v64_c64_bf16",
+        "gdp_prefill",
+        "Mistral 5 Gated DeltaProduct chunk prefill over varlen windows: the "
+        "U Householder updates of each token expanded into U consecutive "
+        "flat steps of one 64-token chunked scan (the token's log gate on "
+        "its first step, zero on the rest), replacing the fork's Triton "
+        "chunked gated delta rule, with fla's l2norm_fwd of q / k in kernel "
+        "when the layer did not normalize them already; a prep kernel per "
+        "(chunk, head) builds A and P, the scan walks one sequence per head "
+        "with head_v's 64 columns and the [64, 128] state in one block",
+        {
+            "head_k": 128,
+            "head_v": 64,
+            "chunk_size": 64,
+            **_BF16,
+            "state_dtype": ("fp32", "bf16"),
+            "l2norm": (False, True),
+        },
+        {
+            "threads": 256,
+            "note": "prep grid (hv, max_chunks); scan one block per "
+            "(head, seq)",
+        },
+    ),
+    Kernel(
+        "fp8_mqa_logits",
+        "fp8_mqa_logits",
+        "Mistral 5 / NemoChonk sparse-indexer FP8 MQA logits (DeepGEMM's "
+        "fp8_mqa_logits contract, the fork's fp8_mqa_logits_torch): out[m, n] "
+        "is -INFINITY outside [cu_seqlen_ks[m], cu_seqlen_ke[m]) and the "
+        "weighted head sum of relu(q[m, h] . k[n] * k_scale[n]) inside it, "
+        "H heads over one e4m3 K cache with per-key fp32 scales; the 16 x 64 "
+        "out tile holds the K rows transposed in LDS once (per 128-d chunk "
+        "past that) and stages Q per head, skipping heads whose whole weight "
+        "slice is zero (NemoChonk-Nano pads H to 32 with 28 zero heads); "
+        "D == 128, M >= 16, N >= 16 dispatches a 128 x 128 4x2 WMMA kernel "
+        "(BK=32, coalesced float4 stores via aliased s_out)",
+        {
+            "head_dim": Range(lo=8, multiple=8),
+            "dtype": "float8_e4m3fn",
+            "out_dtype": "fp32",
+            "zero_weight_skip": True,
+        },
+        {"tile": "128x128 4x2 WMMA (D=128) / 16x64 fallback"},
+    ),
+    Kernel(
+        "fp8_paged_mqa_logits",
+        "fp8_paged_mqa_logits",
+        "Mistral 5 / NemoChonk sparse-indexer paged FP8 MQA logits for decode "
+        "and MTP verify (replacing Triton's _fp8_paged_mqa_logits_decode_kernel): "
+        "out[row, pos] = sum_h relu(q[b, n, h] . k[pos]) * w[row, h] * scale[pos] "
+        "over the block-flat NORMAL e4m3 indexer K cache (values then fp32 "
+        "per-key scales), positions >= seq_len never written. One 256-thread "
+        "(8 wave32) CTA per (row, split), wave-ballot nonzero-head compaction, "
+        "conflict-free LDS Q staging on D == 128 and <= 8 active heads with "
+        "coalesced 128-byte uint32_t K reads and v_dot2_f32_bf16",
+        {
+            "head_dim": Range(lo=4, multiple=4),
+            "heads": Range(lo=1, hi=256),
+            "block_size": Range(lo=64, multiple=64),
+            "dtype": "float8_e4m3fn",
+            "out_dtype": "fp32",
+            "zero_weight_skip": True,
+        },
+        {"tile": "64 keys, 8 waves, fast D=128/na<=4 grouped next_n<=4"},
+    ),
+    Kernel(
+        "sparse_mqa_fp8",
+        "sparse_mqa_fp8",
+        "Mistral 5 / NemoChonk sparse MQA decode (the fork's "
+        "triton_sparse_mqa_fp8_fwd) over the flat fp8_ds_mla KV cache: every "
+        "query row attends its own top-k selected rows, all heads over the "
+        "single MQA KV head; a block owns one token's 16 heads (WMMA columns) "
+        "over 16 keys a step, two waves splitting head_dim 256, a step's "
+        "keys read a step early and its scattered rows issued in one group "
+        "ahead of its barrier, the 528-byte rows' four per-128-d fp32 scales "
+        "folded into the score and P, and "
+        "the selection split over blocks so few rows fill the GPU "
+        "(sparse_mqa_fp8_merge_kernel combines the partial softmaxes); "
+        "max_logits / lse come back base-e, lse +inf on an empty selection",
+        {
+            "head_size": 256,
+            "group_size": 128,
+            "dtype": "bf16",
+            "kv_dtype": "fp8_ds_mla",
+            "num_splits": (1, 2, 4, 8, 16),
+        },
+        {"tile": "16 keys x 16 heads, 2 waves, 2 KiB s_x + 8 KiB s_vt"},
+    ),
+    Kernel(
+        "moe_topk_sum_bf16",
+        "moe_topk_sum_bf16",
+        "Fused fp32-accumulated top-k slot reduction for routed MoE outputs: "
+        "out[t, h] = bf16(sum_k fp32(down[t, k, h])) using vectorized uint4 "
+        "(8 bf16) loads/stores",
+        {
+            "hidden": Range(lo=8, multiple=8),
+            "dtype": "bf16",
+        },
+        {"tile": "128 threads x 8 bf16/thread"},
+    ),
+    Kernel(
+        "moe_topk_sum_rmsnorm_bf16",
+        "moe_topk_sum_rmsnorm_bf16",
+        "Fused fp32-accumulated top-k slot reduction + RMSNorm for routed MoE "
+        "outputs (1 block/token, uint4 loads/stores, fp32/bf16 norm_w)",
+        {
+            "hidden": Range(lo=8, multiple=8),
+            "dtype": "bf16",
+            "weight_dtype": ("bf16", "fp32"),
+        },
+        {"tile": "128 threads x 8 bf16/thread, 1 LDS barrier"},
+    ),
+    Kernel(
+        "gdn_gated_rmsnorm_g64_bf16",
+        "gdn_gated_rmsnorm_g64_bf16",
+        "Wave32 grouped gated RMSNorm (group_size=64) for Mistral 5 / "
+        "NemoChonk MistralGDPAttention.o_norm, accepting strided z directly "
+        "from packed wqkv_gate (zero copy); supports norm_before_gate "
+        "True/False, silu/sigmoid, bf16/fp32 weights",
+        {
+            "group_size": 64,
+            "hidden": Range(lo=64, multiple=64),
+            "dtype": "bf16",
+            "weight_dtype": ("bf16", "fp32"),
+        },
+        {"tile": "32 groups/block, 8 lanes/group, 8 bf16/lane"},
+    ),
+    Kernel(
+        "gdp_decode_fused_gates_bf16",
+        "gdp_decode_fused_gates_bf16",
+        "Gated DeltaProduct decode with inline gate computation (decay and "
+        "Householder betas computed directly from packed gate_logits in the "
+        "staging waves, eliminating separate gdp_gates launches and fp32 "
+        "temporaries) and 2-way V-split",
+        {
+            "head_k": 128,
+            "head_v": 64,
+            "updates": (1, 2, 3),
+            "dtype": "bf16",
+            "state_dtype": ("fp32", "bf16"),
+        },
+        {"tile": "2-way V-split, 32 V rows/CTA, fused softplus/sigmoid"},
+    ),
+    Kernel(
+        "wide_residual_read_norm_bf16",
+        "wide_residual_read_norm_bf16",
+        "Wave32 Mistral 5 WideResidualReadout + RMSNorm in one pass (1 block "
+        "per token, register-cached mixed tensor for D <= 4096, 1 LDS barrier)",
+        {
+            "streams": Range(lo=1, hi=8),
+            "hidden": Range(lo=8, multiple=8),
+            "dtype": "bf16",
+        },
+        {"tile": "256 threads, uint4 (8 bf16)/lane"},
+    ),
+    Kernel(
+        "wide_residual_write_bf16",
+        "wide_residual_write_bf16",
+        "Wave32 Mistral 5 WideResidualConnection write in one vectorized pass",
+        {
+            "streams": Range(lo=1, hi=8),
+            "hidden": Range(lo=8, multiple=8),
+            "dtype": "bf16",
+        },
+        {"tile": "256 threads, uint4 (8 bf16)/lane"},
+    ),
+    Kernel(
+        "wide_residual_write_read_norm_bf16",
+        "wide_residual_write_read_norm_bf16",
+        "Wave32 fused Mistral 5 WideResidualConnection.write + next "
+        "WideResidualReadout.read_normed across sublayer boundaries (streams "
+        "read once, register-cached mixed tensor for D <= 4096; optional "
+        "update2 fused in registers)",
+        {
+            "streams": Range(lo=1, hi=8),
+            "hidden": Range(lo=8, multiple=8),
+            "dtype": "bf16",
+        },
+        {"tile": "256 threads, uint4 (8 bf16)/lane"},
+    ),
+    Kernel(
+        "wide_residual_write_read2_norm_bf16",
+        "wide_residual_write_read2_norm_bf16",
+        "Wave32 fused Mistral 5 WideResidualConnection.write (optional "
+        "update2) + dual WideResidualReadout.read_normed (normed + MoE "
+        "shortcut) in one pass (streams read once, 1 LDS barrier)",
+        {
+            "streams": Range(lo=1, hi=8),
+            "hidden": Range(lo=8, multiple=8),
+            "dtype": "bf16",
+        },
+        {"tile": "256 threads, uint4 (8 bf16)/lane"},
+    ),
+    Kernel(
+        "clamped_relu2_bf16",
+        "clamped_relu2_bf16",
+        "Wave32 fused Mistral 5 clamped ReLU^2 activation (tanh clamp with "
+        "v <= 0 fast path, optional BF16 clamp rounding)",
+        {
+            "dtype": "bf16",
+        },
+        {"tile": "256 threads, uint4 (8 bf16)/thread with scalar tail"},
+    ),
+    Kernel(
+        "gdp_chunk_fwd_u2_k128_v64_c64_bf16",
+        "gdp_chunk_fwd_u2_k128_v64_c64_bf16",
+        "Native U=2 Gated DeltaProduct chunk prefill (32 real tokens/chunk, "
+        "no 2T expansion or output slice copy, halved Q/P WMMAs)",
+        {
+            "head_k": 128,
+            "head_v": 64,
+            "updates": 2,
+            "chunk": 32,
+            "dtype": "bf16",
+        },
+        {"tile": "256 threads, 1 wave/row L2 norm, single-wave g scan"},
+    ),
+    Kernel(
+        "gdp_chunk_fwd_u3_k128_v64_c48_bf16",
+        "gdp_chunk_fwd_u3_k128_v64_c48_bf16",
+        "Native U=3 Gated DeltaProduct chunk prefill (16 real tokens/chunk, "
+        "no 3T expansion or output slice copy, 1/3 Q/P/O WMMAs)",
+        {
+            "head_k": 128,
+            "head_v": 64,
+            "updates": 3,
+            "chunk": 16,
+            "dtype": "bf16",
+        },
+        {"tile": "256 threads, 16-lane g scan, kToks=16, kC=48"},
+    ),
+    Kernel(
+        "gemm",
+        "fq4_w4a16_skinny_gemm",
+        "fractional_q4 W4A16 skinny GEMM (gs=256, 1-16 rows, BF16 exact 128+q)",
+        {
+            "dtype": "bf16",
+            "weight_dtype": "uint4_asym",
+            "group_size": 256,
+            "m": Range(1, 16),
+            "k_multiple": 256,
+        },
+        {"tile": "8 waves, 1024-k pass, piece-major LDS A"},
+    ),
+    Kernel(
+        "gemm",
+        "fq4_w4a16_stream_gemm",
+        "fractional_q4 W4A16 WMMA stream GEMM (gs=256, 1-64 rows, zero LDS weights)",
+        {
+            "dtype": "bf16",
+            "weight_dtype": "uint4_asym",
+            "group_size": 256,
+            "m": Range(1, 64),
+            "k_multiple": 256,
+        },
+        {"tile": "8 waves, 256-k stage, split-K <= 4"},
+    ),
+    Kernel(
+        "gemm",
+        "fq4_w4a8_wmma_gemm",
+        "fractional_q4 W4A8 native iu8 WMMA GEMM (gs=256, per-group int8 acts)",
+        {
+            "dtype": "bf16",
+            "weight_dtype": "uint4_asym",
+            "group_size": 256,
+            "k_multiple": 256,
+        },
+        {"tile": "8 waves, 64x128/128x128, BK=64 swizzled LDS"},
     ),
 ]
 

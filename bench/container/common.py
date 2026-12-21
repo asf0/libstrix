@@ -145,6 +145,13 @@ class Server:
             sys.exit("set MODELS to the host directory holding the model folders")
         self.env["PORT"] = str(PORT)
         self.env.update(env or {})
+        cmd = recipe_command(recipe)
+        self.mistral_tokenizer = "--tokenizer-mode=mistral" in cmd or any(
+            cmd[i : i + 2] == ["--tokenizer-mode", "mistral"] for i in range(len(cmd) - 1)
+        )
+        self.has_reasoning_parser = any(
+            t == "--reasoning-parser" or t.startswith("--reasoning-parser=") for t in cmd
+        )
         self.base = f"http://127.0.0.1:{PORT}"
         self.model = ""
 
@@ -256,9 +263,15 @@ class Server:
             "messages": [{"role": "user", "content": content}],
             "max_tokens": max_tokens,
             **({} if recipe_sampling else self.GREEDY),
-            "chat_template_kwargs": {"enable_thinking": thinking},
-            **extra,
         }
+        if self.mistral_tokenizer:
+            # Mistral tokenizers reject chat_template / chat_template_kwargs (HTTP 400);
+            # thinking intensity is selected via `reasoning_effort` instead.
+            if self.has_reasoning_parser and "reasoning_effort" not in extra:
+                body["reasoning_effort"] = "high" if thinking else "low"
+        else:
+            body["chat_template_kwargs"] = {"enable_thinking": thinking}
+        body.update(extra)
         return self.post("/v1/chat/completions", body)
 
     def embed(self, inputs, **extra) -> dict:

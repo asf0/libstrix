@@ -619,8 +619,10 @@ attn_prefill_kernel(
   } else if (REL && valid) {
     // out = o / l * sigmoid(gate) * sigmoid(lse - sink), lse natural-log.
     const int64_t token = q0 + my_q;
-    const float inv = 1.f / l_run;
-    const float lse = (m_run + __log2f(l_run)) * 0.6931471805599453f;
+    // l == 0 (no visible key): skip the divide and log2f; the row zeroes.
+    const float inv = l_run > 0.f ? 1.f / l_run : 0.f;
+    const float lse =
+        l_run > 0.f ? (m_run + __log2f(l_run)) * 0.6931471805599453f : 0.f;
     const float snk = bf16_lo(tsink[token * ss_t + h]);
     const float g_sink = 1.f / (1.f + __builtin_amdgcn_exp2f((snk - lse) * 1.4426950408889634f));
     const uint16_t* grow = gate + token * sg_t + h * kHD;
@@ -641,7 +643,8 @@ attn_prefill_kernel(
       }
     }
   } else if (valid) {
-    float inv = 1.f / l_run;
+    // l == 0 (no visible key): the row is zero rather than NaN.
+    float inv = l_run > 0.f ? 1.f / l_run : 0.f;
     if (sinks != nullptr) {
       // The sink is one more logit (natural-log units, unscaled) in the
       // softmax: fold it into the final max and sum.
@@ -833,9 +836,13 @@ void attn_prefill_bf16(torch::Tensor& out, const torch::Tensor& q,
   /* Gemma-4 full layers: four waves per head, all eight heads of a KV head per */  \
   /* block, so each K/V tile is staged once. */                                     \
   else if STRIX_TILE(512, 8, _Float16, 8, 16, 1, 16, 8, 16, Q8)                     \
+  /* Nemotron-3.5-Bolt / Gemma-4-E4B full layers (D=512, GQA=4). */                 \
+  else if STRIX_TILE(512, 4, _Float16, 4, 16, 1, 16, 4, 16, Q8)                     \
   /* Gemma-4 sliding layers: only two heads share a KV head, so four query tiles */ \
   /* share the staged K/V tile. */                                                  \
   else if STRIX_TILE(256, 2, _Float16, 2, 16, 4, 16, 2, 16, Q8)                     \
+  /* Nemotron-3.5-Bolt / Gemma-4-E4B sliding layers (D=256, GQA=4). */              \
+  else if STRIX_TILE(256, 4, _Float16, 4, 16, 2, 16, 4, 16, Q8)                     \
   /* LFM2.5 */                                                                      \
   else if STRIX_TILE(64, 4, float, 4, 64, 4, 32, 2, 32, Q8)                         \
   /* DFlash drafts: 32 query / 8 KV heads, 2048-key window; packed blocks of 4 */ \
@@ -846,7 +853,7 @@ void attn_prefill_bf16(torch::Tensor& out, const torch::Tensor& q,
   /* Muse-Glimmer: BN 16 fits the 192 VGPRs of a 16-wave block, BN 32 does not. */  \
   else if STRIX_TILE(128, 16, float, 16, 16, 1, 16, 16, 16, Q8)                     \
   else TORCH_CHECK(false, "attn_prefill_bf16: head_dim ", d, " GQA ", g,       \
-                   " not built (64: 4; 128: 4, 8, 16; 256: 2, 6, 8; 512: 8)")
+                   " not built (64: 4; 128: 4, 8, 16; 256: 2, 4, 6, 8; 512: 4, 8)")
   if (q8) {
     STRIX_TILES(true);
   } else {

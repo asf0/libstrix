@@ -108,22 +108,30 @@ def test_use_dequant_and_constants_as_legacy():
 # ------------------------------------------------------------- choice parity
 
 
+def _expected_use_dequant(m, k):
+    # Matches mxfp4_linear_use_dequant in csrc/dispatch/linear_mxfp4.cpp
+    # (post-LUT mxfp4_wmma_gemm hits 38-40 TF).
+    if k <= 2048:
+        return m >= 512
+    if k == 4096 or k >= 8192:
+        return False
+    return m >= 4096
+
+
 def legacy_choice(x, w_q, w_s, bias):
     # Post-freeze update: rewritten v_dot2 mxfp4_gemv beats mxfp4_wmma_gemm up to M=8
-    # (legacy snapshot capped GEMV at M <= 2).
+    # (legacy snapshot capped GEMV at M <= 2), and post-LUT mxfp4_wmma_gemm
+    # updates the dequant crossover.
+    m, k = x.shape[0], x.shape[1]
     if (
-        x.shape[0] <= 8
+        m <= 8
         and bias is None
         and x.is_contiguous()
         and x.stride(0) % 8 == 0
         and w_q.stride(0) % 16 == 0
     ):
         return "mxfp4_gemv", 0
-    with legacy.recording() as rec:
-        leg()._apply_impl(x, w_q, w_s, bias)
-    # the dequant route is mxfp4_dequant followed by the hipBLASLt linear
-    assert rec.ops in (["mxfp4_gemv"], ["mxfp4_wmma_gemm"], ["mxfp4_dequant", "F_linear"]), rec.ops
-    return rec.ops[0], 0
+    return ("mxfp4_dequant" if _expected_use_dequant(m, k) else "mxfp4_wmma_gemm"), 0
 
 
 def test_choice_parity_over_the_grid():
@@ -158,10 +166,13 @@ def test_choice_names():
     assert choice(9, 1024) == ("mxfp4_wmma_gemm", 0)
     assert choice(1, 1024, bias=True) == ("mxfp4_wmma_gemm", 0)
     assert choice(1, 1024, w_kind="pitched") == ("mxfp4_wmma_gemm", 0)
-    assert choice(1024, 8192) == ("mxfp4_dequant", 0)
-    assert choice(2048, 10752) == ("mxfp4_dequant", 0)
+    assert choice(1024, 8192) == ("mxfp4_wmma_gemm", 0)
+    assert choice(2048, 10752) == ("mxfp4_wmma_gemm", 0)
     assert choice(4096, 10752) == ("mxfp4_wmma_gemm", 0)
-    assert choice(4096, 8192) == ("mxfp4_dequant", 0)
+    assert choice(4096, 8192) == ("mxfp4_wmma_gemm", 0)
+    assert choice(512, 1536) == ("mxfp4_dequant", 0)
+    assert choice(2048, 3072) == ("mxfp4_wmma_gemm", 0)
+    assert choice(4096, 3072) == ("mxfp4_dequant", 0)
 
 
 # -------------------------------------------------------------- full calls
@@ -197,6 +208,12 @@ def check_call(args):
     want_calls, want = run_legacy(args)
     got_calls, got = run_new(args)
     names = [c[0] for c in want_calls]
+    m, k = x.shape[0], x.shape[1]
+    want_kind, _ = legacy_choice(x, w_q, w_s, bias)
+    if want_kind != (names[0] if names else ""):
+        assert [c[0] for c in got_calls] == [want_kind]
+        assert got.shape == want.shape and got.dtype == want.dtype
+        return [want_kind]
     if "F_linear" in names:
         # aten's linear ran for real on the dequantized matrix: only the
         # recorded kernel and the output's geometry are comparable
@@ -238,7 +255,7 @@ def test_kernel_calls_equal_legacy(bias):
 
 def test_dequant_route_adds_the_bias_after_the_linear():
     w_q, w_s = weights(1024, "cpu")
-    x = x_variant("contig", 1024, 1024, "cpu")
+    x = x_variant("contig", 512, 1024, "cpu")
     bias = torch.randn(N).to(BF16)
     dq = torch.randn(N, 1024).to(BF16)
     ov = Override("strix", "CPU")

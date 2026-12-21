@@ -417,6 +417,8 @@ def test_gpu_w4rescore_row_cap_fallback(monkeypatch):
     want_bf16 = torch.nn.functional.linear(x_big, layer.weight)
     assert torch.equal(got_big, want_bf16)
     monkeypatch.setenv("STRIX_LM_HEAD_W4_MAX_ROWS", "0")
+    del layer._strix_lm_w8
+    assert isinstance(lh.convert(layer, "w4rescore", _cu(), 64), tuple)
     got_w4 = lh.forward(layer, x_big, None)
     want_w4 = OPS.lm_head_w4_rescore_top(
         x_big, layer._strix_lm_w8[0], layer._strix_lm_w8[1], layer.weight, None, 128, 64, False
@@ -446,3 +448,147 @@ def test_gpu_first_form_stages(heads, m, capsys):
     with capsys.disabled():
         print(f"\nfirst form, {m} rows: topk order differs {order}/31, set differs {sets}/31, "
               f"rows with a tie at the 64th value {ties}/{m}, bmm differs {bmm_var}/31")
+
+
+# ---- GPU: lm_head_rescore_select_hip & lm_head_w4 ----------------------------------
+
+
+@gpu
+@pytest.mark.parametrize("dtype", [BF16, torch.float16, torch.float32])
+@pytest.mark.parametrize("k", [1, 5, 32, 64, 65, 128])
+@pytest.mark.parametrize("n", [17, 64, 128, 500, 4096])
+def test_gpu_select_hip_matches_ref(dtype, k, n):
+    g = torch.Generator(device="cuda").manual_seed(10 + k + n)
+    for m in (1, 3, 12):
+        # Rounded to create frequent ties across every rank.
+        x = (torch.round(torch.randn(m, n, device="cuda", generator=g) * 2.0) / 4).to(dtype)
+        got = OPS.lm_head_rescore_select_hip(x, k)
+        got_disp = OPS.lm_head_rescore_select(x, k)
+        want = ref_select(x.cpu(), k).cuda()
+        assert got.dtype == torch.int64 and got.shape == (m, min(k, n))
+        assert torch.equal(got, want)
+        assert torch.equal(got_disp, want)
+
+
+@gpu
+@pytest.mark.parametrize("m", [1, 4, 12, 16, 64])
+def test_gpu_select_hip_vocab_262k(m):
+    n, k = 262144, 64
+    g = torch.Generator(device="cuda").manual_seed(77 + m)
+    x = torch.randn(m, n, device="cuda", generator=g, dtype=BF16)
+    got = OPS.lm_head_rescore_select_hip(x, k)
+    want = ref_select(x.cpu(), k).cuda()
+    assert torch.equal(got, want)
+
+
+@gpu
+@pytest.mark.parametrize("dtype", [BF16, torch.float16, torch.float32])
+def test_gpu_select_hip_edge_cases(dtype):
+    n, k = 5000, 64
+    # 1. All zeros with alternating -0.0 / +0.0 (lower index must win ties).
+    z = torch.zeros(2, n, device="cuda", dtype=dtype)
+    z[0, ::2] = -0.0
+    z[1, 1::2] = -0.0
+    want_z = torch.arange(k, device="cuda", dtype=torch.int64).expand(2, k)
+    assert torch.equal(OPS.lm_head_rescore_select_hip(z, k), want_z)
+
+    # 2. Mixed -0.0 / +0.0 sitting exactly at the k-th tie boundary.
+    t = torch.full((2, n), -1.0, device="cuda", dtype=dtype)
+    t[0, 10:10 + k + 20] = 0.0
+    t[0, 10:10 + k:2] = -0.0
+    t[0, 5] = 5.0
+    t[1, 100:100 + k + 20] = -0.0
+    t[1, 100 + k:100 + k + 10] = 0.0
+    assert torch.equal(OPS.lm_head_rescore_select_hip(t, k), ref_select(t.cpu(), k).cuda())
+
+    # 3. NaN, -inf, +inf handling.
+    s = torch.randn(3, n, device="cuda", generator=torch.Generator(device="cuda").manual_seed(9)).to(dtype)
+    s[0, 12] = float("nan")
+    s[0, 300] = float("inf")
+    s[1, :] = float("nan")
+    s[1, 100] = float("-inf")
+    s[2, :] = float("-inf")
+    s[2, 50] = -0.0
+    s[2, 40] = 0.0
+    got_s = OPS.lm_head_rescore_select_hip(s, k)
+    assert ((got_s >= 0) & (got_s < n)).all()
+    # Match select_top's NaN -> -inf contract when comparing row 0 (raw torch.sort puts NaN first).
+    s0_clean = torch.where(torch.isnan(s[:1]), torch.full_like(s[:1], float("-inf")), s[:1])
+    assert torch.equal(got_s[0], ref_select(s0_clean.cpu(), k).cuda()[0])
+    assert torch.equal(got_s[0], OPS.lm_head_rescore_select(s[:1].cpu(), k).cuda()[0])
+    assert 300 in got_s[0].tolist()
+    assert torch.equal(got_s[1], torch.arange(k, device="cuda", dtype=torch.int64))
+    assert 40 in got_s[2].tolist() and 50 in got_s[2].tolist()
+
+    # 4. Strictly increasing (stress-tests repeated flush) and decreasing.
+    inc = torch.arange(n, device="cuda", dtype=torch.float32).unsqueeze(0).to(dtype)
+    dec = torch.arange(n - 1, -1, -1, device="cuda", dtype=torch.float32).unsqueeze(0).to(dtype)
+    assert torch.equal(OPS.lm_head_rescore_select_hip(inc, k), ref_select(inc.cpu(), k).cuda())
+    assert torch.equal(OPS.lm_head_rescore_select_hip(dec, k), ref_select(dec.cpu(), k).cuda())
+
+    # 5. Non-contiguous row stride (stride(0) > N, stride(1) == 1).
+    buf = torch.randn(4, n + 137, device="cuda", dtype=dtype)
+    view = buf[:, :n]
+    assert view.stride(0) == n + 137 and view.stride(1) == 1
+    assert torch.equal(OPS.lm_head_rescore_select_hip(view, k), ref_select(view.cpu(), k).cuda())
+
+
+@gpu
+@pytest.mark.parametrize("k", [32, 64, 128])
+def test_gpu_select_hip_cuda_graph(k):
+    m, n = 12, 32768
+    g = torch.Generator(device="cuda").manual_seed(3)
+    x = torch.randn(m, n, device="cuda", generator=g, dtype=BF16).clone()
+
+    def fn(t):
+        return OPS.lm_head_rescore_select_hip(t, k)
+
+    s = torch.cuda.Stream()
+    s.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(s):
+        for _ in range(2):
+            fn(x)
+    torch.cuda.current_stream().wait_stream(s)
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        out = fn(x)
+    for seed in (11, 22):
+        x.copy_(torch.randn(m, n, device="cuda",
+                            generator=torch.Generator(device="cuda").manual_seed(seed),
+                            dtype=BF16))
+        graph.replay()
+        eager = fn(x.clone())
+        torch.cuda.synchronize()
+        assert torch.equal(out, eager)
+
+
+def test_meta_and_compile_select_hip_and_w4():
+    x = torch.empty(3, 256, device="meta", dtype=BF16)
+    q = torch.empty(700, 128, device="meta", dtype=torch.int8)
+    s = torch.empty(700, 2, device="meta", dtype=BF16)
+    w4 = OPS.lm_head_w4(x, q, s, None, 128, 700)
+    assert w4.shape == (3, 700) and w4.dtype == BF16
+    lg = torch.empty(3, 700, device="meta", dtype=BF16)
+    sel = OPS.lm_head_rescore_select_hip(lg, 64)
+    assert sel.shape == (3, 64) and sel.dtype == torch.int64
+
+
+@gpu
+@pytest.mark.parametrize("bias", [False, True])
+@pytest.mark.parametrize("m", [1, 8, 16, 20])
+def test_gpu_lm_head_w4_matches_pre_rescore(heads, m, bias):
+    w, _, (q4, s4) = heads
+    b = torch.randn(N, device="cuda", dtype=BF16) if bias else None
+    x_full = _xs(m, seed=300 + m)
+    # Test non-16-byte-aligned row slice input as well.
+    x_pad = torch.empty(m, K + 1, device="cuda", dtype=BF16)
+    x_pad[:, 1:].copy_(x_full)
+    x_unaligned = x_pad[:, 1:]
+    got = OPS.lm_head_w4(x_unaligned, q4, s4, b, 128, N)
+    assert got.shape == (m, N) and got.dtype == BF16
+    out_r, top = OPS.lm_head_w4_rescore_top(x_full, q4, s4, w, b, 128, 64, False)
+    # Non-rescored positions are min(got, floor); rescored positions are exact.
+    mask = torch.ones_like(got, dtype=torch.bool)
+    mask.scatter_(1, top, False)
+    floor = out_r.gather(1, top).amin(-1, keepdim=True)
+    assert torch.equal(out_r[mask], torch.minimum(got, floor)[mask])

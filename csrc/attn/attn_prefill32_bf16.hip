@@ -42,6 +42,7 @@ __global__ __launch_bounds__(HPB * 8 * kWave) __attribute__((amdgpu_waves_per_eu
   constexpr int NS = BN / 16;                 // 16-key subtiles per step
   static_assert(D == 512, "prototype is D=512 only");
   static_assert(HPB <= 2, "per-head LDS buffers allow two heads per block");
+  static_assert(NS == 1, "one 16-key subtile per step: s_x and s_p hold it");
 
   __shared__ __attribute__((aligned(16))) uint16_t s_k[BN * kPK];
   __shared__ __attribute__((aligned(16))) uint16_t s_vt[kHD * kPV];
@@ -79,9 +80,12 @@ __global__ __launch_bounds__(HPB * 8 * kWave) __attribute__((amdgpu_waves_per_eu
   // This warp's Q^T fragments: column tile ct, D-slice ds.
   bf16x16 qf[kHW / 16];
   {
-    const int mr = min(lo, max(rows_c[ct], 1) - 1);
-    const uint16_t* qrow =
-        q + int64_t(q0 + local0 + ct * p32_kBM + mr) * sq_t + h * sq_h + ds * kHW;
+    // A column tile past this group's last query row (a short final tile)
+    // reads its last real row rather than the next request's, and an empty
+    // tile reads the group's last row: only real rows are stored back.
+    const int qrow_tok =
+        rows_c[ct] > 0 ? (local0 + ct * p32_kBM + min(lo, rows_c[ct] - 1)) : (q_len - 1);
+    const uint16_t* qrow = q + int64_t(q0 + qrow_tok) * sq_t + h * sq_h + ds * kHW;
 #pragma unroll
     for (int kk = 0; kk < kHW / 16; ++kk)
       qf[kk] = load_frag_bf16(qrow + kk * 16, 0, 0);
@@ -101,7 +105,7 @@ __global__ __launch_bounds__(HPB * 8 * kWave) __attribute__((amdgpu_waves_per_eu
       s_alpha[head_in_block][c][lo] = 1.f;
     }
   }
-  __syncthreads();
+  strix::barrier();
 
   constexpr int kChunks = BN * kHD / 8;  // 16-byte K chunks and V chunks
   constexpr int kLoads = (kChunks + kThreads - 1) / kThreads;
@@ -153,7 +157,7 @@ __global__ __launch_bounds__(HPB * 8 * kWave) __attribute__((amdgpu_waves_per_eu
   for (int step = 0; step < n_steps; ++step) {
     const int k0 = k_begin + step * BN;
     STRIX_FETCH32(k0)
-    __syncthreads();
+    strix::barrier();
 #pragma unroll
     for (int i = 0; i < kLoads; ++i) {
       const int ch = tid + i * kThreads;
@@ -173,7 +177,7 @@ __global__ __launch_bounds__(HPB * 8 * kWave) __attribute__((amdgpu_waves_per_eu
         }
       }
     }
-    __syncthreads();
+    strix::barrier();
 
     // Score: this warp's column tile over its D-slice.
     f32x8 s[NS];
@@ -194,7 +198,7 @@ __global__ __launch_bounds__(HPB * 8 * kWave) __attribute__((amdgpu_waves_per_eu
       for (int e = 0; e < 8; ++e)
         s_x[head_in_block][ct][ds][lane][e] =
             static_cast<uint16_t>(pack_bf16x2(s[j][e], 0.f) & 0xffffu);
-    __syncthreads();
+    strix::barrier();
 
     // Softmax owner: the ds == 0 warp of this column tile.
     if (ds == 0) {
@@ -238,7 +242,7 @@ __global__ __launch_bounds__(HPB * 8 * kWave) __attribute__((amdgpu_waves_per_eu
       s_alpha[head_in_block][ct][lo] = alpha;
       s_m[head_in_block][ct][lo] = m_new;
     }
-    __syncthreads();
+    strix::barrier();
 
     // PV: every warp covers its V slice for both column tiles.
 #pragma unroll
@@ -266,7 +270,8 @@ __global__ __launch_bounds__(HPB * 8 * kWave) __attribute__((amdgpu_waves_per_eu
 #pragma unroll
   for (int c = 0; c < NCT; ++c) {
     if (lo >= rows_c[c]) continue;
-    const float inv = 1.f / s_l[head_in_block][c][lo];
+    // l == 0: no visible key, no weight to divide by (the row is unwritten).
+    const float inv = s_l[head_in_block][c][lo] > 0.f ? 1.f / s_l[head_in_block][c][lo] : 0.f;
     uint16_t* orow =
         out + int64_t(q0 + local0 + c * p32_kBM + lo) * so_t + h * so_h;
 #pragma unroll

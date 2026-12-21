@@ -64,8 +64,10 @@ __global__ __launch_bounds__(D) void attn_split_reduce_kernel(
     acc *= a;
     l = l * a + exp2f(s2 - m_fin);
   }
+  // l == 0: every segment saw no key, so there is no weight to normalize by
+  // (acc / l would be 0 / 0); the row is zero.
   out[blockIdx.x * so_t + blockIdx.y * so_h + threadIdx.x] =
-      static_cast<uint16_t>(pack_bf16x2(acc / l, 0.f) & 0xffffu);
+      static_cast<uint16_t>(pack_bf16x2(l > 0.f ? acc / l : 0.f, 0.f) & 0xffffu);
 }
 
 inline void launch_attn_split_reduce(int64_t d, dim3 grid, hipStream_t stream,

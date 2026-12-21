@@ -2,7 +2,7 @@
 """CPU gate / rebind / disable tests and GPU parity tests for Gemma-4 MoE
 routing (C12):
   - strix::gemma4_routing_bf16 (csrc/moe/gemma4_routing_bf16.hip)
-  - python/strix_vllm/gemma4_routing.py plugin wrapper and STRIX_DISABLE gate
+  - python/strix_vllm/models/gemma4/routing.py plugin wrapper and STRIX_DISABLE gate
 
 CPU tests run anywhere:
     python -m pytest tests/test_gemma4_routing.py -q -k "not gpu"
@@ -21,7 +21,7 @@ import pytest
 import torch
 
 import strix
-import strix_vllm.gemma4_routing as gr
+import strix_vllm.models.gemma4.routing as gr
 
 
 def _gpu_available() -> bool:

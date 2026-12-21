@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # ruff: noqa: B023  (the timed closures run inside their loop iteration)
-"""Hyper-connection combine_and_mix (strix_vllm/qwen4_exp.py) per site and row
+"""Hyper-connection combine_and_mix (strix_vllm/models/qwen4/exp.py) per site and row
 count: the op as served (vllm.strix_hc_combine_and_mix: hc_dec_mix at 1-8
 rows, hc_prefill_mix_bf16 from STRIX_HC_PF_MIN_ROWS rows, the chain between)
 against the chain it replaces (strix_hc_combine_norm, the down linear on
@@ -88,7 +88,8 @@ def _weights(c, low, nd, seed):
 
 
 def main() -> None:
-    from strix_vllm import dense_w8, qwen4_exp
+    from strix_vllm import dense_w8
+    from strix_vllm.models.qwen4 import exp as qwen4_exp
 
     ap = argparse.ArgumentParser()
     ap.add_argument("--sites", default=",".join(SITES))

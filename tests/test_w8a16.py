@@ -63,6 +63,31 @@ def test_w8_skinny_6_to_8_rows(n, k, m, group_size):
     )
 
 
+# bf16 activations past the fp16 range: the kernel stages them in LDS in their
+# own dtype and dots them with v_dot2_f32_bf16, where it used to round every
+# activation through fp16 (1e5 -> Inf, every logit garbage). Finite, and the
+# fp32 reference on the same bf16 inputs still matches.
+@pytest.mark.parametrize("n,k", [(256, 1024), (5120, 17408)])
+@pytest.mark.parametrize("m", [1, 2, 5, 8])
+@pytest.mark.parametrize("group_size", [0, 128])
+def test_w8_skinny_bf16_past_fp16_range(n, k, m, group_size):
+    torch.manual_seed(0)
+    x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16).mul_(100000.0)
+    assert x.abs().amax().item() > 65504.0  # past the fp16 max
+    w_u8 = torch.randint(0, 256, (n, k), device="cuda", dtype=torch.uint8)
+    g = k // group_size if group_size else 1
+    s = (torch.rand(n, g, device="cuda") * 0.01).to(torch.bfloat16)
+    if group_size == 0:
+        s = s.reshape(n)
+    out = torch.ops.strix.w8a16_skinny_gemm(w_u8, x, s, None, 40, group_size)
+    assert out.dtype == torch.bfloat16 and torch.isfinite(out).all()
+    ref = reference(x, w_u8, s, group_size)  # fp32, exact weights
+    assert torch.isfinite(ref).all()
+    torch.testing.assert_close(
+        out.float() / ref.abs().amax(), ref / ref.abs().amax(), rtol=0, atol=3e-2
+    )
+
+
 def test_w8_skinny_rejects_more_than_8_rows():
     x = torch.randn(9, 256, device="cuda", dtype=torch.bfloat16)
     w_u8 = torch.randint(0, 256, (128, 256), device="cuda", dtype=torch.uint8)

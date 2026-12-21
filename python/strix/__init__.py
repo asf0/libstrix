@@ -7,7 +7,7 @@ from pathlib import Path
 import torch
 
 # What this Python expects of _C.so: csrc/dispatch/common.h STRIX_ABI_VERSION.
-_ABI_VERSION = 12
+_ABI_VERSION = 19
 
 
 def _load_c():

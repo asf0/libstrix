@@ -226,8 +226,15 @@ __device__ __forceinline__ uint4 bf16x8_to_f16x8(uint4 v) {
 // 16 e4m3 bytes and their e8m0 scale byte -> 16 fp16.
 __device__ __forceinline__ void unpack_mxfp8_16(uint4 w, uint32_t scale_byte, uint4& o0,
                                                 uint4& o1) {
-  const uint32_t mult = (scale_byte - 104u) << 10;  // fp16 2^(s - 127 + 8)
+  // Fast fp16 path only where 2^(scale_byte - 119) is a normal fp16 (105..134);
+  // other scale bytes (e8m0 subnormals, large exponents, NaN) take the fp32
+  // path, whose unsigned math cannot wrap into a wrong exponent.
+  const bool fast = scale_byte >= 105u && scale_byte <= 134u;
+  const uint32_t mult = fast ? ((scale_byte - 104u) << 10) : 0u;  // fp16 2^(s - 127 + 8)
   const uint32_t mult_pk = mult | (mult << 16);
+  const float fallback_scale =
+      fast ? 0.f
+           : (256.f * __uint_as_float(scale_byte == 255u ? 0x7FC00000u : (scale_byte << 23)));
   const uint32_t words[4] = {w.x, w.y, w.z, w.w};
   uint32_t dst[8];
 #pragma unroll
@@ -249,9 +256,21 @@ __device__ __forceinline__ void unpack_mxfp8_16(uint4 w, uint32_t scale_byte, ui
       const uint32_t x = h ? hi : lo;
       const uint32_t bits = ((x & 0x007F007Fu) << 7) | ((x & 0x00800080u) << 8);
 #endif
-      uint32_t scaled;
-      asm("v_pk_mul_f16 %0, %1, %2" : "=v"(scaled) : "v"(bits), "v"(mult_pk));
-      dst[i * 2 + h] = scaled;
+      if (fast) {
+        uint32_t scaled;
+        asm("v_pk_mul_f16 %0, %1, %2" : "=v"(scaled) : "v"(bits), "v"(mult_pk));
+        dst[i * 2 + h] = scaled;
+      } else {
+        const float f0 = static_cast<float>(
+                             __builtin_bit_cast(_Float16, static_cast<uint16_t>(bits & 0xFFFFu))) *
+                         fallback_scale;
+        const float f1 = static_cast<float>(
+                             __builtin_bit_cast(_Float16, static_cast<uint16_t>(bits >> 16))) *
+                         fallback_scale;
+        const uint16_t h0 = __builtin_bit_cast(uint16_t, static_cast<_Float16>(f0));
+        const uint16_t h1 = __builtin_bit_cast(uint16_t, static_cast<_Float16>(f1));
+        dst[i * 2 + h] = static_cast<uint32_t>(h0) | (static_cast<uint32_t>(h1) << 16);
+      }
     }
   }
   o0 = make_uint4(dst[0], dst[1], dst[2], dst[3]);

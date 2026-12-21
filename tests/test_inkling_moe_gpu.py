@@ -40,7 +40,7 @@ def _eq(a, b, what=""):
 
 @pytest.fixture(scope="module")
 def mods():
-    from strix_vllm import inkling2_moe as live
+    from strix_vllm.models.inkling2 import moe as live
 
     return types.SimpleNamespace(live=live, legacy=None)
 
@@ -62,7 +62,7 @@ def _e4m3_codes(shape, g):
 
 @pytest.fixture(scope="module")
 def nvfp4():
-    from strix_vllm.inkling2_moe import pretile_nvfp4
+    from strix_vllm.models.inkling2.moe import pretile_nvfp4
 
     g = torch.Generator(device=DEV).manual_seed(11)
     w = {}
@@ -108,7 +108,7 @@ def _x(tokens, seed=0):
 
 
 def _ws():
-    from strix_vllm.inkling2_moe import hip_workspace
+    from strix_vllm.models.inkling2.moe import hip_workspace
 
     return hip_workspace(torch.device(DEV, torch.cuda.current_device()))
 
@@ -432,7 +432,7 @@ def _layer(fmt, gate, w):
 
 
 def _hip_layer(layer, x, monkeypatch, disable=""):
-    from strix_vllm import inkling2_moe
+    from strix_vllm.models.inkling2 import moe as inkling2_moe
 
     # The decode megakernel is opt-in; `disable="inkling2_moe_decode"` gives the pieces.
     monkeypatch.setenv("STRIX_ENABLE", "inkling2_moe_decode")

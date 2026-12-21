@@ -14,7 +14,7 @@
 # The KV cache is int8 (int8_per_token_head): the Inkling 2 attention has no
 # int8 path in the port's own kernels, so this dtype is the libstrix plugin's
 # (the startup fails without its kernels).
-# GPU_UTIL is 0.75: see docs/docker.md for the memory numbers.
+# GPU_UTIL defaults to 0.80: see docs/docker.md for the memory numbers.
 #
 # MAX_BATCHED_TOKENS is 8192: prefill 2,573 / 2,686 / 2,404 tok/s at 2.7k /
 # 10.8k / 43k prompts against 2,301 / 2,488 / 2,269 at 2048 (same image).
@@ -43,7 +43,7 @@ services:
       - /models/Inkling-2-Mini
       - '--speculative-config={"method": "dflash", "model": "/models/Inkling-2-Mini-DFlash2", "num_speculative_tokens": ${SPEC_TOKENS:-7}}'
       - --kv-cache-dtype=int8_per_token_head
-      - --gpu-memory-utilization=${GPU_UTIL:-0.75}
+      - --gpu-memory-utilization=${GPU_UTIL:-0.80}
       - --max-model-len=${MAX_MODEL_LEN:-131072}
       - --max-num-batched-tokens=${MAX_BATCHED_TOKENS:-8192}
       - --max-num-seqs=${MAX_NUM_SEQS:-8}

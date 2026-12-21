@@ -21,7 +21,7 @@ from torch import nn
 
 pytest.importorskip("vllm.models.raon1_mini.amd.model")
 
-from strix_vllm import raon1_mini
+from strix_vllm.models.raon1 import mini as raon1_mini
 from vllm.models.raon1_mini.amd import model as fork
 from vllm.models.raon1_mini.amd.mhc import RaonMHC, mhc_aggregate, mhc_mix
 

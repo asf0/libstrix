@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Raon-1-mini's NPU sites on the device: the frozen Python version
 (tests/legacy_npu/raon1_npu.py on the frozen ctypes npu.py and libstrix_npu.so)
-and torch.classes.strix.NpuRaon (strix_vllm.raon1_npu on the runtime in
+and torch.classes.strix.NpuRaon (strix_vllm.models.raon1.npu on the runtime in
 strix._C), opened one after the other on the same layers and fed the same
 rows, compared bitwise.
 
@@ -35,7 +35,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 sys.path.insert(0, str(Path(__file__).resolve().parents[2] / "tests"))
 from npu_port_check import compare, legacy_module  # noqa: E402
 from npu_proj import igpu_pci, make_x  # noqa: E402
-from strix_vllm import npu, raon1_npu  # noqa: E402
+from strix_vllm import npu  # noqa: E402
+from strix_vllm.models.raon1 import npu as raon1_npu  # noqa: E402
 
 K = npu.K
 IN_PROJ = ("q_proj", "k_proj", "v_proj", "g_proj", "f_a_proj", "b_proj", "rda_w_proj")

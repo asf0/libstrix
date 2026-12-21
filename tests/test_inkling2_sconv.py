@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""Inkling 2 short_conv (strix::inkling2_sconv_bf16 and strix_vllm.inkling2_sconv):
+"""Inkling 2 short_conv (strix::inkling2_sconv_bf16 and strix_vllm.models.inkling2.sconv):
 CPU gate, registry, and module-rebind tests plus GPU parity tests against the
 reference and vLLM's Triton `short_conv`, including packed multi-request batches,
 padding slots, residual aliasing, general widths W=1..8, and CUDA graphs."""
@@ -11,7 +11,7 @@ import pytest
 import torch
 
 import strix
-from strix_vllm import inkling2_sconv as isc
+from strix_vllm.models.inkling2 import sconv as isc
 
 try:
     _GPU = strix.is_supported_device()

@@ -28,15 +28,25 @@ services:
       - /dev/accel:/dev/accel
     environment:
       MTP: ${MTP:-0}
+      # A Qwen4Exp MTP draft head restricted to this many vocabulary rows
+      # (empty: the checkpoint's own mtp_draft_vocab_size).
+      MTP_VOCAB: ${MTP_VOCAB:-}
       SERVED_MODEL_NAME: ${SERVED_MODEL_NAME:-}
       STRIX_DISABLE: ${STRIX_DISABLE:-}
       STRIX_ENABLE: ${STRIX_ENABLE:-}
+      STRIX_DENSE_W8_MAX_GB: ${STRIX_DENSE_W8_MAX_GB:-}
+      # The --gpu-memory-utilization above which the NPU prefill path stays off
+      # (0.82 when empty; python/strix_vllm/npu.py).
+      STRIX_NPU_MAX_UTIL: ${STRIX_NPU_MAX_UTIL:-}
       # NPU prefill (python/strix_vllm/npu.py): the int16 C shift (empty: the
       # automatic one) and the saturation counter over that many chains.
       STRIX_NPU_SHIFT: ${STRIX_NPU_SHIFT:-}
       STRIX_NPU_DIAG: ${STRIX_NPU_DIAG:-}
       STRIX_NPU_QWEN4_MODE: ${STRIX_NPU_QWEN4_MODE:-}
       STRIX_NPU_RAON: ${STRIX_NPU_RAON:-}
+      STRIX_NPU_MISTRAL5: ${STRIX_NPU_MISTRAL5:-}
+      STRIX_NPU_MUSE: ${STRIX_NPU_MUSE:-}
+      STRIX_NPU_GATEUP_COLS: ${STRIX_NPU_GATEUP_COLS:-}
       # A/B switch: 0 runs the first version of the MoE weight-staging
       # kernels (csrc/moe/moe_v2.h).
       STRIX_MOE_STAGE_V2: ${STRIX_MOE_STAGE_V2:-}
@@ -72,6 +82,8 @@ services:
       # free GPU memory cap (0 = off); see entrypoint.sh.
       STRIX_MIN_AVAIL_GB: ${STRIX_MIN_AVAIL_GB:-9}
       STRIX_MIN_GPU_FREE_GB: ${STRIX_MIN_GPU_FREE_GB:-14}
+      # 0 disables auto-clamping --gpu-memory-utilization to fit the host's free GTT/RAM.
+      STRIX_AUTO_GPU_UTIL: ${STRIX_AUTO_GPU_UTIL:-}
       # 0 turns off the page-cache prefetch of the weights at startup
       # (docs/docker.md#startup).
       STRIX_PREFETCH: ${STRIX_PREFETCH:-}

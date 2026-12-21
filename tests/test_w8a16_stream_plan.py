@@ -58,12 +58,14 @@ def plan(tmp_path_factory):
 
 
 def v1_split(n, k, wgps=20, cfg=-1):
-    """The split-K rule of the v1 op as shipped (round 7): 128-column blocks."""
+    """The split-K rule of w8a16_stream_plan.h: 128-column blocks."""
     blocks = -(-n // 128)
     nst = -(-k // 128)
     forced = (cfg >> 1) & 7 if cfg >= 0 else 0
     if forced:
         return min(forced, 4, nst)
+    if blocks >= wgps and nst <= 12:
+        return 1
     best, best_num, best_den = 1, 0, 1
     for sp in range(1, 5):
         if sp > 1 and nst < 4 * sp:

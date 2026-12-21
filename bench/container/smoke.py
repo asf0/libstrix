@@ -34,8 +34,8 @@ from common import RECIPES, Server, parse_target, recipe_command, recipe_env
 # PLE offload, NPU prefill forced). The full tier stays the default so release
 # checks remain exhaustive. Not covered here: qwen4-35b-a3b.yaml's
 # piecewise-graph disk-PLE path (74.6 GiB weights; the full tier runs it).
-# qwen3.8-flash-next-dflash2 needs a usable XDNA2 NPU (it forces STRIX_ENABLE
-# =npu) and must not run under CACHE_TMPFS=1 (it drops /dev/accel).
+# qwen3.8-flash-next-dflash2 needs a usable XDNA2 NPU (auto-enabled at
+# GPU_UTIL=0.80).
 FAST_RECIPES = [
     "inkling-2-mini-dflash2.yaml",       # Inkling 2 Mini; DFlash2 draft
     "qwen4-35b-a3b-int4.yaml",           # Qwen4; Strix-W4-G16; MTP; NPU auto at GPU_UTIL 0.80
@@ -102,7 +102,11 @@ def npu_state(log: str, asked: bool) -> str:
     on = [ln for ln in lines if ln.startswith("libstrix: npu prefill on")]
     off = [ln for ln in lines if ln.startswith("libstrix: npu prefill off")]
     util_gate = [ln for ln in off if "leaves too little host memory" in ln]
-    no_weights = [ln for ln in off if "no bf16 GDN projection weights" in ln]
+    no_weights = [
+        ln for ln in off
+        if "no supported GDN projection weights" in ln
+        or "no eligible BF16/fq4 layers" in ln
+    ]
     if asked:
         if off:
             return f"FAIL: {off[0][:160]}"

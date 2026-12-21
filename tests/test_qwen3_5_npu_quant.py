@@ -12,7 +12,8 @@ import torch
 
 import strix
 from npu_fake_cpp import CppFake, cpp_fake_device
-from strix_vllm import npu, qwen3_5_npu as q35
+from strix_vllm import npu
+from strix_vllm.models.qwen3_5 import npu as q35
 
 
 @pytest.fixture(autouse=True)

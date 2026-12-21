@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # ruff: noqa: B023  (the timed closures run inside their loop iteration)
 """Raon-1-mini routed experts, checkpoint rows against the ktile layout
-(strix_vllm/raon1_moe_layout.py), one MoE layer of random MXFP8 experts
+(strix_vllm/models/raon1/moe_layout.py), one MoE layer of random MXFP8 experts
 (128, w13 2176 x 2560 with the SiTU epilogue, w2 2560 x 1088, scale bytes in
 the checkpoint's range):
 
@@ -33,7 +33,7 @@ from pathlib import Path
 
 import strix  # noqa: F401  (registers torch.ops.strix)
 import torch
-from strix_vllm import raon1_moe_layout as layout
+from strix_vllm.models.raon1 import moe_layout as layout
 
 PEAK_TFLOPS = 59.4
 FLOOR_GBS = 243.0
@@ -157,7 +157,7 @@ def bench_prefill(lengths, iters, rows_w, kt_w, scales, moe_lib) -> None:
 
 
 def bench_decode(shapes, iters, rows_w, kt_w, scales, dec_lib, noise) -> None:
-    from strix_vllm import raon1_mini_kernels as K
+    from strix_vllm.models.raon1 import kernels as K
 
     builtin = torch.ops.strix.raon_moe_mxfp8_decode
     side = _side_op(dec_lib, "raon_moe_mxfp8_decode")

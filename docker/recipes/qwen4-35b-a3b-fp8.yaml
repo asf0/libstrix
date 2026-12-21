@@ -18,6 +18,8 @@ services:
     environment:
       MTP: ${MTP:-2}
       HF_REPO: Qwen/Qwen4-35B-A3B-FP8
+      # Int4 LM head with exact bf16 top-K rescore (STRIX_LM_HEAD_W8=0 for bf16).
+      STRIX_LM_HEAD_W8: ${STRIX_LM_HEAD_W8:-w4rescore}
     command:
       - /models/Qwen4-35B-A3B-FP8
       # The checkpoint's own Qwen4Tokenizer (remote code, tiktoken); vLLM picks

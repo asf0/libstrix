@@ -68,7 +68,7 @@ every KV dtype's step budget.
 mHC (Raon_mHC, one site = one attention or MLP branch), one Timing per
 row count (sub_op "site"):
 
-    strix      what the plugin runs at a site boundary: strix_vllm.raon1_mini.
+    strix      what the plugin runs at a site boundary: strix_vllm.models.raon1.mini.
                mhc_post_pre (mhc_post_pre_bf16: the mix of the site before,
                then this site's route, aggregate and RMSNorm; one launch up to
                64 rows, the one-pass token kernel above) on the fork's RaonMHC
@@ -250,7 +250,7 @@ def _rda_vscale_plugin(kind: str):
     if disabled("raon1_rda_vscale"):
         return None, False, "raon1_rda_vscale off"
     try:
-        from strix_vllm import raon1_mini_kernels as K
+        from strix_vllm.models.raon1 import kernels as K
     except Exception as e:  # noqa: BLE001 - the plugin module needs the fork's ops
         return None, False, f"raon1_mini_kernels unavailable: {_err(e)}"
     import strix  # noqa: F401  (registers torch.ops.strix)
@@ -376,7 +376,7 @@ def _kda_chunk(geo: _Kda, rows: int, opts: Options) -> Timing:
             notes.append(f"stock unavailable: {_err(e)}")
         _timed(stock_launch, rows, opts, 1, t, notes, "stock")
 
-    # The strix KDA chunk kernel (raon1_prefill.py's kda_chunk swap).
+    # The strix KDA chunk kernel (models/raon1/prefill.py's kda_chunk swap).
     hit, reason = _registry(
         "kda_chunk", head_k=geo.dk, head_v=geo.dv, chunk=64, dtype="bf16", l2norm_in_kernel=True,
         lower_bound=geo.lower_bound is not None, state_dtype="fp32",
@@ -740,7 +740,7 @@ def _mla_cases(layers: list[Layer], opts: Options) -> Iterator[Timing]:
 
 
 def _mla_decode_plugin(geo: _Mla, qps: int):
-    """(strix_vllm.raon1_decode, None) when the plugin serves this absorbed
+    """(strix_vllm.models.raon1.decode, None) when the plugin serves this absorbed
     decode on mla_decode_bf16 (the Raon1MiniMLA layers' forward_mqa), else
     (None, reason)."""
     from strix_vllm import disabled
@@ -752,9 +752,9 @@ def _mla_decode_plugin(geo: _Mla, qps: int):
     if not hit:
         return None, f"mla_decode: {reason}"
     try:
-        from strix_vllm import raon1_decode
+        from strix_vllm.models.raon1 import decode as raon1_decode
     except Exception as e:  # noqa: BLE001
-        return None, f"strix_vllm.raon1_decode unavailable: {_err(e)}"
+        return None, f"strix_vllm.models.raon1.decode unavailable: {_err(e)}"
     if not raon1_decode.has_op():
         return None, "_C.so without mla_decode_bf16"
     return raon1_decode, None
@@ -1088,7 +1088,7 @@ def _mhc_site(geo: _Mhc, rows: int, opts: Options) -> list[Timing]:
     strix_launch = None
     try:
         from strix_vllm import disabled
-        from strix_vllm import raon1_mini as p
+        from strix_vllm.models.raon1 import mini as p
 
         if disabled("mhc"):
             notes.append("STRIX_DISABLE=mhc: the fork's torch RaonMHC")

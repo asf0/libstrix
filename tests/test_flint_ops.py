@@ -3,7 +3,7 @@
   - strix::flint_rms_norm_bf16 (rms_norm & in-place fused_add_rms_norm)
   - strix::flint_silu_and_mul_bf16
   - strix::flint_qk_norm_rope_bf16
-  - python/strix_vllm/flint_ops.py plugin wrappers and STRIX_DISABLE gates
+  - python/strix_vllm/models/flint/ops.py plugin wrappers and STRIX_DISABLE gates
 
 CPU tests run anywhere:
     python -m pytest tests/test_flint_ops.py -q -k "not gpu"
@@ -18,7 +18,7 @@ import types
 import pytest
 import torch
 
-import strix_vllm.flint_ops as fo
+import strix_vllm.models.flint.ops as fo
 
 EPS = 1e-6
 

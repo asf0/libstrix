@@ -1,7 +1,8 @@
 # Qwen3.8-27B Quark AWQ INT4 W4A16 + speculative decoding with the DFlash 2
 # draft (incoai/Qwen3.8-27B-DFlash2, mounted next to the target under
 # /models). SPEC_TOKENS sets the draft tokens per step (the draft's block
-# size minus one at most).
+# size minus one at most). Defaults to GPU_UTIL=0.80 so XDNA2 NPU prefill turns
+# on automatically where available (STRIX_DISABLE=npu to turn off).
 #
 #   docker compose -f qwen3.8-27b-awq-int4.yaml up -d
 #
@@ -24,7 +25,7 @@ services:
       - --mm-encoder-attn-backend=TRITON_ATTN
       - --attention-backend=TRITON_ATTN
       - --kv-cache-dtype=int8_per_token_head
-      - --gpu-memory-utilization=${GPU_UTIL:-0.85}
+      - --gpu-memory-utilization=${GPU_UTIL:-0.80}
       - --max-model-len=${MAX_MODEL_LEN:-262144}
       - --max-num-batched-tokens=${MAX_BATCHED_TOKENS:-8192}
       - --max-num-seqs=${MAX_NUM_SEQS:-8}

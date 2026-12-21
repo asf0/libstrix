@@ -7,7 +7,7 @@ reference that decodes the same bytes, and the MXFP8 port's bmm. Run inside the 
 import pytest
 import strix  # noqa: F401
 import torch
-from strix_vllm.inkling2_moe import pretile_nvfp4
+from strix_vllm.models.inkling2.moe import pretile_nvfp4
 from vllm.models.inkling2.amd.ops.triton_bmm import ExpertPlan, bmm
 
 
@@ -153,7 +153,7 @@ def test_bmm_mxfp8_decode_matches_reference(tile, rows, bf16_act, scale_lo):
 @pytest.mark.parametrize("tokens", [17, 300])
 @pytest.mark.parametrize("streams,broadcast", [(1, False), (3, True), (3, False)])
 def test_hip_loop_unfused_matches_pytorch(tokens, streams, broadcast):
-    from strix_vllm.inkling2_loop import blend_rms_norm, pair_rms_norm
+    from strix_vllm.models.inkling2.loop import blend_rms_norm, pair_rms_norm
 
     torch.manual_seed(0)
     dev = torch.device("cuda")

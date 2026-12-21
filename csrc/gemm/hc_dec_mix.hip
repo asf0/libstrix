@@ -208,7 +208,7 @@ __global__ __launch_bounds__(kHcThreads) void hc_dec_down_comb_kernel(
     const float t = group_sum(ss[m]);
     if (lane == 0) s_red[m][wave] = t;
   }
-  __syncthreads();
+  strix::barrier();
   float rr[M];
 #pragma unroll
   for (int m = 0; m < M; ++m) {
@@ -242,7 +242,7 @@ __global__ __launch_bounds__(kHcThreads) void hc_dec_down_comb_kernel(
       *p = make_uint4(h4[0], h4[1], h4[2], h4[3]);
     }
   }
-  __syncthreads();
+  strix::barrier();
   hc_down_dots<M>(part, wq, ws, s_x, C, ND, npass, row0, s, lane);
 }
 
@@ -289,7 +289,7 @@ __global__ __launch_bounds__(kHcThreads) void hc_dec_norm_kernel(
   }
   const float t = group_sum(ss);
   if (lane == 0) s_red[wave] = t;
-  __syncthreads();
+  strix::barrier();
   float tot = 0.f;
 #pragma unroll
   for (int w = 0; w < kHcThreads / kWave; ++w) tot += s_red[w];
@@ -352,7 +352,7 @@ __global__ __launch_bounds__(kHcThreads) void hc_dec_down_kernel(
         make_uint4(hc_f16x2_of_bf16x2(v.x), hc_f16x2_of_bf16x2(v.y), hc_f16x2_of_bf16x2(v.z),
                    hc_f16x2_of_bf16x2(v.w));
   }
-  __syncthreads();
+  strix::barrier();
 
   hc_down_dots<M>(part, wq, ws, s_x, C, ND, npass, row0, s, lane);
 }
@@ -429,7 +429,7 @@ __global__ __launch_bounds__(kHcThreads) void hc_dec_up_kernel(
       }
     }
   }
-  __syncthreads();
+  strix::barrier();
 
   float acc[8][M];
 #pragma unroll
@@ -460,7 +460,7 @@ __global__ __launch_bounds__(kHcThreads) void hc_dec_up_kernel(
       const float t = group_sum<16>(acc[i][m]);
       if (seg == 0) s_gate[wave][m][2 * i + half] = hc_round(t);
     }
-  __syncthreads();
+  strix::barrier();
   // Lane (m, j) mixes column h0 + j of row m over the four streams in order.
   if (lane < 4 * M) {
     const int m = lane / 4, j = lane % 4, h = h0 + j;

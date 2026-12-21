@@ -1,7 +1,7 @@
 # SPDX-License-Identifier: GPL-3.0-only
 # ruff: noqa: B023  (the timed closures run inside their loop iteration)
 """Raon-1-mini routed experts at decode / verify sizes: the plugin's decode
-paths (strix_vllm.raon1_mini_kernels: route, experts, combine) with the HIP
+paths (strix_vllm.models.raon1.kernels: route, experts, combine) with the HIP
 experts (strix::raon_moe_mxfp8_decode, "hip") and with the Triton
 per-(token, slot) GEMVs ("triton", <= 16 tokens), against the round-1 path
 (the fork's torch routing and layout on the Inkling2 expert kernels) and the
@@ -49,8 +49,8 @@ def _time(fn, iters: int) -> float:
 
 
 def main() -> None:
-    from strix_vllm import raon1_mini
-    from strix_vllm import raon1_mini_kernels as RK
+    from strix_vllm.models.raon1 import kernels as RK
+    from strix_vllm.models.raon1 import mini as raon1_mini
     from vllm.models.inkling2.amd.ops import triton_bmm
     from vllm.models.raon1_mini.amd.moe import Raon1MiniMoE
 

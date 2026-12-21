@@ -200,6 +200,14 @@ def _make_mixed_w4w8_moe_method_cls():
             assert not self.is_monolithic
             if layer.expert_map is not None:
                 raise RuntimeError("StrixMixedW4W8MoEMethod does not support expert_map")
+            if getattr(layer, "apply_router_weight_on_input", False):
+                raise RuntimeError(
+                    "StrixMixedW4W8MoEMethod does not support apply_router_weight_on_input"
+                )
+            if shared_experts is not None:
+                raise RuntimeError(
+                    "StrixMixedW4W8MoEMethod does not support shared_experts"
+                )
             if layer.activation != MoEActivation.SILU:
                 raise RuntimeError(
                     f"StrixMixedW4W8MoEMethod supports SILU activation only, got {layer.activation}"

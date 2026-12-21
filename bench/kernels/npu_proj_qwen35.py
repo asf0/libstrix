@@ -2,7 +2,7 @@
 """The Qwen3.8-27B (Qwen3_5) GDN projection on the NPU: two K halves, two chains.
 
 One layer's `in_proj_qkvz` + `in_proj_ba` (16,480 x 5,120) runs as two
-2,560-wide chains (strix_vllm.qwen3_5_npu: both halves in one runtime, or one
+2,560-wide chains (strix_vllm.models.qwen3_5.npu: both halves in one runtime, or one
 runtime per half with STRIX_NPU_HALF_RUNTIMES=1), each half with its own
 per-row activation scale; half 0's epilogue writes the bf16 projection and
 half 1's adds its fp32 values to it (one rounding). Checked like
@@ -59,7 +59,7 @@ from npu_proj import (
 )
 from safetensors import safe_open
 from strix_vllm import npu
-from strix_vllm import qwen3_5_npu as q35
+from strix_vllm.models.qwen3_5 import npu as q35
 
 K = npu.K
 

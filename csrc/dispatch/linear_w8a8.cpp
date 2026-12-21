@@ -113,8 +113,10 @@ Choice choose(CT x, CT w_q, COT w_s16) {
       if (rows <= bounds[0]) return {Kernel::kSkinny, true};
       // w8a16_stream_gemm accepts bfloat16 only.
       if (x.scalar_type() == at::kBFloat16) {
-        const bool repack = x.stride(1) != 1 || x.stride(0) % 8 ||
-                            reinterpret_cast<uintptr_t>(x.data_ptr()) % 16;
+        // is_meta has no storage to align (Meta / fake runs of this op).
+        const bool repack =
+            x.stride(1) != 1 || x.stride(0) % 8 ||
+            (!x.is_meta() && reinterpret_cast<uintptr_t>(x.data_ptr()) % 16);
         return {Kernel::kStream, repack};
       }
     }

@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """CPU routing tests for Inkling 2's int4 attention projections
-(python/strix_vllm/inkling2.py): `_w4_stream_ok`, `inkling2_linear` over
+(python/strix_vllm/models/inkling2/model.py): `_w4_stream_ok`, `inkling2_linear` over
 1..16 (skinny), 17..64 (`w4a16_stream_gemm`), and >64 (bf16 fallback), and
 `_register_qkv_rows` (`Inkling2Attention._project`) up to 3*t <= 64."""
 
@@ -13,7 +13,8 @@ import pytest
 import strix  # noqa: F401
 import torch
 
-from strix_vllm import dense_w8, inkling2
+from strix_vllm import dense_w8
+from strix_vllm.models.inkling2 import model as inkling2
 
 BF16 = torch.bfloat16
 D = 2304

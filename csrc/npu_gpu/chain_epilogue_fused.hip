@@ -99,7 +99,17 @@ __device__ __forceinline__ void load8(const FSrc& s, const int16_t* cp, const fl
   }
 }
 
-__global__ __launch_bounds__(kThreads) void chain_epilogue_fused_kernel(const FArgs args) {
+__device__ __forceinline__ uint32_t apply_clamped_relu2_bf16(uint32_t bits, float s, float inv_s) {
+  const float v = __uint_as_float(bits << 16);
+  if (v <= 0.0f) return 0u;
+  const float e = __builtin_amdgcn_exp2f((v * inv_s) * -2.8853900817779268f);
+  const float c = s * ((1.0f - e) * __builtin_amdgcn_rcpf(1.0f + e));
+  return f32_to_bf16_bits(c * c);
+}
+
+template <bool kClampedRelu2>
+__global__ __launch_bounds__(kThreads) void chain_epilogue_fused_kernel(const FArgs args, float clamp_s,
+                                                                        float inv_clamp_s) {
   const uint32_t idx = blockIdx.x * kThreads + threadIdx.x;
   if (idx >= args.total) return;
   int ti = 0;
@@ -145,6 +155,10 @@ __global__ __launch_bounds__(kThreads) void chain_epilogue_fused_kernel(const FA
 #pragma unroll
       for (int i = 0; i < 8; ++i) bits[i] = f32_to_bf16_bits(y[i]);
     }
+    if constexpr (kClampedRelu2) {
+#pragma unroll
+      for (int i = 0; i < 8; ++i) bits[i] = apply_clamped_relu2_bf16(bits[i], clamp_s, inv_clamp_s);
+    }
     uint32_t o[4];
 #pragma unroll
     for (int i = 0; i < 4; ++i) o[i] = bits[2 * i] | (bits[2 * i + 1] << 16);
@@ -171,6 +185,7 @@ __global__ __launch_bounds__(kThreads) void chain_epilogue_fused_kernel(const FA
         y = __uint_as_float(uint32_t(op[i]) << 16) + y;
       bits = f32_to_bf16_bits(y);
     }
+    if constexpr (kClampedRelu2) bits = apply_clamped_relu2_bf16(bits, clamp_s, inv_clamp_s);
     op[i] = uint16_t(bits);
   }
 }
@@ -179,7 +194,9 @@ bool aligned16(const void* p) { return reinterpret_cast<uintptr_t>(p) % 16 == 0;
 
 void npu_chain_epilogue_fused(at::IntArrayRef c_ptrs, at::IntArrayRef c_lens, at::IntArrayRef pitches,
                               at::IntArrayRef shifts, at::TensorList a_scales, at::TensorList b_scales,
-                              at::TensorList outs, at::IntArrayRef tiles) {
+                              at::TensorList outs, at::IntArrayRef tiles, double clamp_scale) {
+  TORCH_CHECK(clamp_scale >= 0.0 && std::isfinite(clamp_scale),
+              "npu_chain_epilogue_fused: clamp_scale must be finite and >= 0");
   const npu_epi::Plan p = npu_epi::plan(c_ptrs, c_lens, pitches, shifts, a_scales, b_scales, outs, tiles,
                                         "npu_chain_epilogue_fused");
   TORCH_CHECK(p.device.is_cuda(), "npu_chain_epilogue_fused: CUDA kernel with tensors on ", p.device);
@@ -216,7 +233,13 @@ void npu_chain_epilogue_fused(at::IntArrayRef c_ptrs, at::IntArrayRef c_lens, at
   args.ntiles = nt;
   args.total = static_cast<uint32_t>(total);
   const dim3 grid(static_cast<unsigned>((total + kThreads - 1) / kThreads));
-  chain_epilogue_fused_kernel<<<grid, kThreads, 0, at::hip::getCurrentHIPStream()>>>(args);
+  if (clamp_scale > 0.0) {
+    const float clamp_s = static_cast<float>(clamp_scale);
+    chain_epilogue_fused_kernel<true>
+        <<<grid, kThreads, 0, at::hip::getCurrentHIPStream()>>>(args, clamp_s, 1.0f / clamp_s);
+  } else {
+    chain_epilogue_fused_kernel<false><<<grid, kThreads, 0, at::hip::getCurrentHIPStream()>>>(args, 0.0f, 0.0f);
+  }
 }
 
 }  // namespace

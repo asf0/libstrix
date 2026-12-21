@@ -1,5 +1,107 @@
 # Changelog
 
+## v0.3.5 (2026-12-20): Mistral 5 / NemoChonk-Nano-95B, Muse-Glimmer-1.5-30B, auto-NPU across all 5 families, per-model plugins, upstream vLLM sync
+
+Fork commit: `3ffc4c0b67` (branch `dev`, rebased onto upstream vLLM `895ce66e29`).
+
+### Highlights
+
+- **Mistral 5 / NemoChonk-Nano-95B bring-up, optimization & auto-NPU prefill:** Added full ROCm `gfx1151` support for `Original`, calibrated `Strix-W8`, and `Strix-W4` checkpoints (`nemochonk-nano-95b{,-w8,-w4}.yaml`), reaching **56.7 / 122.0 / 139.6 tok/s** (`n=1/4/8`, `MTP=2`), **3,100–3,173 tok/s** 8k NPU prefill, and **2,783 tok/s** prefill / **49.2–51.6 tok/s** decode at **131k** context (KLD `0.00190` Original / `0.02408` W4 at 32k).
+- **Meta Muse-Glimmer-1.5-30B (BF16 & native INT4 `fractional_q4`) + DFlash2 + auto-NPU prefill:** Added native `fractional_q4` HIP kernels (`fq4_skinny`, `fq4_stream`, `fq4_w4a8_wmma`, `fq4_dequant`), vision load-time dequant, and `K=6656 -> 3x2304` NPU prefill overlap (including `down_proj` split overlap), delivering **44.6 / 139.6 / 155.4 tok/s** (INT4) and **25.7 / 88.1 / 113.7 tok/s** (BF16) at `n=1/4/8` (`SPEC_TOKENS=7`), with 8k prefill **982 / 929 tok/s** and 32k **890 / 865 tok/s**.
+- **Uniform `GPU_UTIL=0.80` & auto-enabled XDNA2 NPU across all 5 NPU families (18 recipes):** Promoted `mistral5`, `muse_glimmer`, and `raon1` to auto-NPU (`GPU_UTIL <= 0.82`) alongside `qwen4` and `qwen3_5`, standardized all 32 recipes to `GPU_UTIL=0.80` (Muse-Glimmer 1.0 FP8 skips NPU automatically), and refreshed all 32 smoke / 31 depth / 31 `b=16 @ 8k` / 29 speculative benchmarks (`107.6 / 343.8 tok/s` on `gemma-4-26B-A4B AWQ`, `107.0 / 230.3` on `MiniCPM-V-4.7 FP8`, `103.0 / 222.9` on `Qwen3.6-35B-A3B FP8`, `85.4 / 199.1` on `Qwen4-35B-A3B Strix-W4-G16`).
+- **Per-model plugin registry, lazy activation & scoped compile cache:** Refactored model hooks into `python/strix_vllm/models/<family>/` subpackages with lazy activation via `VllmConfig.__post_init__`, `WorkerBase.__init__`, and `set_current_vllm_config`, plus per-family `STRIX_VLLM_CACHE_KEY` scoping (`STRIX_EAGER_PLUGINS=1` for eager mode).
+- **Cross-family decode, prefill & upstream sync (`895ce66e29`):** Enabled `dense_w8` + `dense_w8_verify` by default on Gemma-4, added GQA-4 HIP attention kernels, `1024`-row `K >= 16384` GEMM slicing, native BF16 `v_dot2_f32_bf16` skinny GEMMs, default `w8a16_stream` (`9..32` rows), `w4a16_stream_gemm` draft head rows `10..64`, 1-token `gdn_decode_bf16` & `kda_decode_1tok`, `STRIX_AUTO_GPU_UTIL`, rebased `strix-vllm` onto upstream `895ce66e29` (including upstream Muse Glimmer 1.5 `#75696` and GDN fused MTP slicing `#71075`), and added `Qwen3-Embedding-4B` & `Nemotron-3.5-Bolt-E4B` recipes.
+
+### Performance & Efficiency
+
+Full roster **Before (`v0.3.4` / `HEAD:docs/performance.md`) → After (`strix-vllm:local`, `GPU_UTIL=0.80`, auto-NPU on across all 5 NPU families)**, all values in **tok/s**:
+
+| Model | Prefill `2k / 32k / 64k` (Before → After) | Base decode `2k / 64k` (Before → After) | Served w/ draft `1 / 8 req` (Before → After) | `b=16 @ 8k` |
+| --- | --- | --- | --- | ---: |
+| Qwen4-35B-A3B | 2,626 / 3,957 / 3,633 → **3,084 / 4,219 / 3,825** | 40.1 / 39.1 → **40.1 / 38.4** | 49.6 / 92.8 → **53.7 / 110.6** (+8% / +19%) | 184 |
+| Qwen4-35B-A3B FP8 | 3,631 / 4,243 / 3,844 → **3,651 / 4,280 / 3,870** | 51.7 / 50.6 → **54.6 / 53.4** | 73.1 / 185.9 → **80.4 / 184.7** (+10% / -1%) | 317 |
+| Qwen4-35B-A3B Strix-W8 | 3,442 / 4,173 / 3,742 → **3,380 / 4,054 / 3,710** | 50.0 / 49.0 → **52.7 / 51.6** | 71.6 / 179.4 → **78.2 / 176.3** (+9% / -2%) | 280 |
+| Qwen4-35B-A3B Strix-W4-G16 | 3,612 / 4,169 / 3,698 → **3,525 / 4,154 / 3,768** | 55.3 / 54.2 → **56.1 / 55.0** | 80.2 / 193.7 → **85.4 / 199.1** (+6% / +3%) | 306 |
+| Qwen4-35B-A3B Strix-Mixed16 | 3,225 / 3,914 / 3,569 → **3,501 / 4,141 / 3,759** | 53.6 / 52.5 → **54.5 / 53.4** | 78.2 / 177.0 → **82.5 / 194.1** (+5% / +10%) | 286 |
+| NemoChonk-Nano-95B | *(new)* → **2,612 / 3,034 / 2,929** | *(new)* → **37.3 / 36.7** | *(new)* → **47.8 / 134.7** | 269 |
+| NemoChonk-Nano-95B Strix-W8 | *(new)* → **2,560 / 3,015 / 2,918** | *(new)* → **36.9 / 36.3** | *(new)* → **47.5 / 126.3** | 270 |
+| NemoChonk-Nano-95B Strix-W4 | *(new)* → **2,632 / 3,060 / 2,959** | *(new)* → **51.6 / 50.4** | *(new)* → **56.7 / 139.6** | 285 |
+| Muse-Glimmer-1.5-30B | *(new)* → **930 / 854 / 785** | *(new)* → **8.5 / 8.4** | *(new)* → **25.7 / 113.7** | 112 |
+| Muse-Glimmer-1.5-30B INT4 | *(new)* → **912 / 882 / 810** | *(new)* → **15.5 / 15.0** | *(new)* → **44.6 / 155.4** | 206 |
+| gemma-4-26B-A4B | 4,008 / 3,216 / 2,436 → **4,055 / 3,282 / 2,459** | 26.8 / 24.8 → **37.6 / 33.8** | 52.3 / 160.3 → **62.6 / 166.3** (+20% / +4%) | 154 |
+| gemma-4-26B-A4B AWQ | 3,938 / 3,060 / 2,338 → **4,032 / 3,117 / 2,376** | 38.7 / 34.6 → **62.2 / 52.2** | 82.2 / 317.6 → **107.6 / 343.8** (+31% / +8%) | 275 |
+| gemma-4-26B-A4B FP8 | 3,871 / 3,087 / 2,358 → **3,992 / 3,107 / 2,384** | 40.4 / 36.1 → **48.8 / 42.9** | 80.4 / 266.2 → **92.5 / 266.6** (+15% / +0%) | 259 |
+| gemma-4-31B | 625 / 506 / 419 → **643 / 512 / 424** | 3.8 / 3.6 → **4.8 / 4.5** | 10.2 / 60.9 → **16.0 / 73.8** (+57% / +21%) | 54 |
+| gemma-4-31B FP8 | 546 / 485 / 405 → **554 / 488 / 408** | 6.9 / 6.3 → **7.3 / 6.7** | 16.4 / 80.8 → **22.9 / 95.4** (+40% / +18%) | 75 |
+| gemma-4-31B QAT W4A16 | 536 / 457 / 385 → **561 / 462 / 390** | 11.0 / 9.5 → **12.1 / 10.4** | 15.9 / 89.7 → **26.6 / 127.7** (+67% / +42%) | 99 |
+| Nemotron-3.5-Bolt-E4B | *(new)* → **4,284 / 3,386 / 2,760** | *(new)* → **45.9 / 38.1** | *(new)* → **no draft** | 421 |
+| Qwen3.6-35B-A3B | 3,677 / 3,068 / 2,443 → **3,992 / 3,709 / 2,799** | 34.2 / 31.1 → **48.9 / 42.7** | 47.2 / 130.0 → **70.0 / 146.5** (+48% / +13%) | 147 |
+| Qwen3.6-35B-A3B FP8 | 3,793 / 2,968 / 2,380 → **4,080 / 3,539 / 2,690** | 53.3 / 45.0 → **63.9 / 53.4** | 94.6 / 229.1 → **103.0 / 222.9** (+9% / -3%) | 218 |
+| MiniCPM-V-4.7 FP8 | 3,923 / 3,321 / 2,593 → **4,339 / 3,652 / 2,782** | 42.3 / 37.5 → **66.4 / 55.3** | 68.8 / 209.7 → **107.0 / 230.3** (+56% / +10%) | 272 |
+| Qwen3.8-Flash-Next AWQ | 1,532 / 1,940 / 1,906 → **1,519 / 1,652 / 1,587** | 29.8 / 30.9 → **31.3 / 31.5** | 39.9 / 96.5 → **51.1 / 107.2** (+28% / +11%) | 120 |
+| Qwen3.8-27B | 801 / 761 / 658 → **798 / 685 / 601** | 4.5 / 4.3 → **4.6 / 4.4** | 13.7 / 54.8 → **18.4 / 93.2** (+34% / +70%) | 59 |
+| Qwen3.8-27B INT8 | 689 / 581 / 519 → **720 / 627 / 555** | 7.9 / 7.3 → **8.7 / 8.1** | 21.7 / 72.5 → **30.8 / 142.8** (+42% / +97%) | 94 |
+| Qwen3.8-27B AWQ INT4 | 688 / 580 / 517 → **698 / 614 / 545** | 14.5 / 12.9 → **16.4 / 14.3** | 44.5 / 167.1 → **51.0 / 180.8** (+15% / +8%) | 139 |
+| Qwen3.8-27B FP8 | 661 / 608 / 539 → **683 / 652 / 575** | 8.3 / 7.7 → **8.9 / 8.2** | 31.0 / 137.6 → **28.6 / 142.1** (-8% / +3%) | 94 |
+| Raon-1-mini | 4,154 / 3,294 / 2,497 → **4,339 / 3,368 / 2,542** | 47.9 / 43.0 → **48.7 / 43.6** | 70.0 / 159.5 → **68.3 / 158.8** (-2% / -0%) | 298 |
+| Inkling 2 Mini | 2,663 / 2,591 / 2,285 → **2,702 / 2,475 / 2,200** | 48.9 / 39.2 → **48.4 / 38.9** | 74.2 / 183.5 → **72.1 / 187.8** (-3% / +2%) | 200 |
+| LFM2.5-24B-A2B | 5,389 / 5,356 / 4,231 → **5,418 / 5,400 / 4,246** | 39.7 / 35.1 → **47.6 / 41.2** | no draft → **no draft** | 139 |
+| LFM2.5-24B-A2B FP8 | 5,769 / 5,023 / 4,045 → **5,802 / 5,029 / 3,989** | 55.2 / 46.9 → **70.0 / 57.1** | 68.0 / 231.3 → **90.6 / 226.0** (+33% / -2%) | 267 |
+| Flint FP8 | 4,763 / 3,564 / 2,545 → **4,741 / 3,610 / 2,570** | 65.9 / 51.4 → **67.7 / 52.5** | 72.6 / 194.2 → **83.5 / 195.0** (+15% / +0%) | 272 |
+| Muse-Glimmer-30B FP8 | 706 / 706 / 654 → **708 / 704 / 654** | 8.3 / 8.2 → **8.9 / 8.7** | 32.6 / 117.6 → **26.5 / 89.6** (-19% / -24%) | 117 |
+
+New-model highlights vs. stock / GPU-only baselines:
+
+| Model | Workload | Baseline | With libstrix | Gain |
+| --- | --- | ---: | ---: | ---: |
+| `NemoChonk-Nano-95B Strix-W4` | `MTP` served `n=1 / 4 / 8` | `25.5 / 58.7 / — tok/s` (`MTP=3` stock) | **`56.7 / 122.0 / 139.6 tok/s`** (`MTP=2`) | **`2.22× / 2.08×`** |
+| `NemoChonk-Nano-95B Strix-W4` | Prefill `8k / 131k` | `2,037 / 2,398 tok/s` (8k O1 / 131k GPU) | **`3,173 / 2,783 tok/s`** (NPU) | **`+55.8% / +16.1%`** |
+| `Muse-Glimmer-1.5-30B` (BF16) | Prefill `2k / 8k / 32k` | `658 / 525 / 353 tok/s` (stock) | **`930 / 929 / 865 tok/s`** (`dense_w8` + NPU) | **`1.41× / 1.77× / 2.45×`** |
+| `Muse-Glimmer-1.5-30B` (BF16) | Decode `n=1 / 4 / 8` | `4.38 tok/s` (stock `n=1`) | **`8.5 tok/s`** (`nospec`) / **`25.7 / 88.1 / 113.7 tok/s`** (`K=7`) | **`1.94× / 5.87×`** (`n=1`) |
+| `Muse-Glimmer-1.5-30B INT4` | Prefill `8k / 32k` | `757 / 707 tok/s` (`fq4` GPU) | **`982 / 890 tok/s`** (`+NPU down_proj`) | **`+29.7% / +25.9%`** |
+| `Muse-Glimmer-1.5-30B INT4` | Decode `n=1 / 4 / 8` | `6.4 tok/s` (Py-ref `n=1` drafted) | **`44.6 / 139.6 / 155.4 tok/s`** (`K=7`) | **`6.97×`** (`n=1`) |
+| `Nemotron-3.5-Bolt-E4B` | `b=16 @ 8k` / KLD `2k / 32k` | stock BF16 baseline | **`421 tok/s`** / KLD **`0.00334 / 0.00166`** | `98.0–99.0%` top-1 |
+
+### New Models & Recipes
+
+- [nemochonk-nano-95b.yaml](docker/recipes/nemochonk-nano-95b.yaml), [nemochonk-nano-95b-w8.yaml](docker/recipes/nemochonk-nano-95b-w8.yaml), [nemochonk-nano-95b-w4.yaml](docker/recipes/nemochonk-nano-95b-w4.yaml): Mistral 5 NemoChonk-Nano-95B (`Original`, calibrated `asf0/NemoChonk-Nano-95B-Strix-W8`, `asf0/NemoChonk-Nano-95B-Strix-W4`; `MTP=2`, `w4rescore`, `GPU_UTIL=0.80`).
+- [muse-glimmer-1.5-30b-dflash2.yaml](docker/recipes/muse-glimmer-1.5-30b-dflash2.yaml), [muse-glimmer-1.5-30b-int4-dflash2.yaml](docker/recipes/muse-glimmer-1.5-30b-int4-dflash2.yaml): Muse-Glimmer-1.5-30B BF16 (`dense_w8`, FP8 draft, video off) & INT4 (`fractional_q4`, `GPU_UTIL=0.80`), both with `SPEC_TOKENS=7` and XDNA2 NPU prefill overlap (plus `nospec/` overlays).
+- [qwen3-embedding-4b.yaml](docker/recipes/qwen3-embedding-4b.yaml): `Qwen/Qwen3-Embedding-4B` pooling/embedding recipe (`--runner=pooling`, 32k context, `7.57 GiB` weights).
+- [nemotron-3.5-bolt-e4b.yaml](docker/recipes/nemotron-3.5-bolt-e4b.yaml): `nvidia/NVIDIA-Nemotron-3.5-Bolt-E4B-BF16` text-only recipe (64k context, `w4rescore`, default `dense_w8`).
+
+### Features
+
+- **Per-model plugin refactor (`a4559ea`, `b41af9d`, `0158112`):** Added the `ModelPlugin` registry (`python/strix_vllm/models/__init__.py`), moved all 7 existing families into `python/strix_vllm/models/<family>/` subpackages (9 families total with `mistral5` and `muse_glimmer`; `_LEGACY_MODEL_MODULES` compatibility shims preserved), activated plugins lazily via `VllmConfig.__post_init__`, `WorkerBase.__init__`, and `set_current_vllm_config` (`STRIX_EAGER_PLUGINS=1`), and scoped `STRIX_VLLM_CACHE_KEY` per family.
+- Added deterministic wave32 HIP `lm_head_rescore_select` (6.9–25.0× faster than ATen top-K), asymmetric int2 `w2rescore` LM head (`252 MB`), and `STRIX_LM_HEAD_W4_MAX_ROWS` (up to `64` rows via `w4a16_stream_gemm`).
+- Added `bench/model/quant_mistral5.py` (calibrated W8/W4 Mistral 5 quantizer), Mistral loader flags in `profile_model.py`/`hot_ab.py`, and pooling smoke test support.
+- Added shared `slice_gemm(m, k)` (`1024`-row hipBLASLt slicing for `K >= 16384`, `1.19–1.39×` prefill across `linear_fp8`, `linear_wna16`, `linear_mxfp4`, and `dense_w8`), native BF16 `v_dot2_f32_bf16` in `fp8_skinny_gemm` (`1.36–2.14×` vs. WMMA fallback) and `w8a16_skinny_gemm` (`2.04–3.23×` vs. `F.linear`, `0.97–1.03×` vs. fp16) unblocking `FP16_ACT_UNSAFE` models (Gemma-4, Nemotron-Bolt), `dense_w8_verify` on `Qwen4Exp*`, and `STRIX_DRAFT_HEAD_W4` on the 6 `w4rescore` draft recipes (`f7bb8be`).
+- Enabled `dense_w8`/`dense_w8_verify` by default on Gemma-4 and added GQA-4 HIP attention kernels (`attn_decode_bf16` `(128,4)/(256,4)/(512,4)`, `attn_prefill_bf16` `(256,4)/(512,4)`) (`9859d51`); enabled `w8a16_stream` (`9..32` rows) by default and tuned Qwen3.8-27B `VERIFY_SPLITS[(256, 6, False)]` (`1.06–1.53×` multi-seq verify) (`5267353`); tuned Gemma-4-26B-A4B AWQ `(1408, 2816)` `kWna16Blocks` tiles (`1.02–1.22×`) (`461628e`); lowered W8A8 MoE prefill threshold `1024 → 128` tokens (`1.07–1.27×`) (`61bf97e`).
+- Added wave32 1-token `gdn_decode_bf16` (`4cec0aa`) and `kda_decode_1tok_kernel` (`459fec3`), enabled `moe_w4a16` V2 staging for LUT16 and `STRIX_AUTO_GPU_UTIL=1` auto-clamping in `docker/entrypoint.sh` (`e1aab1f`), enabled `dense_w8`/`dense_w8_verify` by default on Mistral 5 and `w4rescore` on Qwen4 `fp8`/`int8`, and standardized all 32 recipes to `GPU_UTIL=0.80` with auto-NPU across all 5 NPU families (`mistral5`, `muse_glimmer`, `raon1`, `qwen4`, `qwen3_5`; 18 recipes).
+- Added 26 new unit/GPU test suites since `v0.3.4` (`test_mistral5_*`, `test_gdp_*`, `test_fp8_*mqa_logits.py`, `test_sparse_mqa_fp8.py`, `test_wide_residual.py`, `test_mxfp4_moe.py`, `test_mxfp8_gemm.py`, `test_fq4_kernels.py`, `test_fractional_q4.py`, `test_muse_glimmer_plugin.py`, `test_model_plugins.py`, `test_register_idempotent.py`, `test_entrypoint_clamp.py`, `test_draft_head_stream.py`, `test_gdn_decode.py`, `test_gdn_chunk_v64.py`, `test_w2a16_skinny.py`, `test_quant_mistral5.py`, `test_sprint5_ops.py`) and expanded `test_npu_detect.py` (all 5 auto-NPU families) and `test_smoke_npu.py` (Muse-Glimmer 1.0 FP8 skip coverage).
+
+### Bug Fixes
+
+- Fixed `gfx1151` LDS barriers, MXFP8/NVFP4 scale underflows, OOB/NaN guards, and NPU runtime races, and pruned 5 stale `docker/recipes/nospec/*.yaml` files (`gemma-4-31b-mxfp4`, `qwen3.6-35b-a3b-w8a8`, `qwen3.8-27b-awq-mxfp4`, `qwen3.8-27b-uncensored-fp8-dflash2`, `sage-a1.5-fp8`) (`cff8cf4`).
+- Fixed plugin idempotency, CUDA-graph capture safety, and NPU cleanup, and added missing `docker/recipes/nospec/raon-1-mini-dflash2.yaml` (`a83fec8`).
+- Handled empty compose env vars cleanly when `common.yaml` leaves defaults blank (`db7873c`).
+- Fixed `fq4_w4a8_gemm_kernel` bounds guard on unaligned token tails and exposed `FractionalQ4*` at module scope for spawn pickling.
+- Updated `strix_vllm/attn.py` to compute `num_queries_per_kv` from `num_heads // num_kv_heads` after upstream removed `TritonAttentionImpl.num_queries_per_kv` (`180243a`).
+- Followed upstream's `mistral_large5` → `mistral5` rename across `python/strix_vllm/models/mistral5/`, tests, and docs (`20009b2`).
+- Fixed `draft_head.py` to pass a `QuantSpec` from `QuantizationConfigArgs(lm_head="fp8_per_channel").lm_head` to `quantized_lm_head_copy`, fixing `muse-glimmer-30b-fp8-dflash2`, `gemma-4-31b`, and `gemma-4-31b-fp8` after the upstream vLLM sync.
+- Fixed `get_mistral5_layer_specs` in `strix-vllm` (`b4035327a9`), removed the duplicate `SupportsEagle3` base class in `strix-vllm` (`vllm/models/qwen4_exp/amd/model.py`, `3ffc4c0b67`), and added `--hf-overrides={"aux_hidden_state": "hc_mean"}` to `qwen3.8-flash-next-dflash2.yaml`.
+
+<details>
+<summary>Technical & kernel details</summary>
+
+- **Plugin refactor (`a4559ea`, `b41af9d`, `0158112`):** `ModelPlugin` registry (`python/strix_vllm/models/__init__.py`), 7 existing families moved into `python/strix_vllm/models/<family>/` subpackages (9 families total with `mistral5` and `muse_glimmer`, `_LEGACY_MODEL_MODULES` compatibility shims preserved), lazy activation (`VllmConfig.__post_init__`, `WorkerBase.__init__`, `set_current_vllm_config`, `STRIX_EAGER_PLUGINS=1`), and per-family `STRIX_VLLM_CACHE_KEY` scoping.
+
+- **Mistral 5 / NemoChonk (`csrc/`):** `fp8_mqa_logits` (`128x128` & `64x64` WMMA), `fp8_paged_mqa_logits` (grouped `next_n<=4`, ballot compaction), `sparse_mqa_fp8` (2-wave `PV=24`), `gdp_decode_bf16` (2-way V-split + fused gates + zero-copy `out=`), `gdp_chunk_fwd_u{2,3}_k128_v64_c{64,48}_bf16` (`kBV=32`, aliased `PrepPool`, zero spills), `gdp_gates`, `mxfp4_moe_gemm` (narrow-N `w2`, hoisted `arow`, branchless `clamped_relu2`), `mxfp4_moe_gemv` (`sub8` `max_group=8` + `full16k` `kChunk=2048` LDS dedup), `mxfp4_gemv`/`mxfp4_wmma_gemm` (`v_perm_b32` LUT), `mxfp8_gemv`/`mxfp8_wmma_gemm` (sub-warp + NT weights), `bf16_gemv_f32`, `mistral5_routing` (4-warp), `moe_topk_sum[_rmsnorm]_bf16`, `gdn_gated_rmsnorm_g64_bf16`, `wide_residual_bf16` (`read2`/`update2`), `clamped_relu2_bf16`, `chain_pack_a` (reciprocal + FMA refine), `npu_chain_epilogue_fused` (`clamp_scale`).
+- **Muse-Glimmer-1.5 (`csrc/`):** `fq4_skinny_gemm.hip`, `fq4_stream_gemm.hip`, `fq4_w4a8_wmma_gemm.hip` (`64x64_4w` / `64x128_m2` / `128x128`), `csrc/dispatch/linear_fq4.cpp`, `python/strix_vllm/fractional_q4.py`, `python/strix_vllm/models/muse_glimmer/`.
+- **Shared / Cross-family (`csrc/`):** `lm_head_select.hip`, `w2a16_skinny_gemm.hip`, `gdn_decode_bf16.hip`, `kda_decode_1tok_kernel`, GQA-4 `attn_{decode,prefill}_bf16`, `moe_w4a16` V2 LUT16 staging (`e1aab1f`), `w8a16_stream_plan.h` (`blocks >= wgps && nst <= 12 -> split=1`), `slice_gemm(m, k)` (`1024`-row `K >= 16384`), auto-NPU in `models/{mistral5,muse_glimmer,raon1}/npu.py`, and `draft_head.py` `QuantSpec` compatibility fix.
+- **Fork sync:** `strix-vllm` `dev` (`3ffc4c0b67`) rebased onto upstream `895ce66e29` with ROCm AMD `mistral5` (`12b6e96988`, `b4035327a9`), Muse-Glimmer-1.5 (`cf68ae0ebf`), and `qwen4_exp` duplicate `SupportsEagle3` fix (`3ffc4c0b67`).
+
+</details>
+
 ## v0.3.4 (2026-12-13): Qwen4-35B-A3B H128/LUT16/G16, mixed W4/W8, native W8A16 int8 MoE, upstream vLLM sync
 
 Fork commit: `a56a791f4b` (branch `v0.3.x`, rebased onto upstream vLLM `02b583b271`).

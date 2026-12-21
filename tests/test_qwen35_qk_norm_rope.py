@@ -9,7 +9,7 @@ import types
 import pytest
 import torch
 
-from strix_vllm import qwen3_5_qk_norm as qk_mod
+from strix_vllm.models.qwen3_5 import qk_norm as qk_mod
 
 try:
     import strix

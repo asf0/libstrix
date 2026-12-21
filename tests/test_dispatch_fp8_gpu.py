@@ -90,6 +90,18 @@ SHAPES = [
 ROWS = [1, 2, 5, 6, 8, 12, 16, 17, 64, 256, 257, 767, 768, 1025, 2050]
 
 
+def raw_false_ref(w, x, s, b, m, n, k, block):
+    """The kernel linear_fp8 runs with raw=False on a bf16 activation, called
+    directly: fp8_skinny_gemm on the shapes that have a table entry (it stages
+    and dots bf16 now, so FP16_ACT_UNSAFE no longer stops it), else the
+    bf16-staging fp8_wmma_gemm. fp8_wmma_gemm_raw never runs with raw=False."""
+    kernel, cfg = OPS.linear_fp8_choose(m, n, k, block, False)
+    if kernel == "fp8_skinny_gemm":
+        return OPS.fp8_skinny_gemm(w, x, s, b, CU, cfg)
+    out = OPS.fp8_wmma_gemm(w, x, s)
+    return out if b is None else out + b
+
+
 @pytest.mark.parametrize("n,k,block", SHAPES)
 @pytest.mark.parametrize("raw", [False, True])
 def test_bitwise_against_legacy(n, k, block, raw):
@@ -104,11 +116,11 @@ def test_bitwise_against_legacy(n, k, block, raw):
             got = OPS.linear_fp8(x, w, s, b, CU, raw)
             assert (got.shape, got.stride(), got.dtype) == (want.shape, want.stride(), want.dtype)
             if not raw and m <= 16:
-                # C1 fix: raw=False keeps bf16 fp8_wmma_gemm instead of fp16 fp8_skinny_gemm.
-                ref = torch.ops.strix.fp8_wmma_gemm(w, x, s)
-                if b is not None:
-                    ref = ref + b
-                assert torch.equal(got, ref), (m, n, k, block, raw, with_bias)
+                # C1 fix, since narrowed: raw=False never runs the fp16 raw tile.
+                # Post-freeze update: bf16 activations keep fp8_skinny_gemm, where
+                # legacy fell back to bf16 fp8_wmma_gemm.
+                assert torch.equal(got, raw_false_ref(w, x, s, b, m, n, k, block)), (
+                    m, n, k, block, raw, with_bias)
             else:
                 assert torch.equal(got, want), (m, n, k, block, raw, with_bias)
 
@@ -120,9 +132,8 @@ def test_bitwise_strided_activations(m):
     x = acts(m, k, kind="slice")
     for raw in (False, True):
         got = OPS.linear_fp8(x, w, s, None, CU, raw)
-        if not raw and m <= 5:
-            ref = torch.ops.strix.fp8_wmma_gemm(w, x.contiguous(), s)
-            assert torch.equal(got, ref)
+        if not raw and m <= 16:
+            assert torch.equal(got, raw_false_ref(w, x.contiguous(), s, None, m, n, k, True))
         else:
             assert torch.equal(got, leg()._apply_impl(x, w, s, None, CU, raw))
 
@@ -137,7 +148,8 @@ def test_skinny_cfg_every_row_count(n, k, block):
         for raw in (False, True):
             got = OPS.linear_fp8(x, w, s, None, CU, raw)
             if not raw and m <= 16:
-                assert torch.equal(got, torch.ops.strix.fp8_wmma_gemm(w, x, s)), (m, raw)
+                assert torch.equal(
+                    got, raw_false_ref(w, x, s, None, m, n, k, block)), (m, raw)
             else:
                 assert torch.equal(got, leg()._apply_impl(x, w, s, None, CU, raw)), (m, raw)
 
@@ -200,9 +212,11 @@ def test_prep_channel_identical(n, k, handed, scale_shape_kind):
     assert torch.equal(
         OPS.linear_fp8(x, got_w, got_s, None, CU, True),
         leg()._apply_impl(x, want_w, want_s, None, CU, True))
+    # raw=False: the skinny kernel keeps a bf16 activation (post-freeze), so the
+    # reference is the kernel linear_fp8 picks rather than the bf16 WMMA tile.
     assert torch.equal(
         OPS.linear_fp8(x, got_w, got_s, None, CU, False),
-        torch.ops.strix.fp8_wmma_gemm(got_w, x, got_s))
+        raw_false_ref(got_w, x, got_s, None, 3, n, k, False))
 
 
 # ----------------------------------------------------------------------- Meta
@@ -275,4 +289,4 @@ def test_cuda_graph_capture_replay(n, k, block, m, raw):
         if raw or m > 16:
             assert torch.equal(out, leg()._apply_impl(x, w, s, b, CU, raw))
         else:
-            assert torch.equal(out, torch.ops.strix.fp8_wmma_gemm(w, x, s) + b)
+            assert torch.equal(out, raw_false_ref(w, x, s, b, m, n, k, block))

@@ -238,7 +238,7 @@ class _Layer:
 
 @needs_kernel_ops
 def test_python_blend_takes_hip(env, rec, monkeypatch):
-    from strix_vllm import inkling2_loop as L
+    from strix_vllm.models.inkling2 import loop as L
 
     monkeypatch.setattr(L, "_HIP_WS", {})
     i = _inputs(3, 8, broadcast=True)
@@ -253,7 +253,7 @@ def test_python_blend_takes_hip(env, rec, monkeypatch):
 
 
 def test_python_hip_usable_shapes(env):
-    from strix_vllm import inkling2_loop as L
+    from strix_vllm.models.inkling2 import loop as L
 
     i = _inputs(1, 4)
     args = (i["dest"], i["message"], i["down"], i["up"], i["norm"])

@@ -671,7 +671,14 @@ class Submitter {
   bool a_written(const Work& w, bool wait) {
     if (!wait) return gpu_.event_query(w.a_ready);
     if (opt_.relay_block) {
-      gpu_.event_synchronize(w.a_ready);
+      // The blocking relay, bounded: a coarse poll instead of an unbounded
+      // event_synchronize, which a lost event or a closing runtime could park
+      // on for good. Same kHostWaitLimit and shutdown checks as the poll below.
+      while (!gpu_.event_query(w.a_ready)) {
+        if (Clock::now() - w.kicked_at >= kHostWaitLimit) fail("the GPU did not finish writing A within 3 s");
+        if (ledger_.shutting_down()) fail("the runtime closed while the GPU was still writing A");
+        std::this_thread::sleep_for(std::chrono::microseconds(100));
+      }
       return true;
     }
     while (!gpu_.event_query(w.a_ready)) {
@@ -744,7 +751,9 @@ class Submitter {
           r.point, static_cast<std::uint64_t>(std::max<std::int64_t>(budget.count(), 1)));
       now = Clock::now();
       if (!finished && now < limit) return;  // ask again later
-      if (!finished || now >= limit) {
+      // A chain that finished is settled as finished: host clock jitter past
+      // the watchdog must not fail a chain the NPU completed.
+      if (!finished) {
         overran = true;
         fail(overdue);
       }
@@ -892,7 +901,7 @@ struct Runtime::Impl {
   bool closed = false;
 
   std::mutex mu;  // banks' host state, row variants, program infos
-  std::vector<std::uint32_t> variants;
+  std::vector<std::pair<Shape, std::uint32_t>> variants;  // (shape, padded rows) served
   std::map<std::pair<Shape, std::uint32_t>, bool> available;
   std::map<std::pair<Shape, std::uint32_t>, Program> infos;
 
@@ -1038,15 +1047,19 @@ std::size_t Runtime::chain_rows(Shape shape, std::size_t rows) {
   std::uint32_t full = m.full_rows[shape_index(shape)];
   if (full == 0) full = m.provider->padded_rows(shape, static_cast<std::uint32_t>(m.rows_max));
   if (rows == 0 || rows >= full) return full;
-  const std::uint32_t want = m.provider->padded_rows(shape, static_cast<std::uint32_t>(rows));
+  std::uint32_t want = m.provider->padded_rows(shape, static_cast<std::uint32_t>(rows));
   if (want >= full) return full;
   std::lock_guard g(m.mu);
   auto [it, fresh] = m.available.try_emplace({shape, want}, false);
   if (fresh) it->second = m.provider->has(shape, want);
   if (!it->second) return full;
-  if (std::find(m.variants.begin(), m.variants.end(), want) != m.variants.end()) return want;
+  // Variants are counted per (shape, row count): one context each, so the
+  // Submitter's extra-context cap covers every shape's shifts, not just one
+  // shape's.
+  const std::pair<Shape, std::uint32_t> variant{shape, want};
+  if (std::find(m.variants.begin(), m.variants.end(), variant) != m.variants.end()) return want;
   if (m.variants.size() == kMaxRowVariants) return full;
-  m.variants.push_back(want);
+  m.variants.push_back(variant);
   return want;
 }
 
@@ -1141,7 +1154,11 @@ std::uint32_t Runtime::kick(std::size_t layer, Shape shape, std::size_t bank, st
     w.kicked_at = now;
     if (!m.ledger->post(w)) fail("the submit queue is full or closed");
   } catch (const std::exception& e) {
+    // The kick did not return: its ticket is settled and the bank is retired,
+    // not left Kicked, so the next prepare_bank (or kick) can order after the
+    // A writes this stream may already hold.
     m.ledger->settle(bank, ticket, Verdict::failed(e.what()));
+    b.use = BankUse::Retired;
     throw;
   }
   return ticket;

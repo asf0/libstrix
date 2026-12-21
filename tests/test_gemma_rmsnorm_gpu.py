@@ -84,7 +84,7 @@ def test_tiny_and_large_values():
 
 @pytest.mark.parametrize("n", [2048, 5120])
 def test_wrappers(n):
-    from strix_vllm import qwen3_5_norm as qn
+    from strix_vllm.models.qwen3_5 import norm as qn
 
     f = fork()
     fallback_calls = 0

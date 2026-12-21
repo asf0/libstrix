@@ -112,12 +112,26 @@ struct scalar8<c10::BFloat16> {
   using type = __hip_bfloat16;
 };
 
-// fp16 dot2 with fp32 accumulation. gfx11/gfx12 have no bf16 dot2 hardware, so
-// activations are staged in LDS as fp16 for both input dtypes: bf16 -> fp16
-// conversion is exact, so one instruction family covers both (same approach as
-// skinny_gemms.cu fp8 kernels converting to half for dot2).
-__device__ __forceinline__ float dot2c8(float acc, uint32_t a, uint32_t w) {
+// Packed dot2 with fp32 accumulation, in the activation's own dtype. gfx11 and
+// gfx12 have both v_dot2_f32_f16 and v_dot2_f32_bf16, so a bf16 activation is
+// staged in LDS as bf16 and dotted as bf16: nothing rounds through fp16, so an
+// activation past the fp16 range (|v| > 65504) stays exact.
+typedef __bf16 bf16x2 __attribute__((ext_vector_type(2)));
+
+template <typename scalar_t>
+__device__ __forceinline__ float dot2c8(float acc, uint32_t a, uint32_t w);
+
+template <>
+__device__ __forceinline__ float dot2c8<half>(float acc, uint32_t a, uint32_t w) {
   return __builtin_amdgcn_fdot2(*((half2*)(&a)), *((half2*)(&w)), acc, false);
+}
+
+template <>
+__device__ __forceinline__ float dot2c8<__hip_bfloat16>(float acc, uint32_t a,
+                                                        uint32_t w) {
+  return __builtin_amdgcn_fdot2_f32_bf16(__builtin_bit_cast(bf16x2, a),
+                                         __builtin_bit_cast(bf16x2, w), acc,
+                                         false);
 }
 
 // DPP-based wave32 reduction for GFX1X (matches skinny_gemms_int4.cu).
@@ -136,13 +150,32 @@ __device__ inline unsigned int min__8(uint32_t a, uint32_t b) {
   return min(a, b);
 }
 
+// Unpacks eight biased uint8b128 bytes (raw = signed_int8 + 128) in a, b into
+// four bf16x2 words in o[0..3]. Unlike strix::q8x8_to_bf16 (signed int8), the
+// bytes are already biased by +128 so no 0x80808080 XOR is applied.
+__device__ __forceinline__ void u8b128x8_to_bf16(uint32_t a, uint32_t b,
+                                                 uint32_t (&o)[4]) {
+#pragma unroll
+  for (int i = 0; i < 2; ++i) {
+    const uint32_t w = i ? b : a;
+    const float f0 = static_cast<float>(w & 0xffu) - 128.f;
+    const float f1 = static_cast<float>((w >> 8) & 0xffu) - 128.f;
+    const float f2 = static_cast<float>((w >> 16) & 0xffu) - 128.f;
+    const float f3 = static_cast<float>(w >> 24) - 128.f;
+    o[2 * i] = __builtin_amdgcn_perm(__float_as_uint(f1), __float_as_uint(f0),
+                                     0x07060302u);
+    o[2 * i + 1] = __builtin_amdgcn_perm(__float_as_uint(f3),
+                                         __float_as_uint(f2), 0x07060302u);
+  }
+}
+
 // The 0x6400 magic turns two raw bytes into fp16 lanes (1024 + byte); each
 // lane then has 1152 = 1024 + 128 subtracted, recovering the signed int8
 // value of uint8b128 storage: raw - 128 in [-128, 127], exact in fp16.
 [[maybe_unused]] constexpr uint32_t MAGIC_BIAS_8 = 0x64806480u;  // fp16(1152)
 
-// LDS staging: activations are always fp16, whatever the input dtype. Laid
-// out piece-major within a block of THRDS lanes
+// LDS staging: activations are kept in their own dtype (fp16 or bf16, never
+// converted). Laid out piece-major within a block of THRDS lanes
 // (see skinny_gemms_int4.cu ACT_LDS_PIECE) so 16-byte LDS accesses tile the
 // banks instead of colliding every fourth lane.
 constexpr uint32_t ACT_LDS_PIECE8 = 8;  // halves per 16-byte LDS access
@@ -150,36 +183,20 @@ struct alignas(16) lds_piece8 {
   float f[ACT_LDS_PIECE8 / 2];
 };
 
-union bigTypeG8 {
-  __hip_bfloat16 h[ACT_LDS_PIECE8];  // 16 bytes = 8 bf16 elements
-  float f[ACT_LDS_PIECE8 / 2];
-  uint32_t u32[ACT_LDS_PIECE8 / 2];
-};
-
-// One 16-byte piece (8 elements): fp16 is a straight copy, bf16 converts
-// element-wise (exact for |v| < 65504; inference activations are far below).
+// One 16-byte piece (8 elements): a straight copy, whatever the activation
+// dtype (a bf16 activation is never rounded through fp16).
 template <typename scalar_t>
 __device__ __forceinline__ void copy_piece8_one(lds_piece8* dst,
                                                 const scalar_t* src) {
-  if constexpr (std::is_same_v<scalar_t, half>) {
-    *dst = *(const lds_piece8*)src;
-  } else {
-    bigTypeG8 g;
-#pragma unroll
-    for (uint32_t i = 0; i < ACT_LDS_PIECE8 / 2; i++)
-      g.u32[i] = reinterpret_cast<const uint32_t*>(src)[i];
-#pragma unroll
-    for (uint32_t i = 0; i < ACT_LDS_PIECE8; i++)
-      ((half*)dst)[i] = __float2half(__bfloat162float(g.h[i]));
-  }
+  *dst = *(const lds_piece8*)src;
 }
 
 // Copies A[kBase, kBase + chunkSpan) of every activation row into a
-// KFIT-strided fp16 LDS band. The caller owns the barriers. Requires
-// K % A_CHUNK == 0, which the host checks.
+// KFIT-strided LDS band, in the activation's own dtype. The caller owns the
+// barriers. Requires K % A_CHUNK == 0, which the host checks.
 template <typename scalar_t, int THRDS, int A_CHUNK, int N, uint32_t KFIT>
 __device__ __forceinline__ void load_act_chunk_into_lds8(
-    half* s, const scalar_t* __restrict__ A, const int K, const uint32_t kBase,
+    scalar_t* s, const scalar_t* __restrict__ A, const int K, const uint32_t kBase,
     const uint32_t chunkSpan, const int _WvPrGrp) {
   const uint32_t span = min__8(chunkSpan, static_cast<uint32_t>(K) - kBase);
   const uint32_t step = THRDS * A_CHUNK * _WvPrGrp;
@@ -211,9 +228,9 @@ __device__ __forceinline__ void load_act_chunk_into_lds8(
 
 // W8A16 skinny GEMM kernel: uint8 weights (uint8b128 storage, one byte per
 // element, [M, K] rows), fp16/bf16 activations, per-channel or per-group
-// scales. Targets the "sml" case, where the activation fits in LDS as fp16,
-// and with CHUNKED the deep-K case, where it is staged there a chunk at a
-// time. A_CHUNK: K-elements per thread per step. GROUP_SIZE: 0 = per-channel
+// scales. Targets the "sml" case, where the activation fits in LDS in its own
+// dtype, and with CHUNKED the deep-K case, where it is staged there a chunk at
+// a time. A_CHUNK: K-elements per thread per step. GROUP_SIZE: 0 = per-channel
 // scale [M], >0 = per-group scale [M, K/GROUP_SIZE]; GROUP_SIZE % A_CHUNK ==
 // 0 required when GROUP_SIZE > 0, so one thread chunk never straddles a
 // group. B_row_stride_bytes is the per-row byte stride of the weights.
@@ -234,11 +251,13 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS)
                           const int group_stride,
                           const int B_row_stride_bytes) {
   constexpr int max_lds_len = LDS_LEN;
+  static_assert(std::is_same_v<scalar_t, half> ||
+                    std::is_same_v<scalar_t, __hip_bfloat16>,
+                "w8a16_skinny_gemm stages fp16 or bf16 activations");
 
   union bigTypeA {
-    half h[A_CHUNK];
-    half2 h2[A_CHUNK / 2];
-    float f[A_CHUNK / 2];
+    scalar_t e[A_CHUNK];   // the activation elements, as staged in LDS
+    float f[A_CHUNK / 2];  // the same bits two at a time, for the packed dot2
   };
 
   union bigTypeW {
@@ -246,10 +265,9 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS)
     uint32_t u32[A_CHUNK / 4];
   };
 
-  __shared__ half s[max_lds_len];
+  __shared__ scalar_t s[max_lds_len];
 
-  const half2 magic_bias2 = *(const half2*)&MAGIC_BIAS_8;
-
+  [[maybe_unused]] const half2 magic_bias2 = *(const half2*)&MAGIC_BIAS_8;
   // CHUNKED fills s[] per chunk instead, and needs the waves above _WvPrGrp
   // gone before the first barrier: s_barrier is untagged on gfx11, so a wave
   // parked at a barrier it does not own would satisfy a reload barrier.
@@ -267,7 +285,7 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS)
         *((lds_piece8*)(&s[k_in + p * ACT_LDS_PIECE8])) = piece;
       }
     }
-    __syncthreads();
+    strix::barrier();
   }
 
   if (threadIdx.y >= _WvPrGrp) return;
@@ -374,22 +392,42 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS)
             row_scale = __s2float8(scale[group_pos]);
           }
 
-          half2 wd[2 * (A_CHUNK / 4)];
+          // The weight bytes as packed fp16 / bf16 pairs.
+          uint32_t wd[2 * (A_CHUNK / 4)];
+          if constexpr (std::is_same_v<scalar_t, half>) {
 #pragma unroll
-          for (uint32_t w = 0; w < A_CHUNK / 4; w++) {
-            uint32_t qa = bigB[y][k2].u32[w];
+            for (uint32_t w = 0; w < A_CHUNK / 4; w++) {
+              uint32_t qa = bigB[y][k2].u32[w];
 
-            // Per-byte fp16 lanes: lane0 = 0x6400 | byte0 at bits 0-7,
-            // lane1 = 0x6400 | byte1 shifted from bits 8-15 into 16-23.
-            // One word covers elements k..k+3 in consecutive halves; the
-            // group scale is applied at the chunk accumulate below (the
-            // int4 sibling's structure: raw values only in the dot).
-            uint32_t lo = 0x64006400u | (qa & 0x000000FFu) |
-                          ((qa << 8) & 0x00FF0000u);
-            uint32_t hi = 0x64006400u | ((qa >> 16) & 0x000000FFu) |
-                          ((qa & 0xFF000000u) >> 8);
-            wd[2 * w] = __hsub2(*(half2*)(&lo), magic_bias2);
-            wd[2 * w + 1] = __hsub2(*(half2*)(&hi), magic_bias2);
+              // Per-byte fp16 lanes: lane0 = 0x6400 | byte0 at bits 0-7,
+              // lane1 = 0x6400 | byte1 shifted from bits 8-15 into 16-23.
+              // One word covers elements k..k+3 in consecutive halves; the
+              // group scale is applied at the chunk accumulate below (the
+              // int4 sibling's structure: raw values only in the dot).
+              uint32_t lo = 0x64006400u | (qa & 0x000000FFu) |
+                            ((qa << 8) & 0x00FF0000u);
+              uint32_t hi = 0x64006400u | ((qa >> 16) & 0x000000FFu) |
+                            ((qa & 0xFF000000u) >> 8);
+              *(half2*)(&wd[2 * w]) = __hsub2(*(half2*)(&lo), magic_bias2);
+              *(half2*)(&wd[2 * w + 1]) = __hsub2(*(half2*)(&hi), magic_bias2);
+            }
+          } else {
+            // bf16: q8x8_to_bf16 (strix_common.h) decodes two bytes per
+            // v_perm_b32 from the biased ubyte convert - byte u = x + 128 is
+            // the exact integer float whose upper 16 bits are its bf16, so
+            // the result is exact for every value in [-128, 127] with no
+            // fp16 lane in between.
+            static_assert(A_CHUNK % 8 == 0,
+                          "the bf16 weight decode packs two words at a time");
+#pragma unroll
+            for (uint32_t w = 0; w < A_CHUNK / 4; w += 2) {
+              uint32_t q[4];
+              u8b128x8_to_bf16(bigB[y][k2].u32[w], bigB[y][k2].u32[w + 1], q);
+              wd[2 * w] = q[0];
+              wd[2 * w + 1] = q[1];
+              wd[2 * w + 2] = q[2];
+              wd[2 * w + 3] = q[3];
+            }
           }
 
 #pragma unroll
@@ -397,12 +435,12 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS)
             float partial = 0;
 #pragma unroll
             for (uint32_t w = 0; w < A_CHUNK / 4; w++) {
-              partial += __builtin_amdgcn_fdot2(
-                  *((half2*)(&bigA[n].f[2 * w])), *((half2*)(&wd[2 * w])), 0.0f,
-                  false);
-              partial += __builtin_amdgcn_fdot2(
-                  *((half2*)(&bigA[n].f[2 * w + 1])),
-                  *((half2*)(&wd[2 * w + 1])), 0.0f, false);
+              partial += dot2c8<scalar_t>(
+                  0.0f, __builtin_bit_cast(uint32_t, bigA[n].f[2 * w]),
+                  wd[2 * w]);
+              partial += dot2c8<scalar_t>(
+                  0.0f, __builtin_bit_cast(uint32_t, bigA[n].f[2 * w + 1]),
+                  wd[2 * w + 1]);
             }
 
             if constexpr (GROUP_SIZE > 0) {
@@ -418,10 +456,10 @@ __global__ void __launch_bounds__(WvPrGrp* THRDS)
     if constexpr (CHUNKED) {
       const uint32_t K_whole = K - (K % K_STEP);
       for (uint32_t kb = 0; kb < static_cast<uint32_t>(K); kb += chunkSpan) {
-        __syncthreads();
+        strix::barrier();
         load_act_chunk_into_lds8<scalar_t, THRDS, A_CHUNK, N, kFit>(
             s, A, K, kb, chunkSpan, _WvPrGrp);
-        __syncthreads();
+        strix::barrier();
         kBase = kb;
         // Waves past the real M had to reach the barriers above, but have
         // no rows to reduce.
@@ -528,27 +566,13 @@ __global__ void wvSplitK_int8_hf_sml_(
 // time: CuCount >> 16 is a bench config, 0 = auto.
 
 #if defined(__HIP__GFX1X__)
-// One 16-byte activation piece (8 elements) from registers to fp16: the
-// conversion of copy_piece8_one (fp16 a straight copy, bf16 element-wise).
-// Zero for a piece past K. Built word by word: a struct written through a
-// half pointer stays in scratch.
-template <typename scalar_t>
-__device__ __forceinline__ void cvt_piece8(const uint32_t (&u)[4], bool keep,
+// One 16-byte activation piece (8 elements) from registers to LDS: a straight
+// copy of the activation's own bits (fp16 or bf16), zero for a piece past K.
+// Built word by word: a struct written through a pointer stays in scratch.
+__device__ __forceinline__ void keep_piece8(const uint32_t (&u)[4], bool keep,
                                            uint32_t (&o)[4]) {
 #pragma unroll
-  for (int i = 0; i < 4; i++) {
-    uint32_t w = u[i];
-    if constexpr (!std::is_same_v<scalar_t, half>) {
-      __hip_bfloat16 b0, b1;
-      __builtin_memcpy(&b0, &w, 2);
-      const uint32_t whi = w >> 16;
-      __builtin_memcpy(&b1, &whi, 2);
-      const uint32_t h0 = __half_as_ushort(__float2half(__bfloat162float(b0)));
-      const uint32_t h1 = __half_as_ushort(__float2half(__bfloat162float(b1)));
-      w = h0 | (h1 << 16);
-    }
-    o[i] = keep ? w : 0u;
-  }
+  for (int i = 0; i < 4; i++) o[i] = keep ? u[i] : 0u;
 }
 
 template <typename scalar_t, int N, int YT, int GS, bool CHUNKED>
@@ -568,8 +592,9 @@ __global__ void __launch_bounds__(STRIX_W8S_WV * 32)
   // Pieces per thread: a whole chunk (CHUNKED) / the initial fill's batch.
   constexpr int PF = CHUNKED ? (STRIX_W8S_CHUNK_KB * 1024 / 16 + NT - 1) / NT : 1;
   constexpr int FB = 8;
-  // [N][span / 8] fp16 pieces; within a pass, lane l's two pieces sit at
-  // l and 32 + l (piece-major, as the CHUNKED kernel above).
+  // [N][span / 8] activation pieces, in their own dtype; within a pass, lane
+  // l's two pieces sit at l and 32 + l (piece-major, as the CHUNKED kernel
+  // above).
   extern __shared__ lds_piece8 s_act[];
 
   union bigTypeA2 {
@@ -577,7 +602,7 @@ __global__ void __launch_bounds__(STRIX_W8S_WV * 32)
     float f[8];
   };
 
-  const half2 magic_bias2 = *(const half2*)&MAGIC_BIAS_8;
+  [[maybe_unused]] const half2 magic_bias2 = *(const half2*)&MAGIC_BIAS_8;
   const int lane = threadIdx.x & 31;
   const int wave = __builtin_amdgcn_readfirstlane(threadIdx.x >> 5);
   const int npass = (K + kW8sPass - 1) / kW8sPass;
@@ -617,7 +642,7 @@ __global__ void __launch_bounds__(STRIX_W8S_WV * 32)
     const int s = r % PIECES;
     const int k = (cs + r / PIECES) * kW8sPass + (s % 32) * 16 + (s / 32) * 8;
     uint32_t o[4];
-    cvt_piece8<scalar_t>(v, k < K, o);
+    keep_piece8(v, k < K, o);
     *reinterpret_cast<uint4*>(&s_act[n * ppr + r]) = make_uint4(o[0], o[1], o[2], o[3]);
   };
 
@@ -735,28 +760,44 @@ __global__ void __launch_bounds__(STRIX_W8S_WV * 32)
 
 #pragma unroll
       for (int y = 0; y < YT; ++y) {
-        half2 wd[8];
+        // The weight bytes as packed fp16 / bf16 pairs.
+        uint32_t wd[8];
+        if constexpr (std::is_same_v<scalar_t, half>) {
 #pragma unroll
-        for (int w = 0; w < 4; w++) {
-          const uint32_t qa = wb[p][y][w];
-          uint32_t lo = 0x64006400u | (qa & 0x000000FFu) |
-                        ((qa << 8) & 0x00FF0000u);
-          uint32_t hi = 0x64006400u | ((qa >> 16) & 0x000000FFu) |
-                        ((qa & 0xFF000000u) >> 8);
-          wd[2 * w] = __hsub2(*(half2*)(&lo), magic_bias2);
-          wd[2 * w + 1] = __hsub2(*(half2*)(&hi), magic_bias2);
+          for (int w = 0; w < 4; w++) {
+            const uint32_t qa = wb[p][y][w];
+            uint32_t lo = 0x64006400u | (qa & 0x000000FFu) |
+                          ((qa << 8) & 0x00FF0000u);
+            uint32_t hi = 0x64006400u | ((qa >> 16) & 0x000000FFu) |
+                          ((qa & 0xFF000000u) >> 8);
+            *(half2*)(&wd[2 * w]) = __hsub2(*(half2*)(&lo), magic_bias2);
+            *(half2*)(&wd[2 * w + 1]) = __hsub2(*(half2*)(&hi), magic_bias2);
+          }
+        } else {
+          // bf16 weights: the biased-ubyte decode of u8b128x8_to_bf16 - byte
+          // u = x + 128 is the exact integer float whose upper 16 bits are its
+          // bf16 - two words at a time.
+#pragma unroll
+          for (int w = 0; w < 4; w += 2) {
+            uint32_t q[4];
+            u8b128x8_to_bf16(wb[p][y][w], wb[p][y][w + 1], q);
+            wd[2 * w] = q[0];
+            wd[2 * w + 1] = q[1];
+            wd[2 * w + 2] = q[2];
+            wd[2 * w + 3] = q[3];
+          }
         }
 #pragma unroll
         for (int n = 0; n < N; ++n) {
           float partial = 0;
 #pragma unroll
           for (int w = 0; w < 4; w++) {
-            partial += __builtin_amdgcn_fdot2(
-                *((half2*)(&bigA[n].f[2 * w])), *((half2*)(&wd[2 * w])), 0.0f,
-                false);
-            partial += __builtin_amdgcn_fdot2(
-                *((half2*)(&bigA[n].f[2 * w + 1])),
-                *((half2*)(&wd[2 * w + 1])), 0.0f, false);
+            partial += dot2c8<scalar_t>(
+                0.0f, __builtin_bit_cast(uint32_t, bigA[n].f[2 * w]),
+                wd[2 * w]);
+            partial += dot2c8<scalar_t>(
+                0.0f, __builtin_bit_cast(uint32_t, bigA[n].f[2 * w + 1]),
+                wd[2 * w + 1]);
           }
           if constexpr (GS > 0) {
             sum[n][y] += partial * __s2float8(sb[p][y]);

@@ -229,6 +229,7 @@ STRIX_NPU_API void* strix_npu_open(void* b, const char* pci, std::size_t banks,
 STRIX_NPU_API int strix_npu_arena(const void* rt, int kind, std::size_t bank, int shape,
                                   std::uint64_t* device, void** host, std::size_t* len) {
   return guarded([&] {
+    if (!device || !host || !len) fail("null arena output");
     Runtime& r = runtime_of(rt);
     ArenaView v;
     if (kind == 0) {
@@ -266,7 +267,10 @@ STRIX_NPU_API int strix_npu_prepare_bank(const void* rt, std::size_t bank, void*
 // on.
 STRIX_NPU_API int strix_npu_kick(const void* rt, std::size_t layer, int shape, std::size_t bank,
                                  std::size_t rows, void* stream, std::uint32_t* seq) {
-  return guarded([&] { *seq = runtime_of(rt).kick(layer, shape_of(shape), bank, rows, stream); });
+  return guarded([&] {
+    if (!seq) fail("null sequence output");
+    *seq = runtime_of(rt).kick(layer, shape_of(shape), bank, rows, stream);
+  });
 }
 
 // Enqueues on `stream` the wait for (`bank`, `seq`) before the C consumers. A
@@ -310,6 +314,7 @@ STRIX_NPU_API int strix_npu_close(void* rt) {
 // of QsaIn. Nonblocking.
 STRIX_NPU_API int strix_npu_take_stats(const void* rt, std::uint64_t* out) {
   return guarded([&] {
+    if (!out) fail("null stats output");
     const auto stats = runtime_of(rt).take_stats();
     for (std::size_t i = 0; i < stats.size(); ++i) {
       out[3 * i] = stats[i].chains;

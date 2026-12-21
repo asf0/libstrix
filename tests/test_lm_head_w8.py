@@ -264,3 +264,151 @@ def test_ops_compile():
         torch.testing.assert_close(
             b, lh.rescore_logits(x, w_q, w_s, w_s32, w, None, cu, 128, 64, False)
         )
+
+
+def test_register_after_dense_w8_wraps_methods(monkeypatch):
+    """dense_w8.register() sets strix_wrapped; lm_head_w8.register() must still
+    install its own wrappers outside them (regression for silent no-op)."""
+    from strix_vllm import dense_w8
+    from vllm.model_executor.layers.linear import UnquantizedLinearMethod
+    from vllm.model_executor.layers.logits_processor import LogitsProcessor
+    from vllm.model_executor.layers.vocab_parallel_embedding import (
+        UnquantizedEmbeddingMethod,
+    )
+
+    monkeypatch.setenv("STRIX_LM_HEAD_W8", "replace128")
+    monkeypatch.delenv("STRIX_DISABLE", raising=False)
+    for cls in (UnquantizedEmbeddingMethod, UnquantizedLinearMethod):
+        monkeypatch.setattr(cls, "process_weights_after_loading", cls.process_weights_after_loading)
+        monkeypatch.setattr(cls, "apply", cls.apply)
+    monkeypatch.setattr(LogitsProcessor, "_apply_head", LogitsProcessor._apply_head)
+
+    dense_w8.register()
+    assert getattr(UnquantizedLinearMethod.apply, "strix_wrapped", False)
+    assert getattr(UnquantizedEmbeddingMethod.apply, "strix_wrapped", False)
+    assert getattr(LogitsProcessor._apply_head, "strix_wrapped", False)
+
+    lh.register()
+    assert getattr(UnquantizedLinearMethod.apply, "strix_lm_head_w8_wrapped", False)
+    assert getattr(UnquantizedEmbeddingMethod.apply, "strix_lm_head_w8_wrapped", False)
+    assert getattr(LogitsProcessor._apply_head, "strix_lm_head_w8_wrapped", False)
+
+
+def test_forward_skip_rescore_calls_raw_ops(monkeypatch):
+    """skip_rescore=True routes w4rescore to lm_head_w4 and rescore to lm_head_w8."""
+    calls = []
+
+    def fake_w4(x, q, s, bias, group, n):
+        calls.append(("w4", x.shape, n))
+        return torch.zeros(x.size(0), n, dtype=x.dtype)
+
+    def fake_w4_rescore(x, q, s, w, bias, group, k, out_fp32, stats=None):
+        calls.append(("w4_rescore", x.shape, k))
+        return torch.zeros(x.size(0), w.size(0), dtype=x.dtype), torch.zeros(x.size(0), k, dtype=torch.int64)
+
+    def fake_w8(x, q, s, s32, bias, cu, group):
+        calls.append(("w8", x.shape, group))
+        return torch.zeros(x.size(0), q.size(0), dtype=x.dtype)
+
+    def fake_w8_rescore(x, q, s, s32, w, bias, cu, group, k, out_fp32):
+        calls.append(("w8_rescore", x.shape, k))
+        return torch.zeros(x.size(0), w.size(0), dtype=x.dtype)
+
+    monkeypatch.setattr(lh, "w4_logits", fake_w4)
+    monkeypatch.setattr(lh, "w4_rescore_with_top", fake_w4_rescore)
+    monkeypatch.setattr(torch.ops.strix, "lm_head_w8", fake_w8)
+    monkeypatch.setattr(torch.ops.strix, "lm_head_w8_rescore", fake_w8_rescore)
+
+    layer = torch.nn.Module()
+    layer.weight = torch.nn.Parameter(torch.zeros(64, 128, dtype=torch.bfloat16), requires_grad=False)
+    x = torch.zeros(3, 128, dtype=torch.bfloat16)
+
+    layer._strix_lm_w8 = (torch.zeros(64, 64, dtype=torch.int8), torch.zeros(64, 1, dtype=torch.bfloat16),
+                          None, 128, 40, 64, "w4", None, [0], 20)
+    lh.forward(layer, x, None, skip_rescore=False)
+    lh.forward(layer, x, None, skip_rescore=True)
+
+    layer._strix_lm_w8 = (torch.zeros(64, 128, dtype=torch.uint8), torch.zeros(64, 1, dtype=torch.bfloat16),
+                          torch.zeros(1, 64, dtype=torch.float32), 128, 40, 64)
+    lh.forward(layer, x, None, skip_rescore=False)
+    lh.forward(layer, x, None, skip_rescore=True)
+
+    assert [c[0] for c in calls] == ["w4_rescore", "w4", "w8_rescore", "w8"]
+
+
+def test_eagle_mtp_sets_skip_rescore_on_draft_only(monkeypatch):
+    """draft_head._register_eagle_mtp is opt-in via STRIX_ENABLE=draft_head_skip_rescore,
+    marks the draft logits_processor only, and honors STRIX_DISABLE=draft_head_skip_rescore."""
+    import types
+
+    from strix_vllm import draft_head as dh
+    from vllm.v1.worker.gpu.spec_decode.eagle.speculator import EagleSpeculator
+
+    shared_head = types.SimpleNamespace(
+        _strix_lm_w8=(None, None, None, 128, 40, 64, "w4", None, [0], 20)
+    )
+    target_lp = types.SimpleNamespace()
+    target = types.SimpleNamespace(
+        logits_processor=target_lp,
+        get_language_model=lambda: types.SimpleNamespace(logits_processor=target_lp),
+    )
+
+    def make_fake_load(draft_lp):
+        def _load(self, t, names):
+            return types.SimpleNamespace(
+                lm_head=shared_head, logits_processor=draft_lp, parameters=lambda: []
+            )
+        return _load
+
+    # Default case (off): leaves draft_lp untouched.
+    draft_lp0 = types.SimpleNamespace()
+    monkeypatch.delenv("STRIX_ENABLE", raising=False)
+    monkeypatch.delenv("STRIX_DISABLE", raising=False)
+    monkeypatch.setattr(EagleSpeculator, "load_draft_model", make_fake_load(draft_lp0))
+    dh._register_eagle_mtp()
+    spec = EagleSpeculator.__new__(EagleSpeculator)
+    spec.load_draft_model(target, set())
+    assert not hasattr(draft_lp0, "_strix_skip_rescore")
+
+    # Enabled case: sets draft_lp._strix_skip_rescore = True, leaves target_lp untouched.
+    draft_lp = types.SimpleNamespace()
+    monkeypatch.setenv("STRIX_ENABLE", "draft_head_skip_rescore")
+    monkeypatch.delenv("STRIX_DISABLE", raising=False)
+    monkeypatch.setattr(EagleSpeculator, "load_draft_model", make_fake_load(draft_lp))
+    dh._register_eagle_mtp()
+    spec.load_draft_model(target, set())
+    assert getattr(draft_lp, "_strix_skip_rescore", False) is True
+    assert not hasattr(target_lp, "_strix_skip_rescore")
+
+    # Disabled case: STRIX_DISABLE=draft_head_skip_rescore overrides STRIX_ENABLE.
+    draft_lp2 = types.SimpleNamespace()
+    monkeypatch.setenv("STRIX_ENABLE", "draft_head_skip_rescore")
+    monkeypatch.setenv("STRIX_DISABLE", "draft_head_skip_rescore")
+    monkeypatch.setattr(EagleSpeculator, "load_draft_model", make_fake_load(draft_lp2))
+    dh._register_eagle_mtp()
+    spec.load_draft_model(target, set())
+    assert not hasattr(draft_lp2, "_strix_skip_rescore")
+
+
+def test_w2rescore_mode_convert_and_forward():
+    assert lh.MODES["w2rescore"] == (64, True)
+    assert "w2rescore" in lh.W2_MODES
+
+    w = _weights(256, 512, seed=42)
+    layer = torch.nn.Module()
+    layer.weight = torch.nn.Parameter(w.clone(), requires_grad=False)
+    res = lh.convert(layer, "w2rescore", _cu(), k=32)
+    assert isinstance(res, tuple), f"convert failed: {res}"
+    added, freed = res
+    assert added > 0 and freed == 0
+    assert layer._strix_lm_w8[3] == 64
+    assert layer._strix_lm_w8[6] == "w2"
+
+    for m in (1, 3, 12):
+        x = _x(m, k=512, seed=10 + m)
+        got = lh.forward(layer, x, None, out_dtype=torch.float32)
+        ref = torch.nn.functional.linear(x, w).float()
+        top_got = got.argmax(dim=-1)
+        top_ref = ref.argmax(dim=-1)
+        assert torch.equal(top_got, top_ref), f"mode=w2rescore M={m}: argmax mismatch"
+

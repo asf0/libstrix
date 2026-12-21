@@ -135,8 +135,9 @@ def run_cfg(fn, m, n, k, block, raw):
 @pytest.mark.parametrize("raw", [False, True])
 def test_skinny_cfg_matches_legacy(raw):
     """fp8_skinny_cfg over the grid. Departures from frozen legacy:
-    - raw=False (FP16_ACT_UNSAFE / STRIX_DISABLE=fp8_raw) disables fp8_skinny_gemm
-      (which stages activations in fp16), returning None for all shapes.
+    - raw=False (STRIX_DISABLE=fp8_raw, FP16_ACT_UNSAFE) gates the op, returning
+      None for all shapes; linear_fp8 opens the gate itself for a bf16
+      activation (skinny_gate), which the kernel stages and dots as bf16.
     - m <= 0 returns None cleanly instead of wrapping tuple[-1] or raising IndexError."""
     L = leg()
     for (n, k, block), m in itertools.product(shapes(), [-1, -2, *M_GRID]):
@@ -200,8 +201,17 @@ def test_choose_matches_legacy_apply(raw):
         if k % 128 or m == 0:
             continue
         if not raw:
+            # Post-freeze update: legacy skipped the skinny kernel with raw=False
+            # (it staged activations in fp16); fp8_skinny_gemm now stages and
+            # dots bf16, so only fp8_wmma_gemm_raw - which converts to fp16
+            # inside the op - stays behind raw. The raw=True answer is the
+            # legacy-parity one checked below.
             got = new_choice(m, n, k, block, False)
-            assert got[0] in ("fp8_wmma_gemm", "fp8_dequant"), (m, n, k, block, got)
+            want = new_choice(m, n, k, block, True)
+            if want[0] == "fp8_wmma_gemm_raw":
+                assert got == ("fp8_wmma_gemm", 0, 0), (m, n, k, block, got)
+            else:
+                assert got == want, (m, n, k, block, got, want)
             continue
         want = legacy_choice(m, n, k, block, raw)
         assert new_choice(m, n, k, block, raw) == want, (m, n, k, block, raw)
@@ -351,8 +361,11 @@ def check_case(m, n, k, block, raw, bias, x_kind, pad):
         assert out.shape == (0, n) and out.dtype == x.dtype and ker.calls() == []
         return
     if not raw and m < 768:
-        # C1 fix: raw=False (fp16-unsafe models such as Gemma-4) skips fp8_skinny_gemm
-        # and uses bf16 fp8_wmma_gemm.
+        # C1 fix, since kept for the fp16-activation tile only: with raw=False
+        # (STRIX_DISABLE=fp8_raw / FP16_ACT_UNSAFE) fp8_wmma_gemm_raw never runs.
+        # Post-freeze update: a bf16 activation keeps fp8_skinny_gemm (its LDS
+        # staging and its dot2 are bf16 now), where legacy fell back to
+        # fp8_wmma_gemm; an fp16 activation still takes fp8_wmma_gemm.
         x, w, s, b = make_inputs(m, n, k, block, bias, x_kind, pad)
         ker = Kernels((x, w, s, b))
         try:
@@ -360,10 +373,20 @@ def check_case(m, n, k, block, raw, bias, x_kind, pad):
         finally:
             ker.close()
         calls = [c[0] for c in ker.calls()]
-        assert "fp8_skinny_gemm" not in calls and "fp8_wmma_gemm_raw" not in calls
-        want = gemm(w, x, s, BF16)
-        if b is not None:
-            want = want + b
+        assert "fp8_wmma_gemm_raw" not in calls
+        # A bf16 activation keeps the skinny kernel on the shapes that have one,
+        # as linear_fp8_choose reports for the same sizes; an fp16 activation
+        # (and every other shape) takes the bf16-staging WMMA tile.
+        kernel, cfg = OPS.linear_fp8_choose(m, n, k, block, False)
+        if x.dtype != BF16 or kernel != "fp8_skinny_gemm":
+            kernel = "fp8_wmma_gemm"
+        assert calls == [kernel], (calls, kernel)
+        if kernel == "fp8_skinny_gemm":
+            want = ref_skinny(w, x, s, b, 40, cfg)
+        else:
+            want = gemm(w, x, s, BF16)
+            if b is not None:
+                want = want + b
         assert out.shape == (m, n) and torch.equal(out, want)
         return
     got = run_both(m, n, k, block, raw, bias, x_kind, pad)

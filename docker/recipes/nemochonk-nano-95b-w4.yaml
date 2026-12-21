@@ -1,0 +1,34 @@
+# Mistral 5 NemoChonk-Nano-95B-A7B-Preview, calibrated GPTQ MXFP4 dense FFN,
+# shared experts, and GDN/GDP projections + calibrated MXFP8 latent MoE
+# projections (routed experts remain OCP MXFP4, lm_head/vision/MTP BF16).
+#
+#   docker compose -f nemochonk-nano-95b-w4.yaml up -d
+#
+# Overrides go in .env (see .env.example) or the shell.
+services:
+  nemochonk-nano-95b-w4:
+    extends:
+      file: common.yaml
+      service: strix
+    environment:
+      MTP: ${MTP:-2}
+      HF_REPO: asf0/NemoChonk-Nano-95B-Strix-W4
+      # Int4 LM head with exact bf16 top-K rescore (STRIX_LM_HEAD_W8=0 for bf16).
+      STRIX_LM_HEAD_W8: ${STRIX_LM_HEAD_W8:-w4rescore}
+    command:
+      - /models/NemoChonk-Nano-95B-Strix-W4
+      - --tokenizer-mode=mistral
+      - --config-format=mistral
+      - --load-format=mistral
+      - --safetensors-load-strategy=lazy
+      - --kv-cache-dtype=${KV_CACHE_DTYPE:-auto}
+      - --gpu-memory-utilization=${GPU_UTIL:-0.80}
+      - --max-model-len=${MAX_MODEL_LEN:-131072}
+      - --max-num-batched-tokens=${MAX_BATCHED_TOKENS:-8192}
+      - --max-num-seqs=${MAX_NUM_SEQS:-8}
+      # Tool calls and reasoning come back parsed, as chat clients expect.
+      - --enable-auto-tool-choice
+      - --tool-call-parser=mistral
+      - --reasoning-parser=mistral
+      # Sampling defaults (NemoChonk-Nano model card); a request's own values win.
+      - '--override-generation-config={"temperature": 1.0, "top_p": 1.0, "min_p": 0.005}'

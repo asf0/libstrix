@@ -211,6 +211,10 @@ def main() -> None:
         help="GDN recurrent-state dtype; the decode kernel is bound by the "
         "fp32 state traffic, so bfloat16 halves it",
     )
+    p.add_argument("--tokenizer-mode", default=None)
+    p.add_argument("--config-format", default=None)
+    p.add_argument("--load-format", default=None)
+    p.add_argument("--safetensors-load-strategy", default=None)
     p.add_argument(
         "--torch-profile",
         help="trace with vLLM's torch profiler into this dir instead of an "
@@ -287,6 +291,22 @@ def main() -> None:
             else {}
         ),
         **({"use_replayssm": True} if args.use_replayssm else {}),
+        **(
+            {"tokenizer_mode": args.tokenizer_mode}
+            if args.tokenizer_mode is not None
+            else {}
+        ),
+        **(
+            {"config_format": args.config_format}
+            if args.config_format is not None
+            else {}
+        ),
+        **({"load_format": args.load_format} if args.load_format is not None else {}),
+        **(
+            {"safetensors_load_strategy": args.safetensors_load_strategy}
+            if args.safetensors_load_strategy is not None
+            else {}
+        ),
         speculative_config=spec_arg,
         profiler_config=(
             {

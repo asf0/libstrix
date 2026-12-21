@@ -16,7 +16,7 @@ strix::w4a16_skinny_gemm, from 8 (group 128) or 9 (group 32 / 64) rows to 64
 strix::w4a16_stream_gemm, larger M strix::w4a8_wmma_gemm.
 
 The thresholds below are Python copies that tests/ read; _w4_skinny_cfg is
-the copy inkling2 calls in traced code, and _pack_w8_rows, _apply_impl and
+the copy models/inkling2/model.py calls in traced code, and _pack_w8_rows, _apply_impl and
 _w4_apply_impl call the ops. tests/test_dispatch_wna16.py checks them against
 the C++.
 """
@@ -32,7 +32,7 @@ W4_STREAM_MIN_N = 2048
 
 
 def _w4_skinny_cfg(m: int, n: int) -> int:
-    """strix::w4_skinny_cfg in Python: inkling2.py calls it in traced code,
+    """strix::w4_skinny_cfg in Python: models/inkling2/model.py calls it in traced code,
     where an op call on SymInts would not do. See the C++ for the numbers."""
     if m <= 2:
         return 3

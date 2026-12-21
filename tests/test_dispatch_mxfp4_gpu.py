@@ -62,6 +62,27 @@ def pair(x, w, s, b):
     return want, OPS.linear_mxfp4(x, w, s, b)
 
 
+def _new_use_dequant(m, k):
+    # Matches mxfp4_linear_use_dequant in csrc/dispatch/linear_mxfp4.cpp
+    if k <= 2048:
+        return m >= 512
+    if k == 4096 or k >= 8192:
+        return False
+    return m >= 4096
+
+
+def _same_choice_as_legacy(m, k, x, w, b):
+    if m <= 8 and b is None and x.is_contiguous() and x.stride(0) % 8 == 0 and w.stride(0) % 16 == 0:
+        return m <= 2
+    return _new_use_dequant(m, k) == leg().use_dequant(m, k)
+
+
+def _close_bf16(got, want):
+    a, b = got.float(), want.float()
+    amax = b.abs().amax().clamp_min(torch.finfo(torch.float32).tiny)
+    torch.testing.assert_close(a / amax, b / amax, rtol=0, atol=2**-7)
+
+
 @pytest.mark.parametrize("bias", [False, True])
 @pytest.mark.parametrize("w_kind", ["contig", "pitched", "aligned"])
 @pytest.mark.parametrize("k", [256, 1024, 2688, 8192])
@@ -79,16 +100,10 @@ def test_bitwise_equal_to_legacy(k, w_kind, bias):
         compared += 1
         torch.cuda.synchronize()
         assert got.dtype == want.dtype and got.shape == want.shape and got.stride() == want.stride()
-        # Post-freeze: M in 3..8 takes mxfp4_gemv instead of legacy's mxfp4_wmma_gemm
-        # (different fp32 summation order, same weights -> close within bf16 rounding).
-        if (
-            3 <= m <= 8
-            and b is None
-            and x.is_contiguous()
-            and x.stride(0) % 8 == 0
-            and w.stride(0) % 16 == 0
-        ):
-            torch.testing.assert_close(got.float(), want.float(), rtol=2e-2, atol=2e-2)
+        # Post-freeze: M in 3..8 takes mxfp4_gemv, and post-LUT mxfp4_wmma_gemm
+        # updates the dequant crossover (different fp32 summation order -> close).
+        if not _same_choice_as_legacy(m, k, x, w, b):
+            _close_bf16(got, want)
         else:
             assert torch.equal(raw(got), raw(want)), (m, k, kind, w_kind, bias)
     # "pitched" weights (8 bytes of padding) are rejected for every x
@@ -96,13 +111,17 @@ def test_bitwise_equal_to_legacy(k, w_kind, bias):
 
 
 def test_bitwise_long_k_keeps_the_fused_tile_at_large_m():
-    # K above 8192 and M >= 4096: the WMMA tile (hipBLASLt drops to 26 TF there)
+    # K above 8192 keeps the fused WMMA tile across M (post-LUT beats hipBLASLt)
     k = 10752
     w, s = device_weights(k)
     for m in (2048, 4096):
         x = device_x(m, k, "contig")
-        assert torch.equal(raw(leg()._apply_impl(x, w, s, None)),
-                           raw(OPS.linear_mxfp4(x, w, s, None)))
+        got = OPS.linear_mxfp4(x, w, s, None)
+        want = leg()._apply_impl(x, w, s, None)
+        if _same_choice_as_legacy(m, k, x, w, None):
+            assert torch.equal(raw(got), raw(want))
+        else:
+            _close_bf16(got, want)
 
 
 def test_bitwise_zero_rows():
@@ -138,7 +157,11 @@ def test_compile_dynamic_bitwise_and_no_recompile(backend, bias):
         got = compiled(x, w, s, b)
         torch.cuda.synchronize()
         assert torch.equal(raw(got), raw(want)), m
-        assert torch.equal(raw(got), raw(leg()._apply_impl(x, w, s, b) + 1)), m
+        leg_out = leg()._apply_impl(x, w, s, b) + 1
+        if _same_choice_as_legacy(m, k, x, w, b):
+            assert torch.equal(raw(got), raw(leg_out)), m
+        else:
+            _close_bf16(got, leg_out)
 
     run(5)  # traced with a symbolic M
     with torch._dynamo.config.patch(error_on_recompile=True):
@@ -172,8 +195,8 @@ def test_cuda_graph_replay_equals_eager(m, k, bias):
         graph.replay()
         torch.cuda.synchronize()
         want = leg()._apply_impl(x.clone(), w, s, b)
-        if 3 <= m <= 8 and b is None:
-            torch.testing.assert_close(out.float(), want.float(), rtol=2e-2, atol=2e-2)
+        if not _same_choice_as_legacy(m, k, x, w, b):
+            _close_bf16(out, want)
         else:
             assert torch.equal(raw(out), raw(want)), (m, k, seed)
         assert torch.equal(raw(out), raw(OPS.linear_mxfp4(x, w, s, b)))

@@ -11,7 +11,7 @@ bytes per step for ~+50 % of the dense weight memory.
 
 Covers vLLM's UnquantizedLinearMethod layers and the ParallelLMHead (1.27 GB
 at Qwen3.8's 248k vocabulary, 5.2 -> ~2.6 ms per step); `lookup(weight)`
-hands the copy to ops that take a bare weight (the qwen4_exp HC mix).
+hands the copy to ops that take a bare weight (the models/qwen4/exp.py HC mix).
 
 Every layer's copy is checked once at load against the bf16 product on a
 random row; a layer the kernel cannot take, or that disagrees, keeps bf16
@@ -39,15 +39,15 @@ import os
 import strix  # loads _C.so: torch.ops.strix.dense_w8* and strix._C
 import torch
 
-from strix_vllm import disabled, fp16_activations_ok, lm_head_w8, model_gate
+from strix_vllm import disabled, lm_head_w8, model_gate
 
 # The per-forward routing, the row policies and the load-time quantization
 # and check live in csrc/dispatch/dense_w8.cpp (strix::dense_w8,
 # dense_w8_skinny_ok / dense_w8_stream_ok, dense_w8_convert), with the
 # measurements behind them. The constants below are aliases of its values.
 # skinny_ok, stream_ok, skinny_rows and stream_rows stay as Python copies for
-# callers that run them in traced code (inkling2, qwen4_exp, apply_head
-# below); tests/test_dispatch_dense_w8.py checks them against the ops.
+# callers that run them in traced code (models/inkling2/model.py,
+# models/qwen4/exp.py, apply_head below); tests/test_dispatch_dense_w8.py checks them against the ops.
 MAX_SKINNY_BATCH_SIZE = strix._C.DENSE_W8_MAX_SKINNY_BATCH_SIZE
 _W8_ALWAYS_ROWS = strix._C.DENSE_W8_ALWAYS_ROWS
 _W8_LARGE_NUMEL = strix._C.DENSE_W8_LARGE_NUMEL
@@ -111,7 +111,7 @@ def skinny_rows(x_2d: torch.Tensor) -> torch.Tensor:
 
 # Module-path parts of vision encoders (layer.prefix): no copies there.
 _VISION_PARTS = {"visual", "vision_tower", "vision_model", "vision_encoder"}
-_MAX_BYTES = float(os.environ.get("STRIX_DENSE_W8_MAX_GB", "12")) * 2**30
+_MAX_BYTES = float(os.environ.get("STRIX_DENSE_W8_MAX_GB") or "12") * 2**30
 # weight.data_ptr() -> (w_q, w_s, group, cu_count) for every converted layer.
 _BY_WEIGHT: dict[int, tuple] = {}
 
@@ -184,7 +184,10 @@ def register() -> None:
         if lm_head_w8.wants(layer):
             return
         if "on" not in gate:
-            gate["on"] = model_gate("dense_w8") and fp16_activations_ok("dense_w8")
+            # The int8 copies run w8a16_skinny_gemm (bf16 activations staged and
+            # dotted as bf16) and w8a16_stream_gemm (bf16 WMMA), so an
+            # FP16_ACT_UNSAFE model reads them too.
+            gate["on"] = model_gate("dense_w8")
             _STREAM["on"] = gate["on"] and _has_stream_op() and model_gate("dense_w8_verify")
         if not gate["on"]:
             return
@@ -262,8 +265,14 @@ def register() -> None:
     def linear_apply(self, layer, x, bias=None):
         return apply_w8(layer, x, bias, lin_apply, self)
 
-    UnquantizedLinearMethod.process_weights_after_loading = linear_process
-    UnquantizedLinearMethod.apply = linear_apply
+    # Each method is wrapped once per class: a second register() (the plugin
+    # loaded twice, a fresh vLLM import) would nest the hooks around their own
+    # wrappers and convert every layer twice.
+    if not getattr(lin_apply, "strix_wrapped", False):
+        linear_process.strix_wrapped = True
+        linear_apply.strix_wrapped = True
+        UnquantizedLinearMethod.process_weights_after_loading = linear_process
+        UnquantizedLinearMethod.apply = linear_apply
 
     # The LM head only: input embeddings share the method but are gathered
     # by row, never multiplied.
@@ -278,8 +287,11 @@ def register() -> None:
     def embedding_apply(self, layer, x, bias=None):
         return apply_w8(layer, x, bias, emb_apply, self)
 
-    UnquantizedEmbeddingMethod.process_weights_after_loading = embedding_process
-    UnquantizedEmbeddingMethod.apply = embedding_apply
+    if not getattr(emb_apply, "strix_wrapped", False):
+        embedding_process.strix_wrapped = True
+        embedding_apply.strix_wrapped = True
+        UnquantizedEmbeddingMethod.process_weights_after_loading = embedding_process
+        UnquantizedEmbeddingMethod.apply = embedding_apply
 
     # fp32 heads (`head_dtype`, e.g. Inkling2's) skip quant_method.apply for
     # torch.mm(out_dtype=float32) on the bf16 weight; decode batches read the
@@ -302,4 +314,6 @@ def register() -> None:
         out = apply_w8(lm_head, hidden_states, embedding_bias, emb_apply, None)
         return out.float()
 
-    LogitsProcessor._apply_head = apply_head
+    if not getattr(head_apply, "strix_wrapped", False):
+        apply_head.strix_wrapped = True
+        LogitsProcessor._apply_head = apply_head

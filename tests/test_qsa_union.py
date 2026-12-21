@@ -115,7 +115,7 @@ def test_wrapper_fp8_cache():
     (--kv-cache-dtype=fp8, unit scales): the request's pages are cast to bf16
     for qsa_rows_attn_bf16. Against the reference on the same values."""
     ops = pytest.importorskip("vllm.models.qwen4_exp.amd.ops.qsa")
-    from strix_vllm import qwen4_exp
+    from strix_vllm.models.qwen4 import exp as qwen4_exp
     from vllm.platforms import current_platform
 
     orig = ops.qsa_sparse_paged_attention

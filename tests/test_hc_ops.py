@@ -4,7 +4,7 @@
   - strix::hc_gate_mix_bf16
   - strix::hc_combine_bf16
   - strix::grouped_gemma_rmsnorm_bf16
-  - python/strix_vllm/hc_ops.py plugin wrappers, STRIX_DISABLE gates, and
+  - python/strix_vllm/models/qwen4/hc_ops.py plugin wrappers, STRIX_DISABLE gates, and
     torch.compile(fullgraph=True) safety.
 
 CPU tests run anywhere:
@@ -20,7 +20,7 @@ import types
 import pytest
 import torch
 
-import strix_vllm.hc_ops as ho
+import strix_vllm.models.qwen4.hc_ops as ho
 
 EPS = 1e-6
 

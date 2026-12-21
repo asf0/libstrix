@@ -121,7 +121,7 @@ def _cu(lens: list[int]) -> torch.Tensor:
 
 
 def _fork_mla():
-    from strix_vllm import raon1_prefill
+    from strix_vllm.models.raon1 import prefill as raon1_prefill
     from vllm.v1.attention.backends.mla.prefill import triton_prefill
 
     return raon1_prefill._FORK.get("mla", triton_prefill.mla_prefill_attention)
@@ -208,7 +208,7 @@ def test_mla_prefill(q_lens, k_lens, causal):
 def test_mla_wrapper_falls_back():
     """The plugin's wrapper takes 192 / 128 bf16 and hands other shapes to the
     fork's kernel."""
-    from strix_vllm import raon1_prefill
+    from strix_vllm.models.raon1 import prefill as raon1_prefill
 
     calls = []
 
@@ -310,7 +310,7 @@ def _kda_reference(q, k, v, raw_g, raw_beta, a_log, dt_bias, init, lens, ckpt_of
 
 
 def _fork_kda():
-    from strix_vllm import raon1_prefill
+    from strix_vllm.models.raon1 import prefill as raon1_prefill
     from vllm.models.kimi_k3.amd.ops.third_party.kda import chunk_kda_with_fused_gate
 
     return raon1_prefill._FORK.get("kda", chunk_kda_with_fused_gate)
@@ -396,7 +396,7 @@ def test_kda_empty_and_wrapper(gate_params):
     """No tokens: the final state is the initial one. The plugin's wrapper
     runs strix for the fork's call and the fork's kernel without a lower
     bound."""
-    from strix_vllm import raon1_prefill
+    from strix_vllm.models.raon1 import prefill as raon1_prefill
 
     a_log, dt_bias = gate_params
     init = torch.randn(1, HEADS, 128, 128, device="cuda")
@@ -464,7 +464,7 @@ def test_chunk_rda_wrapper(gate_params):
     """The fork's chunk_rda (v scaled by the write gate, then the chunk KDA)
     runs as one strix call with v raw and the scale fused; without a lower
     bound it goes to the fork's function."""
-    from strix_vllm import raon1_prefill
+    from strix_vllm.models.raon1 import prefill as raon1_prefill
 
     a_log, dt_bias = gate_params
     calls = []
@@ -803,8 +803,8 @@ def test_raon_route_layout_padding_and_ties(tokens):
 def test_raon_moe_prefill_configs_and_x16(tokens, tile, ktile):
     """`raon_moe_mxfp8_wmma` configs (BM=64/128/256), ktile 5-D weights, and
     fp16 `x16` input for w13 match `mxfp8_moe_wmma` bit for bit."""
-    from strix_vllm import raon1_moe_layout as layout
-    from strix_vllm.raon1_prefill import _wmma_v2_ok
+    from strix_vllm.models.raon1 import moe_layout as layout
+    from strix_vllm.models.raon1.prefill import _wmma_v2_ok
     from vllm.models.inkling2.amd.ops.triton_bmm import expert_plan
     from vllm.models.raon1_mini.amd.ops.moe import expert_layout, select_experts
 
@@ -866,7 +866,7 @@ def test_raon_moe_prefill_configs_and_x16(tokens, tile, ktile):
 def test_raon_moe_prefill_fused_combine(tokens, tile, cfg):
     """Fused w2 combine epilogue (`comb_acc`, `comb_row_token`, `ws`, `shared`,
     `steer`, `alpha`) against unfused w2 + `raon_combine_bf16` and fp32 ref."""
-    from strix_vllm.raon1_prefill import _wmma_v2_ok
+    from strix_vllm.models.raon1.prefill import _wmma_v2_ok
     from vllm.models.inkling2.amd.ops.triton_bmm import expert_plan
     from vllm.models.raon1_mini.amd.ops.moe import expert_layout, select_experts
 
@@ -965,7 +965,7 @@ def test_raon_moe_prefill_fused_combine(tokens, tile, cfg):
 def test_raon_prefill_wrappers_and_optouts(monkeypatch):
     """`raon1_prefill._route_prefill`, `routed_layout`, `moe_forward`, and
     `STRIX_DISABLE=raon1_prefill_route` / opt-in `STRIX_ENABLE=raon1_moe_combine`."""
-    from strix_vllm import raon1_prefill
+    from strix_vllm.models.raon1 import prefill as raon1_prefill
     from vllm.models.inkling2.amd.ops.triton_bmm import expert_plan
     from vllm.models.raon1_mini.amd.ops.moe import expert_layout, select_experts
 

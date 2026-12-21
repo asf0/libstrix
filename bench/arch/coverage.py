@@ -321,10 +321,17 @@ def _fp8_linear(layer: Layer, env: _Env, n: int, k: int, block: bool) -> list[Ve
     mid = "fp8_wmma_gemm_raw" if raw else "fp8_wmma_gemm"
     kern, why = env.explain("fp8", weight_bits=8, weight_dtype="fp8_e4m3", group_size=group, rows=1, dtype="bf16")
     choose = lambda r: d.fp8(r, n, k, block, raw)  # noqa: E731
+    # raw is the fp16-activation gate: linear_fp8 opens it for bf16 activations,
+    # which fp8_skinny_gemm stages and dots as bf16, so only the raw tile moves.
+    gate = "" if raw else (
+        " (bf16 activations keep fp8_skinny_gemm; "
+        + ("fp8_raw disabled" if env.disabled("fp8_raw")
+           else "activations exceed fp16 (FP16_ACT_UNSAFE)")
+        + " puts fp8_wmma_gemm_raw behind the bf16 tile)")
     dec = _v(
         layer, "decode", "fp8", kern, HIP if kern else VLLM,
-        why or (f"strix::linear_fp8 by rows (linear_fp8.cpp shape table): {_segments(choose, 16)}")
-        + ("" if raw else f" ({'fp8_raw disabled' if env.disabled('fp8_raw') else 'activations exceed fp16 (FP16_ACT_UNSAFE)'})"),
+        (why or f"strix::linear_fp8 by rows (linear_fp8.cpp shape table): {_segments(choose, 16)}")
+        + gate,
     )
     if kern and choose(1)[0] != "fp8_skinny_gemm":
         dec = _v(layer, "decode", "fp8", mid, HIP,
@@ -462,7 +469,7 @@ def _mxfp4_linear(layer: Layer, env: _Env, k: int) -> list[Verdict]:
 def _hc_up(layer: Layer, env: _Env, k: int) -> Verdict | None:
     if env.disabled("hc_up_gate_mix"):
         return None
-    q = env.mod("qwen4_exp")
+    q = env.mod("models.qwen4.exp")
     hc = env.inv.text_config.get("hc_count")
     kern, why = env.explain("hc_up_gate_mix_bf16", hc_count=hc, dtype="bf16", k_min=k, rows_min=q._HC_MIN_ROWS)
     if kern is None:
@@ -472,10 +479,10 @@ def _hc_up(layer: Layer, env: _Env, k: int) -> Verdict | None:
 
 def _inkling_linear(layer: Layer, env: _Env, n: int, k: int) -> list[Verdict]:
     """The port's attention projections through the plugin's inkling2_linear
-    (python/strix_vllm/inkling2.py _register_linear): int4-g32 copy for
+    (models/inkling2/model.py _register_linear): int4-g32 copy for
     <= _W4_MAX_ROWS rows, then dense_w8's int8 copy of the whole merged weight
     while skinny_ok, then the port's bf16 GEMM."""
-    ink, d = env.mod("inkling2"), env.dispatch()
+    ink, d = env.mod("models.inkling2.model"), env.dispatch()
     pre = _bf16_prefill(layer, env, k)
     if env.disabled("inkling2_linear") or not env.gate("dense_w8"):
         return [_v(layer, "decode", "inkling2_linear", None, VLLM, "inkling2_linear needs dense_w8 (off or disabled): the port's bf16 GEMM"), pre]
@@ -652,7 +659,7 @@ def _inkling_moe(layer: Layer, env: _Env, n13: int, k13: int, n2: int, k2: int) 
     pre = _v(layer, "prefill", op, pre_kern, HIP if pre_kern else VLLM,
              pre_why if not pre_kern else (None if nv else "exact while every e8m0 scale byte is in 105..134 (checked at run time)"))
     if nv:
-        hip_gemv = os.environ.get("STRIX_INKLING2_HIP_GEMV", "1") == "1"  # inkling2_moe.py:42
+        hip_gemv = os.environ.get("STRIX_INKLING2_HIP_GEMV", "1") == "1"  # models/inkling2/moe.py:42
         dk, dw = env.explain(op, tile_rows=16, **geo)
         if dk and hip_gemv:
             # inkling2_moe.NVFP4_TILE_GEMV_MAX_CTAS: the HIP GEMV takes up to
@@ -673,7 +680,7 @@ def _inkling_moe(layer: Layer, env: _Env, n13: int, k13: int, n2: int, k2: int) 
                  + (f"; {', '.join(slow)} not % 128: Triton _mxfp8_bmm_bf16_kernel instead" if slow else ""))
     if not any("Inkling2" in a for a in env.archs):
         hook = (f"the kernels fit, but the plugin installs inkling2_moe only over Inkling2MoE.forward: "
-                f"a {env.arch} port must call strix_vllm.inkling2_moe.moe_forward (stacked, interleaved w13)")
+                f"a {env.arch} port must call models/inkling2/moe.py moe_forward (stacked, interleaved w13)")
         dec.reason, pre.reason = _cat(dec.reason, hook), _cat(pre.reason, hook)
     return [dec, pre]
 
@@ -774,7 +781,7 @@ def _attn(layer: Layer, env: _Env) -> list[Verdict]:
 
 def _qsa(layer: Layer, env: _Env) -> list[Verdict]:
     g = layer.geometry
-    q = env.mod("qwen4_exp")
+    q = env.mod("models.qwen4.exp")
     hd, gqa, kv = g.get("head_dim"), g.get("gqa"), g.get("num_kv_heads")
     idx_kern, idx_why = env.explain("qsa_indexer_bf16", indexer_heads=g.get("indexer_heads"),
                                     indexer_head_dim=g.get("indexer_head_dim"), dtype="bf16", requests=1, rows_min=q._IDX_MIN_ROWS)
@@ -820,7 +827,17 @@ def _gdn(layer: Layer, env: _Env) -> list[Verdict]:
         rec, why_r = None, f"HV/H = {nv}/{nk}, needs 1-4 or 8"
     spec = (f"MTP verify on {mtp}" if mtp and not env.disabled("gdn_mtp") else f"MTP verify: {why_m or 'gdn_mtp off'}") + "; " + (
         f"ReplaySSM verify on {rec}" if rec and not env.disabled("gdn_recoverssm") else f"ReplaySSM verify: Triton ({why_r or 'gdn_recoverssm off'})")
-    dec = _v(layer, "decode", None, None, VLLM, f"one-token decode: vLLM's recurrent GDN kernel; {norm_s}; {spec}")
+    dec_k, why_d = env.explain("gdn_decode", head_k=dk, head_v=dv, dtype="bf16", state_dtype=state)
+    dec_on = bool(dec_k) and not env.disabled("gdn_decode")
+    dec_s = (
+        f"one-token decode on {dec_k}"
+        if dec_on
+        else f"one-token decode: vLLM Triton ({why_d or 'gdn_decode off'})"
+    )
+    dec = _v(
+        layer, "decode", "gdn_decode" if dec_on else None, dec_k if dec_on else None,
+        HIP if dec_on else VLLM, f"{dec_s}; {norm_s}; {spec}",
+    )
     if env.disabled("gdn_chunk"):
         pre = _off(layer, "gdn_chunk", VLLM, "vLLM's chunked GDN (HIP or FLA Triton)")
         pre.regime = "prefill"
@@ -872,7 +889,7 @@ def _kda(layer: Layer, env: _Env) -> list[Verdict]:
                                 state_dtype="fp32")  # fmt: skip
     if chunk and not env.disabled("kda_chunk"):
         pre = _v(layer, "prefill", "kda_chunk", chunk, HIP,
-                 f"chunk KDA with the gate, l2 norm and checkpoint fused (strix_vllm/raon1_prefill.py){wg}; "
+                 f"chunk KDA with the gate, l2 norm and checkpoint fused (models/raon1/prefill.py){wg}; "
                  f"{conv_s}; {norm_s}")  # fmt: skip
         return [dec, pre]
     why = "kda_chunk off" if chunk else why_ch
@@ -895,7 +912,7 @@ def _mla(layer: Layer, env: _Env) -> list[Verdict]:
         dec = _v(layer, "decode", "mla_decode", mla_k, HIP,
                  f"absorbed MQA (K {latent}, V = its first {kvr} channels, {heads} heads on one latent head) for "
                  "decode and causal verify rows: TritonMLAImpl.forward_mqa of the Raon1MiniMLA impls on "
-                 f"{mla_k} (strix_vllm/raon1_decode.py); W_UK absorption and W_UV up-projection stay vLLM's")
+                 f"{mla_k} (models/raon1/decode.py); W_UK absorption and W_UV up-projection stay vLLM's")
     else:
         dec_k, dec_why = env.explain("attn_decode", head_dim=latent, gqa=heads, queries=1, dtype="bf16",
                                      kv_dtype="bf16", window=False, sinks=False)
@@ -940,7 +957,7 @@ def _inkling(layer: Layer, env: _Env) -> list[Verdict]:
     g = layer.geometry
     role = layer.role
     if role.endswith("rel_attn"):
-        ink = env.mod("inkling2")
+        ink = env.mod("models.inkling2.model")
         window = g.get("window") is not None
         hd, gqa = g.get("head_dim"), g.get("gqa")
         out = []
@@ -989,7 +1006,7 @@ def _inkling(layer: Layer, env: _Env) -> list[Verdict]:
 
 def _norm(layer: Layer, env: _Env) -> list[Verdict]:
     if layer.key.endswith("hc_norm") and env.inv.by_family(QSA):
-        q = env.mod("qwen4_exp")
+        q = env.mod("models.qwen4.exp")
         if not env.disabled("hc_combine_norm"):
             hip = not env.disabled("hc_combine_norm_hip")
             return [

@@ -28,9 +28,11 @@ _C = strix._C
 _BLOCK = _C.FP8_BLOCK
 _CH_K = _C.FP8_CH_K
 
-# STRIX_DISABLE=fp8_raw keeps the bf16-staging WMMA op throughout, as do models
-# whose activations leave the fp16 range (strix_vllm.FP16_ACT_UNSAFE, gemma-4);
-# read at register() and passed to the op.
+# STRIX_DISABLE=fp8_raw keeps the bf16-staging WMMA op for the fp16-activation
+# kernels, as do models whose activations leave the fp16 range
+# (strix_vllm.FP16_ACT_UNSAFE, gemma-4); read at register() and passed to the
+# op. fp8_skinny_gemm no longer needs it: a bf16 activation is staged and
+# dotted as bf16 there (linear_fp8.cpp, skinny_gate).
 _RAW = [True]
 
 # The op and its policy decision (the same C++ the op calls).
@@ -39,7 +41,9 @@ skinny_cfg = torch.ops.strix.fp8_skinny_cfg
 
 
 def skinny_max_rows(n: int, k: int, block: bool, raw: bool) -> int:
-    """Rows up to which skinny_cfg picks the skinny kernel (profiler labels)."""
+    """Rows up to which skinny_cfg picks the skinny kernel (profiler labels);
+    `raw` is skinny_cfg's fp16-activation gate, which linear_fp8 opens for
+    bf16 activations on its own."""
     r = 0
     while r < 16 and skinny_cfg(r + 1, n, k, block, raw) is not None:
         r += 1

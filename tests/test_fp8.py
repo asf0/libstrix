@@ -302,6 +302,45 @@ def test_skinny_tiles_channel(n, k, m):
         assert torch.equal(out, auto), cfg
 
 
+# bf16 activations past the fp16 range: the weights decode to bf16 and the dots
+# run in bf16 (v_dot2_f32_bf16), so an activation of 1e5 — Inf once it went
+# through fp16 — stays exact. Finite, and the fp32 reference still matches.
+@pytest.mark.parametrize("n,k", [(640, 2048), (5120, 17408)])
+@pytest.mark.parametrize("m", [1, 5, 8, 16])
+def test_skinny_bf16_past_fp16_range(n, k, m):
+    w_q, bs = make(n, k)
+    w_q = _padded(w_q)
+    x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16).mul_(100000.0)
+    assert x.abs().amax().item() > 65504.0  # past the fp16 max
+    ref = x.float() @ ref_weight(w_q, bs).t()
+    assert torch.isfinite(ref).all()
+    scale = ref.abs().amax()
+    for cfg in (-1, 1, 3):
+        out = torch.ops.strix.fp8_skinny_gemm(w_q, x, bs, None, 40, cfg)
+        assert out.dtype == torch.bfloat16 and torch.isfinite(out).all()
+        torch.testing.assert_close(out.float() / scale, ref / scale, rtol=0, atol=8e-3)
+
+
+# The plugin's own path with raw=False (STRIX_DISABLE=fp8_raw / FP16_ACT_UNSAFE):
+# fp8_skinny_gemm keeps a bf16 activation, so the decode-sized rows still run it
+# and a 1e5 magnitude stays finite.
+@pytest.mark.parametrize("m", [1, 3, 5])
+def test_apply_raw_false_bf16_past_fp16_range(m):
+    from strix_vllm import fp8 as strix_fp8
+
+    n, k = 640, 2048
+    w_q, bs = make(n, k)
+    w_q = _padded(w_q)
+    x = torch.randn(m, k, device="cuda", dtype=torch.bfloat16).mul_(100000.0)
+    bias = torch.randn(n, device="cuda", dtype=torch.bfloat16)
+    assert torch.ops.strix.linear_fp8_choose(m, n, k, True, False)[0] == "fp8_skinny_gemm"
+    out = strix_fp8._apply_impl(x, w_q, bs, bias, 40, False)
+    assert out.dtype == torch.bfloat16 and torch.isfinite(out).all()
+    ref = x.float() @ ref_weight(w_q, bs).t() + bias.float()
+    scale = ref.abs().amax()
+    torch.testing.assert_close(out.float() / scale, ref / scale, rtol=0, atol=8e-3)
+
+
 def test_skinny_rejects_more_than_16_rows():
     w_q, bs = make(256, 1024)
     x = torch.randn(17, 1024, device="cuda", dtype=torch.bfloat16)
@@ -354,7 +393,9 @@ def test_fp8_apply_dispatch(m, raw):
 
 # The measured per-shape table: skinny with the table's tile while it beats
 # WMMA, then the WMMA tile; empty entries go to WMMA from one row; unknown
-# shapes keep the skinny kernel to 5 rows; fp16-unsafe models stop at 5.
+# shapes keep the skinny kernel to 5 rows. `raw` (STRIX_DISABLE=fp8_raw /
+# FP16_ACT_UNSAFE) closes the gate in skinny_cfg itself; linear_fp8 opens it for
+# a bf16 activation, which the kernel stages and dots as bf16.
 def test_skinny_table_rule():
     import legacy
     from strix_vllm import fp8 as strix_fp8
@@ -363,7 +404,7 @@ def test_skinny_table_rule():
     for m in range(1, 17):
         want = t[m - 1] if m <= len(t) else None
         assert strix_fp8.skinny_cfg(m, 6656, 19968, True, True) == want
-    assert strix_fp8.skinny_cfg(6, 6656, 19968, True, False) is None  # fp16-unsafe
+    assert strix_fp8.skinny_cfg(6, 6656, 19968, True, False) is None  # raw gate closed
     assert strix_fp8.skinny_cfg(1, 2048, 4096, True, True) is None
     assert strix_fp8.skinny_cfg(5, 640, 2048, True, True) == -1
     assert strix_fp8.skinny_cfg(6, 640, 2048, True, True) is None

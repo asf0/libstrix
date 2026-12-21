@@ -35,9 +35,9 @@ EAGER_ONLY = True
 
 
 def _live():
-    from strix_vllm import qwen3_5_npu as q35
-    from strix_vllm import qwen4_exp_npu as q4
-    from strix_vllm import raon1_npu as raon
+    from strix_vllm.models.qwen3_5 import npu as q35
+    from strix_vllm.models.qwen4 import npu as q4
+    from strix_vllm.models.raon1 import npu as raon
 
     out = []
     if getattr(q4._State, "group", None) is not None:
@@ -57,9 +57,9 @@ def _set_all(on: bool, when: str) -> None:
 def patch(fused=None):
     from hot_swap_ext import counted
     from strix_vllm import npu
-    from strix_vllm import qwen3_5_npu as q35
-    from strix_vllm import qwen4_exp_npu as q4
-    from strix_vllm import raon1_npu as raon
+    from strix_vllm.models.qwen3_5 import npu as q35
+    from strix_vllm.models.qwen4 import npu as q4
+    from strix_vllm.models.raon1 import npu as raon
 
     on = str(fused if fused is not None else 1) != "0"
     live = {name for name, _ in _live()}

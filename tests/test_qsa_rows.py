@@ -84,7 +84,7 @@ def test_hook_converts_and_matches_vllm(dtype, reqs, union_max, monkeypatch):
     import inspect
 
     ops = pytest.importorskip("vllm.models.qwen4_exp.amd.ops.qsa")
-    from strix_vllm import qwen4_exp
+    from strix_vllm.models.qwen4 import exp as qwen4_exp
 
     if dtype == "int8" and "k_scale" not in inspect.signature(
         ops.qsa_sparse_paged_attention
@@ -145,7 +145,7 @@ def test_union_batch_matches_vllm(dtype, req_rows, expect, monkeypatch):
     request of at least _UNION_REQ_ROWS rows and the per-row kernel for runs of
     smaller ones, matching vLLM's kernel on the same cache."""
     ops = pytest.importorskip("vllm.models.qwen4_exp.amd.ops.qsa")
-    from strix_vllm import qwen4_exp
+    from strix_vllm.models.qwen4 import exp as qwen4_exp
 
     import inspect
 
@@ -222,7 +222,7 @@ def test_decode_fp8_matches_reference(rows, reqs, g):
 @pytest.mark.parametrize("g", [12, 8])
 def test_hook_takes_decode_kernel_for_small_fp8_batches(monkeypatch, g):
     ops = pytest.importorskip("vllm.models.qwen4_exp.amd.ops.qsa")
-    from strix_vllm import qwen4_exp
+    from strix_vllm.models.qwen4 import exp as qwen4_exp
 
     rows = 5
     q, k16, v16, indices, block_table, t2r = setup(rows, 3000, 257, 1, block=256, g=g)

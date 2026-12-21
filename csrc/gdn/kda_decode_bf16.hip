@@ -79,6 +79,7 @@ struct KdaArgs {
   const int* num_accepted;
   int64_t qkv_row, g_row, beta_row, vs_row, w_row, state_slot, idx_row;
   int H;
+  int si_width;  // state_indices columns: 1 when it is a flat [T] tensor
   float scale, lower_bound;
 };
 
@@ -94,14 +95,16 @@ __global__ __launch_bounds__(kKdaThreads) void kda_decode_kernel(const KdaArgs p
     bos = p.cu_seqlens[req];
     ntok = p.cu_seqlens[req + 1] - bos;
     if (ntok <= 0) return;
+    // The start slot and the per-position slots live in this request's row of
+    // state_indices: an accepted count past its width must not index it.
     const int acc = p.num_accepted[req];
-    src_slot = acc >= 1 ? p.indices[req * p.idx_row + acc - 1] : 0;
+    src_slot = acc >= 1 && acc <= p.si_width ? p.indices[req * p.idx_row + acc - 1] : 0;
   } else {
     bos = req;
     ntok = 1;
     src_slot = p.indices[req];
   }
-  if (src_slot <= 0 || ntok > kKdaMaxTokens) {
+  if (src_slot <= 0 || ntok > p.si_width || ntok > kKdaMaxTokens) {
     for (int i = tid; i < ntok * kKdaD; i += kKdaThreads)
       p.out[(int64_t(bos + i / kKdaD) * H + h) * kKdaD + i % kKdaD] = 0;
     return;
@@ -198,6 +201,115 @@ __global__ __launch_bounds__(kKdaThreads) void kda_decode_kernel(const KdaArgs p
       for (int r = 0; r < kKdaRows; ++r)
         store_state4(d + (wave + kKdaWaves * r) * kKdaD + k0, S[r]);
     }
+  }
+}
+
+// 1-token decode kernel: (requests, heads, 4 V-blocks) x 128 threads (4 wave32,
+// 8 contiguous V-rows per wave). All 8 rows load upfront before the 4-wave
+// prologue computes q/k/decay/beta/v so LPDDR5x latency overlaps with setup.
+template <typename StateT>
+__global__ __launch_bounds__(128, 4) void kda_decode_1tok_kernel(const KdaArgs p) {
+  constexpr int kBlocksV = 4;
+  constexpr int kRowsPerBlock = kKdaD / kBlocksV;  // 32
+  constexpr int kThreads1Tok = 128;
+  constexpr int kWarps = kThreads1Tok / kWave;         // 4
+  constexpr int kRowsPerWarp = kRowsPerBlock / kWarps;  // 8
+
+  const int req = blockIdx.x, h = blockIdx.y, vb = blockIdx.z;
+  const int tid = threadIdx.x, lane = tid % kWave;
+  const int warp = tid / kWave;
+  const int H = p.H;
+  const int v_block_base = vb * kRowsPerBlock;
+
+  const int src_slot = p.indices[req];
+  if (src_slot <= 0) {
+    if (tid < kRowsPerBlock)
+      p.out[(int64_t(req) * H + h) * kKdaD + v_block_base + tid] = 0;
+    return;
+  }
+
+  const int k0 = lane * 4;
+  const int warp_v_base = v_block_base + warp * kRowsPerWarp;
+  StateT* const state = static_cast<StateT*>(p.state);
+  StateT* const warp_state =
+      state + int64_t(src_slot) * p.state_slot +
+      (int64_t(h) * kKdaD + warp_v_base) * kKdaD + k0;
+  float4 S[kRowsPerWarp];
+#pragma unroll
+  for (int r = 0; r < kRowsPerWarp; ++r) S[r] = load_state4(warp_state + int64_t(r) * kKdaD);
+
+  __shared__ __attribute__((aligned(16))) float s_q[kKdaD];
+  __shared__ __attribute__((aligned(16))) float s_k[kKdaD];
+  __shared__ __attribute__((aligned(16))) float s_dec[kKdaD];
+  __shared__ float s_v[kRowsPerBlock];
+  __shared__ float s_beta;
+
+  const float a_exp = expf(p.a_log[h]);
+  const float g_val =
+      kda_bf(p.g[int64_t(req) * p.g_row + h * kKdaD + tid]) + p.dt_bias[h * kKdaD + tid];
+  s_dec[tid] = expf(p.lower_bound * kda_sigmoid(a_exp * g_val));
+
+  const uint16_t* const row = p.qkv + int64_t(req) * p.qkv_row;
+  const int P = H * kKdaD;
+  if (warp == 0) {
+    float qv[4], qsq = 0.f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      qv[i] = kda_bf(row[h * kKdaD + lane + 32 * i]);
+      qsq += qv[i] * qv[i];
+    }
+    const float qn = rsqrtf(group_sum<32>(qsq) + 1e-6f) * p.scale;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) s_q[lane + 32 * i] = qv[i] * qn;
+  } else if (warp == 1) {
+    float kv[4], ksq = 0.f;
+#pragma unroll
+    for (int i = 0; i < 4; ++i) {
+      kv[i] = kda_bf(row[P + h * kKdaD + lane + 32 * i]);
+      ksq += kv[i] * kv[i];
+    }
+    const float kn = rsqrtf(group_sum<32>(ksq) + 1e-6f);
+#pragma unroll
+    for (int i = 0; i < 4; ++i) s_k[lane + 32 * i] = kv[i] * kn;
+  } else if (warp == 2) {
+    const bool has_vscale = (p.vscale != nullptr) || (p.w_raw != nullptr);
+    float vs = 1.f;
+    if (lane == 0) {
+      const float raw_b = kda_bf(p.beta[int64_t(req) * p.beta_row + h]);
+      s_beta = kda_sigmoid(raw_b);
+      if (p.w_raw != nullptr) {
+        const float raw_w = kda_bf(p.w_raw[int64_t(req) * p.w_row + h]);
+        vs = rda_value_scale_f32(raw_b, raw_w);
+      }
+    }
+    if (p.w_raw != nullptr) {
+      vs = __int_as_float(__builtin_amdgcn_readlane(__float_as_int(vs), 0));
+    } else if (p.vscale != nullptr) {
+      vs = p.vscale[int64_t(req) * p.vs_row + h];
+    }
+    const float v = kda_bf(row[2 * P + h * kKdaD + v_block_base + lane]);
+    s_v[lane] = has_vscale ? kda_bf(kda_to_bf(v * vs)) : v;
+  }
+  barrier();
+
+  const float4 qq = *reinterpret_cast<const float4*>(&s_q[k0]);
+  const float4 kk = *reinterpret_cast<const float4*>(&s_k[k0]);
+  const float4 dd = *reinterpret_cast<const float4*>(&s_dec[k0]);
+  const float beta = s_beta;
+  uint16_t* const warp_out = p.out + (int64_t(req) * H + h) * kKdaD + warp_v_base;
+
+#pragma unroll
+  for (int r = 0; r < kRowsPerWarp; ++r) {
+    S[r].x *= dd.x, S[r].y *= dd.y, S[r].z *= dd.z, S[r].w *= dd.w;
+    const float sk = group_sum<32>(
+        S[r].x * kk.x + S[r].y * kk.y + S[r].z * kk.z + S[r].w * kk.w);
+    const float delta = (s_v[warp * kRowsPerWarp + r] - sk) * beta;
+    S[r].x += kk.x * delta, S[r].y += kk.y * delta, S[r].z += kk.z * delta,
+        S[r].w += kk.w * delta;
+    const float out = group_sum<32>(
+        S[r].x * qq.x + S[r].y * qq.y + S[r].z * qq.z + S[r].w * qq.w);
+    store_state4(warp_state + int64_t(r) * kKdaD, S[r]);
+    if (lane == 0) warp_out[r] = kda_to_bf(out);
   }
 }
 
@@ -304,14 +416,23 @@ void kda_decode_bf16(torch::Tensor& out, const torch::Tensor& qkv, const torch::
                   state.stride(0),
                   idx_row,
                   int(H),
+                  int(spec ? state_indices.size(1) : 1),
                   float(scale),
                   float(lower_bound)};
   auto stream = at::hip::getCurrentHIPStream();
-  const dim3 grid{unsigned(n), unsigned(H), 1u};
-  if (st == ScalarType::Float)
-    kda_decode_kernel<float><<<grid, kKdaThreads, 0, stream>>>(p);
-  else
-    kda_decode_kernel<uint16_t><<<grid, kKdaThreads, 0, stream>>>(p);
+  if (spec) {
+    const dim3 grid{unsigned(n), unsigned(H), 1u};
+    if (st == ScalarType::Float)
+      kda_decode_kernel<float><<<grid, kKdaThreads, 0, stream>>>(p);
+    else
+      kda_decode_kernel<uint16_t><<<grid, kKdaThreads, 0, stream>>>(p);
+  } else {
+    const dim3 grid{unsigned(n), unsigned(H), 4u};
+    if (st == ScalarType::Float)
+      kda_decode_1tok_kernel<float><<<grid, 128, 0, stream>>>(p);
+    else
+      kda_decode_1tok_kernel<uint16_t><<<grid, 128, 0, stream>>>(p);
+  }
 }
 
 }  // namespace strix

@@ -1,4 +1,4 @@
-"""libstrix's Inkling 2 loop controller blend (`strix_vllm.inkling2_loop`)
+"""libstrix's Inkling 2 loop controller blend (`strix_vllm.models.inkling2.loop`)
 against its HIP unfused path (`inkling_pair_rms_norm`, two bmm,
 `inkling_blend_rms_norm`) on Inkling 2 Mini's shapes (D 2304, rank 64):
 dispatch across `inkling_loop_split`, `inkling_loop_blend`, `unfused`, and
@@ -11,7 +11,7 @@ from types import SimpleNamespace
 
 import pytest
 import torch
-from strix_vllm import inkling2_loop as p
+from strix_vllm.models.inkling2 import loop as p
 
 D, RANK = 2304, 64
 EPS = 1e-5

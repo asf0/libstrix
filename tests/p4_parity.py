@@ -375,7 +375,7 @@ class Cost:
 @dataclasses.dataclass
 class Case:
     name: str
-    module: str  # strix_vllm module name
+    module: str  # strix_vllm module path (models/<family>/<module>.py)
     kernels: tuple[str, ...]  # the @triton.jit kernels the reference launches
     points: dict[str, dict]  # point name -> build parameters
     build: Callable[..., dict]  # (gen, small=True, **point) -> inputs (CPU tensors)
@@ -450,7 +450,7 @@ def _raon_route_hip(inp):
 
 
 case(Case(
-    "raon_route", "raon1_mini_kernels", ("raon_route_bf16",),
+    "raon_route", "models.raon1.kernels", ("raon_route_bf16",),
     {f"t{t}": {"tokens": t} for t in (1, 2, 4, 8, 16, 32, 64)},
     _raon_route_build, _raon_route_ref, hip={"raon_route_bf16": _raon_route_hip},
     hip_tol=BITWISE,
@@ -483,7 +483,7 @@ def _raon_gemv_ref(mod, inp):
 
 
 def _raon_gemv_hip(inp):
-    from strix_vllm import raon1_mini_kernels as live
+    from strix_vllm.models.raon1 import kernels as live
 
     w13 = inp["which"] == "w13"
     tb = live.expert_tb(inp["tokens"])
@@ -506,7 +506,7 @@ def _t2_ktile(w):
     and their memory reused; entries of freed tensors are dropped."""
     import weakref
 
-    from strix_vllm import raon1_moe_layout as layout
+    from strix_vllm.models.raon1 import moe_layout as layout
 
     cache = _T2_CACHE.setdefault("ktile", {})
     for k in [k for k, (ref, _) in cache.items() if ref() is None]:
@@ -532,7 +532,7 @@ def _raon_sweep_hip(inp, kchunk=None, blocks=None, tb=None):
     raon_moe_sweep_cfg default; w13 kchunk 40 is the whole K, no partials, and
     takes tb <= 2; tb None: sweep_tb of expert_tb, as raon_moe_decode picks
     it; an explicit w2 tb at most 8)."""
-    from strix_vllm import raon1_mini_kernels as live
+    from strix_vllm.models.raon1 import kernels as live
 
     w13 = inp["which"] == "w13"
     w5 = _t2_ktile(inp["w"])
@@ -565,7 +565,7 @@ def _moe_cost(ids, n, k, bytes_per_weight, scale_group, act_rows):
 
 
 case(Case(
-    "raon_expert_gemv", "raon1_mini_kernels", ("raon_moe_mxfp8_decode",),
+    "raon_expert_gemv", "models.raon1.kernels", ("raon_moe_mxfp8_decode",),
     {f"{w}-t{t}": {"tokens": t, "which": w} for w in ("w13", "w2") for t in (1, 2, 4, 8, 16)},
     _raon_gemv_build, _raon_gemv_ref,
     hip={"raon_moe_mxfp8_decode": _raon_gemv_hip, "raon_moe_sweep": _raon_sweep_hip,
@@ -599,7 +599,7 @@ def _raon_verify_build(gen, reqs, which, qlen=4, small=True):
 
 
 case(Case(
-    "raon_verify_grouped", "raon1_mini_kernels", ("raon_moe_mxfp8_decode",),
+    "raon_verify_grouped", "models.raon1.kernels", ("raon_moe_mxfp8_decode",),
     {f"{w}-r{r}x4": {"reqs": r, "which": w} for w in ("w13", "w2") for r in (1, 2, 4, 8, 16)},
     _raon_verify_build, _raon_gemv_ref,
     hip={"raon_moe_mxfp8_decode": _raon_gemv_hip,
@@ -645,7 +645,7 @@ def _raon_combine_hip(inp):
 
 
 case(Case(
-    "raon_combine", "raon1_mini_kernels", ("raon_combine_bf16",),
+    "raon_combine", "models.raon1.kernels", ("raon_combine_bf16",),
     {**{f"t{t}": {"tokens": t} for t in (1, 4, 8, 64)},
      **{f"layout-t{t}": {"tokens": t, "identity": False} for t in (512, 2048, 8192)}},
     _raon_combine_build, _raon_combine_ref, hip={"raon_combine_bf16": _raon_combine_hip},
@@ -675,7 +675,7 @@ def _rda_vscale_hip(inp):
 
 
 case(Case(
-    "rda_value_scale", "raon1_mini_kernels", ("raon_rda_value_scale",),
+    "rda_value_scale", "models.raon1.kernels", ("raon_rda_value_scale",),
     {f"t{t}": {"tokens": t} for t in (1, 4, 8, 64, 2048, 8192)},
     _rda_vscale_build, _rda_vscale_ref, hip={"raon_rda_value_scale": _rda_vscale_hip},
     hip_tol=BITWISE,
@@ -704,7 +704,7 @@ def _rda_scale_v_hip(inp):
 
 
 case(Case(
-    "rda_scale_v", "raon1_mini_kernels", ("raon_rda_scale_v",),
+    "rda_scale_v", "models.raon1.kernels", ("raon_rda_scale_v",),
     {f"t{t}": {"tokens": t} for t in (1, 4, 2048)},
     _rda_scale_v_build, _rda_scale_v_ref, hip={"raon_rda_scale_v": _rda_scale_v_hip},
     hip_tol=BITWISE,
@@ -776,7 +776,7 @@ def _ink_route_hip(canon):
 
 
 case(Case(
-    "inkling_route_fused", "inkling2_moe", ("inkling_moe_route",),
+    "inkling_route_fused", "models.inkling2.moe", ("inkling_moe_route",),
     {**{f"gather-t{t}": {"tokens": t} for t in (1, 2, 4, 8, 16)},
      **{f"copy-t{t}": {"tokens": t, "gather": False} for t in (1, 2, 8)}},
     _ink_route_build, _ink_route_fused_ref,
@@ -804,7 +804,7 @@ def _ink_route_unfused_ref(mod, inp):
 
 
 case(Case(
-    "inkling_scatter", "inkling2_moe", ("inkling_moe_route",),
+    "inkling_scatter", "models.inkling2.moe", ("inkling_moe_route",),
     {**{f"gather-t{t}": {"tokens": t} for t in (3, 8, 64)},
      **{f"copy-t{t}": {"tokens": t, "gather": False} for t in (3, 8, 96, 384, 2048)}},
     _ink_route_build, _ink_route_unfused_ref,
@@ -898,7 +898,7 @@ def _gemm_mask(i):
 _GEMM_POINTS_DECODE = {f"{w}-t{t}": {"tokens": t, "which": w}
                        for w in ("w13", "w2") for t in (1, 2, 4, 8)}
 case(Case(
-    "nvfp4_gemv_tile", "inkling2_moe", ("nvfp4_moe_gemv",),
+    "nvfp4_gemv_tile", "models.inkling2.moe", ("nvfp4_moe_gemv",),
     {**{k: dict(v, fmt="nvfp4") for k, v in _GEMM_POINTS_DECODE.items()},
      **{f"{w}-t{t}": {"tokens": t, "which": w, "fmt": "nvfp4"} for w in ("w13", "w2")
         for t in (16, 32, 64)}},
@@ -911,7 +911,7 @@ case(Case(
                     "<= 152 tiles",
 ))
 case(Case(
-    "nvfp4_bmm", "inkling2_moe", ("nvfp4_moe_wmma", "inkling_moe_gemm"),
+    "nvfp4_bmm", "models.inkling2.moe", ("nvfp4_moe_wmma", "inkling_moe_gemm"),
     {**{f"{w}-t{t}": {"tokens": t, "which": w, "fmt": "nvfp4"} for w in ("w13", "w2")
         for t in (96, 128, 256, 384)},
      **{f"{w}-t512-tile64": {"tokens": 512, "which": w, "fmt": "nvfp4", "tile": 64}
@@ -925,7 +925,7 @@ case(Case(
     note="hip:nvfp4_moe_wmma needs tile >= 64: compare at the tile64 points",
 ))
 case(Case(
-    "mxfp8_gemv", "inkling2_moe", ("inkling_moe_gemv",),
+    "mxfp8_gemv", "models.inkling2.moe", ("inkling_moe_gemv",),
     {k: dict(v, fmt="mxfp8") for k, v in _GEMM_POINTS_DECODE.items()},
     _ink_gemm_build, _ink_gemm_ref, live=_ink_gemm_live, tol=BF16_REORDER, masks=_gemm_mask,
     hip={"inkling_moe_gemv": _ink_v2("inkling_moe_gemv"),
@@ -935,7 +935,7 @@ case(Case(
     note="hip:inkling_moe_gemv (P4 T1) is the HIP sibling; raon_moe_mxfp8_decode is Raon-only",
 ))
 case(Case(
-    "mxfp8_bmm", "inkling2_moe", ("mxfp8_moe_wmma", "inkling_moe_gemm"),
+    "mxfp8_bmm", "models.inkling2.moe", ("mxfp8_moe_wmma", "inkling_moe_gemm"),
     {**{f"{w}-t{t}": {"tokens": t, "which": w, "fmt": "mxfp8"} for w in ("w13", "w2")
         for t in (16, 64, 128, 256, 384)},
      **{f"{w}-t512-tile64": {"tokens": 512, "which": w, "fmt": "mxfp8", "tile": 64}
@@ -969,7 +969,7 @@ def _situ_ref(mod, inp):
 
 
 case(Case(
-    "situ_bf16", "inkling2_moe", ("inkling_moe_gemm",),
+    "situ_bf16", "models.inkling2.moe", ("inkling_moe_gemm",),
     {f"t{t}": {"tokens": t} for t in (3, 64, 128, 384)},
     _situ_build, _situ_ref,
     masks=lambda i: {"out": i["layout"].valid[:, None]},
@@ -1056,7 +1056,7 @@ _LOOP_HIP = {
 }
 _LOOP_NOTE = "2 blend calls (3 + 1 streams) per core visit of passes 2-3: 24 visits per step"
 case(Case(
-    "inkling_loop_unfused", "inkling2_loop",
+    "inkling_loop_unfused", "models.inkling2.loop",
     ("inkling_pair_rms_norm", "inkling_blend_rms_norm"),
     {f"s{s}-t{t}": {"tokens": t, "streams": s}
      for s in (3, 1) for t in (1, 2, 3, 8, 16, 64, 192, 320, 384, 2048, 8192)},
@@ -1088,7 +1088,7 @@ def _hc_ref(mod, inp):
 
 
 case(Case(
-    "hc_combine_norm", "qwen4_exp", ("hc_combine_norm_bf16",),
+    "hc_combine_norm", "models.qwen4.exp", ("hc_combine_norm_bf16",),
     {f"{m}-r{r}": {"rows": r, "model": m} for m in ("flash_next", "qwen4") for r in (512, 2048, 8192,
                                                                                      16384)},
     _hc_build, _hc_ref,
@@ -1255,7 +1255,7 @@ case(Case(
 def _to_device(case_obj: Case, inp: dict, device) -> dict:
     if case_obj.name == "gdn_recoverssm_commit":
         return _gdn_commit_dev(inp, device)
-    if case_obj.module == "inkling2_loop":
+    if case_obj.module == "models.inkling2.loop":
         return _dev_expand(inp, device)
     return _dev(inp, device)
 

@@ -12,12 +12,29 @@ and Inkling 2 Mini's `inkling2_moe` (whose NVFP4 experts have no fallback;
 turning off individual sub-ops under it keeps the reference).
 
 Architecture-gated switches turn on automatically only for measured
-architectures (`ARCH_GATED` in [\_\_init\_\_.py](../python/strix_vllm/__init__.py);
-`STRIX_ENABLE=<name>` opts into other models):
+architectures (`ARCH_GATED` in [\_\_init\_\_.py](../python/strix_vllm/__init__.py), built
+from the per-family gates in
+[models/\_\_init\_\_.py](../python/strix_vllm/models/__init__.py); `STRIX_ENABLE=<name>`
+opts into other models):
 
-- `dense_w8`: Qwen3.8-Flash-Next, Qwen4-35B-A3B, Qwen3.6-35B-A3B (`Qwen3_5Moe`), MiniCPM-V-4.7, LFM2.5, Flint, Inkling 2 Mini, Raon-1-mini (`STRIX_DENSE_W8_MAX_GB`, default 12).
-- `dense_w8_verify`: Raon-1-mini, Qwen4-35B-A3B, Inkling 2 Mini, Qwen3.6-35B-A3B (`Qwen3_5Moe`), MiniCPM-V-4.7, LFM2.5, Flint.
+- `dense_w8`: Qwen3.8-Flash-Next, Qwen4-35B-A3B, Qwen3.6-35B-A3B (`Qwen3_5Moe`), MiniCPM-V-4.7, Gemma-4 (`Gemma4*`), LFM2.5, Flint, Inkling 2 Mini, Raon-1-mini, Mistral 5 / NemoChonk-Nano (`STRIX_DENSE_W8_MAX_GB`, default 12).
+- `dense_w8_verify`: Qwen3.8-Flash-Next (`Qwen4Exp*`), Qwen4-35B-A3B, Qwen3.6-35B-A3B (`Qwen3_5Moe`), MiniCPM-V-4.7, Gemma-4 (`Gemma4*`), LFM2.5, Flint, Inkling 2 Mini, Raon-1-mini, Mistral 5 / NemoChonk-Nano.
 - `w8a8_decode`, `moe_w4a8`: Qwen3.8-Flash-Next, Qwen4-35B-A3B; `moe_w4a16_decode`: Qwen3.8-Flash-Next, Qwen4-35B-A3B, Gemma-4 (`Gemma4ForConditionalGeneration`).
+
+A family's op hooks install only for the architectures the loaded checkpoint and
+its speculative draft name. `vllm.general_plugins` loads before vLLM knows the
+model, so `register()` activates the matching families
+(`plugins_for_architectures` in
+[models/\\_\\_init\\_\\_.py](../python/strix_vllm/models/__init__.py)) from three
+seams: `VllmConfig.__post_init__`, before the config's own model hooks run;
+`WorkerBase.__init__`, for a worker spawned with a config pickled by its parent
+(whose `__post_init__` never ran in that process); and
+`set_current_vllm_config`, which covers a config built elsewhere and a draft
+model filled in after `__post_init__`
+(`speculative_config.draft_model_config`). A submodel config
+(`is_submodel_config`, a derived view whose parent already activated) and a
+core-only model activate nothing. `STRIX_EAGER_PLUGINS=1` installs every family
+in `register()` instead, for A/B against the lazy path.
 
 | switch (`STRIX_DISABLE`) | kernel(s) | replaces / role | constraints & env vars |
 | --- | --- | --- | --- |
@@ -40,34 +57,54 @@ architectures (`ARCH_GATED` in [\_\_init\_\_.py](../python/strix_vllm/__init__.p
 | `hadamard128` | `hadamard128` | Orthogonal 128-pt Walsh-Hadamard transform on bf16 expert activations when `strix_expert_hadamard=128` (W4A16 & W8A8 MoE) | contiguous 2D bf16, `D % 128 == 0`, 8B aligned |
 | `moe_w4a8` | `moe_gemm_w4a8` + `moe_act_quant_i8` | Arch-gated W4A8 expert prefill from 1024 tokens | uint4 group 128, `K % 128 == 0`, `STRIX_MOE_W4A8_BLOCK` (default `64x256`) |
 | `moe_w4a8_pair` | `moe_w4a8_pair` | 3-launch fused W4A8 prefill expert pair (opt-out when `moe_w4a8` on) | `64x256` block, H/inter `% 256 == 0` |
-| `moe_w8a8_prefill` | `moe_act_quant_tok_i8`, `moe_gemm_w8a8` | Int8 expert prefill from `STRIX_MOE_W8A8_PREFILL_MIN_TOKENS` (1024) | int8 `[E,N,K]`, fp32 channel scales, `K % 64 == 0`, `N % 128 == 0` |
+| `moe_w8a8_prefill` | `moe_act_quant_tok_i8`, `moe_gemm_w8a8` | Int8 expert prefill from `STRIX_MOE_W8A8_PREFILL_MIN_TOKENS` (128) | int8 `[E,N,K]`, fp32 channel scales, `K % 64 == 0`, `N % 128 == 0` |
 | `moe_w8a8_pair` | `moe_w8a8_pair` | **Opt-in** (`STRIX_ENABLE=moe_w8a8_pair`) 2-launch fused W8A8 prefill pair | int8 per-channel, `STRIX_MOE_W8A8_BLOCK` |
 | `moe_w8a8_decode` | `moe_w8a8_decode` | Int8 expert decode/verify (`<= STRIX_MOE_W8A8_DECODE_MAX_TOKENS`, 16) with fused activation quant | int8 `[E,N,K]`, `K in {512,1024,2048}`, `N % 128 == 0` |
 | `moe_i8_w8a16` | `moe_decode` (`i8_w8a16`), `moe_gemm_i8_w8a16` | **Opt-in** (`STRIX_MOE_INT8_W8A16=1`) bf16-activation W8A16 path over compressed-tensors int8 experts | int8 `[E,N,K]`, per-channel scales, bf16 activations, `N % 128 == 0` |
 | `moe_mixed_w4w8` | `moe_decode` + `moe_gemm_w4a16*` / `moe_w8a8_*` | Per-projection mixed W4A16 (`w13`) + W8A8 (`w2`) MoE path (`python/strix_vllm/moe_mixed.py`) | `w13` symmetric group uint4, `w2` per-channel int8 |
+| `mistral5` | `amd/__init__.py`, `amd/sparse_mqa.py`, `amd/mxfp4_routed_experts.py` (`python/strix_vllm/models/mistral5/ops.py`) | Mistral Large 5 (NemoChonk) on gfx1151: accepts gfx1151 in the fork's device check, in the sparse MQA backend's capability `(11, 5)` and in `SparseMQAImpl`'s constructor (the gate is restored right after it), and lets `MistralMxfp4TritonExperts` select | gfx1151 only; `STRIX_DISABLE=mxfp4_moe` keeps its Triton experts |
+| `mxfp4_moe` | `mxfp4_moe_gemm`, `mxfp4_moe_gemv` (`<= 32` tok) | NemoChonk-Nano-95B-A7B routed MXFP4 experts: non-gated `w1` with fused `clamped_relu2` (`act_type=1`, `v <= 0` early-exit, branchless `exp2f`/`rcpf` `tanh` exact in BF16 for `v >= 0.05`, PR #75400) and `w2` with routed weights, over `moe_align_block_size` (GEMM: vectorized `v_perm_b32` FP4 LUT decode, `block_m=64` narrow-N `64x64 2x2` tile for `w2` `N <= 1024`, `block_m=128` 16-wave no-K-stagger tile for `T >= 3072`, contiguous `sorted_io` intermediate buffer for `T >= 256`) or `topk_ids` (GEMV: LDS-only expert deduplication, up to 8 tokens/expert on single-chunk `sub8` `w1` and 4 tokens/expert on `16 KiB` LDS `kChunk=2048` warp-staggered `full16k` `w2`, `STRIX_MX4_MOE_DEDUP=0` disables); installed by the `mistral5` family hook for `fused_mxfp4_experts` (`python/strix_vllm/models/mistral5/ops.py`), other geometries keep the fork's Triton experts | e2m1 + e8m0 block-32 scales, bf16 acts, `K % 64 == 0` (GEMV `K % 32`), `N % 16 == 0`, packed rows 16 B aligned |
 | `moe_fp8` | `moe_gemm_fp8_raw` (`moe_gemm_fp8` if `moe_fp8_raw` off) | `TritonExperts` FP8 MoE without input quantization (W8A16); sets `VLLM_ROCM_USE_AITER_MOE=0` when AITER enabled | e4m3, 128x128 block or channel scales, `N % 128 == 0` |
 | `moe_fp8_decode` | `moe_decode` (mode `fp8_raw` / stream) | FP8 raw expert decode/verify (`<= STRIX_MOE_FP8_DECODE_MAX_TOKENS`, default 8, max 16); `STRIX_MOE_FP8_STREAM=0` disables streaming | both GEMMs raw; block (`K % 128 == 0`) or channel scales (`<= 2` tok `K=2048` silu / `<= 4` `K=512`) |
 | `gdn_chunk` | `gdn_chunk_fwd_k128_v128_c64_bf16` | `ChunkGatedDeltaRule` GDN prefill; `gdn_inplace_out` writes `core_attn_out` in place | head 128, bf16, no in-kernel L2 norm |
 | `gdn_prefill_ckpt` | `gdn_chunk_fwd_ckpt_k128_v128_c64_bf16` | GDN chunk prefill with internal 64-token prefix-cache checkpoints | head 128, bf16, chunk 64 |
 | `gdn_conv` | `gdn_causal_conv1d_w4_bf16`, `gdn_post_conv_bf16` | `causal_conv1d_fn` + `fused_post_conv_prep`; also `gdn_conv_post_fused` combines both in one launch | width 4, bf16, heads 128, L2 norm on |
 | `gdn_conv_update` | `causal_conv1d_update_bf16` | Wave32 causal conv1d decode/verify update across Raon-1-mini's 18 RDA layers | width 4, bf16, varlen / `num_accepted_tokens` |
+| `gdn_decode` | `gdn_decode_bf16` | Non-speculative 1-token GDN decode (`fused_recurrent_gated_delta_rule_packed_decode`) | K=V=128, bf16, fp32/bf16/fp16 state, optional in-kernel Q/K L2 norm |
 | `gdn_mtp` | `gdn_decode_mtp_bf16` | Qwen GDN fused speculative decode without ReplaySSM up to `STRIX_GDN_MTP_HIP_MAX_HEADS` (1024 blocks) | K=V=128, `<= 8` tok/req, `STRIX_GDN_MTP_CHUNKS`, `STRIX_GDN_MTP_NT` |
 | `gdn_recoverssm` | `gdn_recoverssm_verify_bf16` | ReplaySSM GDN verify step (`<= 8` tok/req) | head 128, bf16 q/k/v, fp32/bf16 state |
 | `gdn_recoverssm_commit` | `gdn_recoverssm_commit` | Single-launch-per-group ReplaySSM state commit | head 128, window/history `<= 8` |
+| `gdp_decode` | `gdp_decode_bf16`, `gdp_decode_fused_gates_bf16` | Mistral 5 / NemoChonk-Nano `MistralGDPAttention` decode (`gated_delta_net_decode` and fused `_decode`): a token's U Householder updates in one pass with 2-way V-split (32 V rows per CTA, 2x CTAs to fill 40 CUs at B=1), inline `gdp_gates` softplus/sigmoid in the staging waves, and zero-copy `out=` write; `gdp.causal_conv1d_update` routes to `causal_conv1d_update_bf16` (installed by the `mistral5` family hook in `python/strix_vllm/models/mistral5/ops.py`) | K=128, V=64, U in 1..3, bf16 q/k/v, fp32/bf16/fp16 gates, fp32/bf16 state; `STRIX_DISABLE=gdn_conv` keeps Triton conv |
+| `gdp_prefill` | `gdn_chunk_fwd_k128_v64_c64_bf16` | Mistral 5 / NemoChonk-Nano `MistralGDPAttention` prefill (`gated_delta_net_prefill`): fallback expanded-step 64-token chunked scan (U >= 1) in place of the fork's Triton chunked kernel, fla's l2 norm of q / k in kernel; `gdp.causal_conv1d_fn` also takes the `gdn_conv` wrapper (installed by the `mistral5` family hook in `python/strix_vllm/models/mistral5/ops.py`) | K=128, V=64, U >= 1, bf16 q/k/v, fp32 `g`/`beta`, fp32/bf16 state, `hv % hk == 0`; `STRIX_DISABLE=gdp_prefill` keeps its Triton prefill, `gdn_conv` its causal conv |
+| `gdp_prefill_u2` | `gdp_chunk_fwd_u2_k128_v64_c64_bf16` | Native U=2 Gated DeltaProduct chunked prefill (32 real tokens/chunk, 64 flat steps): eliminates `T -> 2T` expansion and `o[1::2]` slice copy, halves Q L2-norm and Q@K/Q@S/P@Vn WMMAs | K=128, V=64, U=2, bf16 q/k/v, fp32 `g`/`beta` (`stride(2)==1, stride(1)==2`), fp32/bf16 state; `STRIX_DISABLE=gdp_prefill_u2` reverts to expanded `gdp_prefill` |
+| `gdp_prefill_u3` | `gdp_chunk_fwd_u3_k128_v64_c48_bf16` | Native U=3 Gated DeltaProduct chunked prefill (NemoChonk-Nano `num_householder=3`; 16 real tokens/chunk, 48 flat steps; `#pragma nounroll` removes all VGPR spills in `scan`): eliminates `T -> 3T` expansion and `o[2::3]` slice copy, cuts Q/P/O WMMAs to 1/3 (~39% faster vs expanded, -123 ms @ 8k across 32 layers) | K=128, V=64, U=3, bf16 q/k/v, fp32 `g`/`beta` (`stride(2)==1, stride(1)==3`), fp32/bf16 state; `STRIX_DISABLE=gdp_prefill_u3` reverts to expanded `gdp_prefill` |
+| `gdp_gates` | `gdp_gates` | Mistral 5 / NemoChonk-Nano `MistralGDPAttention._gates`: the fp32 log decay (`-exp(A_log) * softplus(decay + dt_bias)`, clamped up to the layer's `decay_lower_bound`) and the Householder sigmoid strengths taken from the packed gate logits, one thread per (token, v head) in place of the fork's chain of elementwise ATen kernels | `gate_logits` `[T, HV + HV*H]` bf16/fp16/fp32 with `stride(-1) == 1` and any row stride, `A_log` / `dt_bias` fp32/bf16/fp16 |
+| `mistral5_gate` | `bf16_gemv_f32` | Keeps Mistral 5 / NemoChonk-Nano `mlp.gate` weights in native BF16 when lossless (`== bf16.float()`) and computes FP32 router logits via wave32 `v_dot2_f32_bf16` GEMV (`M <= 16`, `kRows=8`, `kChunk=1536` for `M <= 4`) and exact BF16-WMMA FP32-output prefill kernel (`M > 16`, `K % 64 == 0`, M-panel swizzle & K-stagger, ~31.8 TF @ 8k; falls back to `at::mm(..., out_dtype=fp32)` for unaligned shapes) | BF16 `[N, K]`, `K % 8 == 0`, 16B aligned |
+| `mistral5_routing` | `mistral5_sigmoid_routing` | Wave32 Mistral 5 / NemoChonk sigmoid-bias MoE routing (`sigmoid_bias_routing`) replacing `torch.argsort(..., stable=True)` and ATen chain; uses `triton_sigmoid`, packed `uint64_t` tie-break keys, and 4-warp per-token kernel on `T <= 32, E > 128` | `E <= 512`, `top_k <= 16`, fp32/bf16/fp16 logits |
+| `moe_topk_sum` | `moe_topk_sum_bf16`, `moe_topk_sum_rmsnorm_bf16` | Fused fp32-accumulated top-k slot reduction for routed MoE outputs (`down.view(T, K, H).sum(1, fp32).to(bf16)`), with optional fused RMSNorm (`moe_topk_sum_rmsnorm_bf16`, 1 block/token, fp32/bf16 weights); also skips redundant `(ids >= 0)` weight masking on `mxfp4_moe_gemv` path | contiguous bf16, `H % 8 == 0`, 16B aligned; `STRIX_DISABLE=moe_topk_sum` reverts |
+| `rms_norm_gated` (g64) | `gdn_gated_rmsnorm_g64_bf16` | Wave32 grouped gated RMSNorm (`group_size=64`) for Mistral 5 / NemoChonk `RMSNormGated(1536, silu)`, accepting strided `z` directly from packed `wqkv_gate` (zero copy) | bf16 `[T, D]`, `D % 64 == 0`, bf16/fp32 weights, `norm_before_gate` True/False, silu/sigmoid, 16B aligned |
+| `wide_residual` | `wide_residual_read_norm_bf16`, `wide_residual_write_bf16`, `wide_residual_write_read_norm_bf16`, `wide_residual_write_read2_norm_bf16` | Wave32 Mistral 5 wide-residual readout+RMSNorm, write (with 1-wave zero-LDS `T < 64` path), fused write+read_norm (optional `update2` added in registers), and dual-readout write+read2_norm (`normed` + MoE `shortcut` in one pass, 1 LDS barrier); `mistral5/ops.py` hooks `WideResidualReadout.read_normed`, intra-layer `Mistral5DecoderLayer.forward`, and cross-layer `Mistral5Model.forward` (Dynamo `fullgraph=True` safe), and `mistral5/npu.py` runs the same fusion inside its eager NPU prefill loop | `1 <= S <= 8`, `D % 8 == 0`, bf16 contiguous 16B aligned; `STRIX_DISABLE=wide_residual` reverts |
+| `clamped_relu2` | `clamped_relu2_bf16` | Wave32 fused Mistral 5 clamped ReLU^2 activation (`v <= 0` early-exit, branchless `exp2f`/`rcpf` `tanh` exact in BF16 for `v >= 0.05`, optional `round_clamp`); hooked on `mlp.clamped_relu2` and `moe.clamped_relu2` by `mistral5/ops.py` | contiguous bf16, `clamp_scale > 0`, `uint4` with scalar tail; `STRIX_DISABLE=clamped_relu2` reverts |
+| `fp8_mqa_logits` | `fp8_mqa_logits` | Mistral 5 / NemoChonk sparse-indexer FP8 MQA logits (`rocm_fp8_mqa_logits`, DeepGEMM's `fp8_mqa_logits` contract): `out[m, n] = -inf` outside `[cu_seqlen_ks[m], cu_seqlen_ke[m])`, the weighted head sum of `relu(q[m, h] . k[n] * k_scale[n])` inside it, over the block-flat e4m3 indexer K cache with per-key fp32 scales; `D == 128, M >= 16, N >= 16` uses `128x128 4x2` WMMA (`BK=32`, coalesced `float4` stores via aliased `32x128 s_out`, -28% to -32% vs `64x64` at `32k–131k`), other `D % 16 == 0, M >= 16, N >= 16` uses `64x64 4x2` WMMA (installed by `python/strix_vllm/models/mistral5/ops.py`) | e4m3 q/k, fp32 per-key `k_scale` (`[N]` / `[N, 1]`), fp32 weights, int32 `cu_seqlen_ks`/`ke`, `D % 8 == 0`, any `M`/`N`/`H` |
+| `fp8_paged_mqa_logits` | `fp8_paged_mqa_logits` | Mistral 5 / NemoChonk sparse-indexer paged FP8 MQA logits for decode and MTP verify (`rocm_fp8_paged_mqa_logits` when `block_size % 64 == 0`), replacing Triton's `_fp8_paged_mqa_logits_decode_kernel`; wave-ballot nonzero-head compaction, grouped `next_n<=4` queries, 8 lanes/key `uint4` loads, VGPR Q on `next_n=1, D=128, na<=4`, coalesced LDS output stores (installed by `mistral5` family hook) | e4m3 q `[B, NEXT_N, H, D]`, uint8/e4m3 block-flat NORMAL `kv_cache`, `block_size % 64 == 0`, `1 <= H <= 256`, `D % 4 == 0`; `STRIX_DISABLE=fp8_paged_mqa_logits` keeps Triton |
+| `sparse_mqa_draft_meta` | `MistralSparseMQABackend` | Marks `SparseMQAMetadataBuilder.supports_draft_decode_metadata_update = True` with no-op `update_draft_decode_metadata` (metadata holds only persistent/in-place tensors), unlocking vLLM's `_run_fused_multi_step_decode` for MTP | `mistral5` family hook; `STRIX_DISABLE=sparse_mqa_draft_meta` reverts |
+| `sparse_mqa_fp8` | `sparse_mqa_fp8` | Mistral 5 / NemoChonk sparse MQA decode/prefill on the `fp8_ds_mla` KV cache (`triton_sparse_mqa_fp8_fwd`): each query row attends its own top-k selected rows, 16 heads a block over 16 keys a WMMA step, two waves splitting head_dim 256 with `v_permlanex16` split-K loads/decodes, single scale load per key, padded `s_vt` pitch (`PV=24`), a step's keys read a step early and its scattered rows issued in one group before its barrier, the 528-byte rows' per-128-d fp32 scales folded into the score and P, the selection split over blocks (`sparse_mqa_fp8_merge_kernel` combines the partials); `max_logits`/`lse` base-e, lse `+inf` on an empty selection (installed by `python/strix_vllm/models/mistral5/ops.py`) | bf16 q `[tokens, heads, 256]`, uint8 flat KV `[rows, 1, 528]`, int32 `indices` `[tokens, 1, topk]`, `num_splits` in {1, 2, 4, 8, 16}, 16-byte aligned KV rows / heads; `STRIX_DISABLE=sparse_mqa_fp8` keeps the fork's Triton kernel |
 | `short_conv` | `short_conv_bf16` | LFM2 `ShortConv.forward_cuda` (B*x, conv, state update, C*y, vstack) | width 2..4, `dim % 8 == 0`, bf16 |
-| `gemm_rows` | hipBLASLt (1024-row slices) | `rocm_unquantized_gemm` for bf16 linears with `K >= 16384` | bf16 dense linears past 1024 rows |
-| `attn_prefill` | `attn_prefill_bf16` | `TRITON_ATTN` prefill, verify, and DFlash attention; `STRIX_ATTN_MID=split\|prefill\|off` | head 64/128/256/512, bf16/int8 KV, `STRIX_ATTN_MID_SPLITS` |
+| `gemm_rows` | hipBLASLt (1024-row slices) | `rocm_unquantized_gemm` for bf16 linears with `K >= 16384`, sliced the same way inside `linear_fp8` / `linear_mxfp4` / `linear_wna16`'s dequantize GEMM and `dense_w8`'s bf16 prefill | bf16 dense linears past 1024 rows |
+| `attn_prefill` | `attn_prefill_bf16` | `TRITON_ATTN` prefill, verify, and DFlash attention; `STRIX_ATTN_MID=split\|prefill\|off` | head 64/128/256/512 (incl. GQA-4 `(256, 4)`, `(512, 4)`), bf16/int8 KV, `STRIX_ATTN_MID_SPLITS` |
 | `kv_write` | `kv_cache_write_i8` | `int8_per_token_head` KV cache write across target and draft | head 64/128/256/512, bf16 K/V |
 | `attn_verify_fill` | `attn_prefill_bf16` (split-KV table) | Per-geometry single-seq verify split/tile schedule (`VERIFY_TABLE`) | non-window geometries; `STRIX_VERIFY_SPLITS`, `_TILES`, `_SPLIT_KEYS` |
 | `attn_rows` | `attn_rows_q8` | Causal multi-row decode/verify on int8 KV (ahead of `attn_decode` / `attn_verify_fill`) | head 512 GQA 8 (`1..8q`), head 256 GQA 8 (`2..8q`), head 256 GQA 6 (`2..5q`), head 128 GQA 16 (`2q`) |
-| `attn_decode` | `attn_decode_bf16` + vendored `unified_attention` | Pure-decode `TRITON_ATTN` (plus fork Triton fallback for uncovered shapes) | head 64/128/256/512, bf16 or int8 KV |
-| `w8a16` | `w8a16_skinny_gemm`, `w8a8_wmma_gemm` | `MPLinearKernel` W8A16 linears; **opt-in** `STRIX_ENABLE=w8a16_stream` adds `9..64` rows on `w8a16_stream_gemm` | uint8b128, group 128/channel, `K % 128 == 0`, `STRIX_W8A16_STREAM_MIN` |
+| `attn_decode` | `attn_decode_bf16` + vendored `unified_attention` | Pure-decode `TRITON_ATTN` (plus fork Triton fallback for uncovered shapes) | head 64/128/256/512 (incl. GQA-4 `(128, 4)`, `(256, 4)`, `(512, 4)`), bf16 or int8 KV |
+| `w8a16` | `w8a16_skinny_gemm`, `w8a16_stream_gemm`, `w8a8_wmma_gemm` | `MPLinearKernel` W8A16 linears (`w8a16_stream_gemm` for `9..32` rows with `w8a16_stream_plan.h` guard `blocks >= wgps && nst <= 12 -> split=1`, fixing the `(3072, 1536)` cliff at `M=4..16`; `STRIX_DISABLE=w8a16_stream` disables) | uint8b128, group 128/channel, `K % 128 == 0`, `STRIX_W8A16_STREAM_MIN` |
 | `w8a8` | `w8a8_wmma_gemm` | `TritonInt8LinearKernel` W8A8 int8 linears | per-channel int8, `K % 128 == 0` |
 | `w8a8_decode` | `w8a16_skinny_gemm` (1-8), `w8a16_stream_gemm` (9-32/64) | Arch-gated decode/verify for W8A8 linears with bf16 activations + row re-layout | `w8a8`, `K % 64 == 0`, Qwen3.8-Flash-Next & Qwen4 |
 | `w4a16` | `w4a16_skinny_gemm`, `w4a16_stream_gemm`, `w4a8_wmma_gemm`, `w4a16_wmma_gemm` | `RDNAHybridW4A16LinearKernel` symmetric int4 decode & prefill | uint4b8, group 32/128, `K % 128 == 0` |
 | `w4a16_stream` | `w4a16_stream_gemm` | Streaming WMMA for 8-64 rows (`9..64` at g32/g64) without activation quant | needs `w4a16`, `K % 256 == 0`, `N >= 2048` |
-| `fp8` | `fp8_skinny_gemm`, `fp8_wmma_gemm_raw`, `fp8_wmma_gemm`, `fp8_dequant` + hipBLASLt | Block/channel FP8 linear; `fp8_raw` / `fp8_channel` disable sub-paths | e4m3, 128x128 block or channel scales |
-| `mxfp4` | `mxfp4_gemv` (`<= 8`), `mxfp4_wmma_gemm` | `EmulationMxfp4LinearKernel` (Quark MXFP4) | fp4 + e8m0 scales, bf16 acts, `K % 128 == 0` |
+| `fractional_q4` | `fq4_w4a16_skinny_gemm`, `fq4_w4a16_stream_gemm`, `fq4_w4a8_wmma_gemm`, `fq4_dequant` + hipBLASLt | `FractionalQ4LinearMethod` / `linear_fq4` (Muse-Glimmer-1.5 INT4, `(q + offset) * scale` with `group_size=256`); pads `K/2 % 1024 == 0` (`o_proj`) row stride by `+128 B` to avoid MALL aliasing; `fq4_w4a8_wmma_gemm` dispatches `64x64_4w` (`M<=64, K>=16384`), `64x128_m2` (`M<=64` or `129..192`), and `128x128` (`65..128` or `M>192`) | uint8 packed + fp16 scale/offset, `K % 256 == 0`; `STRIX_FQ4_SKINNY_MAX` (5), `STRIX_FQ4_STREAM_MAX` (48), `STRIX_FQ4_DEQUANT_MIN_M` (2048; `o_proj` `6656x4096` stays on `fq4_w4a8_wmma_gemm`), `STRIX_FQ4_PREFILL=w4a8\|w4a16` |
+| `fp8` | `fp8_skinny_gemm`, `fp8_wmma_gemm_raw`, `fp8_wmma_gemm`, `fp8_dequant` + hipBLASLt | Block/channel FP8 linear; `fp8_channel` disables the per-channel sub-path, `fp8_raw` only `fp8_wmma_gemm_raw` (`fp8_skinny_gemm` stages and dots bf16 activations natively) | e4m3, 128x128 block or channel scales |
+| `mxfp4` | `mxfp4_gemv` (`<= 8`), `mxfp4_wmma_gemm` | `EmulationMxfp4LinearKernel` (Quark MXFP4) | fp4 + e8m0 scales, bf16 acts, `K % 128 == 0`; `mxfp4_gemv` compile switches `STRIX_MX4_GEMV_ROWS` (16), `_NT` (1), `_STAGGER` (1); `mxfp4_wmma_gemm` uses vectorized `v_perm_b32` FP4 LUT decode (`decode_fp4x8_lut`; `mxfp4_dequant` keeps `mxfp4_pair`), `load_frag_v2`, occupancy attr, and M-panel swizzle; `linear_mxfp4` uses local `mxfp4_linear_use_dequant` (`K <= 2048 -> M >= 512`; `K == 4096` or `K >= 8192 ->` fused WMMA; else `M >= 4096`) |
+| `mxfp8` | `mxfp8_gemv` (`<= 8`), `mxfp8_wmma_gemm`, `mxfp8_dequant` + hipBLASLt | `StrixMxfp8LinearKernel` (`python/strix_vllm/mxfp8.py`, first in `_POSSIBLE_MXFP8_KERNELS[ROCM]`): MXFP8 dense W8A16 linears (`linear_mxfp8`, NemoChonk-Nano, Mistral Large 5; no native ROCm kernel upstream), keeping the e4m3 bytes and e8m0 scales instead of the emulation's bf16 copy; `mxfp8_gemv` adds 16-lane (`K <= 1536`) and 8-lane (`K <= 768`) sub-warp kernels for short K; `mxfp8_wmma_gemm` uses `16x64` (`N >= 4096`) / `16x32` (`N < 4096`) with streaming non-temporal weight loads (`load_w16<true>`) and cached scales for `M <= 16` (cached weights for `M > 16`); `mxfp8_use_dequant` routes prefill shapes to `mxfp8_dequant` + hipBLASLt (`M >= 256` for `N*K <= 5M`, `M >= 2048` for `K <= 3072`, `M >= 4096` for `K > 3072`) | e4m3 + e8m0 block-32 scales, bf16 acts, `K % 32 == 0` (fused tiles `K % 128 == 0`); `mxfp8_gemv` compile switches `STRIX_MX8_GEMV_ROWS` (default 16), `_NT` (1), `_PREFETCH2` (0), `_STAGGER` (1, immune to 4 KiB row-stride DRAM bank camping) |
 | `qsa_rows` | `qsa_union_attn_bf16`, `qsa_rows_attn_bf16` | Qwen4Exp QSA prefill (`STRIX_QSA_UNION_MAX_TOKENS`, `STRIX_QSA_MIN_ROWS`) | head 256, GQA 8/12; **opt-in** `STRIX_ENABLE=qsa_union_batch` (`STRIX_QSA_UNION_REQ_ROWS`) |
 | `qsa_decode` | `qsa_decode_fp8` | Qwen4Exp QSA fp8 decode/verify below 1024 rows | head 256, GQA 8/12, unit-scale fp8 cache |
 | `qsa_indexer` | `qsa_indexer_bf16` | QSA `qsa_mqa_paged` scores for single-request prefill `>= 128` rows | 4 indexer heads, head 128, bf16 |
@@ -81,10 +118,11 @@ architectures (`ARCH_GATED` in [\_\_init\_\_.py](../python/strix_vllm/__init__.p
 | `hc_dec_mix` | `hc_dec_mix` | Fused 2/3-launch `combine_and_mix` at decode/verify (`<= 8` rows) on `dense_w8` | `hc_count=4`, per-stream norm, Flash-Next & Qwen4 |
 | `hc_prefill_mix` | `hc_prefill_mix_bf16` | **Opt-in** (`STRIX_ENABLE=hc_prefill_mix` or `hc_prefill_mix_all`): 3-kernel prefill HC fusion | `>= STRIX_HC_PF_MIN_ROWS` (512); off by default (chain with `hc_combine_norm_inj` is faster) |
 | `dense_w8` | `w8a16_skinny_gemm` | Arch-gated int8 decode copies (`<= 5`, or `6..8` past 8M elements); load check once per geometry (`STRIX_DENSE_W8_CHECK=all` checks every layer) | bf16 2D weights, `K % 16 == 0`, vision excluded |
-| `dense_w8_verify` | `w8a16_stream_gemm` on `dense_w8` copies | Arch-gated `9..64`-row verify GEMMs (Raon-1-mini, Qwen4, Inkling 2 Mini) | needs `dense_w8`; `STRIX_DENSE_W8_STREAM_MIN` |
+| `dense_w8_verify` | `w8a16_stream_gemm` on `dense_w8` copies | Arch-gated `9..64`-row verify GEMMs (Qwen3.8-Flash-Next, Qwen4, Qwen3.6, MiniCPM-V-4.7, Gemma-4, LFM2.5, Flint, Inkling 2 Mini, Raon-1-mini, Mistral 5) | needs `dense_w8`; `STRIX_DENSE_W8_STREAM_MIN` |
 | `dense_kmajor` | hipBLASLt (K-major view) | Re-lays `2048 x 512` `dense_w8` weights (Qwen4 shared `down_proj`) K-major for prefill | bf16 `2048 x 512` with `dense_w8` copy |
-| `draft_head` | FP8 copy or `w4a16_skinny_gemm` shortlist | Draft-shared LM head as private FP8 copy or int4 shortlist (`STRIX_DRAFT_HEAD_W4`, `STRIX_DRAFT_HEAD_W4_K`) | bf16 LM head, `<= 16` draft rows |
-| `lm_head_w8` | `w8a16_*` / `w8a8_*` / `w4a16_*` | **Opt-in** `STRIX_LM_HEAD_W8` (`replace128\|replace64\|rescore\|w4rescore`) | `ParallelLMHead`, `K % 128 == 0` |
+| `draft_head` | FP8 copy or `w4a16_skinny_gemm` / `w4a16_stream_gemm` shortlist | Draft-shared LM head as private FP8 copy or int4 shortlist (`STRIX_DRAFT_HEAD_W4`, `STRIX_DRAFT_HEAD_W4_K`); uses `w4a16_stream_gemm` for rows `10..64` when `K % 256 == 0` | bf16 LM head, `<= 16` rows (`<= 64` when `K % 256 == 0`) |
+| `draft_head_skip_rescore` | `lm_head_w4` / `lm_head_w8` | **Opt-in** (`STRIX_ENABLE=draft_head_skip_rescore`): skips bf16 rescoring on `EagleSpeculator` / `MTPSpeculator` / `MultiModuleMTPSpeculator` draft steps that share a target `rescore` / `w4rescore` head (target still verifies with full rescore; off by default because unrescored int4 drafts slightly lower `accept_len`) | needs `draft_head` and `lm_head_w8` |
+| `lm_head_w8` | `w8a16_*` / `w8a8_*` / `w4a16_*` / `w2a16_*` | **Opt-in** `STRIX_LM_HEAD_W8` (`replace128\|replace64\|rescore\|w4rescore\|w2rescore`) | `ParallelLMHead`, `K % 128 == 0`; `STRIX_LM_HEAD_W4_MAX_ROWS` (default 16, up to 64 on `K % 256 == 0` via `w4a16_stream_gemm`) |
 | `inkling2_moe` | `nvfp4_moe_wmma`, `mxfp8_moe_wmma`, `nvfp4_moe_gemv` | Required Inkling 2 NVFP4/MXFP8 MoE forward + pre-tiled weights (fork fallback if HIP off) | `K % 64 == 0`, `N % 128 == 0` |
 | `inkling2_moe_hip` | `inkling_moe_route`, `_gemv`, `_combine`, `_gemm` | Full HIP MoE pipeline (`inkling2_moe` dispatch, GEMV `<= STRIX_INKLING2_GEMV_MAX_TOKENS` 64) | top-k 8, `<= 256` experts, `H % 128 == 0` |
 | `inkling2_moe_decode` | `inkling_moe_decode` | **Opt-in** (`STRIX_ENABLE=inkling2_moe_decode`) single-launch persistent MoE (`<= 64` tok) | needs `inkling2_moe_hip` |
@@ -107,7 +145,7 @@ architectures (`ARCH_GATED` in [\_\_init\_\_.py](../python/strix_vllm/__init__.p
 | `raon1_moe_prefill` | `raon_moe_mxfp8_wmma` | Grouped MXFP8 WMMA (`BM=64/128/256`, `STRIX_RAON_MOE_CFG`) with ktile 5D support | `tile in {16,32,64,128*}`, `K % 64 == 0`, `N % 128 == 0` |
 | `raon1_moe_combine` | `raon_moe_mxfp8_wmma` combine epilogue | **Opt-in** (`STRIX_ENABLE=raon1_moe_combine`): fuses `w2` combine into `[T,H]` (off; double-combines with `raon1_shared_stream`) | needs `raon1_moe_prefill`, `N / 128 <= 64` |
 | `raon1_moe_hip` | `raon_moe_mxfp8_decode` | Grouped-by-expert streaming MXFP8 decode GEMVs (`<= 64` tokens, nontemporal loads) | w13 `K=2560`, w2 `K=1088`, `topk <= 8` |
-| `raon1_moe_ktile` | `raon1_moe_layout.py` | In-place `128x64` K-tile-major repacking for routed MXFP8 experts | all expert paths on plugin + `strix::raon_moe_ktile` |
+| `raon1_moe_ktile` | `models/raon1/moe_layout.py` | In-place `128x64` K-tile-major repacking for routed MXFP8 experts | all expert paths on plugin + `strix::raon_moe_ktile` |
 | `raon1_moe_sweep` | `raon_moe_decode` | Persistent-grid sweep MoE (`raon_route_bf16`, `raon_moe_sweep` x2, `raon_combine_bf16`); `STRIX_RAON_SWEEP_K13` | `raon1_moe_ktile` + `32..256` experts, `<= 64` tokens |
 | `raon1_shared_stream` | shared expert on aux stream | Runs shared expert on vLLM's aux stream concurrently with `raon1_moe_sweep` | needs `raon1_moe_sweep` |
 | `raon1_verify_grouped` | `raon_moe_sweep` | **Opt-in** (`STRIX_ENABLE=raon1_verify_grouped`): 16-slot w13 passes for `> 8` verify tokens | needs `raon1_moe_sweep` |
@@ -116,12 +154,12 @@ architectures (`ARCH_GATED` in [\_\_init\_\_.py](../python/strix_vllm/__init__.p
 | `raon1_rda_hip` | `raon_rda_value_scale`, `raon_rda_scale_v` | Bit-exact HIP RDA value gate & scale | head dim `% 8 == 0` |
 | `mhc` | `mhc_pre_bf16`, `mhc_post_pre_bf16`, `mhc_post_bf16` | Fused 4-stream `RaonMHC` residual + cross-layer selector (`STRIX_MHC_SPLIT=1` splits prefill) | 4 streams, bf16, `H % 256 == 0 <= 4096` |
 | `raon1_rda_vscale` | `raon_rda_value_scale`, `raon_rda_scale_v` | HIP RDA write-gate value scale & V scaling (fork fallback when off) | bf16, head dim `% 8 == 0` |
-| `raon1_kda_decode` | `kda_decode_bf16` | Single-launch RDA decode/verify recurrence with fused `w_raw` write-gate scaling | head 128, bf16, fp32/bf16 state, `<= 8` pos/req |
+| `raon1_kda_decode` | `kda_decode_bf16`, `kda_decode_1tok_kernel` | Single-launch RDA decode/verify recurrence with fused `w_raw` write-gate scaling (dedicated 1-token `kda_decode_1tok_kernel` for non-spec decode) | head 128, bf16, fp32/bf16 state, `<= 8` pos/req |
 | `mla_prefill` | `mla_prefill_bf16` | Fused MLA prefill (Q/K 192, V 128) | bf16, 16B aligned |
 | `mla_decode` | `mla_decode_bf16` | Split-KV MLA decode/verify (`Raon1MiniMLA`, 512+64 latent) | bf16 or `int8_per_token_head` cache (`584` B/tok), `block % 16 == 0` |
 | `kda_chunk` | `kda_chunk_fwd_k128_v128_c64_bf16` | 2-launch RDA chunk prefill (`STRIX_KDA_SCAN=1` selects LDS scan) with fused `v_scale` | head 128, bf16, L2 norm in kernel |
 | `npu` | XDNA2 NPU chains (`csrc/npu`) | Prefill input projections on NPU (`STRIX_NPU_MAX_UTIL=0.82`); see [NPU prefill](#npu-prefill) | usable `/dev/accel/accel0`, `--gpu-memory-utilization <= 0.82` |
-| `npu_epilogue_fused` | `npu_chain_epilogue_fused` | Combines multi-destination/multi-half NPU chain epilogues per bank | needs `npu`, `<= 16` tiles, `<= 4` chunks/tile |
+| `npu_epilogue_fused` | `npu_chain_epilogue_fused` | Combines multi-destination/multi-half NPU chain epilogues per bank (optional `clamp_scale > 0` fuses `clamped_relu2`) | needs `npu`, `<= 16` tiles, `<= 4` chunks/tile |
 | `startup` | none (`startup.py`) | Startup plan cache, skipped encoder profile when KV fixed, GPU dtype conversion, low-concurrency CUDA graph trimming (`STRIX_TRIM_CUDAGRAPHS=0` disables), multimodal warmup gc + malloc_trim, `PYTHONPYCACHEPREFIX=/cache/pycache` | disabled for A/B (`STRIX_PREFETCH=0` disables prefetch) |
 
 **Runtime checks & compile cache:** Most switches gate class registration in
@@ -134,7 +172,11 @@ vLLM's compile key so flag flips never replay stale graphs, while excluding
 startup-only files (`startup.py`, `prefetch.py`) and runtime-only `STRIX_*`
 switches (`STRIX_PREFETCH`, `STRIX_MIN_AVAIL_GB`, `STRIX_MIN_GPU_FREE_GB`,
 `STRIX_NPU_DIAG`, `STRIX_DENSE_W8_CHECK`, `STRIX_TRIM_CUDAGRAPHS`) so
-edits or toggles do not invalidate compiled graphs.
+edits or toggles do not invalidate compiled graphs. The key follows the model
+plugins in use: `models/<family>/` counts only for the families the loaded
+checkpoint and its draft name, so editing one model's ops leaves the other
+models' compile caches valid. `models/__init__.py` and the shared modules always
+count, and `STRIX_EAGER_PLUGINS` keeps every family in the key.
 
 ## int8 LM head
 
@@ -148,10 +190,13 @@ scales absmax along K in bf16):
 | `replace64` | 64 | freed | Higher-accuracy group-64 int8 head |
 | `rescore` | 128 | kept | Int8 logits, top `STRIX_LM_HEAD_RESCORE_K` (64) recomputed in fp32 from bf16, rest capped |
 | `w4rescore` | 128 (int4) | kept | Same exact rescore on `draft_head` int4 copy (`w4a16_skinny`/`w4a16_stream`/64-row chunks); `STRIX_LM_HEAD_W4_MISS=1` logs top-K misses |
+| `w2rescore` | 64 (int2 asym) | kept | Same exact rescore on asymmetric int2 copy (`w2a16_skinny_gemm` for `M=1..4`, cache-line `w2a16_wmma16_k512_kernel` for `M=5..16`, `252 MB` at `262144x3072`, `-39%` vs int4); keeps bf16 |
 
 Past 4 rows (`rescore`) and at all row counts (`w4rescore`), `lm_head_rescore_select`
-+ `lm_head_rescore_apply` break ties deterministically toward the lower index in
-fixed fp32 sum order, keeping outputs bit-reproducible inside CUDA graphs.
+(dispatched to the wave32 two-stage streaming HIP kernel `lm_head_rescore_select_hip`
+for `stride(1) == 1`, `k <= 128`, `bf16`/`fp16`/`fp32`) + `lm_head_rescore_apply`
+break ties deterministically toward the lower index in fixed fp32 sum order,
+keeping outputs bit-reproducible inside CUDA graphs.
 
 ## NPU prefill
 
@@ -164,10 +209,12 @@ timeout failures (`STRIX_NPU_WATCHDOG_MS`, default 1000) log
 
 | model (`module`) | triggers at | NPU sites (`K`) | notes |
 | --- | --- | --- | --- |
-| Qwen4-35B-A3B (`qwen4_banks3_npu.py`, `qwen4_unsplit_npu.py`) | `>= 2048` tok | GDN/QSA `in_proj`, `shared`, `out_proj` (+ `STRIX_NPU_INDEXER=1`) (`K=2048`) | Default `STRIX_NPU_QWEN4_MODE=auto` (`banks3` 3-bank pipeline with an unsplit hybrid fast-path for PLE layers and sub-4096 steps); works on bf16, FP8, Strix-W8, Strix-Mixed16, and Strix-W4-G16 |
-| Qwen3.8-Flash-Next (`qwen4_exp_npu.py`) | `>= 4096` tok | GDN `in_proj_qkvz`+`ba`, QSA `qkv_proj` (`+index_qk_proj` opt-in) (`K=2560`) | Dual-bank overlap across layers 2+; eager loop |
-| Qwen3.8-27B & Qwen3.6 (`qwen3_5_npu.py`) | `>= 4096` tok (1 req) | GDN `in_proj_qkvz`+`ba` across 47 dense layers (`K=5120`: bf16, FP8, W8A16 int8, symmetric W4A16) or 29 MoE layers (`K=2048` 1-chunk) | Dense: 4-bank single runtime (`STRIX_NPU_HALF_RUNTIMES=1` splits, `4.87 GiB` pinned) + compiled tails; MoE: 2-bank runtime (`1.27 GiB` pinned) + eager tails |
-| Raon-1-mini (`raon1_npu.py`) | `>= 1024` tok | RDA `in_proj`, shared `gate_up` (`STRIX_NPU_RAON=in_proj,shared`) | **Opt-in** (`STRIX_ENABLE=npu`); `STRIX_NPU_KEEPALIVE_MS` |
+| Qwen4-35B-A3B (`models/qwen4/banks3_npu.py`, `models/qwen4/unsplit_npu.py`) | `>= 2048` tok | GDN/QSA `in_proj`, `shared`, `out_proj` (+ `STRIX_NPU_INDEXER=1`) (`K=2048`) | Default `STRIX_NPU_QWEN4_MODE=auto` (`banks3` 3-bank pipeline with an unsplit hybrid fast-path for PLE layers and sub-4096 steps); works on bf16, FP8, Strix-W8, Strix-Mixed16, and Strix-W4-G16 |
+| Mistral 5 / NemoChonk-Nano (`models/mistral5/npu.py`) | `>= 1024` tok | GDN `wqkv_gate` (`[0, 16800)`), `shared_experts.w1`, dense `mlp.w1`, Sparse MQA `qkv_proj`, MoE `routed_expert_down_proj` (`K=3072`, `STRIX_NPU_MISTRAL5=in_proj,shared,mlp,qkv,down`) | Auto-enabled (`GPU_UTIL <= 0.82`); BF16/MXFP8/MXFP4 streamed per layer; zero-copy `dequant + torch.mm(..., out=...)` on GPU tail slices (`-47 to -53 ms` @ 8k on W4/W8); `2.66 GiB` pinned (`0.77–0.81 GiB` for `shared`-only, `+0.09 GiB` for `down`); `down` (1 panel, `768 x 3072`) kicked right after `in_proj`/`qkv` retires and hidden behind `self_attn` core + wide residual + `moe.gate` (`stall=0.02 ms`); `STRIX_NPU_SIZES=544,896,1792,3584,3712` (quantized) / `544,896,1792,3584` (BF16), `ratio=1.05`, `lat=400`, 3 banks, fused multi-bank epilogue, eager wide-residual + `clamped_relu2_bf16` |
+| Muse-Glimmer-1.5-30B (`models/muse_glimmer/npu.py`) | `>= 1024` tok (`gate_up`, `down >= 1536`) | `output_gate_proj` (`4096 x 6656`, 4 panels, overlapped w/ GPU `qkv` + attn), `gate_up_proj` column-split (`[0, 16800)` NPU + `[16800, 39936)` GPU, `STRIX_NPU_GATEUP_COLS=16800`), and `down_proj` column-split (`[0, 2400)` NPU in 3 waves of 3 `k=2304` chunks interleaved with 3 `K=6656` GPU `mm`/`addmm` chunks, `STRIX_NPU_DOWN_COLS=2400`, `STRIX_NPU_DOWN_MIN_TOKENS=1536`; auto-enabled on `fq4` INT4, opt-in on BF16 via `STRIX_NPU_MUSE=gate_up,out_gate,down`) | Auto-enabled (`GPU_UTIL <= 0.82`; skips Muse-Glimmer 1.0 FP8); `K=6656 -> 3 x 2304` (256 zero-pad on chunk 2), `K_down=19968 -> 9 x 2304` (768 zero-pad on chunk 8), `banks=3`, single `npu_chain_epilogue_fused` launch per wave; BF16 and `fractional_q4` INT4 streamed per layer; fused HIP norms (`gemma_rmsnorm_bf16` with inter-layer residual fusion, `grouped_gemma_rmsnorm_bf16` QK-norm, `fused_sigmoid_gate_mul_bf16`, `flint_silu_and_mul_bf16`); `8.05 GiB` pinned (`10.46 GiB` w/ `down_proj`), `shifts={0: 9}`; leaves `@support_torch_compile` decode/verify graphs untouched |
+| Qwen3.8-Flash-Next (`models/qwen4/npu.py`) | `>= 4096` tok | GDN `in_proj_qkvz`+`ba`, QSA `qkv_proj` (`+index_qk_proj` opt-in) (`K=2560`) | Dual-bank overlap across layers 2+; eager loop |
+| Qwen3.8-27B & Qwen3.6 (`models/qwen3_5/npu.py`) | `>= 4096` tok (1 req) | GDN `in_proj_qkvz`+`ba` across 47 dense layers (`K=5120`: bf16, FP8, W8A16 int8, symmetric W4A16) or 29 MoE layers (`K=2048` 1-chunk) | Dense: 4-bank single runtime (`STRIX_NPU_HALF_RUNTIMES=1` splits, `4.87 GiB` pinned) + compiled tails; MoE: 2-bank runtime (`1.27 GiB` pinned) + eager tails |
+| Raon-1-mini (`models/raon1/npu.py`) | `>= 1024` tok | RDA `in_proj`, shared `gate_up` (`STRIX_NPU_RAON=in_proj,shared`) | Auto-enabled (`GPU_UTIL <= 0.82`); `STRIX_NPU_KEEPALIVE_MS` |
 
 - **Numerics:** Exact W8A8 (`csrc/npu/pack.cpp` weights packed once into `strix._C`,
   HIP `npu_chain_pack_a` row-quantized activations, AIE2P int32 accumulation
@@ -200,9 +247,11 @@ Family ops (`csrc/dispatch/`) pick the best kernel per call in C++:
 | FP8 linear | `linear_fp8` | `fp8_skinny_gemm`, `fp8_wmma_gemm_raw`, `fp8_wmma_gemm`, `fp8_dequant` + hipBLASLt |
 | W8A16 linear | `linear_w8a16` | `w8a16_skinny_gemm`, `w8a16_stream_gemm`, `w8a8_wmma_gemm`, `dequant_linear` (g32) |
 | W4A16 linear | `linear_w4a16` | `w4a16_skinny_gemm`, `w4a16_stream_gemm`, `w4a8_wmma_gemm`, `w4a16_wmma_gemm`, `w4a16_dequant` |
+| Fractional Q4 linear | `linear_fq4` | `fq4_w4a16_skinny_gemm`, `fq4_w4a16_stream_gemm`, `fq4_w4a8_wmma_gemm`, `fq4_dequant` + hipBLASLt |
 | W8A8 linear | `linear_w8a8` | `w8a8_wmma_gemm` (+ `w8a16_skinny_gemm` / `w8a16_stream_gemm` under `w8a8_decode`) |
 | MXFP4 linear | `linear_mxfp4` | `mxfp4_gemv`, `mxfp4_wmma_gemm`, `mxfp4_dequant` + hipBLASLt |
-| Dense bf16 / LM head | `dense_w8`, `lm_head_w8*` | `w8a16_skinny_gemm`, `w8a16_stream_gemm`, `w8a8_wmma_gemm`, `w4a16_*` (`w4rescore`) |
+| MXFP8 linear | `linear_mxfp8` | `mxfp8_gemv`, `mxfp8_wmma_gemm`, `mxfp8_dequant` + hipBLASLt |
+| Dense bf16 / LM head | `dense_w8`, `lm_head_w8*`, `lm_head_w4*`, `lm_head_w2*` | `w8a16_skinny_gemm`, `w8a16_stream_gemm`, `w8a8_wmma_gemm`, `w4a16_*` (`w4rescore`), `w2a16_skinny_gemm` (`w2rescore`) |
 | MoE & Inkling loop | `moe_*_plan` / run, `inkling2_moe`, `inkling2_loop_blend` | `moe_gemm_*`, `moe_decode`, `moe_w8a8_*`, `inkling_moe_*`, `inkling_loop_*` (`split`/`blend`/`big`/`pair_rms_norm`/`blend_rms_norm`) |
 
 Each family provides `*_choose` inspection ops (`meta` tensor safe) and
@@ -219,8 +268,12 @@ disk-offloaded / int8 n-gram tables for Qwen3.8-Flash-Next and Qwen4 (`qwen4_moe
 RecoverSSM `--use-replayssm` hooks on Qwen3.5/3.6/3.8 GDN, Raon-1-mini and Flint
 ROCm support, `int8_per_token_head` MLA KV cache + Triton MLA decode (`584` B/tok on
 Raon-1-mini), PLE short-conv speculative block skipping (`#72629`), hidden-state
-forwarding for DFlash/DSpark drafts, and per-draft KV cache pools (avoiding padding
-target pages up to draft page sizes).
+forwarding for DFlash/DSpark drafts, per-draft KV cache pools (avoiding padding
+target pages up to draft page sizes), the ROCm/AMD Mistral 5 / NemoChonk
+implementation (`vllm/models/mistral/mistral5/amd/`, unified `mistral5` quant
+config with MXFP4 dense/MoE + MXFP8), and Muse-Glimmer-1.5 support
+(`fractional_q4` embeddings, load-time vision `int4_affine`/`int8_symmetric`
+dequant, `use_ij_pos_encoding`).
 
 ## Hardware notes that shaped the kernels
 

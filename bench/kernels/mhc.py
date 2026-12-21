@@ -84,7 +84,7 @@ def _time(fn, iters: int) -> float:
 
 
 def main() -> None:
-    from strix_vllm import raon1_mini
+    from strix_vllm.models.raon1 import mini as raon1_mini
     from vllm.models.raon1_mini.amd.mhc import mhc_aggregate, mhc_mix, rms_norm_fp32
 
     ap = argparse.ArgumentParser()

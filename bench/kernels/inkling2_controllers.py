@@ -16,7 +16,7 @@ from types import SimpleNamespace
 
 import strix  # noqa: F401  (registers torch.ops.strix)
 import torch
-from strix_vllm import inkling2_loop as p
+from strix_vllm.models.inkling2 import loop as p
 
 D, RANK, EPS = 2304, 64, 1e-5
 READ_GBPS = 243.0  # gfx1151 read benchmark (bench/arch/timing.py)

@@ -63,7 +63,7 @@ __device__ __forceinline__ int seq_of(const int32_t* cu, int nseq, int t) {
   return lo;
 }
 
-template <bool kSilu>
+template <bool kSilu, int kTPB>
 __global__ __launch_bounds__(kThreads) void conv_fwd_kernel(
     uint16_t* __restrict__ out, int64_t ldo, const uint16_t* __restrict__ x,
     int64_t ldx, const uint16_t* __restrict__ w, const uint16_t* __restrict__ bias,
@@ -72,7 +72,7 @@ __global__ __launch_bounds__(kThreads) void conv_fwd_kernel(
   const int fb = blockIdx.x % nfb, tb = blockIdx.x / nfb;
   const int f0 = (fb * kThreads + threadIdx.x) * 8;
   if (f0 >= dim) return;
-  const int t_begin = tb * kTokPerBlock, t_end = min(ntok, t_begin + kTokPerBlock);
+  const int t_begin = tb * kTPB, t_end = min(ntok, t_begin + kTPB);
 
   float wf[kWidth][8], bf[8];
 #pragma unroll
@@ -117,7 +117,9 @@ __global__ __launch_bounds__(kThreads) void conv_fwd_kernel(
     for (int i = 0; i < 8; ++i) {
       float acc = bf[i] + wf[0][i] * h[0][i] + wf[1][i] * h[1][i] +
                   wf[2][i] * h[2][i] + wf[3][i] * xv[i];
-      if constexpr (kSilu) acc = acc / (1.f + __expf(-acc));
+      if constexpr (kSilu)
+        acc = acc * __builtin_amdgcn_rcpf(
+                        1.f + __builtin_amdgcn_exp2f(-acc * 1.4426950408889634f));
       o[i] = acc;
       h[0][i] = h[1][i], h[1][i] = h[2][i], h[2][i] = xv[i];
     }
@@ -302,7 +304,9 @@ __global__ __launch_bounds__(kThreads) void conv_fwd_post_kernel(
     for (int i = 0; i < 8; ++i) {
       float acc = bf[i] + wf[0][i] * h[0][i] + wf[1][i] * h[1][i] +
                   wf[2][i] * h[2][i] + wf[3][i] * xv[i];
-      if constexpr (kSilu) acc = acc / (1.f + __expf(-acc));
+      if constexpr (kSilu)
+        acc = acc * __builtin_amdgcn_rcpf(
+                        1.f + __builtin_amdgcn_exp2f(-acc * 1.4426950408889634f));
       o[i] = acc;
       h[0][i] = h[1][i], h[1][i] = h[2][i], h[2][i] = xv[i];
     }
@@ -374,9 +378,11 @@ void gdn_causal_conv1d_w4_bf16(torch::Tensor& out, const torch::Tensor& x,
   const auto* bp = bias ? reinterpret_cast<const uint16_t*>(bias->data_ptr()) : nullptr;
   const auto* cu = cu_seqlens.data_ptr<int32_t>();
   const int nfb = (dim + kFeatPerBlock - 1) / kFeatPerBlock;
-  const int ntb = (ntok + kTokPerBlock - 1) / kTokPerBlock;
+  constexpr int kFwdTokPerBlock = 64;
+  const int ntb = (ntok + kFwdTokPerBlock - 1) / kFwdTokPerBlock;
   auto stream = at::hip::getCurrentHIPStream();
-  auto kernel = silu ? conv_fwd_kernel<true> : conv_fwd_kernel<false>;
+  auto kernel =
+      silu ? conv_fwd_kernel<true, kFwdTokPerBlock> : conv_fwd_kernel<false, kFwdTokPerBlock>;
   kernel<<<nfb * ntb, kThreads, 0, stream>>>(
       reinterpret_cast<uint16_t*>(out.data_ptr()), out.stride(0), xp, x.stride(0),
       wp, bp, st, cu, nseq, ntok, dim, nfb);

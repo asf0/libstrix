@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""Qwen3.8-27B NPU prefill (strix_vllm.qwen3_5_npu): one runtime holding both K
+"""Qwen3.8-27B NPU prefill (strix_vllm.models.qwen3_5.npu): one runtime holding both K
 halves (four banks) against one runtime per half (STRIX_NPU_HALF_RUNTIMES=1).
 
 No NPU or GPU: the runtimes are strix_testing's C++ fake (tests/npu_fake_cpp.py),
@@ -21,7 +21,7 @@ import torch
 import strix
 from npu_fake_cpp import CppFake, cpp_fake_device
 from strix_vllm import npu
-from strix_vllm import qwen3_5_npu as q35
+from strix_vllm.models.qwen3_5 import npu as q35
 
 K = npu.K
 N_LIVE = 40  # output columns of a fake layer (16,480 in the model)

@@ -86,8 +86,15 @@ __device__ __forceinline__ uint4 bf16x8_to_f16x8(uint4 v) {
 __device__ __forceinline__ void unpack_nvfp4_16(uint32_t p0, uint32_t p1,
                                                 uint32_t scale_byte, uint4& o0,
                                                 uint4& o1) {
-  // e4m3 -> fp16 bits, exponent rebiased by 7 (not 8): half the scale.
-  const uint32_t scale_f16 = (scale_byte << 7) + 0x1C00u;
+  // Normal e4m3 (scale_byte >= 8) -> fp16 bits, exponent rebiased by 7 (not
+  // 8): half the scale. Subnormals and zero (0..7) have no fp16 exponent to
+  // build that way, so they take the value scale_byte * 2^-10 (half of
+  // scale_byte * 2^-9, offsetting the 2x in the e2m1 table).
+  const uint32_t scale_f16 =
+      scale_byte < 8u
+          ? static_cast<uint32_t>(
+                __builtin_bit_cast(uint16_t, static_cast<_Float16>(float(scale_byte) * 0.0009765625f)))
+          : ((scale_byte << 7) + 0x1C00u);
   const uint32_t scale_pk = scale_f16 | (scale_f16 << 16);
   uint32_t dst[8];
   const uint32_t words[2] = {p0, p1};
@@ -116,8 +123,15 @@ __device__ __forceinline__ void unpack_nvfp4_16(uint32_t p0, uint32_t p1,
 // 16 e4m3 bytes and their e8m0 scale byte -> 16 fp16.
 __device__ __forceinline__ void unpack_mxfp8_16(uint4 w, uint32_t scale_byte, uint4& o0,
                                                 uint4& o1) {
-  const uint32_t mult = (scale_byte - 104u) << 10;  // fp16 2^(s - 127 + 8)
+  // Fast fp16 path only where 2^(scale_byte - 119) is a normal fp16 (105..134);
+  // other scale bytes (e8m0 subnormals, large exponents, NaN) take the fp32
+  // path, whose unsigned math cannot wrap into a wrong exponent.
+  const bool fast = scale_byte >= 105u && scale_byte <= 134u;
+  const uint32_t mult = fast ? ((scale_byte - 104u) << 10) : 0u;  // fp16 2^(s - 127 + 8)
   const uint32_t mult_pk = mult | (mult << 16);
+  const float fallback_scale =
+      fast ? 0.f
+           : (256.f * __uint_as_float(scale_byte == 255u ? 0x7FC00000u : (scale_byte << 23)));
   const uint32_t words[4] = {w.x, w.y, w.z, w.w};
   uint32_t dst[8];
 #pragma unroll
@@ -128,9 +142,21 @@ __device__ __forceinline__ void unpack_mxfp8_16(uint4 w, uint32_t scale_byte, ui
     for (int h = 0; h < 2; ++h) {
       const uint32_t x = h ? hi : lo;
       const uint32_t bits = ((x & 0x007F007Fu) << 7) | ((x & 0x00800080u) << 8);
-      uint32_t scaled;
-      asm("v_pk_mul_f16 %0, %1, %2" : "=v"(scaled) : "v"(bits), "v"(mult_pk));
-      dst[i * 2 + h] = scaled;
+      if (fast) {
+        uint32_t scaled;
+        asm("v_pk_mul_f16 %0, %1, %2" : "=v"(scaled) : "v"(bits), "v"(mult_pk));
+        dst[i * 2 + h] = scaled;
+      } else {
+        const float f0 = static_cast<float>(
+                             __builtin_bit_cast(_Float16, static_cast<uint16_t>(bits & 0xFFFFu))) *
+                         fallback_scale;
+        const float f1 = static_cast<float>(
+                             __builtin_bit_cast(_Float16, static_cast<uint16_t>(bits >> 16))) *
+                         fallback_scale;
+        const uint16_t h0 = __builtin_bit_cast(uint16_t, static_cast<_Float16>(f0));
+        const uint16_t h1 = __builtin_bit_cast(uint16_t, static_cast<_Float16>(f1));
+        dst[i * 2 + h] = static_cast<uint32_t>(h0) | (static_cast<uint32_t>(h1) << 16);
+      }
     }
   }
   o0 = make_uint4(dst[0], dst[1], dst[2], dst[3]);
@@ -354,7 +380,7 @@ __global__ __launch_bounds__(32 * W_M * W_N, 2) void nvfp4_moe_wmma_kernel(
       sp[0] = o0;
       sp[1] = o1;
     }
-    __syncthreads();
+    strix::barrier();
     if (kt + 1 < k_tiles) prefetch(kt + 1);
 #pragma unroll
     for (int kk = 0; kk < kKTile; kk += 16) {
@@ -409,7 +435,7 @@ __global__ __launch_bounds__(32 * W_M * W_N, 2) void nvfp4_moe_wmma_kernel(
         }
       }
     }
-    __syncthreads();
+    strix::barrier();
   }
 
   // WMMA C layout: element i of a lane is row half_lane + 2 i, column lane16.

@@ -194,13 +194,16 @@ void gdn_recoverssm_verify_bf16(
   TORCH_CHECK(cu_seqlens.scalar_type() == ScalarType::Int && cu_seqlens.is_contiguous() &&
                   state_indices.scalar_type() == ScalarType::Long,
               "cu_seqlens int32, state_indices int64");
-  TORCH_CHECK(out.scalar_type() == ScalarType::BFloat16 && out.dim() == 3, "out bf16 [T, HV, 128]");
+  TORCH_CHECK(out.scalar_type() == ScalarType::BFloat16 && out.dim() == 3 &&
+                  out.size(2) == kDimV && out.stride(1) == kDimV && out.stride(2) == 1,
+              "out bf16 [T, HV, 128] with contiguous heads");
   const int hv = state.size(1), hk = q.size(1), vpk = hv / hk;
   TORCH_CHECK(hk > 0 && hv % hk == 0 && ((vpk >= 1 && vpk <= 4) || vpk == 8), "HV/H in {1,2,3,4,8}");
   TORCH_CHECK(v.size(1) == hv && k.size(1) == hk && a.size(1) == hv && b.size(1) == hv &&
                   a_log.numel() == hv && dt_bias.numel() == hv && out.size(1) == hv &&
                   correction.size(1) == hv && keys.size(1) == hk && decays.size(1) == hv &&
-                  correction.size(2) <= kMaxTokens && keys.size(2) == correction.size(2),
+                  correction.size(2) <= kMaxTokens && keys.size(2) == correction.size(2) &&
+                  decays.size(2) >= correction.size(2),
               "shape mismatch");
   const int n = state_indices.size(0);
   TORCH_CHECK(cu_seqlens.numel() == n + 1, "N mismatch");

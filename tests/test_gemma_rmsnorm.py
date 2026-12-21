@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""The Qwen3.5 RMSNorm rebind (strix_vllm.qwen3_5_norm): the registry row,
+"""The Qwen3.5 RMSNorm rebind (strix_vllm.models.qwen3_5.norm): the registry row,
 which rows the HIP kernel takes, the rebinding of the model module's two
 names, and the wrappers' calls and fallbacks. CPU only; the bitwise parity
 with the fork's Triton kernels is tests/test_gemma_rmsnorm_gpu.py."""
@@ -10,7 +10,7 @@ import pytest
 import torch
 
 import strix
-from strix_vllm import qwen3_5_norm as qn
+from strix_vllm.models.qwen3_5 import norm as qn
 
 BF16 = torch.bfloat16
 

@@ -111,6 +111,29 @@ def test_recipe_tokenizer_mode_and_trust_remote_code(tmp_path):
     assert util.recipe_llm_kwargs(str(recipe), {})[0]["trust_remote_code"] is False
 
 
+def test_recipe_mistral_loader_flags(tmp_path):
+    recipe = tmp_path / "m5.yaml"
+    recipe.write_text(
+        "services:\n"
+        "  m5:\n"
+        "    command:\n"
+        "      - /models/M5\n"
+        "      - --tokenizer-mode=mistral\n"
+        "      - --config-format=mistral\n"
+        "      - --load-format=mistral\n"
+        "      - --safetensors-load-strategy=lazy\n"
+    )
+    kwargs, _ = util.recipe_llm_kwargs(str(recipe), {})
+    assert kwargs == {
+        "model": "/models/M5",
+        "tokenizer_mode": "mistral",
+        "config_format": "mistral",
+        "load_format": "mistral",
+        "safetensors_load_strategy": "lazy",
+    }
+    assert util.recipe_ignored_flags(str(recipe)) == []
+
+
 def _hot_ab():
     import hot_ab
 

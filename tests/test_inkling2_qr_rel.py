@@ -1,6 +1,6 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Inkling 2 attention-prologue Q/R L2 clipping & sheared relative logits
-(strix::inkling2_qr_rel_bf16 and strix_vllm.inkling2_qr_rel): CPU registry,
+(strix::inkling2_qr_rel_bf16 and strix_vllm.models.inkling2.qr_rel): CPU registry,
 gate, and proxy-rebind tests plus GPU parity tests against the reference and
 vLLM's Triton `_qr_rel_kernel`, including multi-request varlen batches,
 chunked prefill, CUDA-graph padding rows, CUDA graphs, and torch.compile."""
@@ -12,7 +12,7 @@ import pytest
 import torch
 
 import strix
-from strix_vllm import inkling2_qr_rel as iqr
+from strix_vllm.models.inkling2 import qr_rel as iqr
 
 try:
     _GPU = strix.is_supported_device()

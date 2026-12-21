@@ -10,7 +10,8 @@ from test_moe_decode import act_mul_strix, gemm_ref, gen, randn, routes
 from test_moe_w8a8_decode import gemm_ref as w8a8_gemm_ref, quant_rows as w8a8_quant_rows
 from test_w4_lut16 import had_ref, w4_lut16_experts
 
-pytestmark = pytest.mark.skipif(not strix.is_supported_device(), reason="needs gfx1151")
+# The guards below are CPU-only; the numeric tests need the kernels on gfx1151.
+needs_gfx1151 = pytest.mark.skipif(not strix.is_supported_device(), reason="needs gfx1151")
 
 Q4_TEST = {"e": 8, "top_k": 2, "h": 2048, "i": 512, "group": 32}
 
@@ -89,6 +90,7 @@ def _make_method_and_layer(e, h, i, group, seed=0):
     return method, layer, d1, w2, s2
 
 
+@needs_gfx1151
 @pytest.mark.parametrize("tokens", [1, 8, 16, 24, 130])
 def test_mixed_w4w8_apply_matches_reference(tokens):
     e, top_k, h, i, group = Q4_TEST["e"], Q4_TEST["top_k"], Q4_TEST["h"], Q4_TEST["i"], Q4_TEST["group"]
@@ -183,6 +185,70 @@ def test_maybe_mixed_w4w8_detection():
     ) is None
 
 
+def _cpu_method():
+    """The method class, instantiated without weights: the guards it raises
+    from run before anything is read off the layer or the device."""
+    import strix_vllm.moe_mixed as mm
+    from vllm.model_executor.layers.fused_moe.activation import MoEActivation
+    from vllm.model_executor.layers.fused_moe.config import (
+        FusedMoEConfig,
+        FusedMoEParallelConfig,
+        RoutingMethodType,
+    )
+
+    orig_flags = mm.strix_expert_flags
+    orig_gate = mm.model_gate
+    mm.strix_expert_flags = lambda: (False, False)
+    mm.model_gate = lambda op: False
+    try:
+        cls = mm._make_mixed_w4w8_moe_method_cls()
+        w13_q = SimpleNamespace(group_size=32, strategy="group", num_bits=4, symmetric=True, type="int")
+        w2_q = SimpleNamespace(group_size=None, strategy="channel", num_bits=8, symmetric=True, type="int")
+        w2_in = SimpleNamespace(strategy="token", num_bits=8, symmetric=True, dynamic=True, type="int")
+        moe_cfg = FusedMoEConfig(
+            num_experts=8,
+            experts_per_token=2,
+            hidden_dim=256,
+            intermediate_size=64,
+            num_local_experts=8,
+            num_logical_experts=8,
+            activation=MoEActivation.SILU,
+            device="cpu",
+            routing_method=RoutingMethodType.Default,
+            moe_parallel_config=FusedMoEParallelConfig.make_no_parallel(),
+            in_dtype=torch.bfloat16,
+        )
+        method = cls(w13_q, w2_q, w2_in, moe_cfg)
+    finally:
+        mm.strix_expert_flags = orig_flags
+        mm.model_gate = orig_gate
+    layer = torch.nn.Module()
+    layer.activation = MoEActivation.SILU
+    layer.expert_map = None
+    return method, layer
+
+
+def test_mixed_w4w8_refuses_apply_router_weight_on_input():
+    """The mixed path weights its slots itself: routing weights folded into the
+    activations beforehand would be applied twice."""
+    method, layer = _cpu_method()
+    layer.apply_router_weight_on_input = True
+    x = torch.zeros(2, 256, dtype=torch.bfloat16)
+    ids = torch.zeros(2, 2, dtype=torch.int32)
+    with pytest.raises(RuntimeError, match="apply_router_weight_on_input"):
+        method.apply(layer, x, torch.zeros(2, 2), ids, None, None)
+
+
+def test_mixed_w4w8_refuses_shared_experts():
+    method, layer = _cpu_method()
+    layer.apply_router_weight_on_input = False
+    x = torch.zeros(2, 256, dtype=torch.bfloat16)
+    ids = torch.zeros(2, 2, dtype=torch.int32)
+    with pytest.raises(RuntimeError, match="shared_experts"):
+        method.apply(layer, x, torch.zeros(2, 2), ids, SimpleNamespace(), None)
+
+
+@needs_gfx1151
 @pytest.mark.parametrize("tokens", [1, 24])
 def test_mixed_w4w8_cudagraph(tokens):
     e, top_k, h, i, group = Q4_TEST["e"], Q4_TEST["top_k"], Q4_TEST["h"], Q4_TEST["i"], Q4_TEST["group"]

@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""Inkling 2 AttnRes (strix::inkling2_attn_res_bf16 and strix_vllm.inkling2_attn_res):
+"""Inkling 2 AttnRes (strix::inkling2_attn_res_bf16 and strix_vllm.models.inkling2.attn_res):
 CPU gate, registry, and three-module rebind tests plus GPU parity tests against
 the fp32 reference and the fork's Triton kernel, including CUDA graph capture."""
 
@@ -10,7 +10,7 @@ import pytest
 import torch
 
 import strix
-from strix_vllm import inkling2_attn_res as iar
+from strix_vllm.models.inkling2 import attn_res as iar
 
 try:
     _GPU = strix.is_supported_device()

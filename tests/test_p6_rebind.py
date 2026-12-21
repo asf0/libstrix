@@ -10,7 +10,7 @@ dependency).
 - B2: `fused_mtp_decode_impl` (qwen_gdn_linear_attn) -> strix::gdn_decode_mtp_bf16
   (strix_vllm.gdn), the fork's Triton port past 8 tokens per request or
   off-geometry;
-- L7: raon1_moe_sweep on by default (strix_vllm.raon1_mini_kernels._DEFAULT_ON);
+- L7: raon1_moe_sweep on by default (strix_vllm.models.raon1.kernels._DEFAULT_ON);
 - L5: the Inkling 2 loop blend's path log (inkling2_loop_big stays opt-in;
   the C++ policy is in tests/test_dispatch_inkling2_loop.py).
 The GPU parity tests: tests/test_qwen35_fused_norm_gpu.py,
@@ -391,16 +391,16 @@ def raon(env):
 
     import strix_vllm
 
-    stubbed = ("strix_vllm.inkling2_moe", "strix_vllm.raon1_mini_kernels")
+    stubbed = ("strix_vllm.models.inkling2.moe", "strix_vllm.models.raon1.kernels")
     try:
-        from strix_vllm import raon1_mini_kernels as K
+        from strix_vllm.models.raon1 import kernels as K
         stubbed = ()
     except Exception:  # noqa: BLE001  (no GPU: see _INKLING_OPS)
         for name in _INKLING_OPS:
             env.setitem(sys.modules, name, _Stub(name))
         for name in stubbed:
             sys.modules.pop(name, None)
-        K = importlib.import_module("strix_vllm.raon1_mini_kernels")
+        K = importlib.import_module("strix_vllm.models.raon1.kernels")
     env.setattr(K, "_OPT_IN", {})
     yield K
     # Forget the stand-in based modules: later tests import the real ones.
@@ -427,7 +427,7 @@ def test_raon_sweep_default_on(raon, env):
 
 
 def _raon_layer():
-    from strix_vllm import raon1_moe_layout as layout
+    from strix_vllm.models.raon1 import moe_layout as layout
 
     experts = SimpleNamespace(topk=6, **{layout.ATTR: layout.KTILE})
     gate = SimpleNamespace(renormalize=True, e_score_correction_bias=torch.zeros(128),
@@ -436,7 +436,7 @@ def _raon_layer():
 
 
 def test_raon_moe_forward_takes_the_sweep_first(raon, env):
-    from strix_vllm import raon1_mini as M
+    from strix_vllm.models.raon1 import mini as M
 
     seen = []
     sentinel = torch.ones(1)
@@ -448,7 +448,7 @@ def test_raon_moe_forward_takes_the_sweep_first(raon, env):
 def test_raon_sweep_steps_aside_for_raon1_route(raon, env):
     """STRIX_DISABLE=raon1_route keeps the fork's routing at decode, so the
     sweep (which routes on HIP) does not take the batch."""
-    from strix_vllm import raon1_mini as M
+    from strix_vllm.models.raon1 import mini as M
 
     env.setenv("STRIX_DISABLE", "raon1_route")
     assert M._moe_sweep(_raon_layer(), torch.zeros(1, 2560).bfloat16(), 0.0) is None
@@ -457,7 +457,7 @@ def test_raon_sweep_steps_aside_for_raon1_route(raon, env):
 def test_raon_sweep_declines_prefill_batches(raon, env):
     """Past 64 tokens the sweep returns None before it reads the layer's
     tensors (it is asked first for every batch now)."""
-    from strix_vllm import raon1_mini as M
+    from strix_vllm.models.raon1 import mini as M
 
     layer = _raon_layer()
     del layer.gate.e_score_correction_bias
@@ -504,7 +504,7 @@ def _choose_ok():
 
 @pytest.mark.skipif(not _choose_ok(), reason="no inkling2_loop_choose")
 def test_inkling_loop_path_ranges(env):
-    from strix_vllm import inkling2_loop as L
+    from strix_vllm.models.inkling2 import loop as L
 
     for v in ("STRIX_INKLING2_LOOP_SPLIT_MIN_TOKENS", "STRIX_INKLING2_LOOP_SPLIT_MAX_TOKENS",
               "STRIX_INKLING2_LOOP_HIP_MIN_TOKENS", "STRIX_INKLING2_LOOP_HIP_MAX_TOKENS",

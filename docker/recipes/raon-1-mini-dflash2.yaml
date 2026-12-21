@@ -36,7 +36,7 @@ services:
       - /models/Raon-1-mini
       - '--speculative-config={"method": "dflash", "model": "/models/Raon-1-mini-dflash2", "num_speculative_tokens": ${SPEC_TOKENS:-3}}'
       - --kv-cache-dtype=int8_per_token_head
-      - --gpu-memory-utilization=${GPU_UTIL:-0.85}
+      - --gpu-memory-utilization=${GPU_UTIL:-0.80}
       - --max-model-len=${MAX_MODEL_LEN:-262144}
       - --max-num-batched-tokens=${MAX_BATCHED_TOKENS:-8192}
       - --max-num-seqs=${MAX_NUM_SEQS:-8}

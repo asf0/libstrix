@@ -21,6 +21,7 @@ Run (one GPU job at a time; see AGENTS.md):
     bench/container/run.sh python -m pytest tests/test_dispatch_moe_fp8_int8_gpu.py -q
 """
 
+import os
 import types
 
 import pytest
@@ -42,6 +43,12 @@ def leg():
     return legacy.load("moe")
 
 
+def _sync_w8a8_min(L):
+    if "STRIX_MOE_W8A8_PREFILL_MIN_TOKENS" not in os.environ:
+        L._W8A8_PREFILL_MIN_TOKENS = 128
+    return L
+
+
 @pytest.fixture(autouse=True)
 def clean_env(monkeypatch):
     for v in ("STRIX_MOE_BM64_ROWS", "STRIX_MOE_W8A8_DECODE_MAX_TOKENS",
@@ -49,11 +56,11 @@ def clean_env(monkeypatch):
               "STRIX_MOE_W8A8_BLOCK", "STRIX_DISABLE", "STRIX_ENABLE"):
         monkeypatch.delenv(v, raising=False)
     OPS.moe_init()
-    legacy.load("moe", fresh=True)
+    _sync_w8a8_min(legacy.load("moe", fresh=True))
     yield monkeypatch
     monkeypatch.undo()
     OPS.moe_init()
-    legacy.load("moe", fresh=True)
+    _sync_w8a8_min(legacy.load("moe", fresh=True))
 
 
 def act_enum(name):
@@ -182,7 +189,7 @@ def test_int8_bitwise_against_legacy(clean_env, model, x_dtype, rw, prefill_min)
     if prefill_min is not None:
         clean_env.setenv("STRIX_MOE_W8A8_PREFILL_MIN_TOKENS", prefill_min)
         OPS.moe_init()
-        legacy.load("moe", fresh=True)
+        _sync_w8a8_min(legacy.load("moe", fresh=True))
     label, e, top_k, h, i = model
     w1, w2, s1, s2 = int8_weights(e, h, i)
     classes = {"legacy": leg()._make_int8_experts_cls(True, True),
