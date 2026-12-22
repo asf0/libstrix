@@ -36,10 +36,11 @@ context switches occur and all 3 K-chunks fold in ONE
     Auto-enabled for `fq4` (INT4) checkpoints; opt-in on BF16 via
     `STRIX_NPU_MUSE=gate_up,out_gate,down`.
 
-Supports both BF16 (`UnquantizedLinearMethod`) and INT4 (`fractional_q4`
-with `_strix_fq4_hip`). Pinned memory for 52 layers is ~8.05 GiB without
-`down_proj` (~10.46 GiB with `down_proj`); `npu.reserve_for_kv_sizing(pinned)`
-ensures vLLM's KV sizing accounts for it.
+Supports BF16 (`UnquantizedLinearMethod`), INT4 (`fractional_q4` with
+`_strix_fq4_hip`), and GSQ-RCO dense overlays (`lut16g32`, `w5g32`, `w8g32`,
+`w8g128`). Pinned memory for 52 layers is ~8.05 GiB without `down_proj`
+(~10.46 GiB with `down_proj`); `npu.reserve_for_kv_sizing(pinned)` ensures
+vLLM's KV sizing accounts for it.
 """
 
 from __future__ import annotations
@@ -54,6 +55,7 @@ import strix
 import torch
 import torch.nn.functional as F
 
+from strix_vllm import abliteration_runtime as _abliteration_runtime
 from strix_vllm import disabled, npu
 
 _K_FULL = 6656
@@ -111,16 +113,66 @@ def _linear_kind(mod, expected_n: int, expected_k: int) -> str | None:
             return "fq4"
         return None
     w = getattr(mod, "weight", None)
-    if w is not None and w.dtype == torch.bfloat16 and tuple(w.shape) == (expected_n, expected_k):
+    if w is None or w.dim() != 2:
+        return None
+    if w.dtype == torch.bfloat16 and tuple(w.shape) == (expected_n, expected_k):
         return "bf16"
+    overlay_kind = getattr(mod, "_strix_overlay_kind", None)
+    s = getattr(mod, "weight_scale", None)
+    if overlay_kind is None or s is None or s.dim() != 2 or s.dtype != torch.bfloat16:
+        return None
+    if (
+        overlay_kind == "lut16g32"
+        and w.dtype == torch.uint8
+        and tuple(w.shape) == (expected_n, expected_k // 2)
+        and tuple(s.shape) == (expected_n, expected_k // 32)
+    ):
+        return "lut16"
+    if (
+        overlay_kind == "w5g32"
+        and w.dtype == torch.uint8
+        and expected_k % 32 == 0
+        and tuple(w.shape) == (expected_n, (expected_k // 8) * 5)
+        and tuple(s.shape) == (expected_n, expected_k // 32)
+    ):
+        return "w5"
+    if (
+        overlay_kind in ("w8g32", "w8g128")
+        and w.dtype == torch.uint8
+        and tuple(w.shape) == (expected_n, expected_k)
+    ):
+        g = 128 if overlay_kind == "w8g128" else 32
+        if expected_k % g == 0 and tuple(s.shape) == (expected_n, expected_k // g):
+            return overlay_kind
     return None
+
+
+def _dequant_quant_rows(kind: str, w: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
+    if not w.is_contiguous():
+        w = w.contiguous()
+    if not s.is_contiguous():
+        s = s.contiguous()
+    if kind == "fq4":
+        return torch.ops.strix.fq4_dequant(w, s)
+    if kind == "lut16":
+        return torch.ops.strix.lut16_dequant(w, s)
+    if kind == "w5":
+        return torch.ops.strix.w5_dequant(w, s)
+    if kind in ("w8g32", "w8g128"):
+        g = 128 if kind == "w8g128" else 32
+        n, k = int(w.shape[0]), int(w.shape[1])
+        return (
+            (w.to(torch.bfloat16).view(n, k // g, g) - 128.0)
+            * s.to(torch.bfloat16).view(n, k // g, 1)
+        ).reshape(n, k)
+    raise ValueError(f"unsupported MuseGlimmer NPU linear kind {kind!r}")
 
 
 def _extract_bf16_rows(mod, kind: str, n_rows: int) -> torch.Tensor:
     if kind == "fq4":
-        wp = mod.weight_packed[:n_rows]
-        so_r = mod._strix_so_row[:n_rows]
-        return torch.ops.strix.fq4_dequant(wp, so_r)
+        return _dequant_quant_rows("fq4", mod.weight_packed[:n_rows], mod._strix_so_row[:n_rows])
+    if kind in ("lut16", "w5", "w8g32", "w8g128"):
+        return _dequant_quant_rows(kind, mod.weight[:n_rows], mod.weight_scale[:n_rows])
     return mod.weight[:n_rows]
 
 
@@ -202,13 +254,14 @@ def _open(model) -> None:
                 og_plan.append((idx, og_mod, ok))
         dn_mod = getattr(layer.mlp, "down_proj", None)
         dk = _linear_kind(dn_mod, _N_DOWN_TOTAL, _K_DOWN_FULL)
-        # Auto-enable down_proj on INT4 (fq4, ~64 GiB KV headroom); keep opt-in on BF16.
-        if dk is not None and ("down" in want or (not explicit_targets and dk == "fq4")):
+        # Auto-enable down_proj on quantized checkpoints (fq4 / GSQ overlays,
+        # plenty of KV headroom); keep opt-in on BF16.
+        if dk is not None and ("down" in want or (not explicit_targets and dk != "bf16")):
             dn_plan.append((idx, dn_mod, dk))
 
     if not gu_plan and not og_plan and not dn_plan:
         _State.failed = True
-        log.info("libstrix: npu prefill off (MuseGlimmer): no eligible BF16/fq4 layers")
+        log.info("libstrix: npu prefill off (MuseGlimmer): no eligible BF16/fq4/overlay layers")
         return
 
     sizes = tuple(sorted(set(_SIZES)))
@@ -270,7 +323,7 @@ def _open(model) -> None:
         pinned = int(rt.pinned_bytes)
         npu.reserve_for_kv_sizing(pinned)
 
-        # Pre-slice GPU halves of gate_up_proj and down_proj once (zero copy for BF16/fq4 packed/so_row).
+        # Pre-slice GPU halves of gate_up_proj and down_proj once (zero copy for BF16/fq4/overlay).
         _State.gate_up_info.clear()
         for idx, mod, kind in gu_plan:
             if kind == "fq4":
@@ -279,6 +332,14 @@ def _open(model) -> None:
                 soc_gpu = mod._strix_so_col[:, _N_GATE_UP_NPU:].contiguous()
                 _State.gate_up_info[idx] = (
                     _GATEUP_ID + idx * _N_CHUNKS, kind, wp_gpu, sor_gpu, soc_gpu
+                )
+            elif kind in ("lut16", "w5", "w8g32", "w8g128"):
+                _State.gate_up_info[idx] = (
+                    _GATEUP_ID + idx * _N_CHUNKS,
+                    kind,
+                    mod.weight[_N_GATE_UP_NPU:],
+                    mod.weight_scale[_N_GATE_UP_NPU:],
+                    None,
                 )
             else:
                 w_gpu = mod.weight[_N_GATE_UP_NPU:]
@@ -298,6 +359,14 @@ def _open(model) -> None:
                 soc_gpu = mod._strix_so_col[:, _N_DOWN_NPU:].contiguous()
                 _State.down_info[idx] = (
                     _DOWN_ID + idx * _N_DOWN_CHUNKS, kind, wp_gpu, sor_gpu, soc_gpu
+                )
+            elif kind in ("lut16", "w5", "w8g32", "w8g128"):
+                _State.down_info[idx] = (
+                    _DOWN_ID + idx * _N_DOWN_CHUNKS,
+                    kind,
+                    mod.weight[_N_DOWN_NPU:],
+                    mod.weight_scale[_N_DOWN_NPU:],
+                    None,
                 )
             else:
                 w_gpu = mod.weight[_N_DOWN_NPU:]
@@ -561,8 +630,8 @@ def _run_down_npu(
 
     # Interleave the GPU half as 3 K=6656 chunks (mm + 2 addmm) so hipBLASLt
     # yields between chunks instead of blocking side's pack/epilogue kernels.
-    if kind == "fq4" and rows >= 2048:
-        wg = torch.ops.strix.fq4_dequant(dw0, dw1)
+    if (kind == "fq4" and rows >= 2048) or kind in ("lut16", "w5", "w8g32", "w8g128"):
+        wg = _dequant_quant_rows(kind, dw0, dw1)
         torch.mm(act[:, 0:6656], wg[:, 0:6656].t(), out=out_gpu)
         with torch.cuda.stream(side):
             xs1 = _split_down_wave(act, 1)
@@ -643,6 +712,15 @@ def _run_mlp_npu(mlp, layer_idx: int, x: torch.Tensor, prog: int) -> torch.Tenso
         else:
             out_g = torch.ops.strix.linear_fq4(x, w0, w1, w2, None, 20)
             gate_up[:, n_npu:].copy_(out_g)
+    elif kind in ("lut16", "w5"):
+        w_bf16 = _dequant_quant_rows(kind, w0, w1)
+        torch.mm(x, w_bf16.t(), out=gate_up[:, n_npu:])
+        del w_bf16
+    elif kind in ("w8g32", "w8g128"):
+        g = 128 if kind == "w8g128" else 32
+        cu = int(torch.cuda.get_device_properties(x.device).multi_processor_count)
+        out_g = torch.ops.strix.linear_w8a16(x, w0, w1, None, cu, g)
+        gate_up[:, n_npu:].copy_(out_g)
     else:
         torch.mm(x, w0.t(), out=gate_up[:, n_npu:])
 
@@ -662,6 +740,42 @@ def _run_mlp_npu(mlp, layer_idx: int, x: torch.Tensor, prog: int) -> torch.Tenso
         return _run_down_npu(mlp.down_proj, down_entry, act, prog)
     out, _ = mlp.down_proj(act)
     return out
+
+
+def _materialize_npu_post_layer(
+    layer,
+    h_post: torch.Tensor,
+    res_mid: torch.Tensor,
+) -> tuple[torch.Tensor, torch.Tensor | None]:
+    """Project a complete NPU post-layer state at an active boundary.
+
+    Inactive layers keep the original deferred ``(h_post, res_mid)`` pair.  For
+    an active layer, materialize ``res_mid + h_post`` exactly once, project it,
+    and clear the deferred residual so the next fused norm cannot add the old
+    residual a second time.
+    """
+
+    if not _abliteration_runtime.has_bound_projection(layer):
+        return h_post, res_mid
+    full_post = res_mid + h_post
+    return _abliteration_runtime.project_bound(full_post, layer), None
+
+
+def _npu_pipeline_residual(
+    hidden_states: torch.Tensor,
+    prev_residual: torch.Tensor | None,
+) -> torch.Tensor:
+    """Return a tensor residual payload for a pipeline boundary.
+
+    Clearing an active layer's deferred residual leaves no mid-layer residual
+    to transport.  The pinned next-stage decoder consumes ``hidden_states`` as
+    the full state and ignores its incoming residual argument, so an explicit
+    zero tensor represents the cleared state without dropping the payload key.
+    """
+
+    if prev_residual is not None:
+        return prev_residual
+    return torch.zeros_like(hidden_states)
 
 
 def _run_layer_npu(
@@ -735,8 +849,9 @@ def _npu_forward(
         inner._maybe_add_hidden_state(
             aux_hidden_states, layer_idx, layer_input, None
         )
-        hidden_states = h_post
-        prev_residual = res_mid
+        hidden_states, prev_residual = _materialize_npu_post_layer(
+            layer, h_post, res_mid
+        )
 
     hidden_states = hidden_states + prev_residual if prev_residual is not None else hidden_states
     inner._maybe_add_hidden_state(
@@ -745,7 +860,10 @@ def _npu_forward(
 
     if not get_pp_group().is_last_rank:
         return IntermediateTensors(
-            {"hidden_states": hidden_states, "residual": prev_residual}
+            {
+                "hidden_states": hidden_states,
+                "residual": _npu_pipeline_residual(hidden_states, prev_residual),
+            }
         )
     hidden_states = inner.norm(hidden_states)
     if len(aux_hidden_states) > 0:

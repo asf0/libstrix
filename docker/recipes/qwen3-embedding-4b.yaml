@@ -16,7 +16,7 @@ services:
       - --runner=pooling
       - --convert=embed
       - --attention-backend=TRITON_ATTN
-      - --kv-cache-dtype=auto
+      - --kv-cache-dtype=${KV_CACHE_DTYPE:-auto}
       - --gpu-memory-utilization=${GPU_UTIL:-0.80}
       - --max-model-len=${MAX_MODEL_LEN:-32768}
       - --max-num-batched-tokens=${MAX_BATCHED_TOKENS:-32768}

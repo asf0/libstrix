@@ -183,6 +183,8 @@ def test_fp8_meta_routing_matches_choose(ext, ld, raw):
 
 
 def test_mxfp4_meta_routing_matches_choose(ext, ld):
+    from legacy import mxfp4 as legacy_mxfp4
+
     kernels = ["mxfp4_gemv", "mxfp4_dequant", "mxfp4_wmma_gemm"]
     watch = Watch(kernels)
     undo = ld.patch(family="mxfp4", key="Meta")
@@ -193,8 +195,15 @@ def test_mxfp4_meta_routing_matches_choose(ext, ld):
                 x = _t(m, k)
                 assert OPS.linear_mxfp4(x, w_q, w_s, None).shape == (m, 64)
                 got = watch.take()
-                # Live C++ raised mxfp4_gemv from M <= 2 to M <= 8; legacy stays at M <= 2.
-                want = "mxfp4_wmma_gemm" if 3 <= m <= 8 else OPS.linear_mxfp4_choose(x, w_q, w_s, None)[0]
+                # Live C++ raised mxfp4_gemv to M <= 8 and updated the dequant
+                # crossover for post-LUT mxfp4_wmma_gemm; legacy stays at M <= 2
+                # and legacy_mxfp4.use_dequant(m, k).
+                if m <= 2:
+                    want = "mxfp4_gemv"
+                elif legacy_mxfp4.use_dequant(m, k):
+                    want = "mxfp4_dequant"
+                else:
+                    want = "mxfp4_wmma_gemm"
                 assert got == [want], (k, m)
     finally:
         undo()

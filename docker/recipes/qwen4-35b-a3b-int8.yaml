@@ -8,7 +8,7 @@
 # Defaults to GPU_UTIL=0.80 so XDNA2 NPU prefill turns on automatically where
 # available (STRIX_DISABLE=npu to turn off). The docs/docker.md row (weights,
 # KV cache, KV tokens, 131k requests) comes from this recipe's smoke log at
-# GPU_UTIL=0.85.
+# GPU_UTIL=0.80.
 #
 #   docker compose -f qwen4-35b-a3b-int8.yaml up -d
 #
@@ -21,9 +21,12 @@ services:
     environment:
       MTP: ${MTP:-2}
       HF_REPO: asf0/Qwen4-35B-A3B-Strix-W8
+      EXPECTED_WEIGHTS_SHA: ${EXPECTED_WEIGHTS_SHA-model.safetensors.index.json:0984862626248eca4db3c8cb707af9d4b3cafafa1f8ae31d1192ae4f8286443b}
       STRIX_MOE_INT8_W8A16: ${STRIX_MOE_INT8_W8A16:-1}
       # Int4 LM head with exact bf16 top-K rescore (STRIX_LM_HEAD_W8=0 for bf16).
       STRIX_LM_HEAD_W8: ${STRIX_LM_HEAD_W8:-w4rescore}
+      # Depth-5 distilled MTP drafter overlay (set empty to use checkpoint stock MTP).
+      STRIX_QWEN4_MTP_OVERLAY: ${STRIX_QWEN4_MTP_OVERLAY-hf://asf0/Qwen4-35B-A3B-Strix-Overlays/qwen4-mtp-d5.safetensors}
     command:
       - /models/Qwen4-35B-A3B-Strix-W8
       # The checkpoint's own Qwen4Tokenizer (remote code, tiktoken); vLLM picks
@@ -31,7 +34,7 @@ services:
       - --trust-remote-code
       - --mm-encoder-attn-backend=TRITON_ATTN
       - '--engram-config={"disk_offload": false, "cpu_offload": false}'
-      - --kv-cache-dtype=fp8
+      - --kv-cache-dtype=${KV_CACHE_DTYPE:-fp8}
       - --gpu-memory-utilization=${GPU_UTIL:-0.80}
       - --max-model-len=${MAX_MODEL_LEN:-131072}
       - --max-num-batched-tokens=${MAX_BATCHED_TOKENS:-16384}

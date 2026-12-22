@@ -243,8 +243,10 @@ def test_constants_and_aliases():
                  "_VISION_PARTS", "_KMAJOR_SHAPES", "_MAX_BYTES"):
         assert getattr(new, name) == getattr(L(), name), name
     assert strix._C.DENSE_W8_GROUP == L()._GROUP
-    # w4rescore is new; the int8 modes are the legacy ones.
-    assert {m: v for m, v in lh.MODES.items() if m not in lh.W4_MODES} == LH().MODES
+    # w4rescore and w2rescore are new; the int8 modes are the legacy ones.
+    assert {
+        m: v for m, v in lh.MODES.items() if m not in (lh.W4_MODES | lh.W2_MODES)
+    } == LH().MODES
     for name in ("SKINNY_MAX_ROWS", "DEFAULT_RESCORE_K"):
         assert getattr(lh, name) == getattr(LH(), name), name
     for name in ("_RESCORE_ROWS", "_CHUNK_ROWS", "_WEIGHT_CLIFF_BYTES", "_STRIDE_PAD_BYTES",
@@ -1152,3 +1154,104 @@ def test_family_op_wrap_at_backend_key():
     finally:
         k.undo()
         ov.undo()
+
+
+@pytest.mark.parametrize("n_rows", [8193, 16400])
+@pytest.mark.parametrize("kernel,expected", [(_good_skinny, 0), (_bad_skinny, 2)])
+def test_convert_chunked_large_rows(n_rows, kernel, expected):
+    """dense_w8_convert chunks the fp32 reference matmul across kChunkRows=8192."""
+    g = torch.Generator().manual_seed(17)
+    w = (torch.randn(n_rows, 128, generator=g) * 0.05).to(BF16)
+    ov = Override("strix", "CPU")
+    ov.replace("w8a16_skinny_gemm", kernel)
+    try:
+        w_q, w_s, group, status = OPS.dense_w8_convert(w, CU)
+    finally:
+        ov.undo()
+    assert status == expected
+    assert group == 128
+    assert tuple(w_q.shape) == (n_rows, 128)
+    assert tuple(w_s.shape) == (n_rows, 1)
+
+
+def test_dense_w8_skips_draft_placeholder_lm_head(monkeypatch, clean_env):
+    """Unloaded draft lm_head placeholders (has_own_lm_head=False) are skipped
+    by dense_w8 during process_weights_after_loading, while target heads and
+    drafters with has_own_lm_head=True still convert."""
+    import importlib
+
+    store = []
+    _stub_vllm(monkeypatch, store)
+    emb_mod = sys.modules["vllm.model_executor.layers.vocab_parallel_embedding"]
+    ParallelLMHead = emb_mod.ParallelLMHead
+    UnquantizedEmbeddingMethod = emb_mod.UnquantizedEmbeddingMethod
+
+    loader_utils = types.ModuleType("vllm.model_executor.model_loader.utils")
+
+    def process_weights_after_loading(model, model_config=None, target_device=None):
+        for m in model.modules():
+            qm = getattr(m, "quant_method", None)
+            if qm is not None:
+                qm.process_weights_after_loading(m)
+
+    loader_utils.process_weights_after_loading = process_weights_after_loading
+    base_loader = types.ModuleType("vllm.model_executor.model_loader.base_loader")
+    base_loader.process_weights_after_loading = process_weights_after_loading
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.model_loader.utils", loader_utils)
+    monkeypatch.setitem(sys.modules, "vllm.model_executor.model_loader.base_loader", base_loader)
+    if "vllm.model_executor.model_loader" in sys.modules:
+        monkeypatch.setattr(sys.modules["vllm.model_executor.model_loader"], "utils", loader_utils, raising=False)
+    else:
+        ml_pkg = types.ModuleType("vllm.model_executor.model_loader")
+        ml_pkg.utils = loader_utils
+        monkeypatch.setitem(sys.modules, "vllm.model_executor.model_loader", ml_pkg)
+
+    import strix_vllm
+    import strix_vllm.dense_w8 as dw8
+
+    monkeypatch.setattr(strix_vllm, "model_gate", lambda op: op == "dense_w8")
+    monkeypatch.setattr(dw8, "model_gate", lambda op: op == "dense_w8")
+    monkeypatch.setattr(dw8.lm_head_w8, "wants", lambda layer: False)
+    saved_by = dict(dw8._BY_WEIGHT)
+    dw8._BY_WEIGHT.clear()
+
+    ov = Override("strix", "CPU")
+    ov.replace("w8a16_skinny_gemm", _good_skinny)
+    try:
+        dw8.register()
+        # Both utils and base_loader (imported-by-name alias) were patched.
+        assert getattr(loader_utils.process_weights_after_loading, "strix_dense_w8_wrapped", False)
+        assert base_loader.process_weights_after_loading is loader_utils.process_weights_after_loading
+
+        def make_model(has_own):
+            class _M(torch.nn.Module):
+                pass
+
+            if has_own is not None:
+                _M.has_own_lm_head = has_own
+            m = _M()
+            head = ParallelLMHead()
+            head.quant_method = UnquantizedEmbeddingMethod()
+            head.weight = _GPUParam(torch.randn(32, 128, dtype=BF16), requires_grad=False)
+            head.prefix = "lm_head"
+            m.lm_head = head
+            return m
+
+        draft_shared = make_model(False)
+        draft_own = make_model(True)
+        target = make_model(None)
+
+        base_loader.process_weights_after_loading(draft_shared)
+        assert not hasattr(draft_shared.lm_head, "_strix_w8")
+        assert not hasattr(draft_shared.lm_head, "_strix_skip_dense_w8")
+
+        base_loader.process_weights_after_loading(draft_own)
+        assert hasattr(draft_own.lm_head, "_strix_w8")
+
+        base_loader.process_weights_after_loading(target)
+        assert hasattr(target.lm_head, "_strix_w8")
+    finally:
+        ov.undo()
+        dw8._BY_WEIGHT.clear()
+        dw8._BY_WEIGHT.update(saved_by)
+        importlib.reload(dw8)

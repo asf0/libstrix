@@ -86,8 +86,8 @@ All served container tests start port `18200` in an isolated compose project and
 
 ### Recipe conventions
 - Recipe files under `docker/recipes/` are `<model>-<size>[-<quant>][-dflash2|-dspark].yaml`, lowercase, with matching service name. Allowed quant suffixes: none (`bf16`), `fp8`, `int8` (W8A16), `w8a8`, `int4`, `awq-int4`, `gptq-int4`, `awq-mxfp4`, `mxfp4`, `qat-int4`. Drop repo noise (`-it`, `-quark`, `-ct`, `-dynamic`, `-block`, `-mtp`); keep the checkpoint's own directory name under `/models/`.
-- Each recipe `extends` `common.yaml` and overrides only what differs (defaults: `GPU_UTIL=0.85`, `int8_per_token_head` KV unless fp8/auto measured better, `TRITON_ATTN`, `131072` context, `--override-generation-config={...}` last from the model card or `generation_config.json`).
-- Keep `docs/docker.md` as the single source of truth for per-checkpoint rows and memory numbers measured from `smoke.py` at `GPU_UTIL=0.85`. Keep family order consistent across `docs/docker.md` and `docs/performance.md` (bf16 first, then quantized in suffix order; `-dflash2`/`-dspark` directly under its base).
+- Each recipe `extends` `common.yaml` and overrides only what differs (defaults: `GPU_UTIL=0.80`, `int8_per_token_head` KV unless fp8/auto measured better, `TRITON_ATTN`, `131072` context, `--override-generation-config={...}` last from the model card or `generation_config.json`).
+- Keep `docs/docker.md` as the single source of truth for per-checkpoint rows and memory numbers measured from `smoke.py` at `GPU_UTIL=0.80`. Keep family order consistent across `docs/docker.md` and `docs/performance.md` (bf16 first, then quantized in suffix order; `-dflash2`/`-dspark` directly under its base).
 - Every published number must trace to a log or result file. Describe current behavior only (no stale "before fix" notes or cross-table footnotes); use relative links (`docker.md#memory-guard`).
 
 ### Changelog & releases

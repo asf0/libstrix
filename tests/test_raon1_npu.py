@@ -44,7 +44,10 @@ def _clean(monkeypatch):
     monkeypatch.setattr(raon1_npu._State, "failed", False)
 
 
-def test_opt_in_only(monkeypatch):
+def test_auto_enabled_and_overrides(monkeypatch):
+    monkeypatch.setattr(raon1_npu.npu, "unavailable", lambda: None)
+    assert raon1_npu.enabled()
+    monkeypatch.setattr(raon1_npu.npu, "unavailable", lambda: "no device")
     assert not raon1_npu.enabled()
     monkeypatch.setenv("STRIX_ENABLE", "npu")
     assert raon1_npu.enabled()

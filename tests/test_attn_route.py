@@ -82,7 +82,12 @@ MODELS = {
         "gemma-4-31b-fp8",
         "gemma-4-31b-qat-int4",
     ),
-    ("muse-full", "muse-sliding"): ("muse-glimmer-30b-fp8-dflash2",),
+    ("muse-full", "muse-sliding"): (
+        "muse-glimmer-30b-fp8-dflash2",
+        "muse-glimmer-1.5-30b-dflash2",
+        "muse-glimmer-1.5-30b-int4-dflash2",
+        "muse-glimmer-1.5-30b-gsq-dflash2",
+    ),
     ("flint-full", "flint-sliding"): ("flint-fp8",),
     ("qwen3.6-35b",): (
         "qwen3.6-35b-a3b",
@@ -118,6 +123,10 @@ OTHER_RECIPES = {
     "inkling-2-mini-dflash2",
     "raon-1-mini-dflash2",
     "nemotron-3.5-bolt-e4b",
+    "nemochonk-nano-95b",
+    "nemochonk-nano-95b-w8",
+    "nemochonk-nano-95b-w4",
+    "nemochonk-nano-95b-gsq",
     "qwen3-embedding-4b",
 }
 
@@ -212,7 +221,7 @@ def recipe(name):
         assert found or default is not None, f"{name}: no {pattern}"
         return found.group(1) if found else default
 
-    kv = setting(r"--kv-cache-dtype=(\w+)")
+    kv = setting(r"--kv-cache-dtype=(?:\$\{KV_CACHE_DTYPE:-)?(\w+)")
     assert kv == "int8_per_token_head", f"{name}: {kv}"
     # A recipe that drafts must say how much, or it would pass as draft-free.
     speculates = "--speculative-config" in text

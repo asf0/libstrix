@@ -30,7 +30,7 @@ services:
       - --mm-encoder-attn-backend=TRITON_ATTN
       - '--limit-mm-per-prompt={"video": 0}'
       - --attention-backend=TRITON_ATTN
-      - --kv-cache-dtype=int8_per_token_head
+      - --kv-cache-dtype=${KV_CACHE_DTYPE:-int8_per_token_head}
       - --gpu-memory-utilization=${GPU_UTIL:-0.80}
       - --max-model-len=${MAX_MODEL_LEN:-131072}
       - --max-num-batched-tokens=${MAX_BATCHED_TOKENS:-8192}

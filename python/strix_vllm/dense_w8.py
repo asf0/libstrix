@@ -35,6 +35,7 @@ picks a faster kernel than for F.linear's layout. No extra memory.
 """
 
 import os
+import sys
 
 import strix  # loads _C.so: torch.ops.strix.dense_w8* and strix._C
 import torch
@@ -180,6 +181,10 @@ def register() -> None:
     check_all = os.environ.get("STRIX_DENSE_W8_CHECK", "").lower() in ("1", "all", "true")
 
     def convert(layer: torch.nn.Module) -> None:
+        # Unloaded draft placeholder heads (has_own_lm_head=False) are replaced
+        # by the target's right after process_weights_after_loading; skip them.
+        if getattr(layer, "_strix_skip_dense_w8", False):
+            return
         # STRIX_LM_HEAD_W8 converts the target's LM head itself.
         if lm_head_w8.wants(layer):
             return
@@ -292,6 +297,43 @@ def register() -> None:
         embedding_apply.strix_wrapped = True
         UnquantizedEmbeddingMethod.process_weights_after_loading = embedding_process
         UnquantizedEmbeddingMethod.apply = embedding_apply
+
+    # Skip converting unloaded placeholder lm_head modules on drafters that
+    # declare `has_own_lm_head = False`: load_eagle_model() replaces them with
+    # the target's head immediately after process_weights_after_loading().
+    try:
+        from vllm.model_executor.model_loader import utils as loader_utils
+    except ImportError:
+        loader_utils = None
+    if loader_utils is not None:
+        orig_proc_all = getattr(loader_utils, "process_weights_after_loading", None)
+        if orig_proc_all is not None and not getattr(
+            orig_proc_all, "strix_dense_w8_wrapped", False
+        ):
+
+            def _process_weights_after_loading(model, *args, _orig=orig_proc_all, **kwargs):
+                head = (
+                    getattr(model, "lm_head", None)
+                    if getattr(model, "has_own_lm_head", None) is False
+                    else None
+                )
+                if head is not None:
+                    head._strix_skip_dense_w8 = True
+                try:
+                    return _orig(model, *args, **kwargs)
+                finally:
+                    if head is not None and hasattr(head, "_strix_skip_dense_w8"):
+                        delattr(head, "_strix_skip_dense_w8")
+
+            _process_weights_after_loading.strix_dense_w8_wrapped = True
+            loader_utils.process_weights_after_loading = _process_weights_after_loading
+            for name, mod in list(sys.modules.items()):
+                if (
+                    mod is not None
+                    and name.startswith("vllm")
+                    and mod.__dict__.get("process_weights_after_loading") is orig_proc_all
+                ):
+                    mod.process_weights_after_loading = _process_weights_after_loading
 
     # fp32 heads (`head_dtype`, e.g. Inkling2's) skip quant_method.apply for
     # torch.mm(out_dtype=float32) on the bf16 weight; decode batches read the

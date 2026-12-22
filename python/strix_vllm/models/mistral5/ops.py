@@ -2335,9 +2335,16 @@ def _wrap_wide_residual_read_norm(orig):
 
 
 def _wrap_decoder_layer_forward(gdp_cls, latent_moe_cls):
+    from .abliteration import (
+        has_bound_projection,
+        project_post_layer,
+        validate_residual_dtype,
+    )
+
     def forward(
         self, positions: torch.Tensor, residual_streams: torch.Tensor
     ) -> torch.Tensor:
+        validate_residual_dtype(self, residual_streams)
         normed = self.attention_wide_residual.read_normed(
             residual_streams, self.input_layernorm
         )
@@ -2355,7 +2362,12 @@ def _wrap_decoder_layer_forward(gdp_cls, latent_moe_cls):
             update = self.self_attn(normed, normed_hidden_states=normed)
 
         if self.mlp is None:
-            return self.attention_wide_residual.write(residual_streams, update)
+            residual_streams = self.attention_wide_residual.write(
+                residual_streams, update
+            )
+            if has_bound_projection(self):
+                residual_streams = project_post_layer(residual_streams, self)
+            return residual_streams
         assert self.ffn_wide_residual is not None
         assert self.post_attention_layernorm is not None
         if _wide_wrn_ok(
@@ -2390,13 +2402,23 @@ def _wrap_decoder_layer_forward(gdp_cls, latent_moe_cls):
             update = routed + shared
         else:
             update = self.mlp(ffn_input)
-        return self.ffn_wide_residual.write(residual_streams, update)
+        residual_streams = self.ffn_wide_residual.write(residual_streams, update)
+        if has_bound_projection(self):
+            residual_streams = project_post_layer(residual_streams, self)
+        return residual_streams
 
     forward._strix = True  # type: ignore[attr-defined]
     return forward
 
 
 def _wrap_model_forward(gdp_cls, latent_moe_cls, get_pp_group_fn, intermediate_cls):
+    from .abliteration import (
+        has_bound_projection,
+        layer_at,
+        project_post_layer,
+        validate_residual_dtype,
+    )
+
     def forward(
         self,
         input_ids: torch.Tensor | None,
@@ -2417,11 +2439,12 @@ def _wrap_model_forward(gdp_cls, latent_moe_cls, get_pp_group_fn, intermediate_c
             assert intermediate_tensors is not None
             residual_streams = intermediate_tensors["hidden_states"]
 
+        validate_residual_dtype(self, residual_streams)
         prev_write = None
         pending = None
         pending2 = None
         for idx in range(self.start_layer, self.end_layer):
-            layer = self.layers[idx]
+            layer = layer_at(self, idx)
             is_moe = isinstance(layer.mlp, latent_moe_cls)
             shortcut = None
             if (
@@ -2495,9 +2518,21 @@ def _wrap_model_forward(gdp_cls, latent_moe_cls, get_pp_group_fn, intermediate_c
                 update = layer.self_attn(normed, normed_hidden_states=normed)
 
             if layer.mlp is None:
-                prev_write = layer.attention_wide_residual
-                pending = update
-                pending2 = None
+                if has_bound_projection(layer):
+                    # The post-layer hook needs the fully written state.  Do
+                    # not leave this update pending for the next layer/final
+                    # readout, where it would be written a second time.
+                    residual_streams = layer.attention_wide_residual.write(
+                        residual_streams, update
+                    )
+                    residual_streams = project_post_layer(residual_streams, layer)
+                    prev_write = None
+                    pending = None
+                    pending2 = None
+                else:
+                    prev_write = layer.attention_wide_residual
+                    pending = update
+                    pending2 = None
                 continue
 
             assert layer.ffn_wide_residual is not None
@@ -2537,6 +2572,16 @@ def _wrap_model_forward(gdp_cls, latent_moe_cls, get_pp_group_fn, intermediate_c
                 pending = layer.mlp(ffn_input)
                 pending2 = None
             prev_write = layer.ffn_wide_residual
+            if has_bound_projection(layer):
+                # Attention -> FFN read-norm fusion above is complete.  Only
+                # now materialize the FFN's final write, project all residual
+                # branches, and clear both MoE/dense pending updates.
+                merged = pending if pending2 is None else (pending + pending2)
+                residual_streams = prev_write.write(residual_streams, merged)
+                residual_streams = project_post_layer(residual_streams, layer)
+                prev_write = None
+                pending = None
+                pending2 = None
 
         if not get_pp_group_fn().is_last_rank:
             if pending is not None:
@@ -2575,6 +2620,13 @@ def _wrap_model_forward(gdp_cls, latent_moe_cls, get_pp_group_fn, intermediate_c
 
 def _patch_wide_residual() -> None:
     if disabled("wide_residual") or not _has_wide_residual_op():
+        # With the cross-layer wrapper unavailable, the stock model can still
+        # use the per-layer post-write projection hook.  The optimized per-layer
+        # wrapper owns the same projection, so either marker is already a complete
+        # hook and must not be wrapped again.
+        from . import abliteration
+
+        abliteration.install_stock_layer_hook()
         return
     from vllm.models.mistral.mistral5.amd.wide_residual import WideResidualReadout
 
@@ -2590,7 +2642,10 @@ def _patch_wide_residual() -> None:
     from vllm.models.mistral.mistral5.amd import model as ml5_model
 
     layer_cls = getattr(ml5_model, "Mistral5DecoderLayer", None)
-    if layer_cls is not None and not getattr(layer_cls.forward, "_strix", False):
+    if layer_cls is not None and not (
+        getattr(layer_cls.forward, "_strix", False)
+        or getattr(layer_cls.forward, "_strix_abliteration", False)
+    ):
         gdp_cls = ml5_model.MistralGDPAttention
         latent_moe_cls = ml5_model.MistralLatentMoE
         layer_cls.forward = _wrap_decoder_layer_forward(gdp_cls, latent_moe_cls)
@@ -2681,8 +2736,14 @@ def register() -> None:
     _patch_gdp_conv()
     _patch_router_gate()
     _patch_sigmoid_routing()
+    from . import abliteration
+
+    abliteration.register()
     _patch_wide_residual()
     _patch_clamped_relu2()
+    from . import overlay
+
+    overlay.register()
     if disabled(EXPERTS_NAME) or not _has_ops():
         return
     _patch_experts()

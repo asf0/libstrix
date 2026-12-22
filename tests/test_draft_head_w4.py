@@ -294,11 +294,16 @@ def test_install_w4_head_gpu(group):
     torch.testing.assert_close(vals, ref_vals, rtol=2**-7, atol=1e-3)
     for a, b in zip(ids.tolist(), ref_ids.tolist()):
         assert len(set(a) & set(b)) >= 14
-    # More rows than the skinny op takes: the original path.
-    big = torch.randn(dh.W4_MAX_ROWS + 1, k, device="cuda", dtype=torch.bfloat16)
+    # More rows than the int4 paths take: the original path.
+    max_rows = (
+        dh.W4_STREAM_MAX_ROWS
+        if (k % 256 == 0 and hasattr(torch.ops.strix, "w4a16_stream_gemm"))
+        else dh.W4_MAX_ROWS
+    )
+    big = torch.randn(max_rows + 1, k, device="cuda", dtype=torch.bfloat16)
     ids_big, _ = model.compute_candidates(big)
     assert orig_calls == 1
-    assert ids_big.shape == (dh.W4_MAX_ROWS + 1, 16)
+    assert ids_big.shape == (max_rows + 1, 16)
     undo()
     assert "_strix_draft_head_w4" not in vars(model)
     assert "compute_candidates" in vars(model)  # the fake's own attribute is back

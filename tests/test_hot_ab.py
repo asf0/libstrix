@@ -27,7 +27,7 @@ def test_recipe_kwargs():
     assert kwargs["max_model_len"] == 131072
     assert kwargs["max_num_seqs"] == 8
     assert kwargs["max_num_batched_tokens"] == 8192
-    assert kwargs["gpu_memory_utilization"] == pytest.approx(0.75)
+    assert kwargs["gpu_memory_utilization"] == pytest.approx(0.80)
     assert kwargs["speculative_config"]["method"] == "dflash"
     assert env["STRIX_INKLING2_W4"] == "1"
     assert "STRIX_DISABLE" not in env  # empty values are dropped

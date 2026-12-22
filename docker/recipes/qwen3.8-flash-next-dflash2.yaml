@@ -25,7 +25,7 @@ services:
       - '--hf-overrides={"aux_hidden_state": "hc_mean"}'
       - --mm-encoder-attn-backend=TRITON_ATTN
       - '--engram-config={"disk_offload": true}'
-      - --kv-cache-dtype=fp8
+      - --kv-cache-dtype=${KV_CACHE_DTYPE:-fp8}
       - --gpu-memory-utilization=${GPU_UTIL:-0.80}
       # 8.6 GiB of KV: 530,529 tokens, two requests at 262k. Host MemAvailable
       # stays ~20 GiB with the NPU on, inside the memory guard.

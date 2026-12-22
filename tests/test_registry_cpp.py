@@ -24,6 +24,7 @@ LEG = legacy.load("registry")
 # Rows added to csrc/registry/kernels.py after tests/legacy was frozen (the
 # frozen copies stay as they are): the table minus these equals the snapshot.
 ADDED = (
+    "proj_ablate_bf16",
     "gemma_rmsnorm_bf16",
     "fused_qk_rmsnorm_rope_gate_bf16",
     "fused_sigmoid_gate_mul_bf16",
@@ -62,6 +63,14 @@ ADDED = (
     "raon_rda_scale_v",
     "raon_route_layout",
     "w2a16_skinny_gemm",
+    "lut16_wmma_gemm",
+    "lut16_stream_gemm",
+    "lut16_gemv",
+    "lut16_dequant",
+    "w5_wmma_gemm",
+    "w5_stream_gemm",
+    "w5_gemv",
+    "w5_dequant",
     "mxfp8_wmma_gemm",
     "mxfp8_wmma_gemm_cfg",
     "mxfp8_gemv",
@@ -103,6 +112,10 @@ ADDED = (
     "clamped_relu2_bf16",
     "gdp_chunk_fwd_u2_k128_v64_c64_bf16",
     "gdp_chunk_fwd_u3_k128_v64_c48_bf16",
+    "fq4_w4a16_skinny_gemm",
+    "fq4_w4a16_stream_gemm",
+    "fq4_w4a8_wmma_gemm",
+    "fq4_dequant",
 )
 # Added rows that share a name with frozen rows of their op, by (name, op,
 # constraint, value): the moe_decode streaming kernel at the Qwen4-35B-A3B

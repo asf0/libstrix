@@ -53,6 +53,12 @@ import strix
 import torch
 
 from strix_vllm import disabled, npu
+from strix_vllm.models.mistral5.abliteration import (
+    has_bound_projection,
+    layer_at,
+    project_post_layer,
+    validate_residual_dtype,
+)
 from strix_vllm.models.mistral5.ops import call_routed_experts_normed
 
 _MIN_TOKENS = int(os.environ.get("STRIX_NPU_MIN_TOKENS") or "1024")
@@ -127,7 +133,7 @@ def _logger():
 
 
 def _linear_spec(mod, expected_k: int) -> tuple[int, int, str] | None:
-    """(n_out, k_in, kind) for a no-bias TP=1 BF16/MXFP8/MXFP4 linear, or None."""
+    """(n_out, k_in, kind) for a no-bias TP=1 BF16/MXFP8/MXFP4/LUT16 linear, or None."""
     if mod is None:
         return None
     if getattr(mod, "bias", None) is not None:
@@ -141,7 +147,36 @@ def _linear_spec(mod, expected_k: int) -> tuple[int, int, str] | None:
     if w.dtype == torch.bfloat16 and int(w.shape[1]) == expected_k:
         return n_out, expected_k, "bf16"
     s = getattr(mod, "weight_scale", None)
-    if s is None or s.dtype != torch.uint8 or s.dim() != 2:
+    if s is None or s.dim() != 2:
+        return None
+    overlay_kind = getattr(mod, "_strix_overlay_kind", None)
+    if (
+        overlay_kind == "lut16g32"
+        and w.dtype == torch.uint8
+        and int(w.shape[1]) * 2 == expected_k
+        and s.dtype == torch.bfloat16
+        and tuple(s.shape) == (n_out, expected_k // 32)
+    ):
+        return n_out, expected_k, "lut16"
+    if (
+        overlay_kind == "w5g32"
+        and w.dtype == torch.uint8
+        and expected_k % 32 == 0
+        and int(w.shape[1]) == (expected_k // 8) * 5
+        and s.dtype == torch.bfloat16
+        and tuple(s.shape) == (n_out, expected_k // 32)
+    ):
+        return n_out, expected_k, "w5"
+    if (
+        overlay_kind in ("w8g32", "w8g128")
+        and w.dtype == torch.uint8
+        and int(w.shape[1]) == expected_k
+        and s.dtype == torch.bfloat16
+    ):
+        g = 128 if overlay_kind == "w8g128" else 32
+        if tuple(s.shape) == (n_out, expected_k // g):
+            return n_out, expected_k, overlay_kind
+    if s.dtype != torch.uint8:
         return None
     if tuple(s.shape) != (n_out, expected_k // 32):
         return None
@@ -166,6 +201,17 @@ def _extract_bf16_slice(mod, kind: str, n_cols: int) -> torch.Tensor:
         return torch.ops.strix.mxfp8_dequant(w, s)
     if kind == "mxfp4":
         return torch.ops.strix.mxfp4_dequant(w, s)
+    if kind == "lut16":
+        return torch.ops.strix.lut16_dequant(w, s)
+    if kind == "w5":
+        return torch.ops.strix.w5_dequant(w, s)
+    if kind in ("w8g32", "w8g128"):
+        g = 128 if kind == "w8g128" else 32
+        n, k = int(w.shape[0]), int(w.shape[1])
+        return (
+            (w.to(torch.bfloat16).contiguous().view(n, k // g, g) - 128.0)
+            * s.to(torch.bfloat16).view(n, k // g, 1)
+        ).reshape(n, k)
     raise ValueError(f"unsupported linear kind {kind!r}")
 
 
@@ -183,6 +229,12 @@ def _can_zero_copy_dequant(
     if kind == "mxfp8":
         name, _ = torch.ops.strix.linear_mxfp8_choose(x_slice, w, s, None)
         return name == "mxfp8_dequant"
+    if kind == "lut16":
+        name, _ = torch.ops.strix.linear_lut16_choose(x_slice, w, s, None)
+        return name == "lut16_dequant"
+    if kind == "w5":
+        name, _ = torch.ops.strix.linear_w5_choose(x_slice, w, s, None)
+        return name == "w5_dequant"
     return False
 
 
@@ -199,11 +251,14 @@ def _run_linear(mod, kind: str, x_slice: torch.Tensor, out_slice: torch.Tensor) 
         and w.stride(0) % 16 == 0
         and _can_zero_copy_dequant(kind, x_slice, w, s)
     ):
-        dq = (
-            torch.ops.strix.mxfp4_dequant
-            if kind == "mxfp4"
-            else torch.ops.strix.mxfp8_dequant
-        )
+        if kind == "mxfp4":
+            dq = torch.ops.strix.mxfp4_dequant
+        elif kind == "lut16":
+            dq = torch.ops.strix.lut16_dequant
+        elif kind == "w5":
+            dq = torch.ops.strix.w5_dequant
+        else:
+            dq = torch.ops.strix.mxfp8_dequant
         w_bf16 = dq(w, s)
         torch.mm(x_slice, w_bf16.t(), out=out_slice)
         return
@@ -225,11 +280,14 @@ def _run_linear_col_slice(
     if not s.is_contiguous():
         s = s.contiguous()
     if _can_zero_copy_dequant(kind, x_slice, w, s):
-        dq = (
-            torch.ops.strix.mxfp4_dequant
-            if kind == "mxfp4"
-            else torch.ops.strix.mxfp8_dequant
-        )
+        if kind == "mxfp4":
+            dq = torch.ops.strix.mxfp4_dequant
+        elif kind == "lut16":
+            dq = torch.ops.strix.lut16_dequant
+        elif kind == "w5":
+            dq = torch.ops.strix.w5_dequant
+        else:
+            dq = torch.ops.strix.mxfp8_dequant
         w_bf16 = dq(w, s)
         torch.mm(x_slice, w_bf16.t(), out=out_slice)
         return
@@ -237,6 +295,14 @@ def _run_linear_col_slice(
         res = torch.ops.strix.linear_mxfp8(x_slice, w, s, None)
     elif kind == "mxfp4":
         res = torch.ops.strix.linear_mxfp4(x_slice, w, s, None)
+    elif kind == "lut16":
+        res = torch.ops.strix.linear_lut16(x_slice, w, s, None)
+    elif kind == "w5":
+        res = torch.ops.strix.linear_w5(x_slice, w, s, None)
+    elif kind in ("w8g32", "w8g128"):
+        g = 128 if kind == "w8g128" else 32
+        cu = int(torch.cuda.get_device_properties(x_slice.device).multi_processor_count)
+        res = torch.ops.strix.linear_w8a16(x_slice, w, s, None, cu, g)
     else:
         raise ValueError(f"unsupported linear kind {kind!r}")
     out_slice.copy_(res)
@@ -494,7 +560,7 @@ def _plan(model, want: frozenset[str], k: int, pitch: int):
     qkvs = []
     downs = []
     for idx in range(model.start_layer, model.end_layer):
-        layer = model.layers[idx]
+        layer = layer_at(model, idx)
         if "in_proj" in want and isinstance(layer.self_attn, MistralGDPAttention):
             mod = getattr(layer.self_attn, "wqkv_gate", None)
             spec = _linear_spec(mod, k)
@@ -908,12 +974,29 @@ def _shared_finish(
 
 def _npu_forward(inner, input_ids, positions, inputs_embeds):
     from vllm.distributed import get_pp_group
+
+    pp_group = get_pp_group()
+    if not (pp_group.is_first_rank and pp_group.is_last_rank):
+        # PP intermediate states and PPMissingLayer readouts belong to the
+        # original model forward, not this full-trunk NPU loop.
+        return None
+
     from vllm.models.mistral.mistral5.amd.gdp import MistralGDPAttention
     from vllm.models.mistral.mistral5.amd.mlp import ClampedReLU2FeedForward
     from vllm.models.mistral.mistral5.amd.moe import MistralLatentMoE
     from vllm.models.mistral.mistral5.amd.sparse_mqa import (
         MistralSparseMQAAttention,
     )
+
+    validate_residual_dtype(inner)
+    if inputs_embeds is not None:
+        validate_residual_dtype(inner, inputs_embeds)
+    else:
+        embed_weight = getattr(
+            getattr(inner, "embed_tokens", None), "weight", None
+        )
+        if embed_weight is not None:
+            validate_residual_dtype(inner, embed_weight)
 
     t0 = time.perf_counter()
     rt = _State.rt
@@ -938,22 +1021,20 @@ def _npu_forward(inner, input_ids, positions, inputs_embeds):
     if not _maybe_wake(n):
         return None  # caller falls back to GPU forward
 
-    if get_pp_group().is_first_rank:
-        if inputs_embeds is not None:
-            hidden_states = inputs_embeds
-        else:
-            assert input_ids is not None
-            hidden_states = inner.embed_input_ids(input_ids)
-        if inner.residual_in_fp32:
-            hidden_states = hidden_states.float()
-        residual_streams = hidden_states.repeat(1, inner.num_residual_streams)
+    if inputs_embeds is not None:
+        hidden_states = inputs_embeds
     else:
-        raise RuntimeError("NPU prefill requires PP rank 0 / full trunk")
+        assert input_ids is not None
+        hidden_states = inner.embed_input_ids(input_ids)
+    if inner.residual_in_fp32:
+        hidden_states = hidden_states.float()
+    residual_streams = hidden_states.repeat(1, inner.num_residual_streams)
+    validate_residual_dtype(inner, residual_streams)
 
     normed = None
     shortcut = None
     if inner.start_layer < inner.end_layer:
-        first_l = inner.layers[inner.start_layer]
+        first_l = layer_at(inner, inner.start_layer)
         normed = _wide_read_norm(
             first_l.attention_wide_residual,
             residual_streams,
@@ -967,7 +1048,7 @@ def _npu_forward(inner, input_ids, positions, inputs_embeds):
             )
 
     for idx in range(inner.start_layer, inner.end_layer):
-        layer = inner.layers[idx]
+        layer = layer_at(inner, idx)
         if normed is None:
             normed = _wide_read_norm(
                 layer.attention_wide_residual,
@@ -1076,8 +1157,18 @@ def _npu_forward(inner, input_ids, positions, inputs_embeds):
                     for _lo, _hi, seq, bank in down_chunks:
                         _abort_bank(rt, seq, bank, waited=False)
                     down_chunks = []
+                if has_bound_projection(layer):
+                    # Do not fuse this final write into the next layer read or
+                    # the final readout: projection belongs after the write.
+                    residual_streams = _wide_write(
+                        layer.attention_wide_residual, residual_streams, update
+                    )
+                    residual_streams = project_post_layer(residual_streams, layer)
+                    normed = None
+                    shortcut = None
+                    continue
                 if idx + 1 < inner.end_layer:
-                    nxt = inner.layers[idx + 1]
+                    nxt = layer_at(inner, idx + 1)
                     if isinstance(nxt.mlp, MistralLatentMoE):
                         residual_streams, normed, shortcut = _wide_write_read2_norm(
                             layer.attention_wide_residual,
@@ -1098,7 +1189,7 @@ def _npu_forward(inner, input_ids, positions, inputs_embeds):
                             nxt.input_layernorm,
                         )
                         shortcut = None
-                elif get_pp_group().is_last_rank:
+                elif pp_group.is_last_rank:
                     residual_streams, normed = _wide_write_read_norm(
                         layer.attention_wide_residual,
                         residual_streams,
@@ -1236,8 +1327,19 @@ def _npu_forward(inner, input_ids, positions, inputs_embeds):
                     _abort_bank(rt, seq, bank, waited=False)
             raise
 
-        if idx + 1 < inner.end_layer:
-            nxt = inner.layers[idx + 1]
+        if has_bound_projection(layer):
+            # The attention write + FFN read-norm fusion above is complete.
+            # Materialize the FFN update once (including MoE routed+shared),
+            # project the fully written streams, and invalidate cached reads.
+            merged = update if update2 is None else (update + update2)
+            residual_streams = _wide_write(
+                layer.ffn_wide_residual, residual_streams, merged
+            )
+            residual_streams = project_post_layer(residual_streams, layer)
+            normed = None
+            shortcut = None
+        elif idx + 1 < inner.end_layer:
+            nxt = layer_at(inner, idx + 1)
             if isinstance(nxt.mlp, MistralLatentMoE):
                 residual_streams, normed, shortcut = _wide_write_read2_norm(
                     layer.ffn_wide_residual,
@@ -1259,7 +1361,7 @@ def _npu_forward(inner, input_ids, positions, inputs_embeds):
                     update2=update2,
                 )
                 shortcut = None
-        elif get_pp_group().is_last_rank:
+        elif pp_group.is_last_rank:
             residual_streams, normed = _wide_write_read_norm(
                 layer.ffn_wide_residual,
                 residual_streams,
@@ -1345,6 +1447,13 @@ def causal_forward(
         and not _failed()
         and not torch.cuda.is_current_stream_capturing()
     ):
+        from vllm.distributed import get_pp_group
+
+        pp_group = get_pp_group()
+        if not (pp_group.is_first_rank and pp_group.is_last_rank):
+            return _ORIG_CAUSAL_FORWARD(
+                self, input_ids, positions, intermediate_tensors, inputs_embeds
+            )
         from vllm.forward_context import (
             get_forward_context,
             is_forward_context_available,
@@ -1382,6 +1491,18 @@ def cg_forward(
         and not _failed()
         and not torch.cuda.is_current_stream_capturing()
     ):
+        from vllm.distributed import get_pp_group
+
+        pp_group = get_pp_group()
+        if not (pp_group.is_first_rank and pp_group.is_last_rank):
+            return _ORIG_CG_FORWARD(
+                self,
+                input_ids,
+                positions,
+                intermediate_tensors,
+                inputs_embeds,
+                **kwargs,
+            )
         from vllm.forward_context import (
             get_forward_context,
             is_forward_context_available,

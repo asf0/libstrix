@@ -152,7 +152,10 @@ def drop_orphan_w8(model: torch.nn.Module, before: set[int]) -> int:
     for ptr in set(dense_w8._BY_WEIGHT) - before - live:
         w_q, w_s = dense_w8._BY_WEIGHT.pop(ptr)[:2]
         freed += w_q.numel() * w_q.element_size() + w_s.numel() * w_s.element_size()
+        del w_q, w_s
     if freed:
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
         _log().info(
             "libstrix: dropped dense_w8 copies of draft modules the loader "
             "replaced (%.0f MB)",

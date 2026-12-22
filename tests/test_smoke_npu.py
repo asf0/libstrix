@@ -69,6 +69,7 @@ def test_asked(log, want):
     (PATCH + OFF_UTIL, "off (GPU_UTIL)"),  # the 27B at its 0.85 default
     (PATCH + OFF_FP8, "off (checkpoint)"),  # an FP8 Qwen GDN model at GPU_UTIL <= 0.82
     (PATCH + PRE + "libstrix: npu prefill off (MuseGlimmer): no eligible BF16/fq4 layers\n", "off (checkpoint)"),
+    (PATCH + PRE + "libstrix: npu prefill off (MuseGlimmer): no eligible BF16/fq4/overlay layers\n", "off (checkpoint)"),
     (PATCH + OFF_DEVICE, "FAIL"),  # tried on its own and broke
     (PATCH + ON + OFF_CHAIN, "FAIL"),
 ])
@@ -119,3 +120,57 @@ def test_check_long_prefill_paths():
         "error": {"code": 500, "message": "TypeError: _clear_deepstack_input_embeds"},
     }))
     assert err.startswith("FAIL:")
+
+
+def test_check_long_image_paths():
+    class _StubServer:
+        def __init__(self, resp):
+            self._resp = resp
+
+        def chat(self, content, max_tokens=512, **_kw):
+            assert isinstance(content, list) and len(content) == 2
+            assert content[0]["type"] == "image_url"
+            assert smoke.LONG_PREFILL_NEEDLE in content[1]["text"]
+            assert max_tokens == 1024
+            return self._resp
+
+    ok = smoke.check_long_image(_StubServer({
+        "choices": [{"message": {"content": f"Red, {smoke.LONG_PREFILL_NEEDLE}"}}],
+        "usage": {"prompt_tokens": 5600},
+    }))
+    assert ok == "ok (5600 tok)"
+
+    missing_color = smoke.check_long_image(_StubServer({
+        "choices": [{"message": {"content": smoke.LONG_PREFILL_NEEDLE}}],
+        "usage": {"prompt_tokens": 5600},
+    }))
+    assert missing_color.startswith("FAIL:")
+
+    missing_needle = smoke.check_long_image(_StubServer({
+        "choices": [{"message": {"content": "red"}}],
+        "usage": {"prompt_tokens": 5600},
+    }))
+    assert missing_needle.startswith("FAIL:")
+
+    too_short = smoke.check_long_image(_StubServer({
+        "choices": [{"message": {"content": f"red {smoke.LONG_PREFILL_NEEDLE}"}}],
+        "usage": {"prompt_tokens": 512},
+    }))
+    assert too_short.startswith("FAIL: prompt_tokens=512")
+
+
+def test_fast_recipes_all_exist_and_cover_new_families():
+    recipes_dir = Path(__file__).resolve().parent.parent / "docker" / "recipes"
+    for name in smoke.FAST_RECIPES:
+        assert (recipes_dir / name).is_file(), f"FAST_RECIPES entry missing: {name}"
+    joined = " ".join(smoke.FAST_RECIPES)
+    for family in (
+        "nemochonk-nano-95b-w4",
+        "nemochonk-nano-95b-gsq",
+        "muse-glimmer-1.5-30b-int4",
+        "muse-glimmer-1.5-30b-gsq",
+        "qwen3-embedding",
+        "nemotron",
+        "qwen4-35b-a3b-mixed16",
+    ):
+        assert family in joined, f"FAST_RECIPES missing family {family}"

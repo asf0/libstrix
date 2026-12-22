@@ -1,0 +1,34 @@
+# Muse-Glimmer-1.5-30B with clean-room GSQ-RCO W5A16-G32 + W8A16 dense overlay
+# + DFlash2 (FP8 draft) + XDNA2 NPU prefill (gate_up + output_gate + down_proj).
+# Override STRIX_MUSE_OVERLAY to muse-glimmer-1.5-30b-gsq-rco-lut16.safetensors
+# for the 4-bit Gaussian LUT16 overlay. Video stays enabled (~50+ GiB KV headroom).
+#
+#   docker compose -f muse-glimmer-1.5-30b-gsq-dflash2.yaml up -d
+#
+# Overrides go in .env (see .env.example) or the shell.
+services:
+  muse-glimmer-1.5-30b-gsq-dflash2:
+    extends:
+      file: common.yaml
+      service: strix
+    environment:
+      MTP: ${MTP:-0}
+      STRIX_MUSE_OVERLAY: ${STRIX_MUSE_OVERLAY-hf://asf0/Muse-Glimmer-1.5-30B-Strix-Overlays/muse-glimmer-1.5-30b-gsq-rco-w5.safetensors}
+      STRIX_LM_HEAD_W8: ${STRIX_LM_HEAD_W8:-w4rescore}
+      STRIX_LM_HEAD_W4_MAX_ROWS: ${STRIX_LM_HEAD_W4_MAX_ROWS:-64}
+      STRIX_DRAFT_HEAD_W4: ${STRIX_DRAFT_HEAD_W4:-128}
+      HF_REPO: meta-models/Muse-Glimmer-1.5-30B
+    command:
+      - /models/Muse-Glimmer-1.5-30B
+      - '--speculative-config={"method": "dflash", "model": "/models/Muse-Glimmer-1.5-30B-assistant", "num_speculative_tokens": ${SPEC_TOKENS:-7}, "quantization": "fp8_per_channel"}'
+      - --mm-encoder-attn-backend=TRITON_ATTN
+      - --attention-backend=TRITON_ATTN
+      - --kv-cache-dtype=${KV_CACHE_DTYPE:-int8_per_token_head}
+      - --gpu-memory-utilization=${GPU_UTIL:-0.80}
+      - --max-model-len=${MAX_MODEL_LEN:-131072}
+      - --max-num-batched-tokens=${MAX_BATCHED_TOKENS:-8192}
+      - --max-num-seqs=${MAX_NUM_SEQS:-8}
+      - --reasoning-parser=muse_glimmer
+      - --tool-call-parser=muse_glimmer
+      - --enable-auto-tool-choice
+      - '--override-generation-config={"temperature": 1.0, "top_p": 0.95, "top_k": 64}'

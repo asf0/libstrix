@@ -341,10 +341,19 @@ bool raised_runtime_error(F&& f, std::string* what = nullptr) {
 at::Generator new_generator(const at::Device& device);
 
 std::tuple<Tensor, Tensor, int64_t, int64_t> convert(CT w, int64_t cu_count) {
+  at::NoGradGuard no_grad;
   at::Generator gen = new_generator(w.device());
   gen.set_current_seed(0);
   const Tensor x = at::randn({1, w.size(1)}, gen, w.options());
-  const Tensor want = at::matmul(x.to(at::kFloat), w.to(at::kFloat).t());
+  // Chunk the fp32 reference product by kChunkRows (matching quantize()) so a
+  // large BF16 head never materializes a full [N, K] fp32 copy (e.g. 3 GiB).
+  const Tensor xf = x.to(at::kFloat);
+  const int64_t n = w.size(0);
+  Tensor want = at::empty({1, n}, xf.options());
+  for (int64_t r0 = 0; r0 < n; r0 += kChunkRows) {
+    const int64_t r1 = std::min(r0 + kChunkRows, n);
+    want.slice(1, r0, r1).copy_(at::matmul(xf, w.slice(0, r0, r1).to(at::kFloat).t()));
+  }
   auto [w_q, w_s, group] = quantize(w);
   Tensor got;
   if (raised_runtime_error([&] { got = kSkinny(w_q, x, w_s, std::nullopt, cu_count, group); }))

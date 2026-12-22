@@ -71,6 +71,7 @@ import torch.nn.functional as F
 from strix_vllm import npu
 from strix_vllm.models.qwen4 import npu as q4
 from strix_vllm.models.qwen4 import unsplit_npu as u4
+from strix_vllm.models.qwen4.abliteration import combine_pending, project_post_layer
 
 _MIN_TOKENS = int(os.environ.get("STRIX_NPU_MIN_TOKENS") or "2048")
 _BANKS3_MIN_TOKENS = int(os.environ.get("STRIX_NPU_BANKS3_MIN_TOKENS") or "4096")
@@ -923,11 +924,11 @@ def forward(
                 )
                 if idx < len(ds):
                     e = ds[idx].unsqueeze(-2).expand(-1, cfg.hc_count, cfg.hidden_size).flatten(-2)
-                    hidden = layer.mlp_hyper_connection.combine(hidden, bo_full, inj_full) + e
+                    hidden = combine_pending(layer, hidden, bo_full, inj_full) + e
                     bo_full = inj_full = None
                 if idx + 1 in model.aux_hidden_state_layers:
                     if bo_full is not None:
-                        hidden = layer.mlp_hyper_connection.combine(hidden, bo_full, inj_full)
+                        hidden = combine_pending(layer, hidden, bo_full, inj_full)
                         bo_full = inj_full = None
                     aux_out.append([hidden.unflatten(-1, (cfg.hc_count, cfg.hidden_size)).mean(dim=-2)])
 
@@ -1035,13 +1036,16 @@ def forward(
                 if out_pend1 is not None:
                     attn_out1 = _assemble_out_proj(idx, 1, out_pend1, stats_sites, live_banks)
                 bo[0] = _run_mlp_pinned(layer, idx, 0, b_in0, 1, prog, stats_sites, live_banks)
+                hs[0], bo[0], inj[0] = project_post_layer(
+                    layer, hs[0], bo[0], inj[0]
+                )
             if stack is not None:
                 e = stack[rows[0]].unsqueeze(-2).expand(-1, cfg.hc_count, cfg.hidden_size).flatten(-2)
-                hs[0] = layer.mlp_hyper_connection.combine(hs[0], bo[0], inj[0]) + e
+                hs[0] = combine_pending(layer, hs[0], bo[0], inj[0]) + e
                 bo[0] = inj[0] = None
             if want_aux:
                 if bo[0] is not None:
-                    hs[0] = layer.mlp_hyper_connection.combine(hs[0], bo[0], inj[0])
+                    hs[0] = combine_pending(layer, hs[0], bo[0], inj[0])
                     bo[0] = inj[0] = None
                 aux_pair.append(hs[0].unflatten(-1, (cfg.hc_count, cfg.hidden_size)).mean(dim=-2))
             if nxt is not None:
@@ -1051,13 +1055,16 @@ def forward(
             with nullcontext() if ctx[1] is None else override_forward_context(ctx[1]):
                 hs[1], b_in1, inj[1] = layer.mlp_hyper_connection.combine_and_mix(hs[1], attn_out1, inj[1])
                 bo[1] = _run_mlp_pinned(layer, idx, 1, b_in1, 2, prog, stats_sites, live_banks)
+                hs[1], bo[1], inj[1] = project_post_layer(
+                    layer, hs[1], bo[1], inj[1]
+                )
             if stack is not None:
                 e = stack[rows[1]].unsqueeze(-2).expand(-1, cfg.hc_count, cfg.hidden_size).flatten(-2)
-                hs[1] = layer.mlp_hyper_connection.combine(hs[1], bo[1], inj[1]) + e
+                hs[1] = combine_pending(layer, hs[1], bo[1], inj[1]) + e
                 bo[1] = inj[1] = None
             if want_aux:
                 if bo[1] is not None:
-                    hs[1] = layer.mlp_hyper_connection.combine(hs[1], bo[1], inj[1])
+                    hs[1] = combine_pending(layer, hs[1], bo[1], inj[1])
                     bo[1] = inj[1] = None
                 aux_pair.append(hs[1].unflatten(-1, (cfg.hc_count, cfg.hidden_size)).mean(dim=-2))
                 aux_out.append(aux_pair)
@@ -1154,16 +1161,17 @@ def _write_stats(
 
 
 def maybe_forward(
-    owner,
     inner,
     orig,
     input_ids,
     positions,
     intermediate_tensors=None,
     inputs_embeds=None,
-    **kwargs,
+    query_start_loc=None,
+    ngram_context=None,
+    deepstack_input_embeds=None,
 ):
-    """Dispatch entry from qwen4_exp_npu's patched forward when mode == 'banks3'."""
+    """Dispatch entry from qwen4.npu's patched Qwen4ExpModel.forward when mode == 'banks3'."""
     from vllm.forward_context import get_forward_context, is_forward_context_available
 
     n = int(positions.shape[-1])
@@ -1180,7 +1188,16 @@ def maybe_forward(
         and inner.end_layer == len(inner.layers)
     )
     if not can_npu or _runtime(inner) is None:
-        return orig(owner, input_ids, positions, intermediate_tensors, inputs_embeds, **kwargs)
+        return orig(
+            inner,
+            input_ids,
+            positions,
+            intermediate_tensors,
+            inputs_embeds,
+            query_start_loc,
+            ngram_context,
+            deepstack_input_embeds,
+        )
 
     profile = is_forward_context_available() and get_forward_context().attn_metadata is None
     can_banks3_len = n >= _BANKS3_MIN_TOKENS and n >= 2 * npu.ROW_GRANULARITY and input_ids is not None
@@ -1191,20 +1208,29 @@ def maybe_forward(
                 inner,
                 input_ids,
                 positions,
-                kwargs.get("query_start_loc"),
-                kwargs.get("ngram_context"),
+                query_start_loc,
+                ngram_context,
                 inputs_embeds,
                 None,
                 profile=True,
             )
         if not _GPU_ONLY and u4.pick_step_rows(n, _State.sizes, u4._ROW_SPLIT)[0] == 0:
-            return orig(owner, input_ids, positions, intermediate_tensors, inputs_embeds, **kwargs)
+            return orig(
+                inner,
+                input_ids,
+                positions,
+                intermediate_tensors,
+                inputs_embeds,
+                query_start_loc,
+                ngram_context,
+                deepstack_input_embeds,
+            )
         return forward_unsplit(
             inner,
             input_ids,
             positions,
-            kwargs.get("query_start_loc"),
-            kwargs.get("ngram_context"),
+            query_start_loc,
+            ngram_context,
             inputs_embeds,
             None,
         )
@@ -1220,32 +1246,34 @@ def maybe_forward(
         and _checkpoints_bank_compatible(st["input_batch"], pick_split(n, _State.sizes)[0])
     )
     if not use_banks3 and not _GPU_ONLY and u4.pick_step_rows(n, _State.sizes, u4._ROW_SPLIT)[0] == 0:
-        return orig(owner, input_ids, positions, intermediate_tensors, inputs_embeds, **kwargs)
-
-    deepstack = None
-    if inputs_embeds is not None and hasattr(owner, "_get_deepstack_input_embeds"):
-        deepstack = owner._get_deepstack_input_embeds(inputs_embeds.size(0))
-    try:
-        if use_banks3:
-            return forward(
-                inner,
-                input_ids,
-                positions,
-                kwargs.get("query_start_loc"),
-                kwargs.get("ngram_context"),
-                inputs_embeds,
-                deepstack,
-                profile=False,
-            )
-        return forward_unsplit(
+        return orig(
             inner,
             input_ids,
             positions,
-            kwargs.get("query_start_loc"),
-            kwargs.get("ngram_context"),
+            intermediate_tensors,
             inputs_embeds,
-            deepstack,
+            query_start_loc,
+            ngram_context,
+            deepstack_input_embeds,
         )
-    finally:
-        if inputs_embeds is not None and hasattr(owner, "_clear_deepstack_input_embeds"):
-            owner._clear_deepstack_input_embeds()
+
+    if use_banks3:
+        return forward(
+            inner,
+            input_ids,
+            positions,
+            query_start_loc,
+            ngram_context,
+            inputs_embeds,
+            deepstack_input_embeds,
+            profile=False,
+        )
+    return forward_unsplit(
+        inner,
+        input_ids,
+        positions,
+        query_start_loc,
+        ngram_context,
+        inputs_embeds,
+        deepstack_input_embeds,
+    )

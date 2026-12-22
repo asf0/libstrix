@@ -29,7 +29,7 @@
 // pybind name the Python side calls is added, removed or changes signature,
 // so new Python on an old _C.so (or the reverse) fails at import with a clear
 // message instead of at the first call.
-#define STRIX_ABI_VERSION 19
+#define STRIX_ABI_VERSION 20
 
 namespace strix {
 

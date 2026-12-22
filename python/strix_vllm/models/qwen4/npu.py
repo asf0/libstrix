@@ -53,6 +53,7 @@ import strix
 import torch
 
 from strix_vllm import disabled, npu
+from strix_vllm.models.qwen4.abliteration import combine_pending, project_post_layer
 
 _MIN_TOKENS = int(os.environ.get("STRIX_NPU_MIN_TOKENS") or "4096")
 # NPU row counts (npu.sizes): the largest is the full program, the others the
@@ -618,11 +619,11 @@ def forward(model, input_ids, positions, query_start_loc, ngram_context, inputs_
             )
             if idx < len(ds):
                 e = ds[idx].unsqueeze(-2).expand(-1, cfg.hc_count, cfg.hidden_size).flatten(-2)
-                hidden = layer.mlp_hyper_connection.combine(hidden, bo, inj) + e
+                hidden = combine_pending(layer, hidden, bo, inj) + e
                 bo = inj = None
             if idx + 1 in model.aux_hidden_state_layers:
                 if bo is not None:
-                    hidden = layer.mlp_hyper_connection.combine(hidden, bo, inj)
+                    hidden = combine_pending(layer, hidden, bo, inj)
                     bo = inj = None
                 aux_out.append([hidden.unflatten(-1, (cfg.hc_count, cfg.hidden_size)).mean(dim=-2)])
         if stats is not None:
@@ -693,6 +694,9 @@ def forward(model, input_ids, positions, query_start_loc, ngram_context, inputs_
                         attn_out = _run_mixer(layer, bi, pos[b], given)
                         hs[b], b_in, inj[b] = layer.mlp_hyper_connection.combine_and_mix(hs[b], attn_out, inj[b])
                         bo[b] = layer.mlp(b_in)
+                        hs[b], bo[b], inj[b] = project_post_layer(
+                            layer, hs[b], bo[b], inj[b]
+                        )
                 finally:
                     # The epilogues read the bank's C arena and a_scale; retire
                     # after the mixer is enqueued, so the next kick of this bank
@@ -701,10 +705,10 @@ def forward(model, input_ids, positions, query_start_loc, ngram_context, inputs_
                         rt.retire(seq, b)
                 if stack is not None:
                     e = stack[rows[b]].unsqueeze(-2).expand(-1, cfg.hc_count, cfg.hidden_size).flatten(-2)
-                    hs[b] = layer.mlp_hyper_connection.combine(hs[b], bo[b], inj[b]) + e
+                    hs[b] = combine_pending(layer, hs[b], bo[b], inj[b]) + e
                     bo[b] = inj[b] = None
                 if idx + 1 in model.aux_hidden_state_layers and bo[b] is not None:
-                    hs[b] = layer.mlp_hyper_connection.combine(hs[b], bo[b], inj[b])
+                    hs[b] = combine_pending(layer, hs[b], bo[b], inj[b])
                     bo[b] = inj[b] = None
                 if nxt is not None:
                     premix(b, nxt, kick=True)
@@ -850,22 +854,39 @@ def register() -> None:
         from vllm.v1.worker.gpu.model_states.mamba_hybrid import MambaHybridModelState
     except ImportError:
         return
-    from vllm.config import CUDAGraphMode
 
     req_mode = mode()  # validate STRIX_NPU_QWEN4_MODE at startup
     install_step_capture(MambaHybridModelState)
 
-    cls = qm.Qwen4ExpForConditionalGeneration
+    cls = qm.Qwen4ExpModel
+    if getattr(cls, "_strix_npu", False):
+        return
     orig = cls.forward
 
-    def patched(self, input_ids, positions, intermediate_tensors=None, inputs_embeds=None, **kwargs):
-        inner = self.language_model.model
-        m = mode(int(inner.config.hidden_size))
+    def patched(
+        self,
+        input_ids,
+        positions,
+        intermediate_tensors=None,
+        inputs_embeds=None,
+        query_start_loc=None,
+        ngram_context=None,
+        deepstack_input_embeds=None,
+    ):
+        m = mode(int(self.config.hidden_size))
         if m == "banks3":
             from strix_vllm.models.qwen4 import banks3_npu as qwen4_banks3_npu
 
             return qwen4_banks3_npu.maybe_forward(
-                self, inner, orig, input_ids, positions, intermediate_tensors, inputs_embeds, **kwargs
+                self,
+                orig,
+                input_ids,
+                positions,
+                intermediate_tensors,
+                inputs_embeds,
+                query_start_loc,
+                ngram_context,
+                deepstack_input_embeds,
             )
         n = positions.shape[-1]
         st = _State.step
@@ -876,12 +897,12 @@ def register() -> None:
             and intermediate_tensors is None
             and input_ids is not None
             and not torch.cuda.is_current_stream_capturing()
-            and not inner.use_hc_sequence_parallel
+            and not self.use_hc_sequence_parallel
         )
         if long_step:
             # Open on the first long step, which is vLLM's startup profile run:
             # the NPU's pinned memory is then counted before the KV cache is sized.
-            _runtime(inner)
+            _runtime(self)
         profile = (
             long_step
             and _State.rt is not None
@@ -889,8 +910,16 @@ def register() -> None:
             and get_forward_context().attn_metadata is None
         )
         if profile:
-            return forward(inner, input_ids, positions, kwargs.get("query_start_loc"),
-                           kwargs.get("ngram_context"), inputs_embeds, None, profile=True)
+            return forward(
+                self,
+                input_ids,
+                positions,
+                query_start_loc,
+                ngram_context,
+                inputs_embeds,
+                None,
+                profile=True,
+            )
         if (
             long_step
             and st is not None
@@ -904,39 +933,31 @@ def register() -> None:
             and intermediate_tensors is None
             and input_ids is not None
             and not torch.cuda.is_current_stream_capturing()
-            and not inner.use_hc_sequence_parallel
-            and _runtime(inner) is not None
+            and not self.use_hc_sequence_parallel
+            and _runtime(self) is not None
         ):
-            deepstack = None
-            if inputs_embeds is not None and hasattr(self, "_get_deepstack_input_embeds"):
-                deepstack = self._get_deepstack_input_embeds(inputs_embeds.size(0))
-            try:
-                return forward(
-                    inner, input_ids, positions, kwargs.get("query_start_loc"),
-                    kwargs.get("ngram_context"), inputs_embeds, deepstack,
-                )
-            finally:
-                if inputs_embeds is not None and hasattr(self, "_clear_deepstack_input_embeds"):
-                    self._clear_deepstack_input_embeds()
-        return orig(self, input_ids, positions, intermediate_tensors, inputs_embeds, **kwargs)
+            return forward(
+                self,
+                input_ids,
+                positions,
+                query_start_loc,
+                ngram_context,
+                inputs_embeds,
+                deepstack_input_embeds,
+            )
+        return orig(
+            self,
+            input_ids,
+            positions,
+            intermediate_tensors,
+            inputs_embeds,
+            query_start_loc,
+            ngram_context,
+            deepstack_input_embeds,
+        )
 
     cls.forward = npu.releases_kv_reserve(patched)
-
-    causal_cls = qm.Qwen4ExpForCausalLM
-    causal_orig = causal_cls.forward
-
-    def patched_causal(self, input_ids, positions, intermediate_tensors=None, inputs_embeds=None, **kwargs):
-        inner = self.model
-        m = mode(int(inner.config.hidden_size))
-        if m == "banks3":
-            from strix_vllm.models.qwen4 import banks3_npu as qwen4_banks3_npu
-
-            return qwen4_banks3_npu.maybe_forward(
-                self, inner, causal_orig, input_ids, positions, intermediate_tensors, inputs_embeds, **kwargs
-            )
-        return causal_orig(self, input_ids, positions, intermediate_tensors, inputs_embeds, **kwargs)
-
-    causal_cls.forward = npu.releases_kv_reserve(patched_causal)
+    cls._strix_npu = True
     _logger().info(
         "libstrix: npu prefill patch installed (%s, mode=%s)",
         "STRIX_ENABLE=npu" if npu.forced() else f"{npu.DEVICE} found",

@@ -1,13 +1,10 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""Regression tests for Qwen4 NPU prefill deepstack hooks.
+"""Regression tests for Qwen4 NPU prefill deepstack & Qwen4ExpModel.forward hook.
 
-In upstream vLLM (strix-vllm v0.3.5 / 895ce66e29),
-Qwen3VLForConditionalGeneration._clear_deepstack_input_embeds(self) no longer
-accepts a `num_tokens` positional argument. Both Qwen4 NPU dispatch entries
-(banks3_npu.maybe_forward for Qwen4-35B-A3B and npu.py's banks mode for
-Qwen3.8-Flash-Next) run when served multimodal models pass non-None
-inputs_embeds on long prompts (>= 2048 / 4096 tokens), including text-only
-requests.
+Qwen4 NPU patches `Qwen4ExpModel.forward` directly instead of the outer
+`Qwen4ExpForConditionalGeneration` / `Qwen4ExpForCausalLM` wrappers, so vLLM
+owns `_get_deepstack_input_embeds` / `_clear_deepstack_input_embeds` and passes
+the resolved `deepstack_input_embeds` straight into `Qwen4ExpModel.forward`.
 """
 
 from __future__ import annotations
@@ -24,7 +21,6 @@ from strix_vllm.models.qwen4 import banks3_npu, npu as qwen4_npu
 
 
 def _fake_forward_context(monkeypatch, attn_metadata=object()):
-    """Provide a stub vllm.forward_context with non-None attn_metadata."""
     ctx = SimpleNamespace(attn_metadata=attn_metadata)
     fc_mod = types.ModuleType("vllm.forward_context")
     fc_mod.is_forward_context_available = lambda: True
@@ -55,44 +51,18 @@ def _fake_step(n: int):
     }
 
 
-class _VLMOwner:
-    """Mimics Qwen4ExpForConditionalGeneration's v0.3.5 deepstack API."""
-
-    def __init__(self, inner):
-        self.language_model = SimpleNamespace(model=inner)
-        self.get_calls: list[int] = []
-        self.clear_calls: int = 0
-        self.payload = {"deepstack_input_embeds_0": torch.zeros(1, 4)}
-
-    def _get_deepstack_input_embeds(self, num_tokens: int):
-        self.get_calls.append(num_tokens)
-        return self.payload
-
-    def _clear_deepstack_input_embeds(self) -> None:
-        self.clear_calls += 1
-
-
-class _CausalOwner:
-    """Mimics Qwen4ExpForCausalLM (no deepstack methods)."""
-
-    def __init__(self, inner):
-        self.model = inner
-
-
-def test_vllm_clear_deepstack_signature_if_installed():
-    q3 = pytest.importorskip("vllm.model_executor.models.qwen3_vl")
-    cls = q3.Qwen3VLForConditionalGeneration
-    get_params = list(inspect.signature(cls._get_deepstack_input_embeds).parameters)
-    clear_params = list(inspect.signature(cls._clear_deepstack_input_embeds).parameters)
-    assert get_params == ["self", "num_tokens"]
-    assert clear_params == ["self"]
+def test_qwen4_npu_does_not_touch_vlm_deepstack_lifecycle():
+    """vLLM owns _get/_clear_deepstack_input_embeds; libstrix must not call them."""
+    for mod in (banks3_npu, qwen4_npu):
+        src = inspect.getsource(mod)
+        assert "_get_deepstack_input_embeds" not in src
+        assert "_clear_deepstack_input_embeds" not in src
 
 
 @pytest.mark.parametrize("n, want_path", [(4096, "banks3"), (2048, "unsplit")])
-def test_banks3_maybe_forward_clears_deepstack_zero_args(monkeypatch, n, want_path):
+def test_banks3_maybe_forward_passes_deepstack_and_aux_args(monkeypatch, n, want_path):
     _fake_forward_context(monkeypatch)
     inner = _fake_inner(hidden_size=2048)
-    owner = _VLMOwner(inner)
 
     monkeypatch.setattr(banks3_npu._State, "failed", False)
     monkeypatch.setattr(banks3_npu._State, "sizes", (1024, 2048))
@@ -105,121 +75,102 @@ def test_banks3_maybe_forward_clears_deepstack_zero_args(monkeypatch, n, want_pa
     seen = {}
 
     def fake_banks3_forward(*args, **kwargs):
-        seen["path"] = "banks3"
-        seen["deepstack"] = args[6]
+        seen.update(path="banks3", qsl=args[3], ngram=args[4], embeds=args[5], deepstack=args[6])
         return "banks3_out"
 
     def fake_unsplit_forward(*args, **kwargs):
-        seen["path"] = "unsplit"
-        seen["deepstack"] = args[6]
+        seen.update(path="unsplit", qsl=args[3], ngram=args[4], embeds=args[5], deepstack=args[6])
         return "unsplit_out"
 
     monkeypatch.setattr(banks3_npu, "forward", fake_banks3_forward)
     monkeypatch.setattr(banks3_npu, "forward_unsplit", fake_unsplit_forward)
 
-    input_ids = torch.zeros(n, dtype=torch.long)
-    positions = torch.arange(n, dtype=torch.long)
-    inputs_embeds = torch.zeros(n, 4)
+    qsl = torch.tensor([0, n], dtype=torch.int32)
+    ngram = object()
+    embeds = torch.zeros(n, 4)
+    deepstack = {"deepstack_input_embeds_0": torch.zeros(n, 4)}
 
     out = banks3_npu.maybe_forward(
-        owner,
         inner,
         lambda *a, **kw: pytest.fail("should not fall back to orig"),
-        input_ids,
-        positions,
-        inputs_embeds=inputs_embeds,
+        torch.zeros(n, dtype=torch.long),
+        torch.arange(n, dtype=torch.long),
+        None,
+        embeds,
+        qsl,
+        ngram,
+        deepstack,
     )
     assert out == f"{want_path}_out"
-    assert seen == {"path": want_path, "deepstack": owner.payload}
-    assert owner.get_calls == [n]
-    assert owner.clear_calls == 1
+    assert seen["path"] == want_path
+    assert seen["qsl"] is qsl
+    assert seen["ngram"] is ngram
+    assert seen["embeds"] is embeds
+    assert seen["deepstack"] is deepstack
 
 
-def test_banks3_maybe_forward_clears_deepstack_on_exception(monkeypatch):
+def test_banks3_maybe_forward_fallback_forwards_all_args(monkeypatch):
     _fake_forward_context(monkeypatch)
     inner = _fake_inner(hidden_size=2048)
-    owner = _VLMOwner(inner)
-
-    monkeypatch.setattr(banks3_npu._State, "failed", False)
-    monkeypatch.setattr(banks3_npu._State, "sizes", (1024, 2048))
-    monkeypatch.setattr(banks3_npu, "_runtime", lambda _inner: object())
-    monkeypatch.setattr(banks3_npu, "_checkpoints_bank_compatible", lambda _ib, _s: True)
-    monkeypatch.setattr(qwen4_npu._State, "step", _fake_step(4096))
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
 
-    def boom(*_args, **_kwargs):
-        raise RuntimeError("boom")
+    got = {}
 
-    monkeypatch.setattr(banks3_npu, "forward", boom)
+    def orig(*args):
+        got["args"] = args
+        return "orig_out"
 
-    with pytest.raises(RuntimeError, match="boom"):
-        banks3_npu.maybe_forward(
-            owner,
-            inner,
-            lambda *a, **kw: None,
-            torch.zeros(4096, dtype=torch.long),
-            torch.arange(4096, dtype=torch.long),
-            inputs_embeds=torch.zeros(4096, 4),
-        )
-    assert owner.get_calls == [4096]
-    assert owner.clear_calls == 1
-
-
-def test_banks3_maybe_forward_causal_owner_without_deepstack(monkeypatch):
-    _fake_forward_context(monkeypatch)
-    inner = _fake_inner(hidden_size=2048)
-    owner = _CausalOwner(inner)
-
-    monkeypatch.setattr(banks3_npu._State, "failed", False)
-    monkeypatch.setattr(banks3_npu._State, "sizes", (1024, 2048))
-    monkeypatch.setattr(banks3_npu, "_runtime", lambda _inner: object())
-    monkeypatch.setattr(banks3_npu, "_checkpoints_bank_compatible", lambda _ib, _s: True)
-    monkeypatch.setattr(qwen4_npu._State, "step", _fake_step(4096))
-    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
-
-    seen = {}
-
-    def fake_banks3_forward(*args, **kwargs):
-        seen["deepstack"] = args[6]
-        return "ok"
-
-    monkeypatch.setattr(banks3_npu, "forward", fake_banks3_forward)
+    n = 128  # below _MIN_TOKENS
+    input_ids = torch.zeros(n, dtype=torch.long)
+    positions = torch.arange(n, dtype=torch.long)
+    embeds = torch.zeros(n, 4)
+    qsl = torch.tensor([0, n], dtype=torch.int32)
+    ngram = object()
+    deepstack = {"deepstack_input_embeds_0": torch.zeros(n, 4)}
 
     out = banks3_npu.maybe_forward(
-        owner,
-        inner,
-        lambda *a, **kw: pytest.fail("should not fall back to orig"),
-        torch.zeros(4096, dtype=torch.long),
-        torch.arange(4096, dtype=torch.long),
-        inputs_embeds=torch.zeros(4096, 4),
+        inner, orig, input_ids, positions, None, embeds, qsl, ngram, deepstack
     )
-    assert out == "ok"
-    assert seen["deepstack"] is None
+    assert out == "orig_out"
+    assert got["args"] == (inner, input_ids, positions, None, embeds, qsl, ngram, deepstack)
 
 
-def test_qwen4_npu_banks_mode_clears_deepstack_zero_args(monkeypatch):
-    """Exercise qwen4/npu.py's banks2 patched forward (e.g. Qwen3.8-Flash-Next)."""
+@pytest.mark.parametrize("hidden_size, want_path", [(2560, "banks2"), (2048, "banks3")])
+def test_qwen4_npu_register_hooks_qwen4_exp_model_and_is_idempotent(
+    monkeypatch, hidden_size, want_path
+):
+    """register() patches only Qwen4ExpModel.forward and passes deepstack_input_embeds."""
     _fake_forward_context(monkeypatch)
 
-    class FakeCG(_VLMOwner):
-        def forward(self, input_ids, positions, intermediate_tensors=None, inputs_embeds=None, **kwargs):
-            return "orig_cg"
+    class FakeModel:
+        def __init__(self, hs: int):
+            self.config = SimpleNamespace(hidden_size=hs)
+            self.use_hc_sequence_parallel = False
+            self.hyper_connection_mixer = object()
+            self.start_layer = 0
+            self.end_layer = 4
+            self.layers = [object()] * 4
 
-    class FakeCausal(_CausalOwner):
-        def forward(self, input_ids, positions, intermediate_tensors=None, inputs_embeds=None, **kwargs):
-            return "orig_causal"
+        def forward(
+            self,
+            input_ids,
+            positions,
+            intermediate_tensors=None,
+            inputs_embeds=None,
+            query_start_loc=None,
+            ngram_context=None,
+            deepstack_input_embeds=None,
+        ):
+            return ("orig", deepstack_input_embeds)
 
     class FakeModelState:
         def prepare_attn(self, *args, **kwargs):
             return None
 
     qm_mod = types.ModuleType("vllm.models.qwen4_exp.amd.model")
-    qm_mod.Qwen4ExpForConditionalGeneration = FakeCG
-    qm_mod.Qwen4ExpForCausalLM = FakeCausal
+    qm_mod.Qwen4ExpModel = FakeModel
     ms_mod = types.ModuleType("vllm.v1.worker.gpu.model_states.mamba_hybrid")
     ms_mod.MambaHybridModelState = FakeModelState
-    cfg_mod = types.ModuleType("vllm.config")
-    cfg_mod.CUDAGraphMode = SimpleNamespace(NONE=0)
     log_mod = types.ModuleType("vllm.logger")
     log_mod.init_logger = lambda _name: SimpleNamespace(info=lambda *a, **kw: None)
 
@@ -233,7 +184,6 @@ def test_qwen4_npu_banks_mode_clears_deepstack_zero_args(monkeypatch):
         ("vllm.v1.worker.gpu", types.ModuleType("vllm.v1.worker.gpu")),
         ("vllm.v1.worker.gpu.model_states", types.ModuleType("vllm.v1.worker.gpu.model_states")),
         ("vllm.v1.worker.gpu.model_states.mamba_hybrid", ms_mod),
-        ("vllm.config", cfg_mod),
         ("vllm.logger", log_mod),
     ]:
         monkeypatch.setitem(sys.modules, name, mod)
@@ -243,26 +193,40 @@ def test_qwen4_npu_banks_mode_clears_deepstack_zero_args(monkeypatch):
     monkeypatch.setattr(qwen4_npu, "_runtime", lambda _inner: object())
     monkeypatch.setattr(qwen4_npu._State, "rt", object())
     monkeypatch.setattr(qwen4_npu._State, "step", _fake_step(4096))
+    monkeypatch.setattr(banks3_npu._State, "failed", False)
+    monkeypatch.setattr(banks3_npu._State, "sizes", (1024, 2048))
+    monkeypatch.setattr(banks3_npu, "_runtime", lambda _inner: object())
+    monkeypatch.setattr(banks3_npu, "_checkpoints_bank_compatible", lambda _ib, _s: True)
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
 
     seen = {}
 
-    def fake_forward(*args, **kwargs):
-        seen["deepstack"] = args[6]
+    def fake_banks2_forward(*args, **kwargs):
+        seen.update(path="banks2", deepstack=args[6])
         return "banks2_out"
 
-    monkeypatch.setattr(qwen4_npu, "forward", fake_forward)
+    def fake_banks3_forward(*args, **kwargs):
+        seen.update(path="banks3", deepstack=args[6])
+        return "banks3_out"
+
+    monkeypatch.setattr(qwen4_npu, "forward", fake_banks2_forward)
+    monkeypatch.setattr(banks3_npu, "forward", fake_banks3_forward)
 
     qwen4_npu.register()
+    first_patched = FakeModel.forward
+    qwen4_npu.register()  # idempotent
+    assert FakeModel.forward is first_patched
 
-    inner = _fake_inner(hidden_size=2560)  # auto -> banks mode (Flash-Next)
-    owner = FakeCG(inner)
-    out = owner.forward(
-        torch.zeros(4096, dtype=torch.long),
-        torch.arange(4096, dtype=torch.long),
+    model = FakeModel(hidden_size)
+    deepstack = {"deepstack_input_embeds_0": torch.zeros(4096, 4)}
+    out = model.forward(
+        input_ids=torch.zeros(4096, dtype=torch.long),
+        positions=torch.arange(4096, dtype=torch.long),
+        intermediate_tensors=None,
         inputs_embeds=torch.zeros(4096, 4),
+        query_start_loc=torch.tensor([0, 4096], dtype=torch.int32),
+        ngram_context=None,
+        deepstack_input_embeds=deepstack,
     )
-    assert out == "banks2_out"
-    assert seen["deepstack"] is owner.payload
-    assert owner.get_calls == [4096]
-    assert owner.clear_calls == 1
+    assert out == f"{want_path}_out"
+    assert seen == {"path": want_path, "deepstack": deepstack}

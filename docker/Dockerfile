@@ -356,8 +356,12 @@ ENV XDG_CACHE_HOME=/cache \
     VLLM_CACHE_ROOT=/cache/vllm \
     TRITON_CACHE_DIR=/cache/triton \
     HF_HOME=/cache/huggingface
-# A check, not a layer of files: no bytecode written; verify imports and Triton's gcc launcher path.
-RUN cd /tmp && PYTHONDONTWRITEBYTECODE=1 python -c "import ctypes, vllm, vllm.entrypoints.openai.api_server, vllm.parser.engine.registered_adapters, model_hosting_container_standards.sagemaker, strix, strix_vllm, torch; torch.classes.strix.NpuRuntime; print('vllm', vllm.__version__, '| strix kernels', len(strix.kernels()), '| npu abi', ctypes.CDLL('/opt/strix/lib/libstrix_npu.so').strix_npu_abi_version())" \
+# A check, not a layer of files: no bytecode written; verify imports, CPU-only
+# vLLM hook contracts (catches upstream signature/module breaks before push),
+# and Triton's gcc launcher path.
+RUN --mount=type=bind,source=tests,target=/tmp/tests,readonly \
+    cd /tmp && PYTHONDONTWRITEBYTECODE=1 python -c "import ctypes, vllm, vllm.entrypoints.openai.api_server, vllm.parser.engine.registered_adapters, model_hosting_container_standards.sagemaker, strix, strix_vllm, torch; torch.classes.strix.NpuRuntime; print('vllm', vllm.__version__, '| strix kernels', len(strix.kernels()), '| npu abi', ctypes.CDLL('/opt/strix/lib/libstrix_npu.so').strix_npu_abi_version())" \
+    && PYTHONDONTWRITEBYTECODE=1 python -m pytest -p no:cacheprovider /tmp/tests/test_vllm_contracts.py /tmp/tests/test_qwen4_npu_deepstack.py -q \
     && inc=$(python -c "import sysconfig; print(sysconfig.get_path('include'))") \
     && printf '#include <Python.h>\nint probe(void) { return 0; }\n' > /tmp/triton_probe.c \
     && gcc /tmp/triton_probe.c -O3 -shared -fPIC -Wno-psabi -I"$inc" -o /tmp/triton_probe.so \

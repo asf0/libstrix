@@ -10,7 +10,7 @@ services:
   inkling-2-mini-dflash2:
     command:
       - /models/Inkling-2-Mini
-      - --kv-cache-dtype=int8_per_token_head
+      - --kv-cache-dtype=${KV_CACHE_DTYPE:-int8_per_token_head}
       - --gpu-memory-utilization=${GPU_UTIL:-0.80}
       - --max-model-len=${MAX_MODEL_LEN:-131072}
       - --max-num-batched-tokens=${MAX_BATCHED_TOKENS:-8192}

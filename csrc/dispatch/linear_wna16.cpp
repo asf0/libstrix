@@ -298,7 +298,9 @@ Tensor linear_w8a16(CT x_in, CT w_q, CT w_s, COT bias, int64_t cu_count, int64_t
       return kW8Skinny(w_q, x.contiguous(), w_s, bias, cu_count, group_size);
     case W8Kind::kDequant32: {
       const int64_t n = w_q.size(0), k = w_q.size(1);
-      Tensor w = w_q.view({n, k / 32, 32}).to(x.scalar_type());
+      // pack_w8_rows pads row strides when K % 1024 == 0, so cast to contiguous
+      // activation dtype first before viewing into 32-element groups.
+      Tensor w = w_q.to(x.scalar_type()).contiguous().view({n, k / 32, 32});
       w.sub_(128).mul_(w_s.to(x.scalar_type()).reshape({n, k / 32, 1}));
       return dequant_linear(x, w.reshape({n, k}), bias);
     }

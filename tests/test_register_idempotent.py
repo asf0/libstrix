@@ -177,7 +177,7 @@ def test_lm_head_w8_register_twice_wraps_each_method_once(vllm_heads, monkeypatc
         vllm_heads.embedding.apply,
         vllm_heads.head._apply_head,
     )
-    assert getattr(vllm_heads.head._apply_head, "strix_wrapped", False)
+    assert getattr(vllm_heads.head._apply_head, "strix_lm_head_w8_wrapped", False)
     lm_head_w8.register()
     assert (
         vllm_heads.linear.apply,

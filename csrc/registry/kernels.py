@@ -158,6 +158,19 @@ KERNELS: list[Kernel] = [
         },
     ),
     Kernel(
+        "proj_ablate_bf16",
+        "abliteration",
+        "v1 single-direction projection: y = x - alpha * (x @ r) * r, with "
+        "optional positive-only row copying and norm-preserving rescaling. "
+        "Contiguous BF16 rows and an FP32 direction; arbitrary D, using uint4 "
+        "when aligned and a scalar fallback otherwise",
+        {
+            "dtype": "bf16",
+            "r_dtype": "fp32",
+        },
+        {"waves_per_row": 1, "vector_width": 8, "scalar_fallback": True},
+    ),
+    Kernel(
         "gemma_rmsnorm_bf16",
         "gemma_rmsnorm",
         "Gemma RMSNorm x * rstd * (1 + w), with the residual added first when "
@@ -2449,6 +2462,112 @@ KERNELS: list[Kernel] = [
         {"threads": 256},
     ),
     Kernel(
+        "lut16_wmma_gemm",
+        "lut16",
+        "LUT16-G32 W4A16 GEMM: sign-magnitude 16-level Lloyd-Max Gaussian "
+        "nibbles [N, K/2] with bf16 scales [N, K/32] decoded via v_perm_b32 "
+        "as they are staged into LDS into a bf16 WMMA main loop. K % 128 == 0",
+        {
+            "weight_bits": 4,
+            "group_size": 32,
+            "dtype": "bf16",
+            "scale_dtype": "bf16",
+        },
+        {"tile": "16/32/64/128 rows by batch x 32/64/128 cols, wave32"},
+    ),
+    Kernel(
+        "lut16_stream_gemm",
+        "lut16_stream",
+        "LUT16-G32 W4A16 WMMA stream GEMM for 1-64 rows (K % 256 == 0): "
+        "nontemporal weight loads straight into registers, zero LDS weight "
+        "traffic, v_perm_b32 decode, split-K <= 4",
+        {
+            "weight_bits": 4,
+            "group_size": 32,
+            "dtype": "bf16",
+            "scale_dtype": "bf16",
+            "rows": Range(1, 64),
+        },
+        {"tile": "8 waves, 256-k stage, zero LDS weights, split-K <= 4"},
+    ),
+    Kernel(
+        "lut16_gemv",
+        "lut16_gemv",
+        "LUT16-G32 W4A16 GEMV for M <= 8: one warp per output row, weights "
+        "decoded in registers via v_perm_b32 into bf16x2 pairs, bf16 group-32 "
+        "scale applied per block in fp32",
+        {
+            "weight_bits": 4,
+            "group_size": 32,
+            "dtype": "bf16",
+            "scale_dtype": "bf16",
+            "m_max": 8,
+        },
+        {"rows_per_block": 16, "k_chunk": "2048 (M<=4) / 1024 (M>4)"},
+    ),
+    Kernel(
+        "lut16_dequant",
+        "lut16_dequant",
+        "LUT16-G32 [N, K/2] + bf16 [N, K/32] -> bf16 [N, K], exact nibble "
+        "decode matching lut16_wmma_gemm for large-M hipBLASLt prefill and "
+        "XDNA2 NPU slice extraction",
+        {"weight_bits": 4, "group_size": 32, "dtype": "bf16", "scale_dtype": "bf16"},
+        {"threads": 256},
+    ),
+    Kernel(
+        "w5_wmma_gemm",
+        "w5",
+        "W5A16-G32 GEMM: packed 5-bit split 4+1 signed integers [N, K*5/8] "
+        "(u - 16 in [-16..15]) with bf16 scales [N, K/32] decoded as they are "
+        "staged into LDS into a bf16 WMMA main loop. K % 128 == 0",
+        {
+            "weight_bits": 5,
+            "group_size": 32,
+            "dtype": "bf16",
+            "scale_dtype": "bf16",
+        },
+        {"tile": "16/32/64/128 rows by batch x 32/64/128 cols, wave32"},
+    ),
+    Kernel(
+        "w5_stream_gemm",
+        "w5_stream",
+        "W5A16-G32 WMMA stream GEMM for 1-64 rows (K % 256 == 0): 5x 16B "
+        "nontemporal weight loads per half-wave, zero LDS weight traffic, "
+        "exact BF16 32+u bit-pack decode with -48*rsum bias, split-K <= 4",
+        {
+            "weight_bits": 5,
+            "group_size": 32,
+            "dtype": "bf16",
+            "scale_dtype": "bf16",
+            "rows": Range(1, 64),
+        },
+        {"tile": "8 waves, 256-k stage, zero LDS weights, split-K <= 4"},
+    ),
+    Kernel(
+        "w5_gemv",
+        "w5_gemv",
+        "W5A16-G32 GEMV for M <= 8: one warp per output row, 20-byte blocks "
+        "(4+1 split 5-bit) decoded in registers into bf16x2 pairs, bf16 "
+        "group-32 scale applied per block in fp32",
+        {
+            "weight_bits": 5,
+            "group_size": 32,
+            "dtype": "bf16",
+            "scale_dtype": "bf16",
+            "m_max": 8,
+        },
+        {"rows_per_block": 16, "k_chunk": "2048 (M<=4) / 1024 (M>4)"},
+    ),
+    Kernel(
+        "w5_dequant",
+        "w5_dequant",
+        "W5A16-G32 [N, K*5/8] + bf16 [N, K/32] -> bf16 [N, K], exact decode "
+        "matching w5_wmma_gemm for large-M hipBLASLt prefill and XDNA2 NPU "
+        "slice extraction",
+        {"weight_bits": 5, "group_size": 32, "dtype": "bf16", "scale_dtype": "bf16"},
+        {"threads": 256},
+    ),
+    Kernel(
         "mxfp8_wmma_gemm",
         "mxfp8",
         "MXFP8 W8A16 GEMM (NemoChonk-Nano dense linears): the checkpoint's "
@@ -3452,8 +3571,8 @@ KERNELS: list[Kernel] = [
         {"tile": "256 threads, 16-lane g scan, kToks=16, kC=48"},
     ),
     Kernel(
-        "gemm",
         "fq4_w4a16_skinny_gemm",
+        "fq4",
         "fractional_q4 W4A16 skinny GEMM (gs=256, 1-16 rows, BF16 exact 128+q)",
         {
             "dtype": "bf16",
@@ -3465,8 +3584,8 @@ KERNELS: list[Kernel] = [
         {"tile": "8 waves, 1024-k pass, piece-major LDS A"},
     ),
     Kernel(
-        "gemm",
         "fq4_w4a16_stream_gemm",
+        "fq4",
         "fractional_q4 W4A16 WMMA stream GEMM (gs=256, 1-64 rows, zero LDS weights)",
         {
             "dtype": "bf16",
@@ -3478,8 +3597,8 @@ KERNELS: list[Kernel] = [
         {"tile": "8 waves, 256-k stage, split-K <= 4"},
     ),
     Kernel(
-        "gemm",
         "fq4_w4a8_wmma_gemm",
+        "fq4",
         "fractional_q4 W4A8 native iu8 WMMA GEMM (gs=256, per-group int8 acts)",
         {
             "dtype": "bf16",
@@ -3488,6 +3607,18 @@ KERNELS: list[Kernel] = [
             "k_multiple": 256,
         },
         {"tile": "8 waves, 64x128/128x128, BK=64 swizzled LDS"},
+    ),
+    Kernel(
+        "fq4_dequant",
+        "fq4_dequant",
+        "fractional_q4 weight dequantization to BF16 (gs=256) for large-M hipBLASLt prefill",
+        {
+            "dtype": "bf16",
+            "weight_dtype": "uint4_asym",
+            "group_size": 256,
+            "k_multiple": 256,
+        },
+        {"tile": "wave32 nibble decode"},
     ),
 ]
 

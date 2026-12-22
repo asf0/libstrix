@@ -115,7 +115,7 @@ def _expected_use_dequant(m, k):
         return m >= 512
     if k == 4096 or k >= 8192:
         return False
-    return m >= 4096
+    return m > 4096
 
 
 def legacy_choice(x, w_q, w_s, bias):
@@ -172,7 +172,8 @@ def test_choice_names():
     assert choice(4096, 8192) == ("mxfp4_wmma_gemm", 0)
     assert choice(512, 1536) == ("mxfp4_dequant", 0)
     assert choice(2048, 3072) == ("mxfp4_wmma_gemm", 0)
-    assert choice(4096, 3072) == ("mxfp4_dequant", 0)
+    assert choice(4096, 3072) == ("mxfp4_wmma_gemm", 0)
+    assert choice(4097, 3072) == ("mxfp4_dequant", 0)
 
 
 # -------------------------------------------------------------- full calls

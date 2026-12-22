@@ -22,7 +22,7 @@ services:
       - /models/flint-FP8-BF16
       - '--speculative-config={"method": "dflash", "model": "/models/Flint-DFlash2", "num_speculative_tokens": ${SPEC_TOKENS:-3}}'
       - --attention-backend=TRITON_ATTN
-      - --kv-cache-dtype=int8_per_token_head
+      - --kv-cache-dtype=${KV_CACHE_DTYPE:-int8_per_token_head}
       - --gpu-memory-utilization=${GPU_UTIL:-0.80}
       - --max-model-len=${MAX_MODEL_LEN:-262144}
       - --max-num-batched-tokens=${MAX_BATCHED_TOKENS:-8192}

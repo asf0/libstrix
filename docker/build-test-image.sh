@@ -134,7 +134,11 @@ echo "--- overlay on $BASE (strix-vllm ${vllm_ref:0:10}, libstrix ${strix_ref:0:
 (cd "$ctx" && find . -type f ! -name Dockerfile | sort | sed 's/^/    /')
 docker build -q -t "$TAG" "$ctx" > /dev/null
 # No GPU needed: catches Python on a _C.so of another ABI (a base from before
-# a C++ change, or STRIX_C_SO built from other sources).
+# a C++ change, or STRIX_C_SO built from other sources) and vLLM hook/signature
+# drift before running any container test.
 docker run --rm --entrypoint "" "$TAG" python -c "import strix" \
   || { echo "$TAG: import strix fails in the new image" >&2; exit 1; }
+docker run --rm --entrypoint "" -v "$PWD/tests:/tmp/tests:ro" "$TAG" \
+  python -m pytest -p no:cacheprovider /tmp/tests/test_vllm_contracts.py /tmp/tests/test_qwen4_npu_deepstack.py -q \
+  || { echo "$TAG: vLLM contract / deepstack checks failed in the new image" >&2; exit 1; }
 echo "built $TAG"

@@ -12,6 +12,13 @@ so existing FP8 Muse-Glimmer 1.0 recipes are unaffected.
 from .. import ModelPlugin
 
 
+def _register_pre_dense() -> None:
+    from . import abliteration, overlay
+
+    overlay.register()
+    abliteration.register()
+
+
 def _register_npu() -> None:
     from . import npu
 
@@ -24,5 +31,6 @@ PLUGIN = ModelPlugin(
         "MuseGlimmerForCausalLM",
         "MuseGlimmerForConditionalGeneration",
     ),
+    register_pre_dense=_register_pre_dense,
     register_npu=_register_npu,
 )

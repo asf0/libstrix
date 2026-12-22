@@ -23,7 +23,7 @@ and W8A16 quantization kernels are written up in [Pushing Scalar Quantization Qu
 
 ## Results
 
-One AMD Strix Halo (`gfx1151`) APU, default quantized KV (32-recipe roster in [docs/docker.md](docs/docker.md); benchmark tables in [docs/performance.md](docs/performance.md)):
+One AMD Strix Halo (`gfx1151`) APU, default quantized KV (34-recipe roster in [docs/docker.md](docs/docker.md); benchmark tables in [docs/performance.md](docs/performance.md)):
 
 | Model | Served decode w/ draft (1 / 8 req) | Prefill (2k / 64k) |
 | --- | ---: | ---: |
@@ -42,7 +42,7 @@ One AMD Strix Halo (`gfx1151`) APU, default quantized KV (32-recipe roster in [d
 
 - **vs. stock vLLM:** Prefill 11–31× faster at 64k and decode up to 2.4–13.5× faster (256k Qwen3.6-35B-A3B: 241 s vs. 7,568 s stock).
 - **Quality:** Noise-floor KLD vs. stock (95–99% top-1 agreement) and unchanged GSM8K (McNemar `p > 0.05`); speculative drafts match no-draft outputs.
-- **XDNA2 NPU prefill:** Automatic across all 5 NPU families (18 recipes, `GPU_UTIL=0.80`, kernel 7.4+), cutting long-prompt TTFT by ~3–23% at parity accuracy ([docs/docker.md#npu-prefill](docs/docker.md#npu-prefill)).
+- **XDNA2 NPU prefill:** Automatic across all 5 NPU families (20 recipes, `GPU_UTIL=0.80`, kernel 7.4+), cutting long-prompt TTFT by ~3–23% at parity accuracy ([docs/docker.md#npu-prefill](docs/docker.md#npu-prefill)).
 
 ## Docker
 

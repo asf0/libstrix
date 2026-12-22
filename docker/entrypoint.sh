@@ -39,6 +39,42 @@ if [ ! -e "$model" ] && [ -n "${HF_REPO:-}" ]; then
   echo "strix-vllm: $model not mounted, using $HF_REPO from Hugging Face" >&2
   model=$HF_REPO
 fi
+# Offline drift check for locally mounted checkpoints (e.g. asf0/*): hashes a
+# single small index/config file (<15 ms) against EXPECTED_WEIGHTS_SHA
+# (`<file>:<sha256>` or `<sha256>`) and prints a non-blocking warning on mismatch.
+if [ -d "$model" ] && [ -n "${EXPECTED_WEIGHTS_SHA:-}" ] && [ "${STRIX_SKIP_WEIGHTS_SHA:-0}" != 1 ]; then
+  sha_spec=${EXPECTED_WEIGHTS_SHA}
+  sha_file=
+  case "$sha_spec" in
+    *:*)
+      sha_file=${sha_spec%%:*}
+      sha_want=${sha_spec#*:}
+      ;;
+    *)
+      sha_want=$sha_spec
+      for cand in model.safetensors.index.json consolidated.safetensors.index.json config.json params.json; do
+        if [ -r "$model/$cand" ]; then
+          sha_file=$cand
+          break
+        fi
+      done
+      ;;
+  esac
+  sha_want=$(printf '%s' "$sha_want" | tr 'A-F' 'a-f')
+  if [ -z "$sha_file" ] || [ ! -r "$model/$sha_file" ]; then
+    echo "strix-vllm: WARNING: expected metadata file '${sha_file:-index.json}' not found in $model (EXPECTED_WEIGHTS_SHA check skipped)" >&2
+  elif command -v sha256sum >/dev/null 2>&1; then
+    sha_got=$(sha256sum "$model/$sha_file" | awk '{print $1}')
+    case "$sha_got" in
+      "$sha_want"*) ;;
+      *)
+        hint_repo=${HF_REPO:-<repo>}
+        hint_dir=$(basename "$model")
+        echo "strix-vllm: WARNING: $model/$sha_file SHA256 mismatch (local ${sha_got:0:12} != recipe ${sha_want:0:12}); local weights may be outdated. Refresh with: hf download $hint_repo --local-dir \"\$MODELS/$hint_dir\" (or pass STRIX_SKIP_WEIGHTS_SHA=1 to silence)" >&2
+        ;;
+    esac
+  fi
+fi
 spec=()
 speculates=0
 if [ -n "${MTP:-}" ] && [ "$MTP" != 0 ]; then

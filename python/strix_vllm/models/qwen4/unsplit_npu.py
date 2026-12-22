@@ -56,6 +56,7 @@ import torch.nn.functional as F
 from strix_vllm import disabled, npu
 from strix_vllm.models.flint import ops as flint_ops
 from strix_vllm.models.qwen4 import npu as q4
+from strix_vllm.models.qwen4.abliteration import combine_pending, project_post_layer
 
 _ROW_SPLIT = float(os.environ.get("STRIX_NPU_ROW_SPLIT") or "0.46")
 _OUT_PROJ_MIN_TOKENS = int(os.environ.get("STRIX_NPU_OUT_PROJ_MIN_TOKENS") or "4096")
@@ -1038,14 +1039,15 @@ def run_unsplit_layer(
     attn_out = run_mixer(ctx, layer, idx, b_in, positions, n_npu, prog, stats_sites, sub_bank=sub_bank)
     hidden, b_in, inj = layer.mlp_hyper_connection.combine_and_mix(hidden, attn_out, inj)
     bo = run_mlp(ctx, layer, idx, b_in, prog, stats_sites, sub_bank=sub_bank)
+    hidden, bo, inj = project_post_layer(layer, hidden, bo, inj)
 
     if idx < len(ds):
         e = ds[idx].unsqueeze(-2).expand(-1, cfg.hc_count, cfg.hidden_size).flatten(-2)
-        hidden = layer.mlp_hyper_connection.combine(hidden, bo, inj) + e
+        hidden = combine_pending(layer, hidden, bo, inj) + e
         bo = inj = None
     if idx + 1 in model.aux_hidden_state_layers:
         if bo is not None:
-            hidden = layer.mlp_hyper_connection.combine(hidden, bo, inj)
+            hidden = combine_pending(layer, hidden, bo, inj)
             bo = inj = None
         t = hidden.unflatten(-1, (cfg.hc_count, cfg.hidden_size)).mean(dim=-2)
         aux_out.append([t] if aux_as_list else t)

@@ -63,6 +63,24 @@ Tensor mxfp4_wmma_gemm_cfg(const Tensor& w, const Tensor& x, const Tensor&,
   return w_x(w, x);
 }
 Tensor mxfp4_gemv(const Tensor& x, const Tensor& w, const Tensor&) { return x_w(x, w); }
+Tensor lut16_wmma_gemm(const Tensor& w, const Tensor& x, const Tensor&,
+                       const std::optional<Tensor>&) {
+  return w_x(w, x);
+}
+Tensor lut16_stream_gemm(const Tensor& x, const Tensor& w, const Tensor&,
+                         const std::optional<Tensor>&, int64_t) {
+  return x_w(x, w);
+}
+Tensor lut16_gemv(const Tensor& x, const Tensor& w, const Tensor&) { return x_w(x, w); }
+Tensor w5_wmma_gemm(const Tensor& w, const Tensor& x, const Tensor&,
+                    const std::optional<Tensor>&) {
+  return w_x(w, x);
+}
+Tensor w5_stream_gemm(const Tensor& x, const Tensor& w, const Tensor&,
+                      const std::optional<Tensor>&, int64_t) {
+  return x_w(x, w);
+}
+Tensor w5_gemv(const Tensor& x, const Tensor& w, const Tensor&) { return x_w(x, w); }
 Tensor mxfp8_wmma_gemm(const Tensor& x, const Tensor& w, const Tensor&,
                        const std::optional<Tensor>&) {
   return x_w(x, w);
@@ -158,6 +176,12 @@ Tensor mxfp8_dequant(const Tensor& w, const Tensor&) {
 Tensor mxfp4_dequant(const Tensor& w, const Tensor&) {
   return meta::new_empty(w, {w.sym_size(0), w.sym_size(1) * 2}, at::kBFloat16);
 }
+Tensor lut16_dequant(const Tensor& w, const Tensor&) {
+  return meta::new_empty(w, {w.sym_size(0), w.sym_size(1) * 2}, at::kBFloat16);
+}
+Tensor w5_dequant(const Tensor& w, const Tensor&) {
+  return meta::new_empty(w, {w.sym_size(0), (w.sym_size(1) / 5) * 8}, at::kBFloat16);
+}
 Tensor w4a16_dequant(const Tensor& w, const Tensor&, int64_t) {
   return meta::new_empty(w, {w.sym_size(0), w.sym_size(1) * 2}, at::kBFloat16);
 }
@@ -237,6 +261,12 @@ std::tuple<Tensor, Tensor, Tensor> wide_residual_write_read2_norm_bf16(
 }
 Tensor clamped_relu2_bf16(const Tensor& x, double, bool) {
   return meta::new_empty(x, x.sym_sizes());
+}
+Tensor proj_ablate_bf16(const Tensor& x, const Tensor&, double, bool, bool) {
+  // Match the real op's fresh contiguous [rows, D] allocation, including empty
+  // tensors whose input view has nonstandard strides.  sym_size keeps dynamic
+  // dimensions symbolic.
+  return meta::new_empty(x, {x.sym_size(0), x.sym_size(1)});
 }
 // The GDP gate pair: fp32 [tokens, HV] and fp32 [tokens, HV, H].
 std::tuple<Tensor, Tensor> gdp_gates(const Tensor& gate_logits, const Tensor&,
@@ -376,6 +406,14 @@ TORCH_LIBRARY_IMPL(strix, Meta, m) {
   m.impl("mxfp4_wmma_gemm_cfg", &mxfp4_wmma_gemm_cfg);
   m.impl("mxfp4_gemv", &mxfp4_gemv);
   m.impl("mxfp4_dequant", &mxfp4_dequant);
+  m.impl("lut16_wmma_gemm", &lut16_wmma_gemm);
+  m.impl("lut16_stream_gemm", &lut16_stream_gemm);
+  m.impl("lut16_gemv", &lut16_gemv);
+  m.impl("lut16_dequant", &lut16_dequant);
+  m.impl("w5_wmma_gemm", &w5_wmma_gemm);
+  m.impl("w5_stream_gemm", &w5_stream_gemm);
+  m.impl("w5_gemv", &w5_gemv);
+  m.impl("w5_dequant", &w5_dequant);
   m.impl("mxfp4_moe_gemm", &mxfp4_moe_gemm);
   m.impl("mxfp4_moe_gemv", &mxfp4_moe_gemv);
   m.impl("mxfp8_wmma_gemm", &mxfp8_wmma_gemm);
@@ -413,6 +451,7 @@ TORCH_LIBRARY_IMPL(strix, Meta, m) {
   m.impl("wide_residual_write_read2_norm_bf16",
          &wide_residual_write_read2_norm_bf16);
   m.impl("clamped_relu2_bf16", &clamped_relu2_bf16);
+  m.impl("proj_ablate_bf16", &proj_ablate_bf16);
   m.impl("lm_head_rescore_select_hip", &lm_head_rescore_select_hip);
   m.impl("bf16_gemv_f32", &bf16_gemv_f32);
   m.impl("mistral5_sigmoid_routing", kNoop());

@@ -42,7 +42,7 @@ services:
     command:
       - /models/Inkling-2-Mini
       - '--speculative-config={"method": "dflash", "model": "/models/Inkling-2-Mini-DFlash2", "num_speculative_tokens": ${SPEC_TOKENS:-7}}'
-      - --kv-cache-dtype=int8_per_token_head
+      - --kv-cache-dtype=${KV_CACHE_DTYPE:-int8_per_token_head}
       - --gpu-memory-utilization=${GPU_UTIL:-0.80}
       - --max-model-len=${MAX_MODEL_LEN:-131072}
       - --max-num-batched-tokens=${MAX_BATCHED_TOKENS:-8192}

@@ -4,10 +4,12 @@
 Per recipe: one text request; one long-prompt prefill request (>= 4096 tokens,
 exercising served multimodal inputs_embeds + NPU prefill paths); one image
 request (a red square) unless the recipe is `--language-model-only` or the
-model takes no images; a tool call when the recipe sets `--tool-call-parser`,
-and parsed reasoning when it sets `--reasoning-parser`; the NPU state
-(`npu_state`). Prints the startup memory numbers that go into docs/docker.md.
-Run before pushing an image.
+model takes no images; one long-prompt + image request when both vision and NPU
+prefill are active (exercising non-zero deepstack_input_embeds through NPU
+prefill); a tool call when the recipe sets `--tool-call-parser`, and parsed
+reasoning when it sets `--reasoning-parser`; the NPU state (`npu_state`).
+Prints the startup memory numbers that go into docs/docker.md. Run before
+pushing an image.
 
     python bench/container/smoke.py                       # every recipe
     python bench/container/smoke.py --fast                # the fast tier (one recipe per coverage cell)
@@ -18,39 +20,45 @@ from __future__ import annotations
 
 import argparse
 import base64
+import http.client
 import json
 import math
 import struct
 import sys
+import urllib.error
 import zlib
 
 from common import RECIPES, Server, parse_target, recipe_command, recipe_env
 
 # The fast tier: one recipe per coverage cell, cheapest first. Every entry
 # owns a cell no other recipe covers, so the roster is the coverage floor
-# (12 recipes, ~25-35 min warm): all 11 model families (Qwen4, Qwen3.8-
-# Flash-Next, Qwen3.6 MoE, Qwen3.8-27B dense, MiniCPM-V-4.7, Inkling 2 Mini,
-# LFM2.5, Flint, Muse-Glimmer, gemma-4 26B/31B, Raon-1-mini), all 7 quant/
-# kernel paths (bf16, FP8, W8A8, INT8, Strix-W4-G16, AWQ-Int4, QAT-Int4), and
-# every speculator/offload path (MTP, DFlash2, DSpark, assistant drafter, disk
-# PLE offload, NPU prefill forced). The full tier stays the default so release
-# checks remain exhaustive. Not covered here: qwen4-35b-a3b.yaml's
-# piecewise-graph disk-PLE path (74.6 GiB weights; the full tier runs it).
-# qwen3.8-flash-next-dflash2 needs a usable XDNA2 NPU (auto-enabled at
-# GPU_UTIL=0.80).
+# (16 recipes): all 14 model families (Qwen4, Qwen3.8-Flash-Next, Qwen3.6 MoE,
+# Qwen3.8-27B dense, MiniCPM-V-4.7, Inkling 2 Mini, LFM2.5, Flint, Muse-Glimmer
+# 1.0/1.5, gemma-4 26B/31B, Raon-1-mini, Mistral 5 NemoChonk, Nemotron-3.5-Bolt,
+# Qwen3-Embedding), all quant/kernel paths (bf16, FP8, W8A8, INT8, Strix-W4-G16
+# + W8A16 mixed, fractional_q4, MXFP4/W4, AWQ-Int4, QAT-Int4), pooling runner,
+# and every speculator/offload/NPU path (MTP, DFlash2, DSpark, assistant
+# drafter, disk PLE offload, all 5 auto-NPU families). The full tier stays the
+# default so release checks remain exhaustive.
 FAST_RECIPES = [
-    "inkling-2-mini-dflash2.yaml",       # Inkling 2 Mini; DFlash2 draft
-    "qwen4-35b-a3b-int4.yaml",           # Qwen4; Strix-W4-G16; MTP; NPU auto at GPU_UTIL 0.80
-    "gemma-4-26b-a4b-awq-int4.yaml",     # gemma-4-26B; assistant drafter; AWQ-Int4
-    "gemma-4-31b-qat-int4.yaml",         # QAT-Int4
-    "lfm2.5-24b-a2b-fp8-dspark.yaml",    # LFM2.5; external DSpark draft; FP8
-    "qwen3.8-flash-next-dflash2.yaml",   # Flash-Next; forced NPU; disk PLE offload
-    "qwen3.8-27b-int8.yaml",             # INT8 (W8A16)
-    "qwen3.6-35b-a3b-fp8-dflash2.yaml",  # Qwen3.6 MoE; FP8; DFlash2
-    "flint-fp8.yaml",                    # Flint
-    "muse-glimmer-30b-fp8-dflash2.yaml",  # Muse-Glimmer
-    "minicpm-v-4.7-35b-a3b-fp8.yaml",    # MiniCPM-V-4.7; external DSpark draft
-    "raon-1-mini-dflash2.yaml",          # Raon-1-mini; bf16, DFlash2 draft
+    "qwen3-embedding-4b.yaml",                # Qwen3-Embedding; pooling runner
+    "nemotron-3.5-bolt-e4b.yaml",             # Nemotron-3.5-Bolt; FP16_ACT_UNSAFE + dense_w8
+    "inkling-2-mini-dflash2.yaml",            # Inkling 2 Mini; DFlash2 draft
+    "qwen4-35b-a3b-mixed16.yaml",             # Qwen4; Strix-W4-G16 + W8A16 mixed MoE; MTP; banks3 NPU
+    "gemma-4-26b-a4b-awq-int4.yaml",          # gemma-4-26B; assistant drafter; AWQ-Int4
+    "gemma-4-31b-qat-int4.yaml",              # QAT-Int4
+    "lfm2.5-24b-a2b-fp8-dspark.yaml",         # LFM2.5; external DSpark draft; FP8
+    "qwen3.8-flash-next-dflash2.yaml",        # Flash-Next; banks NPU; disk PLE offload
+    "qwen3.8-27b-int8.yaml",                  # INT8 (W8A16)
+    "qwen3.6-35b-a3b-fp8-dflash2.yaml",       # Qwen3.6 MoE; FP8; DFlash2
+    "flint-fp8.yaml",                         # Flint
+    "muse-glimmer-30b-fp8-dflash2.yaml",      # Muse-Glimmer 1.0 FP8 (skips NPU)
+    "muse-glimmer-1.5-30b-int4-dflash2.yaml", # Muse-Glimmer 1.5; fractional_q4; DFlash2; NPU down_proj
+    "muse-glimmer-1.5-30b-gsq-dflash2.yaml",  # Muse-Glimmer 1.5; GSQ-RCO W5/W8 overlay; DFlash2; NPU
+    "minicpm-v-4.7-35b-a3b-fp8.yaml",         # MiniCPM-V-4.7; external DSpark draft
+    "raon-1-mini-dflash2.yaml",               # Raon-1-mini; bf16; DFlash2; NPU
+    "nemochonk-nano-95b-w4.yaml",             # Mistral 5 NemoChonk; MXFP4/W4; MTP=2; NPU
+    "nemochonk-nano-95b-gsq.yaml",            # Mistral 5 NemoChonk; GSQ-RCO W5 + Depth-5 MTP overlay; NPU
 ]
 
 TOOLS = [{
@@ -82,7 +90,10 @@ LONG_PREFILL_NEEDLE = "COBALT-7429"
 LONG_PREFILL_MIN_TOKENS = 4096
 
 
-def long_prefill_prompt(n_lines: int = 260) -> str:
+def long_prefill_prompt(
+    n_lines: int = 260,
+    instruction: str = "Reply with only the verification code.",
+) -> str:
     """~5k-token needle-in-a-haystack prompt (>= 4096 and <= 8192 across
     BPE/tiktoken/SPM) so served smoke exercises every NPU prefill path
     (banks3/banks2/unsplit/dense) with full multimodal inputs_embeds active."""
@@ -94,7 +105,7 @@ def long_prefill_prompt(n_lines: int = 260) -> str:
     return (
         "Read the entries below and find the verification code from the audit notice.\n"
         + "\n".join(lines)
-        + "\nReply with only the verification code."
+        + f"\n{instruction}"
     )
 
 
@@ -107,6 +118,36 @@ def check_long_prefill(s: Server) -> str:
         return f"FAIL: prompt_tokens={ptoks} < {LONG_PREFILL_MIN_TOKENS}"
     t = text_of(r)
     if LONG_PREFILL_NEEDLE.lower() not in t.lower():
+        return f"FAIL: {t[:80]!r} (prompt_tokens={ptoks})"
+    return f"ok ({ptoks} tok)"
+
+
+def check_long_image(s: Server) -> str:
+    """Image + >= 4096-token text prompt: exercises non-zero multimodal
+    deepstack_input_embeds through NPU prefill (e.g. Qwen4 2-bank slicing)."""
+    r = s.chat(
+        [
+            {"type": "image_url", "image_url": {"url": red_square_png()}},
+            {
+                "type": "text",
+                "text": long_prefill_prompt(
+                    instruction=(
+                        "Reply with the color of the square in the image and "
+                        "the verification code from the audit notice."
+                    )
+                ),
+            },
+        ],
+        max_tokens=1024,
+    )
+    if "error" in r:
+        return f"FAIL: {json.dumps(r)[:120]}"
+    ptoks = int((r.get("usage") or {}).get("prompt_tokens") or 0)
+    if ptoks < LONG_PREFILL_MIN_TOKENS:
+        return f"FAIL: prompt_tokens={ptoks} < {LONG_PREFILL_MIN_TOKENS}"
+    t = text_of(r)
+    tl = t.lower()
+    if "red" not in tl or LONG_PREFILL_NEEDLE.lower() not in tl:
         return f"FAIL: {t[:80]!r} (prompt_tokens={ptoks})"
     return f"ok ({ptoks} tok)"
 
@@ -140,7 +181,7 @@ def npu_state(log: str, asked: bool) -> str:
     no_weights = [
         ln for ln in off
         if "no supported GDN projection weights" in ln
-        or "no eligible BF16/fq4 layers" in ln
+        or "no eligible BF16/fq4" in ln
     ]
     if asked:
         if off:
@@ -223,6 +264,8 @@ def check(target: str) -> dict:
                     else:
                         t = text_of(r)
                         res["image"] = "ok" if "red" in t.lower() else f"FAIL: {t[:80]!r}"
+                if res.get("image") == "ok" and npu_state(s.logs(), False) == "on":
+                    res["long_image"] = check_long_image(s)
                 if "--tool-call-parser" in cmd:
                     # The recipe's sampling defaults, as a chat client gets them:
                     # Sage-A1.5 greedy reasons in circles and never calls the tool.
@@ -246,9 +289,11 @@ def check(target: str) -> dict:
                         else f"FAIL: {json.dumps(m)[:120]}"
             # After the requests: a failed chain turns the NPU off mid-run.
             res["npu"] = npu_state(s.logs(), npu_asked({**recipe_env(recipe), **env}))
-    except RuntimeError as e:
-        res["start"] = f"FAIL: {str(e).splitlines()[0]}"
-        res["log_tail"] = str(e).splitlines()[1:]  # the first error lines (the root cause), then the tail
+    except (RuntimeError, OSError, urllib.error.URLError, http.client.HTTPException) as e:
+        key = "start" if "text" not in res and "embedding" not in res else "runtime"
+        res[key] = f"FAIL: {str(e).splitlines()[0] if str(e) else type(e).__name__}"
+        if isinstance(e, RuntimeError):
+            res["log_tail"] = str(e).splitlines()[1:]  # the first error lines (the root cause), then the tail
     res["pass"] = not any(str(v).startswith("FAIL") for v in res.values())
     return res
 

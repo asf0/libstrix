@@ -1,5 +1,71 @@
 # Changelog
 
+## v0.3.6 (2026-12-22): GSQ-RCO W5/LUT16 quantization overlays & HIP kernels, Depth-5 MTP distillation, runtime abliteration overlays, Issue #3 loader/memory fixes, upstream vLLM sync
+
+Fork commit: `d8f4f920b9` (branch `dev`, rebased onto upstream vLLM `2414464a76`).
+
+### Highlights
+
+- **Clean-room GSQ-RCO `W5A16-G32 + W8A16` (and optional `LUT16-G32`) quantization overlays for NemoChonk-Nano-95B & Muse-Glimmer-1.5-30B:** New compact runtime weight overlays preserve BF16-class accuracy at a fraction of the KLD of 4-bit checkpoints — cutting 32k KLD by **3.4×** on NemoChonk (`0.00699` vs. `0.02408` `Strix-W4`, GSM8K **`245/250`** vs. `244/250` stock, `p = 1.0`) and **3.5×** on Muse-Glimmer-1.5 (`0.01109` vs. `0.03831` INT4, GSM8K **`237/250`** vs. `232/250` BF16, `p = 0.125`) while unlocking **2.5×** more KV cache (`49.9 GiB` vs. `20.2 GiB`) and video input on Muse-Glimmer-1.5 at `GPU_UTIL=0.80`.
+- **New `gfx1151` wave32 `W5A16-G32` & `LUT16-G32` HIP kernels + XDNA2 NPU overlay streaming:** Added `lut16_stream_gemm` (zero-LDS-weight streaming WMMA hitting **`236.0 GB/s`** on `M = 4..64`, **`1.25–1.89×`** faster than `lut16_wmma_gemm`), upgraded `w5_wmma_gemm` (`BK=128` + zero-`v_cvt` BF16 bit-trick FMA, **`195–223 GB/s`** at `M=8`, **`1.47×`** at `M=32`), and wired XDNA2 NPU prefill streaming directly over `w5` / `lut16` / `w8g32` overlays (including Muse-Glimmer `down_proj` overlap).
+- **Depth-5 distilled MTP drafter overlays on all Qwen4 & NemoChonk recipes (`STRIX_QWEN4_MTP_OVERLAY`, `STRIX_MISTRAL5_MTP_OVERLAY`):** Compact single-file `hf://` overlays auto-download into `/cache/huggingface` when not mounted under `/models/overlays` (no re-downloading 35–60 GB base checkpoints), lifting `Qwen4-35B-A3B Strix-W4-G16` `spec_speed` from `80.5 / 149.1 / 200.2` → **`83.3 / 164.1 / 201.2 tok/s`** (`+3.5% / +10.1%` at `MTP=2`; **`84.0 / 161.2 / 190.4`** at `MTP=3`, `2.91–2.97` tok/step) and pairing with NemoChonk (`57.0 / 114.7 / 141.6 tok/s` `W5`, `59.9 / 115.1 / 139.8 tok/s` `LUT16`).
+- **v1 runtime abliteration direction overlays (`STRIX_ABLITERATION_OVERLAY`):** Compact FP32 per-layer direction overlays (`proj_ablate_bf16` wave32 HIP kernel, norm-preserving & `positive_only` modes, ABI 20) work across BF16/FP8/INT8/INT4/MXFP4/GSQ and MoE models with full eager + XDNA2 NPU prefill parity on Muse-Glimmer-1.5, Mistral 5 / NemoChonk, and Qwen4, plus an offline calibrator (`bench/model/calibrate_abliteration.py`, supporting both `--backend vllm` and `--backend hf`).
+- **Draft-load & `dense_w8` memory fixes (Issue #3) + upstream vLLM sync (`2414464a76`):** Skipped unused safetensors weights per tensor before `get_tensor()` (`NemoChonk-Nano-95B` `MTP=2` 2nd-pass load **`21–22 s → 0.43–0.60 s`**, host swap-out **`1.93 GiB → 28 MiB`**), deferred shared `embed_tokens`/`lm_head` placeholders on `Mistral5MTP`/`DFlash2`/`Qwen3_5MTP` (saving `1.3–3.0 GiB` dead/transient GPU allocations and lifting KV on `Raon-1-mini`, `Inkling-2-Mini`, and `Flint`), chunked `dense_w8::convert()` FP32 checks (`3.00 GiB → 96 MiB`), rebased `strix-vllm` onto upstream `2414464a76` (79 commits past `v0.3.5`, including `#76099` Muse-Glimmer vision `-3.7 GiB` peak VRAM lifting `Muse-Glimmer-1.5 INT4` KV `57.9 → 60.5 GiB` and Rust `muse_glimmer` parser `#76077`), hardened Qwen4 NPU deepstack ownership, added CPU-only CI contract gating, and exposed `KV_CACHE_DTYPE` across all 34 recipes.
+
+### Performance & Efficiency
+
+New GSQ-RCO overlay recipes and post-kernel speculative decode gains (`GPU_UTIL=0.80`, auto-NPU on):
+
+| Model / Overlay | Weights / KV (`GPU_UTIL=0.80`) | 2k / 32k KLD vs. BF16 (top-1) | Served w/ draft `1 / 4 / 8` (`spec_equiv` / `spec_speed`) | Prefill `2k / 32k / 64k` (`b=16 @ 8k`) |
+| --- | --- | --- | --- | --- |
+| **NemoChonk-Nano-95B GSQ-W5** *(new)* | `56.0 / 36.2 GiB` (`42.7` 131k reqs) | **`0.00775 / 0.00699`** (`96.4–96.6%`, **3.4×** lower than W4; GSM8K `245/250`) | `52.2 / 105.0 / 134.2` (`spec_speed`: **`57.0 / 114.7 / 141.6`**) | `2,501 / 2,989 / 2,813` (`284`, 131k: `2,735 / 42.8`) |
+| **NemoChonk-Nano-95B GSQ-LUT16** *(opt)* | `~55.8 GiB` weights | **`0.01266 / 0.01002`** (`95.4–95.5%`, **2.4×** lower than W4) | `spec_speed`: **`59.9 / 115.1 / 139.8`** | — |
+| **Muse-Glimmer-1.5-30B GSQ-W5** *(new)* | `30.0 / 49.9 GiB` (`36.6` 131k reqs, video on) | **`0.01527 / 0.01109`** (`95.6–95.7%`, **3.5×** lower than INT4; GSM8K `237/250`, `p=0.125`) | **`29.5 / 92.9 / 109.3`** (`3.14×` draft gain; `spec_speed`: `25.6 / 76.5 / 107.5` → **`28.6 / 83.5 / 107.7`**) | `869 / 869 / 798` (`133`, **+19%** vs. BF16) |
+| **Muse-Glimmer-1.5-30B GSQ-LUT16** *(opt)* | `27.6 / 52.6 GiB` (`38.6` 131k reqs, video on) | **`0.02641 / 0.02023`** (`93.3–94.4%`, **1.9×** lower than INT4) | `spec_speed`: `28.8 / 81.3 / 113.3` → **`32.3 / 101.1 / 126.2`** (**+12% / +24% / +11%**) | — |
+| **Qwen4-35B-A3B Strix-W4-G16 + MTP D5** *(opt)* | `+100 MiB` overlay | Parity (draft-only) | `spec_speed` `MTP=2`: `80.5 / 149.1 / 200.2` → **`83.3 / 164.1 / 201.2`** (`MTP=3`: **`84.0 / 161.2 / 190.4`**) | Unchanged |
+
+### New Models & Recipes
+
+- [nemochonk-nano-95b-gsq.yaml](docker/recipes/nemochonk-nano-95b-gsq.yaml): NemoChonk-Nano-95B over the stock checkpoint with GSQ-RCO `W5A16-G32 + W8A16` dense overlay (`nemochonk-gsq-rco-w5.safetensors`; swap to `nemochonk-gsq-rco-lut16.safetensors` via `STRIX_MISTRAL5_OVERLAY`) and Depth-5 distilled MTP drafter overlay (`nemochonk-mtp-d5.safetensors`), `MTP=2`, `w4rescore`, auto-NPU prefill, `GPU_UTIL=0.80`.
+- [muse-glimmer-1.5-30b-gsq-dflash2.yaml](docker/recipes/muse-glimmer-1.5-30b-gsq-dflash2.yaml) (and `nospec/` counterpart): Muse-Glimmer-1.5-30B over the stock BF16 checkpoint with GSQ-RCO `W5A16-G32 + W8A16` dense overlay (`muse-glimmer-1.5-30b-gsq-rco-w5.safetensors`; swap to `muse-glimmer-1.5-30b-gsq-rco-lut16.safetensors` via `STRIX_MUSE_OVERLAY`), FP8 DFlash2 (`SPEC_TOKENS=7`), video enabled, and auto-NPU prefill with `down_proj` overlap (`GPU_UTIL=0.80`).
+
+### Features
+
+- **Runtime quantization & MTP overlays (`hf://` auto-download):** Added `STRIX_MISTRAL5_OVERLAY` (`mistral5_overlay`), `STRIX_MISTRAL5_MTP_OVERLAY`, `STRIX_QWEN4_MTP_OVERLAY` (`qwen4_mtp_overlay`), and `STRIX_MUSE_OVERLAY` (`muse_overlay`) with `overlay_io.py` (`hf://<org>/<repo>/<file>` auto-downloads via `hf_hub_download` when not pre-mounted under `STRIX_OVERLAY_DIR`, default `/models/overlays`), supporting `w5g32`, `lut16g32`, `w8g32`, `w8g128`, and calibrated norm weights without modifying upstream checkpoints. Defaulted Depth-5 MTP overlays across all 5 `qwen4-35b-a3b*.yaml` and all 4 `nemochonk-nano-95b*.yaml` recipes (pass empty env var to revert to stock MTP).
+- **5-bit & LUT16 linear kernels (`linear_w5`, `linear_lut16`):** Added `gfx1151` wave32 GEMV, WMMA GEMM, streaming WMMA GEMM, and dequant HIP kernels for `W5A16-G32` (`w5_gemv`, `w5_wmma_gemm`, opt-in `w5_stream_gemm` via `STRIX_ENABLE=w5_stream`) and `LUT16-G32` (`lut16_gemv`, `lut16_stream_gemm`, `lut16_wmma_gemm`, `lut16_dequant`), plus full XDNA2 NPU prefill weight streaming (`gate_up`, `out_gate`, and Muse-Glimmer `down_proj`).
+- **Clean-room Colab calibration & distillation scripts:** Added `bench/model/colab_mistral5_{common,gsq_rco,mtp}.py`, `bench/model/colab_qwen4_mtp.py`, and `bench/model/colab_muse_glimmer_gsq_rco.py` (fits 40 GB GPUs for 30B Stage-2 KL-QAD and uses exact unit-normalized HIP LUT16 centroids).
+- **v1 runtime abliteration overlays & calibrator:** Added `STRIX_ABLITERATION_OVERLAY` (local or `hf://` `strix_ablate_v1` `K=1` FP32 unit-direction overlays, `STRIX_DISABLE=abliteration`, overlay-aware `STRIX_VLLM_CACHE_KEY` fingerprinting), wave32 `proj_ablate_bf16` HIP kernel (norm-preserving + `positive_only` + degenerate-row guard, ABI 20), eager + NPU prefill hooks across Muse-Glimmer, Mistral 5, and Qwen4, and `bench/model/calibrate_abliteration.py` (with `--backend auto|vllm|hf` so Mistral5/Qwen4/Muse checkpoints calibrate directly via in-process vLLM).
+- **Recipe & verification tooling:** Added `KV_CACHE_DTYPE` override across all 34 compose recipes and `nospec/` overlays, added offline `EXPECTED_WEIGHTS_SHA` index-file drift detection in `docker/entrypoint.sh` across all 5 `asf0/*` checkpoint recipes (`STRIX_SKIP_WEIGHTS_SHA=1` to silence), added CPU-only vLLM contract tests (`tests/test_vllm_contracts.py`), Docker build-time contract verification (`docker/Dockerfile`, `docker/build-test-image.sh`), upstream rebase audit script (`tools/check_vllm_rebase.py`), and `long_image` (`>= 4,096`-token multimodal + NPU) served smoke checks (`bench/container/smoke.py`), plus 15 new unit suites (`test_w5_linear.py`, `test_lut16_linear.py`, `test_mistral5_overlay.py`, `test_muse_glimmer_overlay.py`, `test_qwen4_mtp_overlay.py`, `test_overlay_io.py`, `test_entrypoint_weights_sha.py`, `test_proj_ablate.py`, `test_abliteration*.py`, `test_calibrate_abliteration.py`, `test_{muse_glimmer,mistral5,qwen4}_abliteration.py`).
+
+### Bug Fixes
+
+- **Issue #3 draft-load thrashing & `dense_w8` peak memory (`02cb90d`, `strix-vllm` `35a0f14663` / `d8f4f920b9`):** Forwarded `source.is_unused_weight` into `safetensors_weights_iterator()` to skip unused tensors before `get_tensor()`, deferred shared `embed_tokens`/`lm_head` placeholders to `None` in `Mistral5MTP`, `DFlash2`, and `Qwen3_5MTP`, chunked `strix::dense_w8::convert()` FP32 reference checks (`kChunkRows = 8192`, `3.00 GiB → 96 MiB`), skipped unloaded draft `ParallelLMHead` conversion in `dense_w8.py`, and called `torch.cuda.empty_cache()` in `drop_orphan_w8()`.
+- **Qwen4 NPU deepstack lifecycle (`f318bbe`):** Hooked `Qwen4ExpModel.forward` directly in `python/strix_vllm/models/qwen4/{banks3_npu,npu}.py` instead of bypassing `Qwen3VLForConditionalGeneration.forward`, keeping vLLM in charge of `_get_deepstack_input_embeds` / `_clear_deepstack_input_embeds`.
+- **Empty `STRIX_OVERLAY_DIR` in compose recipes:** Treated empty `STRIX_OVERLAY_DIR` (from `common.yaml`'s `${STRIX_OVERLAY_DIR:-}`) as the default `/models/overlays` in `python/strix_vllm/overlay_io.py` so pre-mounted local overlays resolve offline without hitting Hugging Face Hub (pass `STRIX_OVERLAY_DIR=0` or `none` to bypass).
+- **Abliteration non-`nn.Module` guard & `fq4` kernel registry:** Guarded `layer._buffers` access in `python/strix_vllm/abliteration_runtime.py` for duck-typed layers, fixed swapped `(name, op)` fields on the three `fq4_*` entries in `csrc/registry/kernels.py`, and registered `fq4_dequant` (`207` total registered kernels).
+- **Padded `W8G32` fallback view crash:** Fixed `linear_w8a16` (`W8Kind::kDequant32` in `csrc/dispatch/linear_wna16.cpp`) to cast `pack_w8_rows`-padded weights (`K % 1024 == 0`) to a contiguous tensor before reshaping into 32-element groups.
+- **Smoke harness resilience:** Catch `OSError` / HTTP transport errors cleanly during served `smoke.py` checks, report `runtime` failures distinctly from startup failures, and match Muse-Glimmer 1.0 FP8's `no eligible BF16/fq4/overlay layers` NPU skip line.
+
+<details>
+<summary>Technical & kernel details</summary>
+
+- **New HIP kernels & C++ dispatch (`csrc/`):**
+  - `csrc/gemm/lut16_gemv.hip`, `csrc/gemm/lut16_stream_gemm.hip` (zero-LDS-weight streaming WMMA `M = 4..64`, `K % 256 == 0`, `v_perm_b32` nibble decode, `236.0 GB/s`), `csrc/gemm/lut16_wmma_gemm.hip` (`lut16_wmma_gemm` + `lut16_dequant`), `csrc/dispatch/linear_lut16.cpp` (`STRIX_LUT16_STREAM_MIN=4`).
+  - `csrc/gemm/w5_gemv.hip`, `csrc/gemm/w5_wmma_gemm.hip` (`BK=128` for `M <= 64`, cached 32-bit loads, zero-`v_cvt` BF16 bit-trick `0x4200 | (u << 2)` FMA with `-48 * sf`), `csrc/gemm/w5_stream_gemm.hip` (opt-in `STRIX_ENABLE=w5_stream`), `csrc/dispatch/linear_w5.cpp` (`STRIX_W5_GEMV_MAX=5`).
+  - `csrc/norm/proj_ablate.hip` (`proj_ablate_bf16`, ABI bumped `19 -> 20` in `csrc/dispatch/common.h` and `python/strix/__init__.py`).
+  - `csrc/dispatch/dense_w8.cpp` (`02cb90d`: chunked FP32 check `kChunkRows = 8192`).
+  - Registered `linear_lut16`, `lut16_gemv`, `lut16_stream_gemm`, `lut16_wmma_gemm`, `lut16_dequant`, `linear_w5`, `w5_gemv`, `w5_wmma_gemm`, `w5_stream_gemm`, `w5_dequant`, `proj_ablate_bf16`, and `fq4_dequant` (plus corrected `fq4_*` op/name fields) in `csrc/torch_ops.cpp`, `csrc/dispatch/meta_ops.cpp`, and `csrc/registry/kernels.py`.
+- **Plugin & NPU hooks (`python/strix_vllm/`):**
+  - `abliteration.py`, `abliteration_runtime.py`, and `models/{muse_glimmer,mistral5,qwen4}/abliteration.py` (with NPU loop parity in `muse_glimmer/npu.py`, `mistral5/npu.py`, `qwen4/{banks3_npu,npu,unsplit_npu}.py`, and bind-time `hidden_size` checks).
+  - `overlay_io.py` (`parse_hf_uri`, `resolve_overlay_path` checking `STRIX_OVERLAY_DIR` before `hf_hub_download`), `models/mistral5/overlay.py` & `models/mistral5/npu.py` (`w5`/`lut16`/`w8g32` NPU panel streaming and `MTP` overlay replacement).
+  - `models/muse_glimmer/overlay.py`, `models/muse_glimmer/__init__.py`, & `models/muse_glimmer/npu.py` (`STRIX_MUSE_OVERLAY`, NPU `gate_up`/`out_gate`/`down_proj` streaming for `w5`/`lut16`/`w8g32`/`w8g128`).
+  - `models/qwen4/overlay.py` & `models/qwen4/__init__.py` (`STRIX_QWEN4_MTP_OVERLAY`).
+  - `models/qwen4/{banks3_npu,npu}.py` (`f318bbe`: direct `Qwen4ExpModel.forward` hook); `dense_w8.py` & `draft_head.py` (`02cb90d`: placeholder draft head skip & `drop_orphan_w8()` `empty_cache()`).
+- **CI & contract tooling (`e4d7655`):** `tests/test_vllm_contracts.py`, `tools/check_vllm_rebase.py`, `docker/Dockerfile` build-time contract test gate, and `bench/container/smoke.py` `long_image` check + expanded `FAST_RECIPES`.
+- **Fork sync (`strix-vllm` `d8f4f920b9`):** Rebased all 29 fork commits cleanly onto upstream vLLM `2414464a76` (79 upstream commits past `v0.3.5`, including Muse-Glimmer vision `-3.7 GiB` peak VRAM `#76099`, Rust `muse_glimmer` unified parser `#76077`, fastsafetensors fit planner `#55985`, GDN `__stcs` streaming stores `#76217`, `--linear-backend` `#76479`, and online FP8 drafter fixes `#75120`), plus `35a0f14663` and `d8f4f920b9` for Issue #3 per-tensor safetensors filtering and deferred draft placeholders.
+
+</details>
+
 ## v0.3.5.1 (2026-12-21): Fix Qwen4 & Qwen3.8-Flash-Next NPU prefill crash on long prompts
 
 Fork commit: `3ffc4c0b67` (unchanged from `v0.3.5`).

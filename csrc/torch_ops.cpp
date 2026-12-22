@@ -135,6 +135,9 @@ void moe_gemm_w4a16_lut16(torch::Tensor& c, const torch::Tensor& a,
                           bool silu_mul, c10::string_view activation,
                           int64_t group_size);
 void hadamard128(const torch::Tensor& x, torch::Tensor& out);
+torch::Tensor proj_ablate_bf16(const torch::Tensor& x, const torch::Tensor& r,
+                               double alpha, bool norm_preserving,
+                               bool positive_only);
 void hc_combine_norm_bf16(torch::Tensor& out, torch::Tensor& y,
                           const torch::Tensor& residual,
                           const torch::Tensor& block_output,
@@ -741,6 +744,26 @@ torch::Tensor mxfp4_wmma_gemm_cfg(const torch::Tensor& w, const torch::Tensor& x
                                   const std::optional<torch::Tensor>& bias,
                                   int64_t cfg);
 torch::Tensor mxfp4_dequant(const torch::Tensor& w, const torch::Tensor& scales);
+torch::Tensor lut16_wmma_gemm(const torch::Tensor& w, const torch::Tensor& x,
+                              const torch::Tensor& scales,
+                              const std::optional<torch::Tensor>& bias);
+torch::Tensor lut16_stream_gemm(const torch::Tensor& x, const torch::Tensor& w,
+                                const torch::Tensor& scales,
+                                const std::optional<torch::Tensor>& bias,
+                                int64_t cfg);
+torch::Tensor lut16_gemv(const torch::Tensor& x, const torch::Tensor& w,
+                         const torch::Tensor& scales);
+torch::Tensor lut16_dequant(const torch::Tensor& w, const torch::Tensor& scales);
+torch::Tensor w5_wmma_gemm(const torch::Tensor& w, const torch::Tensor& x,
+                           const torch::Tensor& scales,
+                           const std::optional<torch::Tensor>& bias);
+torch::Tensor w5_stream_gemm(const torch::Tensor& x, const torch::Tensor& w,
+                             const torch::Tensor& scales,
+                             const std::optional<torch::Tensor>& bias,
+                             int64_t cfg);
+torch::Tensor w5_gemv(const torch::Tensor& x, const torch::Tensor& w,
+                      const torch::Tensor& scales);
+torch::Tensor w5_dequant(const torch::Tensor& w, const torch::Tensor& scales);
 torch::Tensor w4a16_dequant(const torch::Tensor& w, const torch::Tensor& scales,
                             int64_t group_size);
 torch::Tensor lm_head_rescore_select_hip(const torch::Tensor& logits, int64_t k);
@@ -823,6 +846,11 @@ TORCH_LIBRARY(strix, m) {
       "bool silu_mul=False, str activation='silu', int group_size=32) -> ()");
   // Orthogonal 128-point Walsh-Hadamard transform along the last dim of bf16 [R, D].
   m.def("hadamard128(Tensor x, Tensor(a!) out) -> ()");
+  // v1 single-direction projection of contiguous BF16 rows against an FP32
+  // unit direction.  The output is freshly allocated and contiguous.
+  m.def(
+      "proj_ablate_bf16(Tensor x, Tensor r, float alpha, bool norm_preserving, "
+      "bool positive_only) -> Tensor");
   // Inkling 2 Mini NVFP4 expert GEMM, pre-tiled weights (CIRU-derived).
   m.def(
       "nvfp4_moe_wmma(Tensor(a!) out, Tensor act, Tensor packed, Tensor scales, "
@@ -1440,6 +1468,24 @@ TORCH_LIBRARY(strix, m) {
       "float routed_scale, int bias_space) -> ()");
   m.def("mxfp4_gemv(Tensor x, Tensor w, Tensor scales) -> Tensor");
   m.def("mxfp4_dequant(Tensor w, Tensor scales) -> Tensor");
+  // LUT16-G32 W4A16: sign-magnitude Lloyd-Max Gaussian nibbles + bf16 group-32 scales.
+  m.def(
+      "lut16_wmma_gemm(Tensor w, Tensor x, Tensor scales, Tensor? bias) "
+      "-> Tensor");
+  m.def(
+      "lut16_stream_gemm(Tensor x, Tensor w, Tensor scales, Tensor? bias, "
+      "int cfg=-1) -> Tensor");
+  m.def("lut16_gemv(Tensor x, Tensor w, Tensor scales) -> Tensor");
+  m.def("lut16_dequant(Tensor w, Tensor scales) -> Tensor");
+  // W5A16-G32: packed 5-bit split 4+1 signed integers (u - 16) + bf16 group-32 scales.
+  m.def(
+      "w5_wmma_gemm(Tensor w, Tensor x, Tensor scales, Tensor? bias) "
+      "-> Tensor");
+  m.def(
+      "w5_stream_gemm(Tensor x, Tensor w, Tensor scales, Tensor? bias, "
+      "int cfg=-1) -> Tensor");
+  m.def("w5_gemv(Tensor x, Tensor w, Tensor scales) -> Tensor");
+  m.def("w5_dequant(Tensor w, Tensor scales) -> Tensor");
   // MXFP4 routed experts (NemoChonk-Nano-95B-A7B): vLLM's moe_align_block_size
   // layout, the non-gated w1 GEMM with fused clamped_relu2 (act_type 1, PR
   // #75400) or the w2 GEMM with the routing weights (mul_routed_weight).
@@ -1524,6 +1570,7 @@ TORCH_LIBRARY_IMPL(strix, CUDA, m) {
   m.impl("moe_gemm_w4a16", &strix::moe_gemm_w4a16);
   m.impl("moe_gemm_w4a16_lut16", &strix::moe_gemm_w4a16_lut16);
   m.impl("hadamard128", &strix::hadamard128);
+  m.impl("proj_ablate_bf16", &strix::proj_ablate_bf16);
   m.impl("nvfp4_moe_wmma", &strix::nvfp4_moe_wmma);
   m.impl("mxfp8_moe_wmma", &strix::mxfp8_moe_wmma);
   m.impl("nvfp4_moe_gemv", &strix::nvfp4_moe_gemv);
@@ -1651,6 +1698,14 @@ TORCH_LIBRARY_IMPL(strix, CUDA, m) {
   m.impl("mistral5_sigmoid_routing", &strix::mistral5_sigmoid_routing);
   m.impl("mxfp4_gemv", &strix::mxfp4_gemv);
   m.impl("mxfp4_dequant", &strix::mxfp4_dequant);
+  m.impl("lut16_wmma_gemm", &strix::lut16_wmma_gemm);
+  m.impl("lut16_stream_gemm", &strix::lut16_stream_gemm);
+  m.impl("lut16_gemv", &strix::lut16_gemv);
+  m.impl("lut16_dequant", &strix::lut16_dequant);
+  m.impl("w5_wmma_gemm", &strix::w5_wmma_gemm);
+  m.impl("w5_stream_gemm", &strix::w5_stream_gemm);
+  m.impl("w5_gemv", &strix::w5_gemv);
+  m.impl("w5_dequant", &strix::w5_dequant);
   m.impl("mxfp4_moe_gemm", &strix::mxfp4_moe_gemm);
   m.impl("mxfp4_moe_gemv", &strix::mxfp4_moe_gemv);
   m.impl("mxfp8_wmma_gemm", &strix::mxfp8_wmma_gemm);

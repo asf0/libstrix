@@ -466,9 +466,41 @@ def _scoped_plugin_names() -> frozenset[str] | None:
     return None
 
 
+def _abliteration_cache_factor() -> str:
+    """Return the validated overlay's cache factor, if abliteration is active.
+
+    Keep the runtime import lazy: a cold unset or disabled overlay has no
+    effect beyond the environment values already hashed by ``_cache_factor``.
+    If an overlay was already validated, disabling or unsetting it is delegated
+    to the runtime so that unsupported mid-process lifecycle changes are
+    rejected rather than returning a different key with old bindings.
+    ``cache_factor_from_env`` uses the runtime's validated process spec when one
+    is already loaded, so it does not resolve an ``hf://`` path again. If no
+    spec has been loaded yet, its load/resolution is a startup operation; this
+    function is only called while constructing a compile-cache key, never in a
+    forward pass. Unchanged sources reuse that spec; a mid-process source change
+    is rejected rather than pairing new cache identity with old layer bindings.
+    """
+    if disabled("abliteration") or not os.environ.get(
+        "STRIX_ABLITERATION_OVERLAY", ""
+    ).strip():
+        # A process that already validated an overlay must not silently turn
+        # into a differently keyed process while old layer bindings remain.
+        # Avoid importing the runtime at all for the usual unset/disabled cold
+        # start; an already imported runtime can perform the lifecycle check.
+        runtime = sys.modules.get(f"{__name__}.abliteration_runtime")
+        if runtime is not None and getattr(runtime, "_spec", None) is not None:
+            return runtime.cache_factor_from_env()
+        return ""
+    from strix_vllm import abliteration_runtime
+
+    return abliteration_runtime.cache_factor_from_env()
+
+
 def _cache_factor(active: bool, *, plugins: Collection[str] | None = None) -> str:
     """Whether the plugin is active, graph-relevant STRIX_* env vars, a digest
-    of graph-relevant plugin Python sources and the build id of _C.so.
+    of graph-relevant plugin Python sources, the build id of _C.so, and any
+    active validated abliteration overlay.
 
     Some swaps (OOT norm, W8A16 apply, GEMM wrapper) live in code that
     torch.compile traces, and vLLM keys its compile caches on its own env vars
@@ -498,6 +530,14 @@ def _cache_factor(active: bool, *, plugins: Collection[str] | None = None) -> st
         and not k.startswith("STRIX_TEST_")
     ):
         h.update(f"{key}={os.environ[key]};".encode())
+    # The env value names the overlay, but not its contents. Mix the validated
+    # fingerprint as well so editing an overlay in place invalidates graphs on
+    # the next startup. Mid-process edits are rejected by the runtime instead
+    # of silently reusing old bindings with a new fingerprint. The fingerprint
+    # covers directions, alphas, active layers, and scalar options.
+    overlay_factor = _abliteration_cache_factor()
+    if overlay_factor:
+        h.update(overlay_factor.encode("ascii") + b";")
     if plugins is not None:
         # Distinct sets never collide, so a graph traced for one set is not
         # replayed for another.

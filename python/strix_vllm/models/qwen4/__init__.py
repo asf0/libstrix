@@ -10,10 +10,13 @@ MOE_CAUSAL = "Qwen4MoeForCausalLM"
 
 
 def _register_pre_dense() -> None:
-    from . import exp, hc_ops
+    from . import abliteration as ablate
+    from . import exp, hc_ops, overlay
 
+    overlay.register()
     hc_ops.register()
     exp.register()
+    ablate.register()
 
 
 def _register_npu() -> None:
