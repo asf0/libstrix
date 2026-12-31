@@ -138,6 +138,7 @@ def scenario35(monkeypatch, half_runtimes, tmp_path):
         mod._stats_end(st, 48, 16)
         line = json.loads(path.read_text())
         line.pop("wall_ms")
+        line.pop("busy_pct", None)
         out += [line, switches35(mod)]
         for rt in rts:
             rt.check()

@@ -58,6 +58,7 @@ from .schema import (
     LINEAR,
     MHC,
     MLA,
+    MAMBA,
     MOE,
     MXFP4,
     MXFP8,
@@ -132,6 +133,9 @@ RULES: list[tuple[str, str, str]] = [
         "moe",
         "experts",
     ),
+    # NemotronH's router is a GateLinear inside the MoE block, not a dense
+    # projection. Keep its weight and correction bias on the MoE row.
+    (rf"(?P<unit>.+\.mixer\.gate)\.{_P}$", "moe_part", "router"),
     # router linears and routing parameters (attached to the layer's MoE row)
     (rf"(?P<unit>.+\.(?:mlp|feed_forward|block_sparse_moe|moe)\.gate)\.{_P}$", "linear", "router"),
     (rf"(?P<unit>.+\.router\.proj)\.{_P}$", "linear", "router"),
@@ -167,9 +171,21 @@ RULES: list[tuple[str, str, str]] = [
     # per-head A_log, per-channel dt_bias (the projections are linear rows)
     (r".+\.(?:self_attn|attn|attention)\.(?P<which>q_conv1d|k_conv1d|v_conv1d)\.(?:weight|bias)$", "kda_part", "kda.{which}"),
     (r".+\.(?:self_attn|attn|attention)\.(?P<which>A_log|dt_bias)$", "kda_part", "kda.{which}"),
+    # ---- NemotronH Mamba2 mixer. Its projections remain ordinary linear
+    # rows; the recurrent/state tensors are grouped into a Mamba row below.
+    (
+        rf"(?P<unit>.+\.mixer\.(?P<proj>in_proj|out_proj))\.{_P}$",
+        "linear",
+        "mamba.{proj}",
+    ),
+    (
+        r".+\.mixer\.(?P<which>conv1d\.weight|conv1d\.bias|A_log|D|dt_bias|norm\.weight)$",
+        "mamba_part",
+        "mamba.{which}",
+    ),
     # ---- attention projections (linear rows; the attention row reads them)
     (
-        rf"(?P<unit>.+\.(?:self_attn|attn|attention)\.(?P<proj>q_proj|k_proj|v_proj|o_proj|out_proj|"
+        rf"(?P<unit>.+\.(?:self_attn|attn|attention|mixer)\.(?P<proj>q_proj|k_proj|v_proj|o_proj|out_proj|"
         rf"qkv_proj|qkv|proj|gate_proj|k_proj_ctx|v_proj_ctx|wq_du|wk_dv|wv_dv|wo_ud|wr_du|gate_attn|"
         rf"attn_sink_proj|query_key_value|dense|q_a_proj|q_b_proj|kv_a_proj_with_mqa|kv_b_proj)(?:\.linear)?)\.{_P}$",
         "linear",
@@ -229,7 +245,7 @@ RULES: list[tuple[str, str, str]] = [
     ),
     # ---- embeddings, LM head
     (
-        r"(?:^|.+\.)(?P<which>embed_tokens|embed|wte|word_embeddings|tok_embeddings|position_embedding|"
+        r"(?:^|.+\.)(?P<which>embed_tokens|embeddings|embed|wte|word_embeddings|tok_embeddings|position_embedding|"
         r"pos_embed|position_embedding_table|class_embedding|cls_position_embedding|cls_token)(?:\.weight)?$",
         "embed",
         "{which}",
@@ -274,6 +290,7 @@ SLIDING = ("sliding_attention", "sliding", "local", "local_attention")
 # model_type -> (activation, where it comes from).
 DEFAULT_ACTIVATION = {
     "lfm2_moe": ("silu", "activation not in config; vLLM's Lfm2Moe uses SiluAndMul (SwiGLU)"),
+    "nemotron_h": ("relu2_no_mul", "activation not in config; vLLM's NemotronH uses non-gated ReLU²"),
 }
 
 
@@ -457,10 +474,46 @@ def _modelopt_fmt(module: str, qc: dict[str, Any]) -> tuple[bool, str | None]:
     return True, None
 
 
-def _expected_fmt(qc: dict[str, Any], family: str) -> str | None:
+def _ct_module_weights(qc: dict[str, Any], module: str | None) -> dict[str, Any] | None:
+    """The config_groups weights a compressed-tensors module resolves to.
+
+    Explicit targets (exact names or `re:` regexes) win per module; a module
+    no group names explicitly falls back to the class-name default group
+    (targets like ["Linear"]) or the first group. None when `module` is None
+    or the config has no groups (callers keep their first-group fallback).
+    """
+    groups = (qc or {}).get("config_groups") or {}
+    if not module or not groups:
+        return None
+
+    def matches(target: str) -> bool:
+        if target.startswith("re:"):
+            return re.match(target[3:], module) is not None
+        return target == module
+
+    fallback = None
+    for g in groups.values():
+        targets = g.get("targets") or []
+        weights = g.get("weights") or {}
+        if not weights:
+            continue
+        if any(matches(t) for t in targets):
+            return weights
+        if fallback is None and all("." not in t and not t.startswith("re:") for t in targets):
+            fallback = weights  # class-name default group, e.g. targets ["Linear"]
+    return fallback or next((g.get("weights") or {} for g in groups.values() if g.get("weights")), None)
+
+
+def _expected_fmt(qc: dict[str, Any], family: str, module: str | None = None) -> str | None:
     """The format quantization_config gives a quantized linear / MoE weight."""
     method = (qc or {}).get("quant_method")
     if method == "compressed-tensors":
+        w = _ct_module_weights(qc, module)
+        if w:
+            if w.get("type") == "float" and w.get("num_bits") == 8:
+                return {"block": FP8_BLOCK, "channel": FP8_CHANNEL}.get(w.get("strategy"))
+            if w.get("type") == "int":
+                return {4: INT4, 8: INT8}.get(w.get("num_bits"))
         for g in (qc.get("config_groups") or {}).values():
             w = g.get("weights") or {}
             if w.get("type") == "float" and w.get("num_bits") == 8:
@@ -600,7 +653,9 @@ def _unit_full(name: str, collapsed_unit: str) -> str:
 # ------------------------------------------------------------ linear format
 
 
-def decode_weight(params: dict[str, _T], qc: dict[str, Any], model_dtype: str) -> dict[str, Any]:
+def decode_weight(
+    params: dict[str, _T], qc: dict[str, Any], model_dtype: str, module: str | None = None
+) -> dict[str, Any]:
     """Format and logical (N, K) of one linear weight from its tensors.
 
     Returns {"fmt", "n", "k", "group_size", "scale_dtype", "zero_point",
@@ -652,7 +707,10 @@ def decode_weight(params: dict[str, _T], qc: dict[str, Any], model_dtype: str) -
         return out
     if d == "I32" and "weight_packed" in params and s is not None and len(shp) == 2:
         # compressed-tensors pack-quantized: int32 words along K, rows = N.
-        bits = _bits(qc)
+        # Mixed-precision checkpoints (several config_groups) resolve bits and
+        # group size per module, not from the first group.
+        cw = _ct_module_weights(qc, module) if (qc or {}).get("quant_method") == "compressed-tensors" else None
+        bits = int(cw.get("num_bits")) if cw and cw.get("num_bits") else _bits(qc)
         if bits not in (4, 8):
             out["note"] = f"packed int32 weight, quantization_config gives num_bits={bits}"
             return out
@@ -663,7 +721,7 @@ def decode_weight(params: dict[str, _T], qc: dict[str, Any], model_dtype: str) -
             return out
         g = 0 if cols == 1 else k // cols
         out.update(n=n, k=k, group_size=g, fmt=INT4 if bits == 4 else INT8)
-        cg = _cfg_group(qc)
+        cg = int(cw.get("group_size")) if cw and cw.get("group_size") else _cfg_group(qc)
         if cg is not None and cg != g and not (cg in (-1, None) and g == 0):
             out["note"] = f"scale shape implies group {g}, quantization_config says {cg}"
         return out
@@ -702,7 +760,7 @@ def _cross_check(fmt: str, family: str, module: str, qc: dict[str, Any]) -> str 
         if want is not None and want != fmt:
             return f"quantization_config quantized_layers says {want}"
         return None
-    want = _expected_fmt(qc, family)
+    want = _expected_fmt(qc, family, module)
     ignored = _ignored(module, qc)
     if fmt in (BF16, FP16, FP32):
         if want and not ignored:
@@ -728,7 +786,8 @@ def _join(*notes: str | None) -> str | None:
 # ----------------------------------------------------------------- builder
 
 # "<module>.self_attn.<rest>": the mixer module a tensor belongs to.
-MIXER = re.compile(r"^(?P<mod>(?:.+?\.)?(?:self_attn|attn|attention|linear_attn))\.(?P<rest>.+)$")
+MIXER = re.compile(r"^(?P<mod>(?:.+?\.)?(?:self_attn|attn|attention|linear_attn|mixer))\.(?P<rest>.+)$")
+MAMBA_MIXER = re.compile(r"^(?P<mod>(?:.+?\.)?mixer)\.(?P<rest>.+)$")
 COMPONENT_ORDER = (TEXT, DRAFT, VISION, AUDIO)
 
 
@@ -739,6 +798,10 @@ def _layer_types(cfg: dict[str, Any], n: int) -> list[str] | None:
     ids = cfg.get("local_layer_ids")
     if isinstance(ids, list) and n:
         return ["sliding_attention" if i in ids else "full_attention" for i in range(n)]
+    pattern = cfg.get("hybrid_override_pattern")
+    labels = {"M": "mamba", "*": "full_attention", "E": "moe", "-": "mlp"}
+    if isinstance(pattern, str) and len(pattern) == n and all(c in labels for c in pattern):
+        return [labels[c] for c in pattern]
     return None
 
 
@@ -906,7 +969,7 @@ class _Builder:
         units = self.units(items)
         groups: dict[tuple, list[_Unit]] = defaultdict(list)
         for u in units.values():
-            d = decode_weight(u.params, self.qc, self.model_dtype)
+            d = decode_weight(u.params, self.qc, self.model_dtype, module=u.full)
             d["bias"] = "bias" in u.params
             d["note"] = _join(d["note"], _cross_check(d["fmt"], LINEAR, u.full, self.qc))
             u.extra = d
@@ -960,7 +1023,7 @@ class _Builder:
             return
         emb = [
             t for t, _, role in embed_items
-            if t.component == TEXT and role in ("embed_tokens", "embed", "wte", "word_embeddings", "tok_embeddings")
+            if t.component == TEXT and role in ("embed_tokens", "embeddings", "embed", "wte", "word_embeddings", "tok_embeddings")
         ]
         if not emb:
             self.notes.append(
@@ -1056,7 +1119,7 @@ class _Builder:
         notes: list[str] = []
         top_k = next((src[n] for n in ALIASES["num_experts_per_tok"] if src.get(n)), None)
         e_cfg = next((src[n] for n in ALIASES["num_experts"] if src.get(n)), None)
-        act = src.get("hidden_act", src.get("hidden_activation"))
+        act = src.get("hidden_act") or src.get("hidden_activation") or src.get("mlp_hidden_act")
         mtype = src.get("model_type") or self.cfg.get("model_type")
         if act is None and mtype in DEFAULT_ACTIVATION:
             act, why = DEFAULT_ACTIVATION[mtype]
@@ -1064,11 +1127,15 @@ class _Builder:
         if top_k is None:
             notes.append("top_k not in config")
         fmt, e, inter, hidden, group, fused, bias, sdt = UNKNOWN_FMT, None, None, None, None, False, False, None
+        gated = True
         if b["layout"] == "per_expert":
             gate = proj.get("gate_proj") or proj.get("w1")
             up = proj.get("up_proj") or proj.get("w3")
             down = proj.get("down_proj") or proj.get("w2")
-            if not (gate and up and down):
+            non_gated = not gate and up is not None and down is not None
+            if non_gated:
+                gated = False
+            elif not (gate and up and down):
                 notes.append(f"expert projections present: {sorted(proj)}")
             ref = gate or up or down or {}
             e = len(ref)
@@ -1127,6 +1194,11 @@ class _Builder:
         has_zp = any(
             "weight_zero_point" in ps or p.endswith("zero_point") for xs in proj.values() for ps in xs.values() for p in ps
         )
+        activation = ACTIVATIONS.get(act, act) if act else None
+        if not gated:
+            if activation == "relu2":
+                activation = "relu2_no_mul"
+            notes.append("non-gated MoE: up_proj/down_proj only; no gate/up multiply")
         geo = {
             "experts": e,
             "hidden": hidden,
@@ -1134,11 +1206,13 @@ class _Builder:
             "top_k": top_k,
             "layout": b["layout"],
             "fused_w13": fused,
-            "activation": ACTIVATIONS.get(act, act) if act else None,
+            "activation": activation,
             "group_size": group,
             "bias": bias,
             "scale_dtype": sdt,
         }
+        if not gated:
+            geo["gated"] = False
         if fmt in (INT4, INT8):
             geo["zero_point"] = self.zero_point(has_zp)
         if fmt == INT8:
@@ -1187,13 +1261,31 @@ class _Builder:
             mods.setdefault(m.group("mod"), {"inst": inst, "lin": {}, "parts": []})
             return m.group("mod"), m.group("rest")
 
+        def mamba_mod_of(name: str, inst: tuple, role: str) -> tuple[str, str] | None:
+            if not role.startswith("mamba."):
+                return None
+            m = MAMBA_MIXER.match(name)
+            if not m:
+                return None
+            mods.setdefault(
+                m.group("mod"), {"inst": inst, "lin": {}, "parts": [], "mamba": True}
+            )
+            return m.group("mod"), m.group("rest").removeprefix("mamba.")
+
         for full, u in lin_units.items():
-            r = mod_of(full, u.inst)
+            r = mamba_mod_of(full, u.inst, u.role)
+            if r is None:
+                r = mod_of(full, u.inst)
             if r:
                 mods[r[0]]["lin"][r[1].removesuffix(".linear")] = u
         left = []
         for t, m, role in parts:
-            r = mod_of(t.name, (t.component, t.stack, t.idx))
+            inst = (t.component, t.stack, t.idx)
+            r = mamba_mod_of(t.name, inst, role)
+            if r is not None:
+                mods[r[0]]["parts"].append((t, r[1]))
+                continue
+            r = mod_of(t.name, inst)
             if r:
                 mods[r[0]]["parts"].append((t, role))
             else:
@@ -1206,7 +1298,9 @@ class _Builder:
                 left.extend((t, None, role) for t, role in prt)
                 continue
             names = {role for _, role in prt}
-            if names & {"kda.q_conv1d", "kda.k_conv1d", "kda.v_conv1d", "kda.A_log"}:
+            if info.get("mamba"):
+                fam, geo, note = MAMBA, *self._mamba(inst, lin, prt)
+            elif names & {"kda.q_conv1d", "kda.k_conv1d", "kda.v_conv1d", "kda.A_log"}:
                 fam, geo, note = KDA, *self._kda(inst, lin, prt)
             elif any(k.startswith("in_proj") for k in lin) or names & {"conv1d.weight", "A_log", "dt_bias", "norm.weight"}:
                 fam, geo, note = GDN, *self._gdn(inst, lin, prt)
@@ -1233,7 +1327,7 @@ class _Builder:
             first = members[0][1]
             main = first["lin"].get("q_proj") or first["lin"].get("wq_du") or first["lin"].get("in_proj_qkv") or next(iter(first["lin"].values()), None)
             shape = (main.extra["n"], main.extra["k"]) if main is not None and main.extra.get("n") else tuple()
-            if fam == GDN:
+            if fam in (GDN, MAMBA):
                 conv = next((t for t, role in first["parts"] if role == "conv1d.weight"), None)
                 shape = conv.shape if conv is not None else shape
             elif fam == KDA:
@@ -1246,7 +1340,7 @@ class _Builder:
                 kva = first["lin"].get("kv_a_proj_with_mqa")
                 if kva is not None and kva.extra.get("n"):
                     shape = (kva.extra["n"], kva.extra["k"])
-            base = {GDN: "linear_attn", INKLING: "rel_attn", QSA: "qsa", ATTN: "attn", KDA: "kda", MLA: "mla"}[fam]
+            base = {GDN: "linear_attn", MAMBA: "mamba", INKLING: "rel_attn", QSA: "qsa", ATTN: "attn", KDA: "kda", MLA: "mla"}[fam]
             g = dict(geo)
             g["layers"] = len(members)
             names = [t.name for t, _ in first["parts"]][:2]
@@ -1254,7 +1348,7 @@ class _Builder:
                 Layer(
                     key=collapsed,
                     family=fam,
-                    role=_role(label, base) if fam not in (GDN, KDA) else base,
+                    role=_role(label, base) if fam not in (GDN, KDA, MAMBA) else base,
                     count=len(members),
                     calls_per_step=self.calls(insts),
                     shape=tuple(shape),
@@ -1448,6 +1542,58 @@ class _Builder:
             if iq is not None and ih and ikv and ihd and iq.extra["n"] != (ih + ikv) * ihd:
                 notes.append(f"index_qk_proj N={iq.extra['n']} is not (indexer heads + KV heads) x head_dim")
         return geo, _join(*notes)
+
+    def _mamba(self, inst, lin, prt) -> tuple[dict[str, Any], str | None]:
+        """NemotronH's Mamba2 geometry, cross-checked against its tensors."""
+        notes: list[str] = []
+        src = self.src_cfg(inst)
+        get = {role: t for t, role in prt}
+        conv = get.get("conv1d.weight")
+        norm = get.get("norm.weight")
+        a_log = get.get("A_log")
+        in_proj = lin.get("in_proj")
+        out_proj = lin.get("out_proj")
+        heads = a_log.shape[0] if a_log is not None and a_log.shape else src.get("mamba_num_heads")
+        head_dim = src.get("mamba_head_dim")
+        if head_dim is None and norm is not None and heads:
+            head_dim = norm.shape[0] // heads
+        intermediate = heads * head_dim if heads and head_dim else None
+        if intermediate is None and out_proj is not None:
+            intermediate = out_proj.extra.get("k")
+        hidden = None
+        if in_proj is not None:
+            hidden = in_proj.extra.get("k")
+        if hidden is None and out_proj is not None:
+            hidden = out_proj.extra.get("n")
+        if hidden is None:
+            hidden = src.get("hidden_size")
+        groups = src.get("n_groups", src.get("mamba_n_groups"))
+        state = src.get("ssm_state_size")
+        width = conv.shape[-1] if conv is not None and len(conv.shape) >= 3 else src.get("conv_kernel")
+        if heads is not None and src.get("mamba_num_heads") is not None and heads != src["mamba_num_heads"]:
+            notes.append(f"A_log gives {heads} heads, config says {src['mamba_num_heads']}")
+        if intermediate is not None and norm is not None and norm.shape[0] != intermediate:
+            notes.append(f"Mamba norm has {norm.shape[0]} channels, expected {intermediate}")
+        if conv is not None and intermediate is not None and groups and state:
+            expected = intermediate + 2 * groups * state
+            if conv.shape[0] != expected:
+                notes.append(f"conv1d has {conv.shape[0]} channels, expected {expected}")
+        if in_proj is None or out_proj is None:
+            notes.append("Mamba2 in_proj/out_proj missing")
+        return {
+            "hidden": hidden,
+            "intermediate": intermediate,
+            "num_heads": heads,
+            "head_dim": head_dim,
+            "num_groups": groups,
+            "state_size": state,
+            "conv_width": width,
+            "conv_channels": conv.shape[0] if conv is not None else None,
+            "in_proj": in_proj.extra.get("n") if in_proj is not None else None,
+            "out_proj": out_proj.extra.get("n") if out_proj is not None else None,
+            "skip": "D" in get,
+            "dt_bias": "dt_bias" in get,
+        }, _join(*notes)
 
     def _gdn(self, inst, lin, prt) -> tuple[dict[str, Any], str | None]:
         notes: list[str] = []
@@ -1886,12 +2032,12 @@ class _Builder:
         lin = self.linear_rows(kinds.get("linear", []))
         self.tied_head(kinds.get("embed", []))
         self.moe_rows(kinds.get("moe", []))
-        parts = (kinds.get("attn_part", []) + kinds.get("gdn_part", []) + kinds.get("qsa_part", [])
-                 + kinds.get("inkling_part", []) + kinds.get("kda_part", []))
+        parts = (kinds.get("attn_part", []) + kinds.get("gdn_part", []) + kinds.get("mamba_part", [])
+                 + kinds.get("qsa_part", []) + kinds.get("inkling_part", []) + kinds.get("kda_part", []))
         left = self.mixer_rows(lin, parts)
         self._inkling_linears()
-        if any(r.family in (GDN, KDA) for r in self.rows):
-            # the KV cache page is enlarged to the GDN / KDA state page on hybrids
+        if any(r.family in (GDN, MAMBA, KDA) for r in self.rows):
+            # the KV cache page is enlarged to the stateful-mixer page on hybrids
             for r in self.rows:
                 if r.family in (ATTN, QSA, MLA):
                     r.geometry["hybrid_gdn"] = True

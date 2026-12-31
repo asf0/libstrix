@@ -102,7 +102,7 @@ SHAPES = [
 @pytest.mark.parametrize("n,k", SHAPES)
 @pytest.mark.parametrize("m", [1, 2, 3, 5, 8])
 @pytest.mark.parametrize("group", [0, 128])
-def test_v2_matches_reference_and_wvsplitk(n, k, m, group):
+def test_v2_matches_reference(n, k, m, group):
     if group and k % group:
         pytest.skip("K not a multiple of the group")
     op = _op()
@@ -113,16 +113,13 @@ def test_v2_matches_reference_and_wvsplitk(n, k, m, group):
     torch.testing.assert_close(
         out.float() / ref.abs().amax(), ref / ref.abs().amax(), rtol=0, atol=3e-2
     )
-    base = _base(w, x, s, None, group)
-    if base is not None:
-        assert torch.equal(out, base), "v2 differs from the wvSplitK kernel"
 
 
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
 @pytest.mark.parametrize("group", [0, 32, 64, 128])
 @pytest.mark.parametrize("bias", [False, True])
 @pytest.mark.parametrize("m", [1, 4, 7])
-def test_v2_dtypes_groups_bias_bitwise(dtype, group, bias, m):
+def test_v2_dtypes_groups_bias(dtype, group, bias, m):
     op = _op()
     n, k = 1288, 3072  # ragged for 4-row tiles of 8 waves; K % 1024 == 0
     w, x, s, b = _case(n, k, m, group, dtype, pad=128, bias=bias, seed=m)
@@ -131,9 +128,6 @@ def test_v2_dtypes_groups_bias_bitwise(dtype, group, bias, m):
     torch.testing.assert_close(
         out.float() / ref.abs().amax(), ref / ref.abs().amax(), rtol=0, atol=3e-2
     )
-    base = _base(w, x, s, b, group)
-    if base is not None:
-        assert torch.equal(out, base)
 
 
 # Chunk-staged activations (rows x K x 2 bytes over 64 KiB): Qwen3.8-27B INT8
@@ -142,7 +136,7 @@ def test_v2_dtypes_groups_bias_bitwise(dtype, group, bias, m):
 @pytest.mark.parametrize("m", [2, 5, 7, 8])
 @pytest.mark.parametrize("group", [0, 64, 128])
 @pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
-def test_v2_chunked_bitwise(n, k, m, group, dtype):
+def test_v2_chunked(n, k, m, group, dtype):
     op = _op()
     w, x, s, b = _case(n, k, m, group, dtype, pad=128 if k % 1024 == 0 else 0,
                        bias=(m == 5), seed=n + m)
@@ -151,9 +145,53 @@ def test_v2_chunked_bitwise(n, k, m, group, dtype):
     torch.testing.assert_close(
         out.float() / ref.abs().amax(), ref / ref.abs().amax(), rtol=0, atol=3e-2
     )
-    base = _base(w, x, s, b, group)
-    if base is not None:
-        assert torch.equal(out, base)
+
+
+def _require_base(w, x, s, bias, group):
+    base = _base(w, x, s, bias, group)
+    if base is None:
+        pytest.skip("built without STRIX_W8S_LEGACY (wvSplitK oracle omitted)")
+    return base
+
+
+@pytest.mark.parametrize("n,k", SHAPES)
+@pytest.mark.parametrize("m", [1, 2, 3, 5, 8])
+@pytest.mark.parametrize("group", [0, 128])
+def test_v2_matches_wvsplitk_bitwise(n, k, m, group):
+    if group and k % group:
+        pytest.skip("K not a multiple of the group")
+    op = _op()
+    pad = 128 if k % 1024 == 0 else 0
+    w, x, s, _ = _case(n, k, m, group, torch.bfloat16, pad=pad)
+    base = _require_base(w, x, s, None, group)
+    out = op(w, x, s, None, _cu(), group)
+    assert torch.equal(out, base), "v2 differs from the wvSplitK kernel"
+
+
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+@pytest.mark.parametrize("group", [0, 32, 64, 128])
+@pytest.mark.parametrize("bias", [False, True])
+@pytest.mark.parametrize("m", [1, 4, 7])
+def test_v2_dtypes_groups_bias_wvsplitk_bitwise(dtype, group, bias, m):
+    op = _op()
+    n, k = 1288, 3072
+    w, x, s, b = _case(n, k, m, group, dtype, pad=128, bias=bias, seed=m)
+    base = _require_base(w, x, s, b, group)
+    out = op(w, x, s, b, _cu(), group)
+    assert torch.equal(out, base)
+
+
+@pytest.mark.parametrize("n,k", [(1544, 5120), (1000, 6144), (777, 17408)])
+@pytest.mark.parametrize("m", [2, 5, 7, 8])
+@pytest.mark.parametrize("group", [0, 64, 128])
+@pytest.mark.parametrize("dtype", [torch.bfloat16, torch.float16])
+def test_v2_chunked_wvsplitk_bitwise(n, k, m, group, dtype):
+    op = _op()
+    w, x, s, b = _case(n, k, m, group, dtype, pad=128 if k % 1024 == 0 else 0,
+                       bias=(m == 5), seed=n + m)
+    base = _require_base(w, x, s, b, group)
+    out = op(w, x, s, b, _cu(), group)
+    assert torch.equal(out, base)
 
 
 @pytest.mark.skipif(not _has_v2(), reason="op without the v2 kernel's configs")

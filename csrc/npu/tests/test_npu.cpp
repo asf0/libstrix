@@ -1150,7 +1150,7 @@ TEST(chain_geometry_and_validation) {
   validate_program(p, Shape::GdnIn, 8192);
   Program q = p;
   q.a_bytes = 8192ull * 2880;
-  CHECK_THROWS(validate_program(q, Shape::GdnIn, 8192), "chain_steps(rows) * 12288");
+  CHECK_THROWS(validate_program(q, Shape::GdnIn, 8192), "chain_steps(rows, k) * 12288");
   q = p, q.c_type = static_cast<CType>(0);
   CHECK_THROWS(validate_program(q, Shape::GdnIn, 8192), "not a chain program");
   q = p, q.c_offset[3] += 2;
@@ -1238,9 +1238,15 @@ TEST(builtin_provider) {
   CHECK_EQ(p.shift, 0u);
   provider->request_shift(Shape::GdnIn, 9);
   Program p9 = provider->load(Shape::GdnIn, 256);
-  CHECK(p9.shift == 9 && p9.pdi != p.pdi && p9.streams[0] == p.streams[0]);
-  Program q = provider->load(Shape::QsaIn, 256);  // same PDI as GdnIn at shift 0: one context for both
+  // Shift and row count live in the per-command transaction stream so one PDI
+  // (one hardware context) serves every shape, shift, and row count.
+  CHECK(p9.shift == 9 && p9.pdi == p.pdi && p9.streams[0] != p.streams[0]);
+  Program p16 = provider->load(Shape::GdnIn, 16);
+  Program p4096 = provider->load(Shape::GdnIn, 4096);
+  CHECK(p16.pdi == p.pdi && p4096.pdi == p.pdi && p16.streams[0] != p4096.streams[0]);
+  Program q = provider->load(Shape::QsaIn, 256);  // same PDI as GdnIn: one context for both
   CHECK(q.pitch == 14400 && q.pdi == p.pdi && q.streams[0] != p.streams[0]);
+  CHECK(provider->shared_pdi());
   CHECK_THROWS(provider->request_shift(Shape::QsaIn, 40), "outside 0..31");
   // The same bytes as building it directly.
   if (!elf_dir().empty()) {
@@ -1444,6 +1450,369 @@ TEST(c_api_v2) {
   CHECK_EQ(strix_npu_ref_epilogue(c16, 1, 2, 2, 1, as, bs, out), 0);
   CHECK(bf16_to_f32(out[0]) == 12.0f && bf16_to_f32(out[1]) == -10.0f);
   CHECK_EQ(strix_npu_ref_epilogue(c16, 1, 2, 3, 1, as, bs, out), -1);
+}
+
+// ---- Stage 3B Component 1: reusable Command/Chain & grouped MoE ------------------
+
+TEST(command_and_chain_update) {
+  FakeSys sys;
+  {
+    Device dev(sys);
+    dev.map_heap();
+    Bo s0 = dev.dev_bo(std::vector<std::uint8_t>(64, 1));
+    Bo s1 = dev.dev_bo(std::vector<std::uint8_t>(128, 2));
+    Bo a0 = dev.shmem_bo(8192);
+    Bo a1 = dev.shmem_bo(8192);
+    Bo empty;
+
+    Command c0(dev), c1(dev);
+    Chain ch(dev);
+    const std::size_t bos_after_alloc = sys.live_bos();
+    const std::uint32_t c0_handle = c0.bo().handle();
+    const std::uint32_t ch_handle = ch.bo().handle();
+
+    // Validation errors leave BO count untouched.
+    const ArgRef bad_off[1] = {{&a0, 8193}};
+    CHECK_THROWS(c0.update(s0, bad_off), "outside its BO");
+    const ArgRef bad_null[1] = {{nullptr, 0}};
+    CHECK_THROWS(c0.update(s0, bad_null), "empty");
+    const ArgRef bad_empty[1] = {{&empty, 0}};
+    CHECK_THROWS(c0.update(s0, bad_empty), "empty");
+    CHECK_THROWS(c0.update(empty, {}), "stream BO is empty");
+    const ArgRef six[6] = {{&a0, 0}, {&a0, 0}, {&a0, 0}, {&a0, 0}, {&a0, 0}, {&a0, 0}};
+    CHECK_THROWS(c0.update(s0, six), "at most five");
+    CHECK_THROWS(ch.update({}), "1..36");
+    std::vector<const Command*> too_many(kMaxChainCommands + 1, &c0);
+    CHECK_THROWS(ch.update(too_many), "1..36");
+    const Command* null_cmd[1] = {nullptr};
+    CHECK_THROWS(ch.update(null_cmd), "null or empty command");
+
+    // First in-place update: 2 commands.
+    const ArgRef args0[3] = {{&a0, 0}, {&a1, 1024}, {&a0, 4096}};
+    const ArgRef args1[2] = {{&a1, 0}, {&a0, 2048}};
+    c0.update(s0, args0);
+    c1.update(s1, args1);
+    const Command* list2[2] = {&c0, &c1};
+    ch.update(list2);
+    CHECK_EQ(sys.live_bos(), bos_after_alloc);  // zero new BOs
+    CHECK_EQ(c0.bo().handle(), c0_handle);
+    CHECK_EQ(ch.bo().handle(), ch_handle);
+    CHECK_EQ(ch.size(), 2u);
+    CHECK(c0.handles() == (std::vector<std::uint32_t>{s0.handle(), a0.handle(), a1.handle(), a0.handle()}));
+    CHECK(ch.handles() == (std::vector<std::uint32_t>{s0.handle(), a0.handle(), a1.handle(), s1.handle()}));
+    {
+      const StartCuWords w = c0.words();
+      CHECK_EQ(w[4], static_cast<std::uint32_t>(s0.xdna_addr()));
+      CHECK_EQ(w[6], 64u);
+      const std::uint64_t arg1 = w[9] | (std::uint64_t{w[10]} << 32);
+      CHECK_EQ(arg1, a1.dev_addr() + 1024);
+    }
+
+    // Second in-place update: shrink chain to 1 command with different stream & args.
+    const ArgRef args0_new[1] = {{&a1, 512}};
+    c0.update(s1, args0_new);
+    const Command* list1[1] = {&c0};
+    ch.update(list1);
+    CHECK_EQ(sys.live_bos(), bos_after_alloc);
+    CHECK_EQ(ch.size(), 1u);
+    CHECK(c0.handles() == (std::vector<std::uint32_t>{s1.handle(), a1.handle()}));
+    CHECK(ch.handles() == (std::vector<std::uint32_t>{s1.handle(), a1.handle()}));
+    {
+      const StartCuWords w = c0.words();
+      CHECK_EQ(w[4], static_cast<std::uint32_t>(s1.xdna_addr()));
+      CHECK_EQ(w[6], 128u);
+      const std::uint64_t arg0 = w[7] | (std::uint64_t{w[8]} << 32);
+      const std::uint64_t arg1 = w[9] | (std::uint64_t{w[10]} << 32);
+      CHECK_EQ(arg0, a1.dev_addr() + 512);
+      CHECK_EQ(arg1, 0u);  // stale arg cleared
+      const auto cw = ch.words();
+      CHECK_EQ(cw.size(), 9u);
+      CHECK_EQ(cw[1], 1u);
+      CHECK_EQ(cw[7], c0.bo().handle());
+    }
+  }
+  CHECK_EQ(sys.live_bos(), 0u);
+}
+
+TEST(builder_moe_validation) {
+  Builder b(256);
+  const auto w1024 = weight(1024);
+  const auto w2048 = weight(2048);
+  CHECK_THROWS(b.add_moe_expert(0, 0, w1024.data(), 0), "1..16800");
+  CHECK_THROWS(b.add_moe_expert(0, 0, w1024.data(), 16801), "1..16800");
+  b.add_moe_expert(0, 0, w1024.data(), 1024);
+  CHECK_THROWS(b.add_moe_expert(0, 0, w1024.data(), 1024), "already in the builder");
+  CHECK_THROWS(b.add_moe_expert(0, 1, w2048.data(), 2048), "differs from group's 1024");
+  // i8 expert in same group must also match n_live and be unique.
+  const auto codes = random_codes(1024 * kK, 42);
+  const std::vector<float> scales(1024, 0.25f);
+  CHECK_THROWS(b.add_moe_expert_i8(0, 0, codes.data(), scales.data(), 1024), "already in the builder");
+  CHECK_THROWS(b.add_moe_expert_i8(0, 1, codes.data(), scales.data(), 512), "differs from group's 1024");
+  b.add_moe_expert_i8(0, 1, codes.data(), scales.data(), 1024);
+  // Another group can have a different n_live.
+  b.add_moe_expert(1, 0, w2048.data(), 2048);
+  CHECK_EQ(b.moe_experts().size(), 3u);
+
+  CHECK_THROWS(b.set_moe_shift(-2), "not in -1..31");
+  CHECK_THROWS(b.set_moe_shift(32), "not in -1..31");
+  std::uint64_t max_l1 = 0;
+  for (const auto& e : b.moe_experts()) max_l1 = std::max(max_l1, e.weight.max_column_l1);
+  CHECK_EQ(b.moe_shift(), shift_for(127 * max_l1));
+  b.set_moe_shift(8);
+  CHECK_EQ(b.moe_shift(), 8u);
+  b.set_moe_shift(-1);
+  CHECK_EQ(b.moe_shift(), shift_for(127 * max_l1));
+
+  b.set_moe_arenas(4u << 20, 8u << 20);
+  CHECK_EQ(b.moe_min_a_bytes(), 4u << 20);
+  CHECK_EQ(b.moe_min_c_bytes(), 8u << 20);
+
+  // Non-contiguous expert indices are rejected at Runtime::open.
+  Fixture f;
+  f.provider->all = true;
+  Builder bad(64);
+  bad.add_moe_expert(0, 0, w1024.data(), 1024);
+  bad.add_moe_expert(0, 2, w1024.data(), 1024);
+  CHECK_THROWS(Runtime::open(std::move(bad), f.gpu, f.sys, f.provider, 1, f.options),
+               "experts must be contiguous 0..1");
+}
+
+TEST(runtime_moe_only_and_grouped_kick) {
+  // MoE-only runtime (no dense layers): contexts_[0] and c_arena[0] still exist,
+  // set_moe_arenas sizes them, and multi-chunk (>36 cmds) kick_grouped works.
+  Fixture f;
+  f.provider->all = true;
+  Builder b(64);
+  const std::size_t E = 4;
+  const std::size_t n_live = 2048;  // 2 panels, pitch = 2400
+  const auto w0 = weight(n_live);
+  std::vector<std::int8_t> codes_e1 = random_codes(n_live * kK, 101);
+  std::vector<float> scales_e1(n_live, 0.5f);
+  // Add out of order to verify sorting by expert index.
+  b.add_moe_expert(7, 2, w0.data(), n_live);
+  b.add_moe_expert(7, 0, w0.data(), n_live);
+  b.add_moe_expert(7, 3, w0.data(), n_live);
+  b.add_moe_expert_i8(7, 1, codes_e1.data(), scales_e1.data(), n_live);
+  b.set_moe_shift(6);
+  // Ensure arenas are big enough for 50 items of 16 rows each.
+  const std::uint64_t a_item = chain_a_bytes(16);
+  const std::uint64_t c_item = 16ull * 2400 * 2;
+  const std::size_t min_a = 60 * a_item;
+  const std::size_t min_c = 60 * c_item;
+  b.set_moe_arenas(min_a, min_c);
+
+  f.rt = Runtime::open(std::move(b), f.gpu, f.sys, f.provider, 1, f.options);
+  Runtime& rt = *f.rt;
+
+  CHECK_EQ(f.sys.live_ctxs(), 1u);
+  CHECK(rt.a_arena(0).len >= min_a);
+  CHECK(rt.c_arena(0, Shape::GdnIn).len >= min_c);
+  CHECK_EQ(rt.moe_experts(7), E);
+  CHECK_EQ(rt.moe_panels(7), 2u);
+  CHECK_EQ(rt.moe_pitch(7), 2400u);
+  CHECK_EQ(rt.moe_shift(), 6u);
+  CHECK_EQ(rt.moe_pinned_bytes(), E * 2u * kChainPanelBytes);
+  CHECK_THROWS(rt.moe_experts(99), "not resident");
+
+  const std::vector<float>& sc = rt.moe_scales(7);
+  CHECK_EQ(sc.size(), E * 2400u);
+  CHECK(sc[0] > 0.0f && sc[n_live - 1] > 0.0f && sc[n_live] == 0.0f && sc[2399] == 0.0f);
+  CHECK(sc[2400 + 0] == 0.5f && sc[2400 + n_live - 1] == 0.5f && sc[2400 + n_live] == 0.0f);
+
+  // Verify the single contiguous SHMEM BO holds all E * panels packed bytes.
+  std::size_t moe_bos = 0;
+  const std::uint8_t* moe_bo_host = nullptr;
+  for (const auto& [h, bo] : f.sys.bos) {
+    if (bo.type == AMDXDNA_BO_SHMEM && !bo.userptr && bo.size == E * 2u * kChainPanelBytes) {
+      ++moe_bos;
+      moe_bo_host = bo.host;
+    }
+  }
+  CHECK_EQ(moe_bos, 1u);
+  CHECK(moe_bo_host != nullptr);
+  const auto packed_e1 = pack_chain_layer(quantized_weight_from_i8(codes_e1.data(), scales_e1.data(), n_live), 2);
+  CHECK(std::memcmp(moe_bo_host + (1 * 2 + 0) * kChainPanelBytes, packed_e1[0].data(), kChainPanelBytes) == 0);
+  CHECK(std::memcmp(moe_bo_host + (1 * 2 + 1) * kChainPanelBytes, packed_e1[1].data(), kChainPanelBytes) == 0);
+
+  // Error checks on kick_grouped.
+  CHECK_THROWS(rt.kick_grouped(99, 0, {{0, 16, 0, 0}}, stream(1)), "not resident");
+  CHECK_THROWS(rt.kick_grouped(7, 2, {{0, 16, 0, 0}}, stream(1)), "no bank");
+  CHECK_THROWS(rt.kick_grouped(7, 0, {}, stream(1)), "must not be empty");
+  CHECK_THROWS(rt.kick_grouped(7, 0, {{4, 16, 0, 0}}, stream(1)), "out of range");
+  CHECK_THROWS(rt.kick_grouped(7, 0, {{0, 0, 0, 0}}, stream(1)), "multiple of 16");
+  CHECK_THROWS(rt.kick_grouped(7, 0, {{0, 24, 0, 0}}, stream(1)), "multiple of 16");
+  CHECK_THROWS(rt.kick_grouped(7, 0, {{0, 16, rt.a_arena(0).len, 0}}, stream(1)), "outside the A arena");
+  CHECK_THROWS(rt.kick_grouped(7, 0, {{0, 16, 0, rt.c_arena(0, Shape::GdnIn).len}}, stream(1)), "outside the C arena");
+  std::vector<GroupedItem> too_many(73, GroupedItem{0, 16, 0, 0});  // 73 * 2 = 146 > 144
+  CHECK_THROWS(rt.kick_grouped(7, 0, too_many, stream(1)), "exceeds kMaxGroupedCommands");
+
+  // Multi-chunk kick: 50 items * 2 panels = 100 commands -> 3 chunks (36, 36, 28).
+  std::vector<GroupedItem> items;
+  for (std::uint32_t i = 0; i < 50; ++i) {
+    items.push_back({i % 4, 16, i * a_item, i * c_item});
+  }
+  const std::uint32_t seq1 = rt.kick_grouped(7, 0, items, stream(1));
+  CHECK_EQ(seq1, 1u);
+  rt.wait_host(0, seq1);
+  CHECK_EQ(f.done_word(0), 1u);
+  CHECK_EQ(f.sys.submitted(), 3u);
+  CHECK_EQ(f.sys.submission(0).words[1], 36u);
+  CHECK_EQ(f.sys.submission(1).words[1], 36u);
+  CHECK_EQ(f.sys.submission(2).words[1], 28u);
+  CHECK_EQ(f.sys.submission(0).ctx, 1u);
+  CHECK_EQ(f.sys.submission(1).ctx, 1u);
+  CHECK_EQ(f.sys.submission(2).ctx, 1u);
+
+  // Spot-check command 0 (item 0, panel 0) and command 73 (chunk 2 cmd 1 = item 36, panel 1).
+  const ArenaView a_view = rt.a_arena(0), c_view = rt.c_arena(0, Shape::GdnIn);
+  {
+    const FakeSubmission sub0 = f.sys.submission(0);
+    std::uint32_t cw[17];
+    std::memcpy(cw, f.sys.bos[sub0.words[7]].host, sizeof(cw));
+    auto u64 = [&](int i) { return cw[i] | (std::uint64_t{cw[i + 1]} << 32); };
+    CHECK_EQ(u64(7), reinterpret_cast<std::uint64_t>(a_view.host));
+    CHECK_EQ(u64(9), reinterpret_cast<std::uint64_t>(moe_bo_host));
+    CHECK_EQ(u64(11), reinterpret_cast<std::uint64_t>(c_view.host));
+  }
+  {
+    const FakeSubmission sub2 = f.sys.submission(2);
+    // Chunk 2 command index 1 is global command 72 + 1 = 73 -> item 36 (expert 0), panel 1.
+    std::uint32_t cw[17];
+    std::memcpy(cw, f.sys.bos[sub2.words[7 + 2 * 1]].host, sizeof(cw));
+    auto u64 = [&](int i) { return cw[i] | (std::uint64_t{cw[i + 1]} << 32); };
+    CHECK_EQ(u64(7), reinterpret_cast<std::uint64_t>(a_view.host) + 36 * a_item);
+    CHECK_EQ(u64(9), reinterpret_cast<std::uint64_t>(moe_bo_host) + (0 * 2 + 1) * kChainPanelBytes);
+    CHECK_EQ(u64(11), reinterpret_cast<std::uint64_t>(c_view.host) + 36 * c_item + 2400);
+  }
+  rt.retire(0, seq1, stream(1));
+
+  // Second kick with cached stream allocates ZERO new DRM BOs.
+  const std::size_t bos_cached = f.sys.live_bos();
+  const std::uint32_t seq2 = rt.kick_grouped(7, 0, items, stream(1));
+  rt.wait_host(0, seq2);
+  CHECK_EQ(f.sys.live_bos(), bos_cached);
+  CHECK_EQ(f.sys.submitted(), 6u);
+  rt.retire(0, seq2, stream(1));
+
+  // Inject an error on the middle chunk (submission 7 of {6, 7, 8}) and verify
+  // collect() catches it, clear_error() forgives it, and the next grouped kick
+  // runs recovery full stream on command 0.
+  {
+    std::lock_guard lock(f.sys.mu);
+    f.sys.error_at.insert(7);
+  }
+  const std::uint32_t seq3 = rt.kick_grouped(7, 0, items, stream(1));
+  CHECK_THROWS(rt.wait_host(0, seq3), "ERT state 5 at command 2");
+  CHECK_THROWS(rt.retire(0, seq3, stream(1)), "ERT state 5");
+  rt.clear_error();
+  const std::uint32_t seq4 = rt.kick_grouped(7, 0, {{0, 16, 0, 0}}, stream(1));
+  rt.wait_host(0, seq4);
+  CHECK_EQ(first_stream_bytes(f.sys, 9), std::strlen("full-gdn_in-16!"));
+  CHECK_EQ(rt.counters().full_chains, 1u);
+  rt.retire(0, seq4, stream(1));
+  rt.close();
+  CHECK_EQ(f.sys.live_bos(), 0u);
+}
+
+TEST(runtime_dense_and_moe_zero_context_switches) {
+  // Alternating dense kick() and grouped kick_grouped() share contexts_[0] with
+  // zero context switches.
+  Fixture f;
+  f.provider->all = true;
+  Builder b(128);
+  const auto wd = weight(1200);
+  const auto wm = weight(1024);
+  b.add_layer(0, Shape::GdnIn, wd.data(), 1200);
+  b.add_moe_expert(0, 0, wm.data(), 1024);
+  b.add_moe_expert(0, 1, wm.data(), 1024);
+  b.set_moe_arenas(chain_a_bytes(16) + chain_a_bytes(32), 48ull * 1200 * 2);
+  f.rt = Runtime::open(std::move(b), f.gpu, f.sys, f.provider, 2, f.options);
+  Runtime& rt = *f.rt;
+  CHECK_EQ(f.sys.live_ctxs(), 1u);
+
+  for (int iter = 0; iter < 3; ++iter) {
+    const std::size_t bank = static_cast<std::size_t>(iter % 2);
+    rt.prepare_bank(bank, stream(1));
+    const std::uint32_t sd = rt.kick(0, Shape::GdnIn, bank, 128, stream(1));
+    rt.wait_host(bank, sd);
+    rt.retire(bank, sd, stream(1));
+
+    rt.prepare_bank(bank, stream(1));
+    const std::uint32_t sm = rt.kick_grouped(0, bank, {{0, 16, 0, 0}, {1, 32, chain_a_bytes(16), 16ull * 1200 * 2}},
+                                             stream(1));
+    rt.wait_host(bank, sm);
+    rt.retire(bank, sm, stream(1));
+  }
+  CHECK_EQ(rt.counters().context_switches, 0u);
+  CHECK_EQ(f.sys.live_ctxs(), 1u);
+  rt.close();
+  CHECK_EQ(f.sys.live_bos(), 0u);
+
+  // Also test with BuiltinProvider (real gemm::build_lean_stream) when ELFs are available.
+  if (builtin_available()) {
+    FakeSys bsys;
+    auto bgpu = std::make_shared<FakeGpu>();
+    std::shared_ptr<ProgramProvider> bprov = make_builtin_provider();
+    Options bopt;
+    bopt.watchdog = std::chrono::seconds(3);
+    Builder bb(128);
+    bb.add_layer(0, Shape::GdnIn, wd.data(), 1200);
+    bb.add_moe_expert(0, 0, wm.data(), 1024);
+    bb.add_moe_expert(0, 1, wm.data(), 1024);
+    bb.set_moe_shift(7);
+    bb.set_moe_arenas(chain_a_bytes(16) + chain_a_bytes(48), 64ull * 1200 * 2);
+    auto brt = Runtime::open(std::move(bb), bgpu, bsys, bprov, 1, bopt);
+    CHECK_EQ(bsys.live_ctxs(), 1u);
+    const std::uint32_t sd = brt->kick(0, Shape::GdnIn, 0, 128, stream(1));
+    brt->wait_host(0, sd);
+    brt->retire(0, sd, stream(1));
+    const std::uint32_t sm = brt->kick_grouped(0, 0, {{0, 16, 0, 0}, {1, 48, chain_a_bytes(16), 16ull * 1200 * 2}},
+                                               stream(1));
+    brt->wait_host(0, sm);
+    brt->retire(0, sm, stream(1));
+    CHECK_EQ(brt->counters().context_switches, 0u);
+    CHECK_EQ(bsys.live_ctxs(), 1u);
+    // Verify submission 1 (same K as submission 0) uses the compact fast-lean stream.
+    gemm::Shape s16;
+    s16.rows = 16, s16.pitch = 1200, s16.shift = 7;
+    CHECK_EQ(first_stream_bytes(bsys, 1), gemm::build_lean_stream(s16, false).size());
+    brt->close();
+    CHECK_EQ(bsys.live_bos(), 0u);
+
+    // Per-layer auto shift on BuiltinProvider: a narrow K=512 layer alongside
+    // K=2048 gets its own tighter shift (2 bits lower for constant weights),
+    // while an explicit set_shift overrides both.
+    {
+      FakeSys psys;
+      auto pgpu = std::make_shared<FakeGpu>();
+      Builder b(128, 2048);
+      const std::vector<std::uint16_t> w2048(16 * 2048, 0x3F80u);
+      const std::vector<std::uint16_t> w512(16 * 512, 0x3F80u);
+      b.add_layer_k(0, Shape::GdnIn, w2048.data(), 16, 2048);
+      b.add_layer_k(1, Shape::GdnIn, w512.data(), 16, 512);
+      auto prt = Runtime::open(std::move(b), pgpu, psys, make_builtin_provider(), 1, bopt);
+      const std::uint32_t s2048 = prt->layer_shift(0, Shape::GdnIn);
+      const std::uint32_t s512 = prt->layer_shift(1, Shape::GdnIn);
+      CHECK_EQ(s2048, shift_for(127ull * 127ull * 2048ull));
+      CHECK_EQ(s512, shift_for(127ull * 127ull * 512ull));
+      CHECK_EQ(s2048 - s512, 2u);
+      prt->close();
+    }
+    {
+      FakeSys psys;
+      auto pgpu = std::make_shared<FakeGpu>();
+      Builder b(128, 2048);
+      const std::vector<std::uint16_t> w2048(16 * 2048, 0x3F80u);
+      const std::vector<std::uint16_t> w512(16 * 512, 0x3F80u);
+      b.add_layer_k(0, Shape::GdnIn, w2048.data(), 16, 2048);
+      b.add_layer_k(1, Shape::GdnIn, w512.data(), 16, 512);
+      b.set_shift(Shape::GdnIn, 9);
+      auto prt = Runtime::open(std::move(b), pgpu, psys, make_builtin_provider(), 1, bopt);
+      CHECK_EQ(prt->layer_shift(0, Shape::GdnIn), 9u);
+      CHECK_EQ(prt->layer_shift(1, Shape::GdnIn), 9u);
+      prt->close();
+    }
+  }
 }
 
 }  // namespace

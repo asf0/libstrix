@@ -744,3 +744,107 @@ def test_raon_served_path_gates(monkeypatch):
     assert "head 128" in raon._kda_decode_op(raon._Kda(2, 64, 64, 4, -5.0, True), 1)[1]
     got, why = raon._mla_decode_plugin(mla, 4)
     assert got is None and why.startswith("mla_decode: latent_dim=64")
+
+
+def test_nemotron_h_hybrid_inventory(tmp_path):
+    """NemotronH's backbone layout: Mamba2, non-gated MoE and attention."""
+    hidden, heads, kv, head_dim = 256, 4, 1, 64
+    mamba_heads, mamba_head_dim, n_groups, state = 4, 64, 2, 16
+    mamba_intermediate = mamba_heads * mamba_head_dim
+    conv_channels = mamba_intermediate + 2 * n_groups * state
+    in_proj_n = 2 * 128 + 2 * mamba_intermediate + 2 * n_groups * state + mamba_heads
+    experts, moe_intermediate, shared_intermediate = 4, 128, 256
+    cfg = {
+        "architectures": ["NemotronHForCausalLM"],
+        "model_type": "nemotron_h",
+        "hidden_size": hidden,
+        "num_hidden_layers": 3,
+        "num_attention_heads": heads,
+        "num_key_value_heads": kv,
+        "head_dim": head_dim,
+        "intermediate_size": 128,
+        "moe_intermediate_size": moe_intermediate,
+        "moe_shared_expert_intermediate_size": shared_intermediate,
+        "n_routed_experts": experts,
+        "n_shared_experts": 1,
+        "num_experts_per_tok": 2,
+        "n_group": 1,
+        "n_groups": n_groups,
+        "topk_group": 1,
+        "mamba_num_heads": mamba_heads,
+        "mamba_head_dim": mamba_head_dim,
+        "ssm_state_size": state,
+        "conv_kernel": 4,
+        "mlp_hidden_act": "relu2",
+        "hybrid_override_pattern": "ME*",
+        "vocab_size": 1000,
+        "torch_dtype": "bfloat16",
+        "tie_word_embeddings": False,
+    }
+    t = {
+        "backbone.embeddings.weight": ("BF16", (1000, hidden)),
+        "backbone.norm_f.weight": ("BF16", (hidden,)),
+        "lm_head.weight": ("BF16", (1000, hidden)),
+    }
+    for i, kind in enumerate("ME*"):
+        p = f"backbone.layers.{i}"
+        t[f"{p}.norm.weight"] = ("BF16", (hidden,))
+        if kind == "M":
+            t.update({
+                f"{p}.mixer.in_proj.weight": ("BF16", (in_proj_n, hidden)),
+                f"{p}.mixer.out_proj.weight": ("BF16", (hidden, mamba_intermediate)),
+                f"{p}.mixer.conv1d.weight": ("BF16", (conv_channels, 1, 4)),
+                f"{p}.mixer.conv1d.bias": ("BF16", (conv_channels,)),
+                f"{p}.mixer.norm.weight": ("BF16", (mamba_intermediate,)),
+                f"{p}.mixer.A_log": ("BF16", (mamba_heads,)),
+                f"{p}.mixer.D": ("BF16", (mamba_heads,)),
+                f"{p}.mixer.dt_bias": ("BF16", (mamba_heads,)),
+            })
+        elif kind == "E":
+            t.update({
+                f"{p}.mixer.gate.weight": ("BF16", (experts, hidden)),
+                f"{p}.mixer.gate.e_score_correction_bias": ("F32", (experts,)),
+                f"{p}.mixer.shared_experts.up_proj.weight": ("BF16", (shared_intermediate, hidden)),
+                f"{p}.mixer.shared_experts.down_proj.weight": ("BF16", (hidden, shared_intermediate)),
+            })
+            for e in range(experts):
+                t[f"{p}.mixer.experts.{e}.up_proj.weight"] = ("BF16", (moe_intermediate, hidden))
+                t[f"{p}.mixer.experts.{e}.down_proj.weight"] = ("BF16", (hidden, moe_intermediate))
+        else:
+            t.update({
+                f"{p}.mixer.q_proj.weight": ("BF16", (heads * head_dim, hidden)),
+                f"{p}.mixer.k_proj.weight": ("BF16", (kv * head_dim, hidden)),
+                f"{p}.mixer.v_proj.weight": ("BF16", (kv * head_dim, hidden)),
+                f"{p}.mixer.o_proj.weight": ("BF16", (hidden, heads * head_dim)),
+            })
+    inv = inventory.load(write_ckpt(tmp_path / "nemotron-h", cfg, t))
+    assert not inv.by_family(schema.UNCLASSIFIED), [r.key for r in inv.by_family(schema.UNCLASSIFIED)]
+
+    mamba = row(inv, "backbone.layers.N.mixer@mamba")
+    assert mamba.family == schema.MAMBA and mamba.count == 1
+    g = mamba.geometry
+    assert (g["hidden"], g["intermediate"], g["num_heads"], g["head_dim"]) == (256, 256, 4, 64)
+    assert (g["num_groups"], g["state_size"], g["conv_width"], g["conv_channels"]) == (2, 16, 4, 320)
+    assert g["in_proj"] == in_proj_n and g["skip"] and g["dt_bias"]
+    assert row(inv, "backbone.layers.N.mixer.in_proj").role == "mamba.in_proj"
+    assert row(inv, "backbone.embeddings").family == schema.EMBED
+
+    moe = row(inv, "backbone.layers.N.mixer.experts")
+    assert moe.family == schema.MOE and moe.geometry["experts"] == 4
+    assert moe.geometry["top_k"] == 2 and moe.geometry["gated"] is False
+    assert moe.geometry["activation"] == "relu2_no_mul"
+    assert not any(r.role == "router" for r in inv.layers)
+
+    attn = row(inv, "backbone.layers.N.mixer@full_attention")
+    assert attn.family == schema.ATTN and attn.count == 1
+    assert (attn.geometry["num_heads"], attn.geometry["num_kv_heads"], attn.geometry["gqa"]) == (4, 1, 4)
+    assert attn.geometry["head_dim"] == head_dim and attn.geometry["hybrid_gdn"] is True
+
+    from arch import coverage
+    env = coverage._Env(inv)
+    assert env.ready
+    moe_v = coverage._moe(moe, env)
+    assert all(v.backend == schema.HIP and v.kernel == "moe_gemm_bf16" for v in moe_v)
+    mamba_v = coverage._mamba(mamba, env)
+    assert all(v.backend == schema.HIP for v in mamba_v)
+    assert {v.kernel for v in mamba_v} == {"mamba_selective_scan_update", "mamba_chunk_scan"}

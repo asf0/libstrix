@@ -2336,7 +2336,9 @@ def _wrap_wide_residual_read_norm(orig):
 
 def _wrap_decoder_layer_forward(gdp_cls, latent_moe_cls):
     from .abliteration import (
+        has_bound_attn_projection,
         has_bound_projection,
+        project_post_attn,
         project_post_layer,
         validate_residual_dtype,
     )
@@ -2370,7 +2372,7 @@ def _wrap_decoder_layer_forward(gdp_cls, latent_moe_cls):
             return residual_streams
         assert self.ffn_wide_residual is not None
         assert self.post_attention_layernorm is not None
-        if _wide_wrn_ok(
+        if not has_bound_attn_projection(self) and _wide_wrn_ok(
             residual_streams,
             update,
             self.attention_wide_residual,
@@ -2393,6 +2395,8 @@ def _wrap_decoder_layer_forward(gdp_cls, latent_moe_cls):
             residual_streams = self.attention_wide_residual.write(
                 residual_streams, update
             )
+            if has_bound_attn_projection(self):
+                residual_streams = project_post_attn(residual_streams, self)
             ffn_input = self.ffn_wide_residual.read_normed(
                 residual_streams, self.post_attention_layernorm
             )
@@ -2413,8 +2417,10 @@ def _wrap_decoder_layer_forward(gdp_cls, latent_moe_cls):
 
 def _wrap_model_forward(gdp_cls, latent_moe_cls, get_pp_group_fn, intermediate_cls):
     from .abliteration import (
+        has_bound_attn_projection,
         has_bound_projection,
         layer_at,
+        project_post_attn,
         project_post_layer,
         validate_residual_dtype,
     )
@@ -2537,7 +2543,7 @@ def _wrap_model_forward(gdp_cls, latent_moe_cls, get_pp_group_fn, intermediate_c
 
             assert layer.ffn_wide_residual is not None
             assert layer.post_attention_layernorm is not None
-            if _wide_wrn_ok(
+            if not has_bound_attn_projection(layer) and _wide_wrn_ok(
                 residual_streams,
                 update,
                 layer.attention_wide_residual,
@@ -2560,6 +2566,8 @@ def _wrap_model_forward(gdp_cls, latent_moe_cls, get_pp_group_fn, intermediate_c
                 residual_streams = layer.attention_wide_residual.write(
                     residual_streams, update
                 )
+                if has_bound_attn_projection(layer):
+                    residual_streams = project_post_attn(residual_streams, layer)
                 ffn_input = layer.ffn_wide_residual.read_normed(
                     residual_streams, layer.post_attention_layernorm
                 )

@@ -1,0 +1,35 @@
+# LFM2.5-24B-A2B GSQ-W4A16 (asf0/LFM2.5-24B-A2B-GSQ-W4A16: compressed-tensors
+# pack-quantized MoE v4 W4A16-g32 routed experts + 100% W8A16-g128 dense
+# backbone, 14.8 GiB packed) + DSpark draft (LiquidAI/LFM2.5-24B-A2B-DSpark,
+# mounted next to the target under /models). Text only; context caps at 131,072.
+# SPEC_TOKENS sets the draft tokens per step (at most 9: the draft's block size);
+# 4 is fastest for one request, 6 for several at once.
+#
+#   docker compose -f lfm2.5-24b-gsq-ds.yaml up -d
+#
+# Overrides go in .env (see .env.example) or the shell.
+services:
+  lfm2.5-24b-gsq-ds:
+    extends:
+      file: common.yaml
+      service: strix
+    environment:
+      MTP: ${MTP:-0}
+      STRIX_LM_HEAD_W8: ${STRIX_LM_HEAD_W8:-w4rescore}
+      STRIX_DRAFT_HEAD_W4: ${STRIX_DRAFT_HEAD_W4:-128}
+      HF_REPO: asf0/LFM2.5-24B-A2B-GSQ-W4A16
+    command:
+      - /models/LFM2.5-24B-A2B-GSQ-W4A16
+      - '--speculative-config={"method": "dspark", "model": "/models/LFM2.5-24B-A2B-DSpark", "num_speculative_tokens": ${SPEC_TOKENS:-4}}'
+      - --attention-backend=TRITON_ATTN
+      - --kv-cache-dtype=${KV_CACHE_DTYPE:-int8_per_token_head}
+      - --gpu-memory-utilization=${GPU_UTIL:-0.80}
+      - --max-model-len=${MAX_MODEL_LEN:-131072}
+      - --max-num-batched-tokens=${MAX_BATCHED_TOKENS:-8192}
+      - --max-num-seqs=${MAX_NUM_SEQS:-8}
+      # Tool calls and reasoning come back parsed, as chat clients expect.
+      - --enable-auto-tool-choice
+      - --tool-call-parser=lfm2
+      - --reasoning-parser=deepseek_r1
+      # Sampling defaults (LFM2.5 generation_config.json); a request's own values win.
+      - '--override-generation-config={"temperature": 0.1, "top_k": 50, "repetition_penalty": 1.05}'

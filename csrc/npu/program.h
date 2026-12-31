@@ -54,7 +54,7 @@ enum class CType : int {
 };
 
 inline constexpr std::uint32_t kProgramK = 2560;            // default GEMM input width
-inline constexpr std::uint32_t kMinChainK = 1536;           // smallest K the chain array supports (24 chunks)
+inline constexpr std::uint32_t kMinChainK = 512;            // smallest K the chain array supports (8 chunks)
 inline constexpr std::uint32_t kMaxChainK = 3200;           // largest K fitting two column tiles in a mem tile
 inline constexpr std::uint32_t kChainPanelN = 1200;         // 15 column tiles of 80
 inline constexpr std::uint32_t kChainRows = 16;             // row granularity (two bands of 8)

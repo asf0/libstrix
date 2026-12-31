@@ -15,8 +15,9 @@ MINICPM_46 = "MiniCPMV4_6ForConditionalGeneration"
 
 
 def _register_pre_dense() -> None:
-    from . import norm, qk_norm
+    from . import norm, overlay, qk_norm
 
+    overlay.register()
     norm.register()
     qk_norm.register()
 
@@ -33,6 +34,7 @@ PLUGIN = ModelPlugin(
     arch_gates={
         "dense_w8": (QWEN35, MINICPM),
         "dense_w8_verify": (QWEN35, MINICPM),
+        "moe_w4a16_decode": (QWEN35, MOE_CAUSAL, MINICPM),
     },
     register_pre_dense=_register_pre_dense,
     register_npu=_register_npu,

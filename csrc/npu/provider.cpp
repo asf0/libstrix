@@ -16,7 +16,7 @@ namespace strix::npu {
 namespace fs = std::filesystem;
 
 Program program_geometry(Shape shape, std::uint32_t rows, std::uint32_t shift, std::uint32_t k) {
-  if (!valid_chain_k(k)) fail("k " + std::to_string(k) + " must be a multiple of 128 in 1536..3200");
+  if (!valid_chain_k(k)) fail("k " + std::to_string(k) + " must be a multiple of 128 in 512..3200");
   Program p;
   p.shape = shape;
   p.rows = rows;
@@ -164,7 +164,7 @@ class DirProvider final : public ProgramProvider {
   }
 
   void request_k(std::uint32_t k) override {
-    if (!valid_chain_k(k)) fail("k " + std::to_string(k) + " must be a multiple of 128 in 1536..3200");
+    if (!valid_chain_k(k)) fail("k " + std::to_string(k) + " must be a multiple of 128 in 512..3200");
     k_ = k;
   }
 

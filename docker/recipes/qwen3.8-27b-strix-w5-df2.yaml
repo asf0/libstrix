@@ -1,0 +1,32 @@
+# Qwen3.8-27B Strix-W5 + Hadamard-128 (0% 4-bit: 80% W5A16-g32 + 20% W8A16-g32
+# + H128 + KL-QAD polished norms via dense overlay qwen38-27b-strix-w5-h128.safetensors)
+# + DFlash 2 block-diffusion draft (incoai/Qwen3.8-27B-DFlash2).
+#
+#   docker compose -f qwen3.8-27b-strix-w5-df2.yaml up -d
+#
+# Overrides go in .env (see .env.example) or the shell.
+services:
+  qwen3.8-27b-strix-w5-df2:
+    extends:
+      file: common.yaml
+      service: strix
+    environment:
+      MTP: ${MTP:-0}
+      REPLAYSSM: ${REPLAYSSM:-1}
+      STRIX_QWEN35_OVERLAY: ${STRIX_QWEN35_OVERLAY:-/models/overlays/qwen38-27b-strix-w5-h128.safetensors}
+      STRIX_LM_HEAD_W8: ${STRIX_LM_HEAD_W8:-w4rescore}
+      STRIX_DRAFT_HEAD_W4: ${STRIX_DRAFT_HEAD_W4:-128}
+    command:
+      - /models/Qwen3.8-27B
+      - '--speculative-config={"method": "dflash", "model": "/models/Qwen3.8-27B-DFlash2", "num_speculative_tokens": ${SPEC_TOKENS:-7}, "quantization": "fp8_per_channel"}'
+      - --mm-encoder-attn-backend=TRITON_ATTN
+      - --attention-backend=TRITON_ATTN
+      - --kv-cache-dtype=${KV_CACHE_DTYPE:-int8_per_token_head}
+      - --gpu-memory-utilization=${GPU_UTIL:-0.80}
+      - --max-model-len=${MAX_MODEL_LEN:-262144}
+      - --max-num-batched-tokens=${MAX_BATCHED_TOKENS:-8192}
+      - --max-num-seqs=${MAX_NUM_SEQS:-8}
+      - --enable-auto-tool-choice
+      - --tool-call-parser=qwen3_coder
+      - --reasoning-parser=qwen3
+      - '--override-generation-config={"temperature": 1.0, "top_p": 0.95, "top_k": 20}'

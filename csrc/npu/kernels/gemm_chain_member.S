@@ -4,8 +4,8 @@
 //
 // The 'member' worker of the chain GEMM (chain_abi.h): the whole core program,
 // entered at address 0 after reset. One line is one bundle, one cycle and
-// 16 bytes: 366 bundles. A step is 960 cycles; a finished row group adds
-// 68.
+// 16 bytes: 373 bundles. A step is 960 cycles; a finished row group adds
+// 74.
 
 	.text
 	.globl	__start
@@ -23,22 +23,23 @@ __start:
 	nopa;	nopb;	nops;	movxm m2, #-30656;	nopv
 	nopa;	nopb;	nops;	movxm r22, #11328;	nopv
 	nopa;	nopb;	nops;	movxm r24, #-10112;	nopv
-	lda r17, [p4, #0];	nopb;	nops;	nopxm;	nopv
-	lda r5, [p4, #4];	nopb;	nops;	nopxm;	nopv
+	nopa;	nopb;	nops;	movxm r31, #516096;	nopv
 	lda r18, [p4, #8];	nopb;	nops;	nopxm;	nopv
-	lda r7, [p7, #0];	nopb;	nops;	nopxm;	nopv
+	nopa;	nopb;	nops;	movx r7, #1;	nopm;	nopv
 	nopa;	nopb;	nops;	movx r0, #776;	nopm;	nopv
+	nopa;	nopb;	nops;	movx r3, #3;	nopm;	nopv
 	nopa;	nopb;	nops;	movx r8, #-1;	nopm;	nopv
 	nopa;	nopb;	nops;	movx r9, #1;	nopm;	nopv
-	nopa;	nopb;	nops;	movx r14, #4;	nopm;	nopv
+	nopa;	nopb;	nops;	movx r11, #0;	nopm;	nopv
+	nopa;	nopb;	nops;	movx r12, #0;	nopm;	nopv
+	nopa;	nopb;	nops;	movx r13, #3;	nopm;	nopv
+	nopa;	nopb;	nops;	movx r14, #11;	nopm;	nopv
 	nopa;	nopb;	nops;	movx r15, #0;	nopm;	nopv
 	nopa;	nopb;	nops;	movx r16, #0;	nopm;	nopv
 	nopa;	nopb;	nops;	movx r19, #0;	nopm;	nopv
 	nopa;	nopb;	nops;	movx r20, #0;	nopm;	nopv
 	nopa;	nopb;	nops;	movx r21, #2;	nopm;	nopv
-	nopa;	nopb;	nops;	movx r3, #-1;	nopm;	nopv
 	nopa;	nopb;	nops;	movx r6, #9;	nopm;	nopv
-	nopa;	nopb;	nops;	nopx;	mov s0, r5;	nopv
 	nopa;	nopb;	nops;	nopx;	mov crsat, r9;	nopv
 	nopa;	nopb;	nops;	nopx;	mov crrnd, r6;	nopv
 	nopa;	nopb;	nops;	nopx;	mov crscden, r9;	nopv
@@ -56,12 +57,12 @@ __start:
 	nopa;	nopb;	nops;	nopxm;	nopv
 	vlda bmll0, [p2], #64;	nopb;	nops;	nopxm;	nopv
 	vlda bmlh0, [p2], #64;	nopb;	nops;	nopxm;	nopv
-	vlda bmhl0, [p2], #64;	nopb;	nops;	add r3, r3, #1;	nopm;	nopv
+	vlda bmhl0, [p2], #64;	nopb;	nops;	and r4, r7, r9;	nopm;	nopv
 	vlda bmhh0, [p2], #64;	nopb;	nops;	nopxm;	nopv
-	vmov x0, scd;	nopb;	nops;	eq r4, r3, r7;	nopm;	nopv
+	vmov x0, scd;	nopb;	nops;	or r2, r4, r0;	nopm;	nopv
 	vmov x1, scd;	nopb;	nops;	nopxm;	nopv
 	vmov x2, scd;	nopb;	nops;	nopxm;	nopv
-	vmov x3, scd;	nopb;	nops;	or r2, r4, r0;	nopm;	nopv
+	vmov x3, scd;	nopb;	nops;	lshl r7, r7, r8;	nopm;	nopv
 	vlda bmll1, [p2], #64;	nopb;	nops;	nopxm;	nopv
 	vlda bmlh1, [p2], #64;	vldb x8, [p1], #64;	nops;	nopxm;	nopv
 	vlda bmhl1, [p2], #64;	vldb x8, [p1], #64;	nops;	j #.Lgemm_chain_member_peel;	nopv
@@ -108,12 +109,12 @@ __start:
 	nopa;	nopb;	nops;	nopxm;	nopv
 	vlda bmll0, [p2], #64;	nopb;	nops;	nopxm;	nopv
 	vlda bmlh0, [p2], #64;	nopb;	nops;	nopxm;	nopv
-	vlda bmhl0, [p2], #64;	nopb;	nops;	add r3, r3, #1;	nopm;	nopv
+	vlda bmhl0, [p2], #64;	nopb;	nops;	and r4, r7, r9;	nopm;	nopv
 	vlda bmhh0, [p2], #64;	nopb;	nops;	nopxm;	nopv
-	vmov x0, scd;	nopb;	nops;	eq r4, r3, r7;	nopm;	nopv
+	vmov x0, scd;	nopb;	nops;	or r2, r4, r0;	nopm;	nopv
 	vmov x1, scd;	nopb;	nops;	nopxm;	nopv
 	vmov x2, scd;	nopb;	nops;	nopxm;	nopv
-	vmov x3, scd;	nopb;	nops;	or r2, r4, r0;	nopm;	nopv
+	vmov x3, scd;	nopb;	nops;	lshl r7, r7, r8;	nopm;	nopv
 	vlda bmll1, [p2], #64;	nopb;	nops;	nopxm;	nopv
 	vlda bmlh1, [p2], #64;	vldb x8, [p1], #64;	nops;	nopxm;	nopv
 	vlda bmhl1, [p2], #64;	vldb x8, [p1], #64;	nops;	nopxm;	nopv
@@ -127,17 +128,17 @@ __start:
 	vlda bmlh2, [p2], #64;	vldb x8, [p1], #64;	vmov mcd, x2;	nopxm;	vmac dm1, dm1, x0, x8, r2
 	vlda bmhl2, [p2], #64;	vldb x8, [p1], #64;	vmov mcd, x3;	nopxm;	vmac dm0, dm0, x1, x8, r0
 	vlda bmhh2, [p2], #64;	vldb x8, [p1], #64;	vmov mcd, x4;	nopxm;	vmac dm1, dm1, x1, x8, r0
-	nopa;	vldb x8, [p1], #64;	vst bmll3, [p3], #64;	nopxm;	vmac dm0, dm0, x2, x8, r0
+	lda r4, [p7, #0];	vldb x8, [p1], #64;	vst bmll3, [p3], #64;	nopxm;	vmac dm0, dm0, x2, x8, r0
 	nopa;	vldb x8, [p1], #64;	vst bmlh3, [p3], #64;	movx r1, #11;	nopm;	vmac dm1, dm1, x2, x8, r0
-	nopa;	vldb x8, [p1], #64;	vst bmhl3, [p3], #64;	nopxm;	vmac dm0, dm0, x3, x8, r0
-	nopa;	vldb x8, [p1], #64;	vst bmhh3, [p3], #64;	nopxm;	vmac dm1, dm1, x3, x8, r0
+	nopa;	vldb x8, [p1], #64;	vst bmhl3, [p3], #64;	eq r27, r15, r20;	nopm;	vmac dm0, dm0, x3, x8, r0
+	lda r18, [p6, #-8];	vldb x8, [p1], #64;	vst bmhh3, [p3], #64;	nopxm;	vmac dm1, dm1, x3, x8, r0
 	vlda bmll3, [p2], #64;	vldb x8, [p1], #64;	vmov mcd, x5;	nopxm;	vmac dm0, dm0, x4, x8, r0
 	vlda bmlh3, [p2], #64;	vldb x8, [p1], #64;	vmov mcd, x6;	nopxm;	vmac dm1, dm1, x4, x8, r0
 	vlda bmhl3, [p2], #64;	vldb x8, [p1], #64;	vmov mcd, x7;	nopxm;	vmac dm0, dm0, x5, x8, r0
 	vlda bmhh3, [p2], #64;	vldb x8, [p1], #64;	nops;	nopxm;	vmac dm1, dm1, x5, x8, r0
-	nopa;	vldb x8, [p1], #64;	vst bmll4, [p3], #64;	nopxm;	vmac dm0, dm0, x6, x8, r0
+	nopa;	vldb x8, [p1], #64;	vst bmll4, [p3], #64;	lshl r4, r4, r8;	nopm;	vmac dm0, dm0, x6, x8, r0
 	nopa;	vldb x8, [p1], #64;	vst bmlh4, [p3], #64;	nopxm;	vmac dm1, dm1, x6, x8, r0
-	nopa;	vldb x8, [p1], #64;	vst bmhl4, [p3], #64;	nopxm;	vmac dm0, dm0, x7, x8, r0
+	nopa;	vldb x8, [p1], #64;	vst bmhl4, [p3], #64;	sel.nez r7, r4, r7, r27;	nopm;	vmac dm0, dm0, x7, x8, r0
 	nopa;	vldb x8, [p1], #64;	vst bmhh4, [p3], m2;	nopxm;	vmac dm1, dm1, x7, x8, r0
 .Lgemm_chain_member_body:
 	vlda bmll4, [p2], #64;	vldb x8, [p1], #64;	nops;	nopxm;	vmac dm2, dm2, x0, x8, r2
@@ -190,12 +191,12 @@ __start:
 	nopa;	vldb x8, [p1], #64;	vst bmhh0, [p3], #64;	nopxm;	vmac dm2, dm2, x7, x8, r0
 	vlda bmll0, [p2], #64;	vldb x8, [p1], #64;	nops;	nopxm;	vmac dm3, dm3, x0, x8, r2
 	vlda bmlh0, [p2], #64;	vldb x8, [p1], #64;	nops;	nopxm;	vmac dm4, dm4, x0, x8, r2
-	vlda bmhl0, [p2], #64;	vldb x8, [p1], #64;	nops;	add r3, r3, #1;	nopm;	vmac dm3, dm3, x1, x8, r0
+	vlda bmhl0, [p2], #64;	vldb x8, [p1], #64;	nops;	and r4, r7, r9;	nopm;	vmac dm3, dm3, x1, x8, r0
 	vlda bmhh0, [p2], #64;	vldb x8, [p1], #64;	nops;	nopxm;	vmac dm4, dm4, x1, x8, r0
-	vmov x0, scd;	vldb x8, [p1], #64;	vst bmll1, [p3], #64;	eq r4, r3, r7;	nopm;	vmac dm3, dm3, x2, x8, r0
+	vmov x0, scd;	vldb x8, [p1], #64;	vst bmll1, [p3], #64;	or r2, r4, r0;	nopm;	vmac dm3, dm3, x2, x8, r0
 	vmov x1, scd;	vldb x8, [p1], #64;	vst bmlh1, [p3], #64;	nopxm;	vmac dm4, dm4, x2, x8, r0
 	vmov x2, scd;	vldb x8, [p1], #64;	vst bmhl1, [p3], #64;	nopxm;	vmac dm3, dm3, x3, x8, r0
-	vmov x3, scd;	vldb x8, [p1], #64;	vst bmhh1, [p3], #64;	or r2, r4, r0;	nopm;	vmac dm4, dm4, x3, x8, r0
+	vmov x3, scd;	vldb x8, [p1], #64;	vst bmhh1, [p3], #64;	lshl r7, r7, r8;	nopm;	vmac dm4, dm4, x3, x8, r0
 	vlda bmll1, [p2], #64;	vldb x8, [p1], m1;	nops;	nopxm;	vmac dm3, dm3, x4, x8, r0
 	vlda bmlh1, [p2], #64;	vldb x8, [p1], #64;	nops;	nopxm;	vmac dm4, dm4, x4, x8, r0
 	vlda bmhl1, [p2], #64;	vldb x8, [p1], #64;	nops;	nopxm;	vmac dm3, dm3, x5, x8, r0
@@ -221,37 +222,37 @@ __start:
 	nopa;	vldb x8, [p1], #64;	vst bmhl4, [p3], #64;	nopxm;	vmac dm0, dm0, x7, x8, r0
 	nopa;	vldb x8, [p1], #64;	vst bmhh4, [p3], #64;	nopxm;	vmac dm1, dm1, x7, x8, r0
 .Lgemm_chain_member_tail:
-	vlda bmll4, [p2], #64;	vldb x8, [p1], #64;	nops;	add r16, r16, #1;	mov m3, r22;	vmac dm2, dm2, x0, x8, r2
-	vlda bmlh4, [p2], #64;	vldb x8, [p1], #64;	nops;	add r15, r15, #1;	nopm;	vmac dm3, dm3, x0, x8, r2
-	vlda bmhl4, [p2], #64;	vldb x8, [p1], #64;	nops;	eq r4, r16, r18;	nopm;	vmac dm2, dm2, x1, x8, r0
-	vlda bmhh4, [p2], #64;	vldb x8, [p1], #64;	nops;	geu r19, r15, r18;	nopm;	vmac dm3, dm3, x1, x8, r0
-	nopa;	vldb x8, [p1], #64;	vst bmll0, [p3], #64;	add r4, r4, #-1;	nopm;	vmac dm2, dm2, x2, x8, r0
-	nopa;	vldb x8, [p1], #64;	vst bmlh0, [p3], #64;	eq r26, r15, r17;	nopm;	vmac dm3, dm3, x2, x8, r0
-	nopa;	vldb x8, [p1], #64;	vst bmhl0, [p3], #64;	and r16, r16, r4;	nopm;	vmac dm2, dm2, x3, x8, r0
-	nopa;	vldb x8, [p1], #64;	vst bmhh0, [p3], #64;	add r26, r26, #-1;	nopm;	vmac dm3, dm3, x3, x8, r0
-	vlda bmll0, [p2], #64;	vldb x8, [p1], #64;	nops;	lshl r5, r16, r21;	nopm;	vmac dm2, dm2, x4, x8, r0
-	vlda bmlh0, [p2], #64;	vldb x8, [p1], #64;	nops;	and r15, r15, r26;	nopm;	vmac dm3, dm3, x4, x8, r0
-	vlda bmhl0, [p2], #64;	vldb x8, [p1], #64;	nops;	and r16, r16, r26;	mov dj0, r5;	vmac dm2, dm2, x5, x8, r0
-	vlda bmhh0, [p2], #64;	vldb x8, [p1], #64;	nops;	movx r3, #-1;	nopm;	vmac dm3, dm3, x5, x8, r0
-	lda p4, [p6, dj0];	vldb x8, [p1], #64;	vst bmll1, [p3], #64;	lshl r5, r16, r21;	nopm;	vmac dm2, dm2, x6, x8, r0
-	nopa;	vldb x8, [p1], #64;	vst bmlh1, [p3], #64;	sub r22, r24, r22;	nopm;	vmac dm3, dm3, x6, x8, r0
-	nopa;	vldb x8, [p1], #64;	vst bmhl1, [p3], #64;	nopx;	mov dj0, r5;	vmac dm2, dm2, x7, x8, r0
-	nopa;	vldb x8, [p1], #64;	vst bmhh1, [p3], #64;	nopxm;	vmac dm3, dm3, x7, x8, r0
+	vlda bmll4, [p2], #64;	vldb x8, [p1], #64;	nops;	eq r27, r15, r20;	mov m3, r22;	vmac dm2, dm2, x0, x8, r2
+	vlda bmlh4, [p2], #64;	vldb x8, [p1], #64;	nops;	add r16, r16, #1;	nopm;	vmac dm3, dm3, x0, x8, r2
+	vlda bmhl4, [p2], #64;	vldb x8, [p1], #64;	nops;	add r15, r15, #1;	nopm;	vmac dm2, dm2, x1, x8, r0
+	vlda bmhh4, [p2], #64;	vldb x8, [p1], #64;	nops;	eq r4, r16, r18;	nopm;	vmac dm3, dm3, x1, x8, r0
+	lda r17, [p6, #-16];	vldb x8, [p1], #64;	vst bmll0, [p3], #64;	geu r19, r15, r18;	nopm;	vmac dm2, dm2, x2, x8, r0
+	lda r10, [p6, #-12];	vldb x8, [p1], #64;	vst bmlh0, [p3], #64;	add r4, r4, #-1;	nopm;	vmac dm3, dm3, x2, x8, r0
+	lda r1, [p6, #-4];	vldb x8, [p1], #64;	vst bmhl0, [p3], #64;	sub r22, r24, r22;	nopm;	vmac dm2, dm2, x3, x8, r0
+	nopa;	vldb x8, [p1], #64;	vst bmhh0, [p3], #64;	and r16, r16, r4;	nopm;	vmac dm3, dm3, x3, x8, r0
+	vlda bmll0, [p2], #64;	vldb x8, [p1], #64;	nops;	sub r4, r20, r19;	nopm;	vmac dm2, dm2, x4, x8, r0
+	vlda bmlh0, [p2], #64;	vldb x8, [p1], #64;	nops;	lshl r5, r16, r21;	nopm;	vmac dm3, dm3, x4, x8, r0
+	vlda bmhl0, [p2], #64;	vldb x8, [p1], #64;	nops;	nopxm;	vmac dm2, dm2, x5, x8, r0
+	vlda bmhh0, [p2], #64;	vldb x8, [p1], #64;	nops;	nopx;	mov dj0, r5;	vmac dm3, dm3, x5, x8, r0
+	nopa;	vldb x8, [p1], #64;	vst bmll1, [p3], #64;	eq r26, r15, r17;	nopm;	vmac dm2, dm2, x6, x8, r0
+	lda r6, [p6, dj0];	vldb x8, [p1], #64;	vst bmlh1, [p3], #64;	nopx;	mov s0, r10;	vmac dm3, dm3, x6, x8, r0
+	nopa;	vldb x8, [p1], #64;	vst bmhl1, [p3], #64;	sel.nez r12, r1, r12, r27;	nopm;	vmac dm2, dm2, x7, x8, r0
+	nopa;	vldb x8, [p1], #64;	vst bmhh1, [p3], #64;	add r26, r26, #-1;	nopm;	vmac dm3, dm3, x7, x8, r0
 	vlda bmll1, [p2], #64;	vldb x8, [p1], #64;	nops;	nopxm;	vmac dm4, dm4, x0, x8, r2
-	vlda bmlh1, [p2], #64;	vldb x8, [p1], #64;	nops;	nopxm;	vmac dm0, dm0, x0, x8, r2
-	vlda bmhl1, [p2], #64;	vldb x8, [p1], #64;	nops;	nopxm;	vmac dm4, dm4, x1, x8, r0
+	vlda bmlh1, [p2], #64;	vldb x8, [p1], #64;	nops;	and r15, r15, r26;	nopm;	vmac dm0, dm0, x0, x8, r2
+	vlda bmhl1, [p2], #64;	vldb x8, [p1], #64;	nops;	and r16, r16, r26;	nopm;	vmac dm4, dm4, x1, x8, r0
 	vlda bmhh1, [p2], #64;	vldb x8, [p1], #64;	nops;	nopxm;	vmac dm0, dm0, x1, x8, r0
-	lda r7, [p7, dj0];	vldb x8, [p1], #64;	vst bmll2, [p3], #64;	nopx;	mov r6, p4;	vmac dm4, dm4, x2, x8, r0
-	nopa;	vldb x8, [p1], #64;	vst bmlh2, [p3], #64;	nopxm;	vmac dm0, dm0, x2, x8, r0
-	nopa;	vldb x8, [p1], #64;	vst bmhl2, [p3], #64;	ne r6, r6, r20;	nopm;	vmac dm4, dm4, x3, x8, r0
-	nopa;	vldb x8, [p1], #64;	vst bmhh2, [p3], #64;	nopxm;	vmac dm0, dm0, x3, x8, r0
-	vlda bmll2, [p2], #64;	vldb x8, [p1], #64;	nops;	and r19, r19, r6;	nopm;	vmac dm4, dm4, x4, x8, r0
-	vlda bmlh2, [p2], #64;	vldb x8, [p1], #64;	nops;	nopxm;	vmac dm0, dm0, x4, x8, r0
-	vlda bmhl2, [p2], #64;	vldb x8, [p1], #64;	nops;	nopxm;	vmac dm4, dm4, x5, x8, r0
+	nopa;	vldb x8, [p1], #64;	vst bmll2, [p3], #64;	lshl r5, r16, r21;	nopm;	vmac dm4, dm4, x2, x8, r0
+	nopa;	vldb x8, [p1], #64;	vst bmlh2, [p3], #64;	and r1, r6, r3;	nopm;	vmac dm0, dm0, x2, x8, r0
+	nopa;	vldb x8, [p1], #64;	vst bmhl2, [p3], #64;	nopx;	mov dj0, r5;	vmac dm4, dm4, x3, x8, r0
+	nopa;	vldb x8, [p1], #64;	vst bmhh2, [p3], #64;	sub r6, r6, r1;	nopm;	vmac dm0, dm0, x3, x8, r0
+	vlda bmll2, [p2], #64;	vldb x8, [p1], #64;	nops;	ltu r27, r12, r1;	nopm;	vmac dm4, dm4, x4, x8, r0
+	vlda bmlh2, [p2], #64;	vldb x8, [p1], #64;	nops;	nopx;	mov p4, r6;	vmac dm0, dm0, x4, x8, r0
+	vlda bmhl2, [p2], #64;	vldb x8, [p1], #64;	nops;	sel.nez r1, r12, r1, r27;	nopm;	vmac dm4, dm4, x5, x8, r0
 	vlda bmhh2, [p2], #64;	vldb x8, [p1], #64;	nops;	nopxm;	vmac dm0, dm0, x5, x8, r0
-	nopa;	vldb x8, [p1], #64;	vst bmll3, [p3], #64;	nopxm;	vmac dm4, dm4, x6, x8, r0
+	lda r7, [p7, dj0];	vldb x8, [p1], #64;	vst bmll3, [p3], #64;	and r19, r1, r4;	nopm;	vmac dm4, dm4, x6, x8, r0
 	nopa;	vldb x8, [p1], #64;	vst bmlh3, [p3], #64;	nopxm;	vmac dm0, dm0, x6, x8, r0
-	nopa;	vldb x8, [p1], #64;	vst bmhl3, [p3], #64;	nopxm;	vmac dm4, dm4, x7, x8, r0
+	nopa;	vldb x8, [p1], #64;	vst bmhl3, [p3], #64;	sub r12, r12, r19;	nopm;	vmac dm4, dm4, x7, x8, r0
 	nopa;	vldb x8, [p1], #64;	vst bmhh3, [p3], #64;	nopxm;	vmac dm0, dm0, x7, x8, r0
 	vlda bmll3, [p2], #64;	vldb x8, [p1], #64;	nops;	nopxm;	vmac dm1, dm1, x0, x8, r2
 	vlda bmlh3, [p2], #64;	vldb x8, [p1], #64;	nops;	nopxm;	vmac dm2, dm2, x0, x8, r2
@@ -293,10 +294,6 @@ __start:
 	nopa;	nopb;	nops;	nopxm;	nopv
 	nopa;	nopb;	nops;	nopxm;	nopv
 	nopa;	nopb;	nops;	nopxm;	nopv
-	nopa;	nopb;	nops;	acq #57, r8;	nopm;	nopv
-	nopa;	nopb;	nops;	movxm p5, #516096;	nopv
-	nopa;	nopb;	nops;	nopxm;	nopv
-	nopa;	nopb;	nops;	nopxm;	nopv
 	nopa;	nopb;	vst bmll3, [p3, #0];	nopxm;	nopv
 	nopa;	nopb;	vst bmlh3, [p3, #64];	nopxm;	nopv
 	nopa;	nopb;	vst bmhl3, [p3, #128];	nopxm;	nopv
@@ -305,21 +302,29 @@ __start:
 	nopa;	nopb;	vst bmlh4, [p3, #320];	nopxm;	nopv
 	nopa;	nopb;	vst bmhl4, [p3, #384];	nopxm;	nopv
 	nopa;	nopb;	vst bmhh4, [p3, #448];	nopxm;	nopv
+	nopa;	nopb;	nops;	nopxm;	nopv
+	nopa;	nopb;	nops;	nopxm;	nopv
+	nopa;	nopb;	nops;	nopxm;	nopv
+.Lgemm_chain_member_conv_loop:
+	nopa;	nopb;	nops;	acq #57, r8;	nopm;	nopv
+	nopa;	nopb;	nops;	lshl r4, r11, r14;	nopm;	nopv
+	nopa;	nopb;	nops;	nopxm;	nopv
+	nopa;	nopb;	nops;	add r4, r4, r31;	nopm;	nopv
 	vlda bmll0, [p4], #64;	nopb;	nops;	nopxm;	nopv
-	vlda bmlh0, [p4], #64;	nopb;	nops;	nopxm;	nopv
+	vlda bmlh0, [p4], #64;	nopb;	nops;	nopx;	mov p5, r4;	nopv
 	vlda bmhl0, [p4], #64;	nopb;	nops;	nopxm;	nopv
 	vlda bmhh0, [p4], #64;	nopb;	nops;	nopxm;	nopv
 	vlda bmll1, [p4], #64;	nopb;	nops;	nopxm;	nopv
 	vlda bmlh1, [p4], #64;	nopb;	nops;	nopxm;	nopv
-	vlda bmhl1, [p4], #64;	nopb;	nops;	nopxm;	nopv
+	vlda bmhl1, [p4], #64;	nopb;	nops;	add r11, r11, #1;	nopm;	nopv
 	vlda bmhh1, [p4], #64;	nopb;	vst.srs.2x bmll0, s0, srssign1, [p5], #32;	nopxm;	nopv
-	vlda bmll2, [p4], #64;	nopb;	vst.srs.2x bmlh0, s0, srssign1, [p5], #32;	nopxm;	nopv
+	vlda bmll2, [p4], #64;	nopb;	vst.srs.2x bmlh0, s0, srssign1, [p5], #32;	eq r4, r11, r13;	nopm;	nopv
 	vlda bmlh2, [p4], #64;	nopb;	vst.srs.2x bmhl0, s0, srssign1, [p5], #32;	nopxm;	nopv
-	vlda bmhl2, [p4], #64;	nopb;	vst.srs.2x bmhh0, s0, srssign1, [p5], #32;	nopxm;	nopv
+	vlda bmhl2, [p4], #64;	nopb;	vst.srs.2x bmhh0, s0, srssign1, [p5], #32;	add r4, r4, #-1;	nopm;	nopv
 	vlda bmhh2, [p4], #64;	nopb;	vst.srs.2x bmll1, s0, srssign1, [p5], #32;	nopxm;	nopv
-	vlda bmll0, [p4], #64;	nopb;	vst.srs.2x bmlh1, s0, srssign1, [p5], #32;	nopxm;	nopv
+	vlda bmll0, [p4], #64;	nopb;	vst.srs.2x bmlh1, s0, srssign1, [p5], #32;	and r11, r11, r4;	nopm;	nopv
 	vlda bmlh0, [p4], #64;	nopb;	vst.srs.2x bmhl1, s0, srssign1, [p5], #32;	nopxm;	nopv
-	vlda bmhl0, [p4], #64;	nopb;	vst.srs.2x bmhh1, s0, srssign1, [p5], #32;	nopxm;	nopv
+	vlda bmhl0, [p4], #64;	nopb;	vst.srs.2x bmhh1, s0, srssign1, [p5], #32;	add r19, r19, #-1;	nopm;	nopv
 	vlda bmhh0, [p4], #64;	nopb;	vst.srs.2x bmll2, s0, srssign1, [p5], #32;	nopxm;	nopv
 	vlda bmll1, [p4], #64;	nopb;	vst.srs.2x bmlh2, s0, srssign1, [p5], #32;	nopxm;	nopv
 	vlda bmlh1, [p4], #64;	nopb;	vst.srs.2x bmhl2, s0, srssign1, [p5], #32;	nopxm;	nopv
@@ -358,9 +363,13 @@ __start:
 	nopa;	nopb;	nops;	nopxm;	nopv
 	nopa;	nopb;	nops;	nopxm;	nopv
 	nopa;	nopb;	nops;	rel #56, r9;	nopm;	nopv
+	nopa;	nopb;	nops;	jnz r19, #.Lgemm_chain_member_conv_loop;	nopv
 	nopa;	nopb;	nops;	nopxm;	nopv
 	nopa;	nopb;	nops;	nopxm;	nopv
 	nopa;	nopb;	nops;	nopxm;	nopv
+	nopa;	nopb;	nops;	nopxm;	nopv
+	nopa;	nopb;	nops;	nopxm;	nopv
+.Lgemm_chain_member_conv_post:
 	nopa;	nopb;	nops;	acq #49, r8;	nopm;	nopv
 	nopa;	nopb;	nops;	nopxm;	nopv
 	nopa;	nopb;	nops;	nopxm;	nopv
@@ -371,12 +380,12 @@ __start:
 	nopa;	nopb;	nops;	nopxm;	nopv
 	vlda bmll0, [p2], #64;	nopb;	nops;	nopxm;	nopv
 	vlda bmlh0, [p2], #64;	nopb;	nops;	nopxm;	nopv
-	vlda bmhl0, [p2], #64;	nopb;	nops;	add r3, r3, #1;	nopm;	nopv
+	vlda bmhl0, [p2], #64;	nopb;	nops;	and r4, r7, r9;	nopm;	nopv
 	vlda bmhh0, [p2], #64;	nopb;	nops;	nopxm;	nopv
-	vmov x0, scd;	nopb;	nops;	eq r4, r3, r7;	nopm;	nopv
+	vmov x0, scd;	nopb;	nops;	or r2, r4, r0;	nopm;	nopv
 	vmov x1, scd;	nopb;	nops;	nopxm;	nopv
 	vmov x2, scd;	nopb;	nops;	nopxm;	nopv
-	vmov x3, scd;	nopb;	nops;	or r2, r4, r0;	nopm;	nopv
+	vmov x3, scd;	nopb;	nops;	lshl r7, r7, r8;	nopm;	nopv
 	vlda bmll1, [p2], #64;	nopb;	nops;	nopxm;	nopv
 	vlda bmlh1, [p2], #64;	vldb x8, [p1], #64;	nops;	nopxm;	nopv
 	vlda bmhl1, [p2], #64;	vldb x8, [p1], #64;	nops;	j #.Lgemm_chain_member_peel;	nopv

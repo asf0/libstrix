@@ -26,7 +26,9 @@
 // bf16 (moe_gemm_bf16, both GEMMs, the gate nonlinearity, SiLU or gemma-4's
 // GELU-tanh, fused into the w13 epilogue): at bandwidth up to ~1k tokens,
 // ~30 TFLOPS at prefill sizes; shapes the tile table was not tuned for go
-// back to Triton where it wins (moe_min_rows_ok).
+// back to Triton where it wins (moe_min_rows_ok). Cascade's architecture-gated
+// RELU2_NO_MUL route instead keeps full-width outputs and uses square(relu(C))
+// in the w13 epilogue; the direct moe_decode mode "bf16" path is opt-in.
 //
 // WNA16 (symmetric uint4, group 32/64/128, 16- or 32-bit scales, no zero
 // point; gemma-4-26B AWQ, Qwen3.8-Flash-Next AWQ), in this order:
@@ -40,7 +42,7 @@
 //   - moe_gemm_w4a16 otherwise.
 //
 // Ops (torch.ops.strix):
-//   moe_bf16_plan(x, w1, w2, topk_ids) -> (route, bm, bn, why)
+//   moe_bf16_plan(x, w1, w2, topk_ids, activation="silu") -> (route, bm, bn, why)
 //   moe_bf16_run(cache2!, cache3!, x, w1, w2, sorted_ids, expert_ids,
 //                num_post, topk_weights, top_k, bm, bn, act, rw_on_input)
 //   moe_wna16_plan(x, w1, w2, s1?, s2?, topk_ids, group, act, w4a8_on,
@@ -64,6 +66,7 @@
 #include "dispatch/common.h"
 #include "dispatch/moe_common.h"
 #include "dispatch/pymodule.h"
+#include "registry/registry.h"
 
 namespace strix::moe_bf16_wna16 {
 namespace {
@@ -156,7 +159,55 @@ bool w4_decode_ok(int64_t tokens, int64_t group, c10::string_view activation, CT
 
 // StrixTritonExperts._strix_ok's tensor checks (in its order, first failure
 // named), the floor, then the tile.
-Plan bf16_plan(CT x, CT w1, CT w2, CT topk_ids) {
+bool relu2_registry_ok(std::string_view op, c10::string_view activation, int64_t tokens,
+                       int64_t n, int64_t k) {
+  registry::Geometry g;
+  g.emplace_back("silu_mul", registry::Value::boolean(false));
+  g.emplace_back("dtype", registry::Value::str("bf16"));
+  g.emplace_back("weight_dtype", registry::Value::str("bf16"));
+  g.emplace_back("quant", registry::Value::str("none"));
+  g.emplace_back("activation", registry::Value::str(std::string(activation)));
+  g.emplace_back("tokens", registry::Value::integer(tokens));
+  g.emplace_back("n", registry::Value::integer(n));
+  g.emplace_back("k", registry::Value::integer(k));
+  return registry::select(op, g) != nullptr;
+}
+
+Plan bf16_plan(CT x, CT w1, CT w2, CT topk_ids, c10::string_view activation) {
+  if (activation == "relu2_no_mul") {
+    // Cascade's non-gated experts have one full-width projection per expert:
+    // w13 [E, I, H] -> ReLU² [E, I], then w2 [E, H, I]. Keep this route
+    // separate from the gated [gate; up] shape rules. BN=64 divides both the
+    // Cascade I=1856 and H=2688 widths (BN=128 would not divide I).
+    if (x.dim() != 2 || w1.dim() != 3 || w2.dim() != 3 || topk_ids.dim() != 2)
+      return {kBf16Triton, 0, 0, "relu2_ranks"};
+    if (x.scalar_type() != at::kBFloat16 || w1.scalar_type() != at::kBFloat16 ||
+        w2.scalar_type() != at::kBFloat16)
+      return {kBf16Triton, 0, 0, "relu2_dtype"};
+    const int64_t tokens = x.size(0);
+    if (tokens <= 0 || topk_ids.size(0) != tokens || topk_ids.size(1) <= 0 ||
+        w1.size(0) != w2.size(0) || x.size(1) != w1.size(2) ||
+        w2.size(2) != w1.size(1))
+      return {kBf16Triton, 0, 0, "relu2_shape"};
+    if (w1.size(1) % 64 != 0 || w2.size(1) % 64 != 0 || w1.size(2) % 64 != 0 ||
+        w2.size(2) % 64 != 0)
+      return {kBf16Triton, 0, 0, "relu2_alignment"};
+    if (x.stride(1) != 1 || w1.stride(2) != 1 || w2.stride(2) != 1 ||
+        x.stride(0) % 8 != 0 || w1.stride(1) % 8 != 0 || w1.stride(0) % 8 != 0 ||
+        w2.stride(1) % 8 != 0 || w2.stride(0) % 8 != 0)
+      return {kBf16Triton, 0, 0, "relu2_strides"};
+    if ((x.size(0) * x.stride(0) + 64) * 2 >= (int64_t(1) << 32) ||
+        (w1.size(1) * w1.stride(1) + 64) * 2 >= (int64_t(1) << 32) ||
+        (w2.size(1) * w2.stride(1) + 64) * 2 >= (int64_t(1) << 32))
+      return {kBf16Triton, 0, 0, "relu2_4gib"};
+    if (!relu2_registry_ok("moe_gemm", "relu2_no_mul", tokens, w1.size(1), w1.size(2)) ||
+        !relu2_registry_ok("moe_gemm", "none", tokens, w2.size(1), w2.size(2)))
+      return {kBf16Triton, 0, 0, "relu2_geometry"};
+    const int64_t bm = tokens <= 1024 ? 64 : 128;
+    return {kBf16Gemm, bm, 64, ""};
+  }
+  if (activation != "silu" && activation != "gelu_tanh")
+    return {kBf16Triton, 0, 0, "activation"};
   const char* bad = nullptr;
   if (x.dim() != 2)
     bad = "2d";
@@ -194,20 +245,23 @@ Plan bf16_plan(CT x, CT w1, CT w2, CT topk_ids) {
   return {kBf16Gemm, b.bm, b.bn, ""};
 }
 
-// The two moe_gemm_bf16 calls: w13 with the activation-and-mul fused into its
-// epilogue into cache2 [slots, n / 2], then w2 with the routing weights (none
-// when they were applied to the input) into cache3 [slots, K].
+// The two moe_gemm_bf16 calls: w13 with its epilogue fused into cache2, then
+// w2 with the routing weights (none when they were applied to the input) into
+// cache3 [slots, K]. Gated activations write [slots, n / 2]; non-gated ReLU²
+// writes the full [slots, n] activation expected by w2.
 void bf16_run(CT cache2_in, CT cache3_in, CT x, CT w1, CT w2, CT sorted_ids, CT expert_ids,
               CT num_post, CT topk_weights, int64_t top_k, int64_t bm, int64_t bn,
               c10::string_view act, bool rw_on_input) {
   Tensor cache2 = cache2_in;
   Tensor cache3 = cache3_in;
+  const bool relu2 = act == "relu2_no_mul";
   kMoeGemmBf16(cache2, x, w1, sorted_ids, expert_ids, num_post, std::nullopt, top_k, bm, bn,
-               true, act);
+               !relu2, relu2 ? "relu2_no_mul" : act);
   std::optional<Tensor> weights;
   if (!rw_on_input) weights = topk_weights.reshape(-1).to(at::kFloat);
-  kMoeGemmBf16(cache3, cache2, w2, sorted_ids, expert_ids, num_post, weights, 1, bm, bn, false,
-               "silu");
+  const int64_t bn2 = (relu2 && bm == 128 && w2.size(1) % 128 == 0) ? 128 : bn;
+  kMoeGemmBf16(cache3, cache2, w2, sorted_ids, expert_ids, num_post, weights, 1, bm, bn2, false,
+               relu2 ? "none" : "silu");
 }
 
 // ---- WNA16 ------------------------------------------------------------------------
@@ -423,7 +477,9 @@ TORCH_LIBRARY_FRAGMENT(strix, m) {
   // tensor check failed; why names it), MOE_BF16_FLOOR (below the measured
   // floor) or MOE_BF16_GEMM (moe_gemm_bf16 with tile bm x bn). The vLLM
   // gates (quantization, bias, LoRA, activation, clamp) are the caller's.
-  m.def("moe_bf16_plan(Tensor x, Tensor w1, Tensor w2, Tensor topk_ids) -> (int, int, int, str)");
+  m.def(
+      "moe_bf16_plan(Tensor x, Tensor w1, Tensor w2, Tensor topk_ids, str activation='silu') "
+      "-> (int, int, int, str)");
   // Both moe_gemm_bf16 calls of MOE_BF16_GEMM into the caller's caches
   // (moe_align_block_size's outputs in, moe_sum after).
   m.def(

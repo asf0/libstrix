@@ -55,8 +55,11 @@ if [ -n "$c_so" ]; then
   [ -f "$c_id" ] || { echo "$c_id missing: STRIX_C_SO needs the _C.buildid built with it" >&2; exit 1; }
   so_id=$(tr -d '[:space:]' < "$c_id")
   grep -q "$so_id" "$c_so" || { echo "$c_id ($so_id) was not written by the build of $c_so" >&2; exit 1; }
-  here_id=$(python3 csrc/dispatch/buildid.py --root . --extra "arch=${STRIX_GPU_ARCH:-gfx1151}" --extra dispatch_only=0)
-  [ "$so_id" = "$here_id" ] || echo "note: $c_so was built from other C++ sources than this checkout (build id ${so_id:0:12}, checkout ${here_id:0:12})" >&2
+  here_id_on=$(python3 csrc/dispatch/buildid.py --root . --extra "arch=${STRIX_GPU_ARCH:-gfx1151}" --extra dispatch_only=0 --extra w8s_legacy=1)
+  here_id_off=$(python3 csrc/dispatch/buildid.py --root . --extra "arch=${STRIX_GPU_ARCH:-gfx1151}" --extra dispatch_only=0 --extra w8s_legacy=0)
+  if [ "$so_id" != "$here_id_on" ] && [ "$so_id" != "$here_id_off" ]; then
+    echo "note: $c_so was built from other C++ sources than this checkout (build id ${so_id:0:12}, checkout ${here_id_on:0:12})" >&2
+  fi
 fi
 compiled() { # repo-name path -> refuse, unless COMPILED_IN_BASE=1 or STRIX_C_SO
   if [ -n "$c_so" ] && [ "$1" = libstrix ]; then

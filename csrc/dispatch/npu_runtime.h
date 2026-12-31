@@ -25,6 +25,7 @@
 
 #include "dispatch/common.h"
 #include "dispatch/npu_common.h"
+#include "npu/program.h"
 
 namespace strix::npu_api {
 
@@ -65,14 +66,27 @@ inline const OpHandle<Tensor(const Tensor&, int64_t, int64_t, int64_t, const OT&
 inline const OpHandle<Tensor(int64_t, int64_t, int64_t, int64_t, const Tensor&, const Tensor&, int64_t,
                       int64_t, int64_t, const OT&, int64_t, int64_t, bool)>
     kEpilogue{"strix::npu_chain_apply_epilogue_ptr"};
+inline const OpHandle<Tensor(const Tensor&, const Tensor&, int64_t, const Tensor&, const Tensor&,
+                             int64_t, int64_t, Tensor&)>
+    kMoePackA{"strix::npu_moe_pack_a_ptr"};
+inline const OpHandle<Tensor(int64_t, int64_t, int64_t, int64_t, const Tensor&, const Tensor&,
+                             const Tensor&, const Tensor&, int64_t, Tensor&, int64_t)>
+    kMoeEpiAct{"strix::npu_moe_epilogue_act_ptr"};
 
 // ---- _Diag ------------------------------------------------------------------
+
+using NormsK = std::map<std::pair<int64_t, int64_t>, std::pair<double, double>>;  // (shape, k) -> (l1, l2)
 
 class Diag {
  public:
   Diag(int64_t chains, std::map<int64_t, int64_t> shifts, Norms norms, at::Device device,
-       int64_t k = kK)
-      : left(chains), shifts_(std::move(shifts)), norms_(std::move(norms)), k_(k) {
+       int64_t k = kK, NormsK norms_k = {})
+      : left(chains),
+        shifts_(std::move(shifts)),
+        norms_(std::move(norms)),
+        norms_k_(std::move(norms_k)),
+        device_(device),
+        k_(k) {
     for (size_t s = 0; s < 2; ++s)
       sat_[s] = at::zeros({}, at::TensorOptions().dtype(at::kLong).device(device));
     for (size_t s = 0; s < 2; ++s)
@@ -81,21 +95,40 @@ class Diag {
 
   void kicked(int64_t shape, const Tensor& x, const Tensor& a_scale) {
     if (left <= 0) return;
+    const int64_t lk = x.size(1);
     const Tensor n = at::linalg_vector_norm(x.to(at::kFloat), 2, at::IntArrayRef{1});  // x.float().norm(dim=1)
     const Tensor s = a_scale.slice(0, 0, x.size(0));
     const Tensor r = at::where(
-        s > 0, n / (at::where(s > 0, s, at::Scalar(1.0)) * std::sqrt(static_cast<double>(x.size(1)))),
+        s > 0, n / (at::where(s > 0, s, at::Scalar(1.0)) * std::sqrt(static_cast<double>(lk))),
         at::Scalar(0.0));
-    Tensor& m = rms_.at(static_cast<size_t>(shape));
-    at::maximum_out(m, m, r.max());
+    if (lk == k_) {
+      Tensor& m = rms_.at(static_cast<size_t>(shape));
+      at::maximum_out(m, m, r.max());
+    } else {
+      auto& b = extra_[{shape, lk}];
+      if (!b.rms.defined()) b.rms = at::zeros({}, at::TensorOptions().dtype(at::kFloat).device(device_));
+      at::maximum_out(b.rms, b.rms, r.max());
+    }
   }
 
-  void read(int64_t shape, const Tensor& c16, const std::vector<std::pair<int64_t, int64_t>>& cols) {
+  void read(int64_t shape, int64_t lk, int64_t layer_shift, const Tensor& c16,
+            const std::vector<std::pair<int64_t, int64_t>>& cols) {
     if (left <= 0) return;
-    for (const auto& [c_col, n] : cols) {
-      const Tensor v = c16.slice(1, c_col, c_col + n);
-      sat_.at(static_cast<size_t>(shape)).add_(((v == 32767) | (v == -32768)).sum());
-      values_.at(static_cast<size_t>(shape)) += v.numel();
+    if (lk == k_) {
+      for (const auto& [c_col, n] : cols) {
+        const Tensor v = c16.slice(1, c_col, c_col + n);
+        sat_.at(static_cast<size_t>(shape)).add_(((v == 32767) | (v == -32768)).sum());
+        values_.at(static_cast<size_t>(shape)) += v.numel();
+      }
+    } else {
+      auto& b = extra_[{shape, lk}];
+      if (!b.sat.defined()) b.sat = at::zeros({}, at::TensorOptions().dtype(at::kLong).device(device_));
+      b.shift = std::max(b.shift, layer_shift);
+      for (const auto& [c_col, n] : cols) {
+        const Tensor v = c16.slice(1, c_col, c_col + n);
+        b.sat.add_(((v == 32767) | (v == -32768)).sum());
+        b.values += v.numel();
+      }
     }
     chains_ += 1;
     left -= 1;
@@ -105,14 +138,23 @@ class Diag {
   int64_t left;
 
  private:
+  struct ExtraBucket {
+    Tensor sat;
+    Tensor rms;
+    int64_t values = 0;
+    int64_t shift = 0;
+  };
   void report() {
     std::string parts;
     for (int64_t s = 0; s < 2; ++s) {
       const auto si = static_cast<size_t>(s);
       if (!values_[si]) continue;
       const double r = rms_[si].item<double>() + 0.5;
+      auto itk = norms_k_.find({s, k_});
       auto it = norms_.find(s);
-      const auto [l1, l2] = it == norms_.end() ? std::pair<double, double>{0.0, 0.0} : it->second;
+      const auto [l1, l2] = itk != norms_k_.end()
+                                ? itk->second
+                                : (it == norms_.end() ? std::pair<double, double>{0.0, 0.0} : it->second);
       char rs[64];
       std::snprintf(rs, sizeof rs, "%.2f", r);
       if (!parts.empty()) parts += "; ";
@@ -121,15 +163,32 @@ class Diag {
                " C16 values at +-32767/-32768, largest row code RMS <= " + rs + " (rms:" + rs +
                " gives shift " + std::to_string(rms_shift(l1, l2, 127.0 < r ? 127.0 : r, k_)) + ")";
     }
+    for (const auto& [key, b] : extra_) {
+      if (!b.values) continue;
+      const auto [s, lk] = key;
+      const double r = (b.rms.defined() ? b.rms.item<double>() : 0.0) + 0.5;
+      auto itk = norms_k_.find(key);
+      const auto [l1, l2] = itk == norms_k_.end() ? std::pair<double, double>{0.0, 0.0} : itk->second;
+      char rs[64];
+      std::snprintf(rs, sizeof rs, "%.2f", r);
+      if (!parts.empty()) parts += "; ";
+      parts += name_of(s) + "(K=" + std::to_string(lk) + ") shift " + std::to_string(b.shift) + ": " +
+               std::to_string(b.sat.item<int64_t>()) + " of " + std::to_string(b.values) +
+               " C16 values at +-32767/-32768, largest row code RMS <= " + rs + " (rms:" + rs +
+               " gives shift " + std::to_string(rms_shift(l1, l2, 127.0 < r ? 127.0 : r, lk)) + ")";
+    }
     log(kLogger, kWarning, "libstrix: npu diag over " + std::to_string(chains_) + " chains: " + parts);
   }
 
   int64_t chains_ = 0;
   std::map<int64_t, int64_t> shifts_;
   Norms norms_;
+  NormsK norms_k_;
+  at::Device device_;
   int64_t k_ = kK;
   std::array<Tensor, 2> sat_, rms_;
   std::array<int64_t, 2> values_{0, 0};
+  std::map<std::pair<int64_t, int64_t>, ExtraBucket> extra_;
 };
 
 // ---- NpuRuntime ---------------------------------------------------------------
@@ -150,17 +209,22 @@ using Live = std::vector<std::tuple<int64_t, int64_t, int64_t>>;  // (layer, sha
 // independent A/C arena sets. Every call enqueues on the current stream.
 struct NpuRuntime : torch::CustomClassHolder {
   NpuRuntime(std::shared_ptr<RuntimeApi> lib_, void* handle, int64_t rows_max, int64_t banks,
-             Live live, const Norms& norms)
+             Live live, const Norms& norms, std::vector<int64_t> moe_groups = {},
+             std::map<std::pair<int64_t, int64_t>, int64_t> layer_k = {}, NormsK norms_k = {})
       : lib(std::move(lib_)),
         h(handle),
         id_(next_id()),
         rows_max_(rows_max),
         banks_(banks),
-        live_(std::move(live)) {
+        live_(std::move(live)),
+        moe_groups_(std::move(moe_groups)),
+        layer_k_(std::move(layer_k)) {
     pending_.assign(static_cast<size_t>(std::max<int64_t>(banks, 0)), std::nullopt);
     RuntimeApi& L = *lib;
     for (const auto& [layer, shape, n] : live_)
       if (std::find(used_.begin(), used_.end(), shape) == used_.end()) used_.push_back(shape);
+    if (!moe_groups_.empty() && std::find(used_.begin(), used_.end(), kGdnIn) == used_.end())
+      used_.push_back(kGdnIn);
     std::sort(used_.begin(), used_.end());
     std::map<int64_t, ProgramInfo> full;
     for (int64_t s : used_) full[s] = info(s, rows_max);
@@ -185,12 +249,14 @@ struct NpuRuntime : torch::CustomClassHolder {
       }
       c_.push_back(std::move(cs));
     }
-    // Panels each layer's chain runs.
+    // Panels and resolved per-layer shift each layer's chain runs.
     bool zero = false;
     for (const auto& [layer, shape, n] : live_) {
       const size_t p = L.layer_panels(h, static_cast<size_t>(layer), static_cast<int>(shape));
       panels_[{layer, shape}] = static_cast<int64_t>(p);
       zero = zero || p == 0;
+      const int ls = L.layer_shift(h, static_cast<size_t>(layer), static_cast<int>(shape));
+      layer_shift_[{layer, shape}] = ls >= 0 ? static_cast<int64_t>(ls) : shift_.at(shape);
     }
     if (zero) check(L, -1, "layer panels");
     // Host memory the runtime pinned: the A and C arenas and every resident
@@ -199,8 +265,14 @@ struct NpuRuntime : torch::CustomClassHolder {
     for (const Arena& a : a_) pinned += static_cast<int64_t>(a.n);
     for (const auto& cs : c_)
       for (const auto& [s, a] : cs) pinned += static_cast<int64_t>(a.n);
-    for (const auto& [layer, shape, n] : live_)
-      pinned += static_cast<int64_t>(full[shape].b_bytes) * panels_[{layer, shape}];
+    for (const auto& [layer, shape, n] : live_) {
+      auto it = layer_k_.find({layer, shape});
+      const int64_t b_bytes =
+          (it != layer_k_.end() && it->second != static_cast<int64_t>(full[shape].k))
+              ? static_cast<int64_t>(strix::npu::chain_b_panel_bytes(static_cast<uint32_t>(it->second)))
+              : static_cast<int64_t>(full[shape].b_bytes);
+      pinned += b_bytes * panels_[{layer, shape}];
+    }
     pinned_ = pinned;
     // The per-row activation scales of a bank's kick: written by the pack,
     // read by the epilogues, valid from prepare_bank to retire like the A arena.
@@ -223,8 +295,25 @@ struct NpuRuntime : torch::CustomClassHolder {
             "layer " + std::to_string(layer) + " scales");
       b_scale_[{layer, shape}] = at::from_blob(buf.data(), {p}, at::kFloat).clone().to(dev);
     }
+    if (!moe_groups_.empty()) {
+      moe_shift_ = static_cast<int64_t>(L.moe_shift(h));
+      pinned_ += static_cast<int64_t>(L.moe_pinned_bytes(h));
+      for (int64_t gid : moe_groups_) {
+        const auto e = static_cast<int64_t>(L.moe_experts(h, static_cast<size_t>(gid)));
+        const auto p = static_cast<int64_t>(L.moe_pitch(h, static_cast<size_t>(gid)));
+        const auto pn = static_cast<int64_t>(L.moe_panels(h, static_cast<size_t>(gid)));
+        if (e <= 0 || p <= 0 || pn <= 0) check(L, -1, "moe group " + std::to_string(gid));
+        moe_experts_[gid] = e;
+        moe_pitch_[gid] = p;
+        moe_panels_[gid] = pn;
+        std::vector<float> buf(static_cast<size_t>(e * p), 0.0f);
+        check(L, L.moe_scales(h, static_cast<size_t>(gid), buf.data(), buf.size()),
+              "moe group " + std::to_string(gid) + " scales");
+        moe_b_scale_[gid] = at::from_blob(buf.data(), {e, p}, at::kFloat).clone().to(dev);
+      }
+    }
     const int64_t chains = diag_chains();
-    if (chains) diag_.emplace(chains, shift_, norms, dev, full.begin()->second.k);
+    if (chains) diag_.emplace(chains, shift_, norms, dev, full.begin()->second.k, std::move(norms_k));
   }
   // Releases the runtime without closing it (see the header comment).
   ~NpuRuntime() override = default;
@@ -252,7 +341,15 @@ struct NpuRuntime : torch::CustomClassHolder {
     if (!(0 < n && n <= rows && rows <= rows_max_))
       value_error("kick of " + std::to_string(n) + " rows as " + std::to_string(rows) +
                   ", the runtime holds 1.." + std::to_string(rows_max_));
-    const ProgramInfo i = info(shape, rows);
+    if (auto it = layer_k_.find({layer, shape}); it != layer_k_.end()) {
+      if (x.dim() != 2 || x.size(1) != it->second)
+        value_error("kick layer " + std::to_string(layer) + ": input width " +
+                    std::to_string(x.dim() == 2 ? x.size(1) : -1) + ", expected " +
+                    std::to_string(it->second));
+    }
+    ProgramInfo i = info(shape, rows);
+    if (auto it = layer_shift_.find({layer, shape}); it != layer_shift_.end())
+      i.shift = static_cast<uint32_t>(it->second);
     RuntimeApi& L = *lib;
     void* stream = current_stream(L.device());
     check(L, L.prepare_bank(h, static_cast<size_t>(bank), stream), "prepare");
@@ -268,6 +365,63 @@ struct NpuRuntime : torch::CustomClassHolder {
     if (diag_) diag_->kicked(shape, x, a_scale);
     return seq;
   }
+
+  // Packs grouped MoE experts into `bank`'s A arena on the current stream and
+  // submits a single-context multi-expert chain on XDNA2.
+  int64_t kick_grouped(int64_t group_id, int64_t bank, const Tensor& x, const Tensor& slot_ids,
+                       int64_t top_k, const Tensor& expert_meta_pack, const Tensor& group_map,
+                       const std::vector<int64_t>& items_flat, Tensor a_scales) {
+    TORCH_CHECK_VALUE(!items_flat.empty() && items_flat.size() % 4 == 0,
+                      "kick_grouped: items_flat must be non-empty 4-tuples (expert, rows, a_off, c_off)");
+    const size_t n_items = items_flat.size() / 4;
+    std::vector<GroupedItemSpec> items;
+    items.reserve(n_items);
+    for (size_t i = 0; i < n_items; ++i) {
+      items.push_back({static_cast<uint32_t>(items_flat[4 * i]),
+                       static_cast<uint32_t>(items_flat[4 * i + 1]),
+                       static_cast<uint64_t>(items_flat[4 * i + 2]),
+                       static_cast<uint64_t>(items_flat[4 * i + 3])});
+    }
+    RuntimeApi& L = *lib;
+    void* stream = current_stream(L.device());
+    check(L, L.prepare_bank(h, static_cast<size_t>(bank), stream), "prepare");
+    const Arena& a = a_.at(py_index(bank, a_.size()));
+    kMoePackA(x, slot_ids, top_k, expert_meta_pack, group_map, static_cast<int64_t>(a.dev),
+              static_cast<int64_t>(a.n), a_scales);
+    uint32_t seq = 0;
+    check(L,
+          L.kick_grouped(h, static_cast<size_t>(group_id), static_cast<size_t>(bank), items.data(),
+                         items.size(), stream, &seq),
+          "kick_grouped");
+    ProgramInfo pi{};
+    pi.pitch = static_cast<uint32_t>(moe_pitch_.at(group_id));
+    pi.shift = static_cast<uint32_t>(moe_shift_);
+    pending_.at(py_index(bank, pending_.size())) = Pending{seq, group_id, kGdnIn, 0, pi};
+    return seq;
+  }
+
+  // Waits for a grouped MoE kick (when `wait` is true), dequants C16 + applies
+  // fused SiLU/GeLU-tanh activation, and scatters directly into cache2[slot_ids].
+  void moe_result_act(int64_t seq, int64_t bank, const Tensor& a_scales, const Tensor& slot_ids,
+                      const Tensor& expert_meta_epi, int64_t total_rows, Tensor cache2,
+                      int64_t act_kind, bool wait) {
+    const Pending p = of(seq, bank);
+    if (wait)
+      check(*lib, lib->wait_gpu(h, static_cast<size_t>(bank), static_cast<uint32_t>(seq),
+                                current_stream(lib->device())),
+            "wait");
+    const Arena& c = c_.at(py_index(bank, c_.size())).at(kGdnIn);
+    const Tensor& bs = moe_b_scale_.at(p.layer);
+    kMoeEpiAct(static_cast<int64_t>(c.dev), static_cast<int64_t>(c.n), moe_pitch_.at(p.layer),
+               moe_shift_, a_scales, bs, slot_ids, expert_meta_epi, total_rows, cache2, act_kind);
+  }
+
+  Tensor moe_b_scale(int64_t group_id) const { return moe_b_scale_.at(group_id); }
+  int64_t moe_shift() const { return moe_shift_; }
+  int64_t moe_pitch(int64_t group_id) const { return moe_pitch_.at(group_id); }
+  int64_t moe_panels(int64_t group_id) const { return moe_panels_.at(group_id); }
+  int64_t moe_experts(int64_t group_id) const { return moe_experts_.at(group_id); }
+  std::vector<int64_t> moe_groups() const { return moe_groups_; }
 
   const Pending& of(int64_t seq, int64_t bank) const {
     const auto& p = pending_.at(py_index(bank, pending_.size()));
@@ -323,7 +477,9 @@ struct NpuRuntime : torch::CustomClassHolder {
     if (diag_ && diag_->left > 0) {
       std::vector<std::pair<int64_t, int64_t>> cols;
       for (size_t j = 0; j < outs.size(); ++j) cols.emplace_back(c_cols[j], ns[j]);
-      diag_->read(p.shape, c16(seq, bank), cols);
+      auto itk = layer_k_.find({p.layer, p.shape});
+      const int64_t lk = itk != layer_k_.end() ? itk->second : static_cast<int64_t>(p.info.k);
+      diag_->read(p.shape, lk, static_cast<int64_t>(p.info.shift), c16(seq, bank), cols);
     }
   }
 
@@ -343,7 +499,12 @@ struct NpuRuntime : torch::CustomClassHolder {
   }
   // STRIX_NPU_DIAG after a fused epilogue: what result_into reads after its own.
   void epi_diag(int64_t seq, int64_t bank, const std::vector<std::pair<int64_t, int64_t>>& cols) {
-    if (diag_ && diag_->left > 0) diag_->read(of(seq, bank).shape, c16(seq, bank), cols);
+    if (diag_ && diag_->left > 0) {
+      const Pending& p = of(seq, bank);
+      auto itk = layer_k_.find({p.layer, p.shape});
+      const int64_t lk = itk != layer_k_.end() ? itk->second : static_cast<int64_t>(p.info.k);
+      diag_->read(p.shape, lk, static_cast<int64_t>(p.info.shift), c16(seq, bank), cols);
+    }
   }
 
   // After the last consumer of the bank (its epilogues) is enqueued on the
@@ -427,6 +588,8 @@ struct NpuRuntime : torch::CustomClassHolder {
     TORCH_CHECK_INDEX(false, "no layer ", layer, " of shape ", shape);
   }
   int64_t shift(int64_t shape) const { return shift_.at(shape); }
+  int64_t layer_shift(int64_t layer, int64_t shape) const { return layer_shift_.at({layer, shape}); }
+  bool diag_active() const { return diag_.has_value() && diag_->left > 0; }
   int64_t panels(int64_t layer, int64_t shape) const { return panels_.at({layer, shape}); }
   std::vector<int64_t> a_arena(int64_t bank) const {
     TORCH_CHECK(h != nullptr, "strix-npu: runtime is closed");
@@ -462,6 +625,14 @@ struct NpuRuntime : torch::CustomClassHolder {
   int64_t pinned_ = 0;
   std::vector<Tensor> a_scale_;
   std::map<std::pair<int64_t, int64_t>, Tensor> b_scale_;
+  std::vector<int64_t> moe_groups_;
+  int64_t moe_shift_ = 0;
+  std::map<int64_t, int64_t> moe_experts_;
+  std::map<int64_t, int64_t> moe_panels_;
+  std::map<int64_t, int64_t> moe_pitch_;
+  std::map<int64_t, Tensor> moe_b_scale_;
+  std::map<std::pair<int64_t, int64_t>, int64_t> layer_k_;
+  std::map<std::pair<int64_t, int64_t>, int64_t> layer_shift_;
   std::optional<Diag> diag_;
 };
 

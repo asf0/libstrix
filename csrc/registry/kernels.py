@@ -158,6 +158,19 @@ KERNELS: list[Kernel] = [
         },
     ),
     Kernel(
+        "proj_ablate_multi_bf16",
+        "abliteration",
+        "v2 multi-direction (K in 1..4) orthonormal subspace projection: "
+        "y = x - sum_k alpha_k * (x @ r_k) * r_k, with exact Pythagorean "
+        "norm-preserving rescaling and optional positive-only row copying",
+        {
+            "dtype": "bf16",
+            "r_dtype": "fp32",
+            "K": Range(lo=1, hi=4),
+        },
+        {"waves_per_row": 1, "vector_width": 8, "scalar_fallback": True},
+    ),
+    Kernel(
         "proj_ablate_bf16",
         "abliteration",
         "v1 single-direction projection: y = x - alpha * (x @ r) * r, with "
@@ -244,7 +257,18 @@ KERNELS: list[Kernel] = [
         "flint_silu_mul",
         "Flint SiLU-and-mul bf16((g / (1 + exp(-g))) * u) in fp32 with IEEE "
         "divide and single output rounding (vllm/models/flint/ops/norm.py), "
-        "uint4 vectorized",
+        "uint4 vectorized, optional fused hadamard128",
+        {
+            "dim": Range(lo=8, multiple=8),
+            "dtype": "bf16",
+        },
+        {"vector_width": 8, "threads": 256},
+    ),
+    Kernel(
+        "gelu_tanh_and_mul_bf16",
+        "gelu_tanh_mul",
+        "GeLU-tanh-and-mul bf16(gelu_pytorch_tanh(g) * u) in fp32 with "
+        "single output rounding, uint4 vectorized, optional fused hadamard128",
         {
             "dim": Range(lo=8, multiple=8),
             "dtype": "bf16",
@@ -391,6 +415,36 @@ KERNELS: list[Kernel] = [
             "activation": ("silu", "gelu_tanh"),
         },
         {"block_m": (16, 32, 64, 128), "block_n": (64, 128, 256)},
+    ),
+    Kernel(
+        "moe_gemm_bf16",
+        "moe_gemm",
+        "non-gated expert w13 GEMM with square(relu(C)) fused into the "
+        "epilogue over the full N columns (Cascade RELU2_NO_MUL). "
+        "n % 64 == 0, k % 64 == 0; the shared tile uses block_n=64",
+        {
+            "silu_mul": False,
+            **_BF16,
+            "weight_dtype": "bf16",
+            "quant": "none",
+            "activation": "relu2_no_mul",
+        },
+        {"block_m": (32, 64, 128), "block_n": (64,)},
+    ),
+    Kernel(
+        "moe_gemm_bf16",
+        "moe_gemm",
+        "non-gated w2 GEMM following RELU2_NO_MUL, with optional topk "
+        "weights on the output and no activation epilogue. n % 64 == 0, "
+        "k % 64 == 0; the shared tile uses block_n=64",
+        {
+            "silu_mul": False,
+            **_BF16,
+            "weight_dtype": "bf16",
+            "quant": "none",
+            "activation": "none",
+        },
+        {"block_m": (32, 64, 128), "block_n": (64,)},
     ),
     Kernel(
         "moe_gemm_w4a16",
@@ -719,6 +773,44 @@ KERNELS: list[Kernel] = [
         },
         {"threads": "64 (<= 4 tokens) / 128", "rows_per_wave": 32, "load": "512 B per wave"},
     ),
+    # Non-gated BF16 experts on moe_decode (mode "bf16"), routed directly
+    # from topk_ids. The w13 row applies square(relu(C)) over full N columns;
+    # the w2 row applies optional topk weights and has no activation.
+    Kernel(
+        "moe_decode",
+        "moe_relu2_bf16_decode",
+        "decode-sized (<= 16 tokens) non-gated BF16 expert w13 GEMM with "
+        "square(relu(C)) fused into the full-width epilogue. K % 64 == 0, "
+        "N % 64 == 0; weights are streamed once per token group",
+        {
+            "silu_mul": False,
+            **_BF16,
+            "weight_dtype": "bf16",
+            "quant": "none",
+            "activation": "relu2_no_mul",
+            "tokens": Range(lo=1, hi=16),
+            "k": Range(lo=64, multiple=64),
+            "n": Range(lo=64, multiple=64),
+        },
+        {"mode": "bf16", "token_width": (1, 2, 4, 8)},
+    ),
+    Kernel(
+        "moe_decode",
+        "moe_relu2_bf16_decode",
+        "decode-sized non-gated BF16 expert w2 GEMM with optional topk "
+        "weights and no activation. K % 64 == 0, N % 64 == 0",
+        {
+            "silu_mul": False,
+            **_BF16,
+            "weight_dtype": "bf16",
+            "quant": "none",
+            "activation": "none",
+            "tokens": Range(lo=1, hi=16),
+            "k": Range(lo=64, multiple=64),
+            "n": Range(lo=64, multiple=64),
+        },
+        {"mode": "bf16", "token_width": (1, 2, 4, 8)},
+    ),
     # moe_w4a16_decode: int4 WNA16 experts on moe_decode (mode "w4"; the
     # plugin's token cap, STRIX_MOE_W4_DECODE_MAX_TOKENS, defaults to the
     # kernel's 128), the streaming kernel. The token range per shape is where
@@ -895,6 +987,66 @@ KERNELS: list[Kernel] = [
         {"threads": 128, "rows_per_wave": 16, "load": "512 B per wave"},
     ),
     Kernel(
+        "moe_decode",
+        "moe_w4a16_decode",
+        "decode- and verify-sized expert w2 GEMM over group-32 int4 experts, "
+        "topk weights applied on the output; K = 1536 (LFM2.5-24B-A2B, 1-48 "
+        "tokens). n % 128 == 0",
+        {
+            "silu_mul": False,
+            **_BF16,
+            "weight_dtype": "uint8",
+            "weight_bits": 4,
+            "quant": "wna16",
+            "group_size": (32,),
+            "activation": ("silu",),
+            "tokens": Range(lo=1, hi=48),
+            "k": (1536,),
+            "n": Range(lo=128, multiple=128),
+        },
+        {"threads": 128, "rows_per_wave": 16, "load": "512 B per wave"},
+    ),
+    Kernel(
+        "moe_decode",
+        "moe_w4a16_decode",
+        "decode- and verify-sized expert w13 GEMM over group-32 int4 experts; "
+        "K = 2560 with SiLU (Qwen3.8-Flash-Next GSQ-W4A16, 1-64 tokens). "
+        "n % 128 == 0",
+        {
+            "silu_mul": True,
+            **_BF16,
+            "weight_dtype": "uint8",
+            "weight_bits": 4,
+            "quant": "wna16",
+            "group_size": (32,),
+            "activation": ("silu",),
+            "tokens": Range(lo=1, hi=64),
+            "k": (2560,),
+            "n": Range(lo=128, multiple=128),
+        },
+        {"threads": 128, "rows_per_wave": 16, "load": "512 B per wave"},
+    ),
+    Kernel(
+        "moe_decode",
+        "moe_w4a16_decode",
+        "decode- and verify-sized expert w2 GEMM over group-32 int4 experts, "
+        "topk weights applied on the output; K = 640 (Qwen3.8-Flash-Next "
+        "GSQ-W4A16, 1-64 tokens). n % 128 == 0",
+        {
+            "silu_mul": False,
+            **_BF16,
+            "weight_dtype": "uint8",
+            "weight_bits": 4,
+            "quant": "wna16",
+            "group_size": (32,),
+            "activation": ("silu",),
+            "tokens": Range(lo=1, hi=64),
+            "k": (640,),
+            "n": Range(lo=128, multiple=128),
+        },
+        {"threads": 128, "rows_per_wave": 16, "load": "512 B per wave"},
+    ),
+    Kernel(
         "moe_gemm_w4a16",
         "moe_gemm_w4a16",
         "expert w2 GEMM over the same WNA16 layout, unweighted or with the "
@@ -1052,6 +1204,49 @@ KERNELS: list[Kernel] = [
             "null_block_id": 0,
         },
         {"threads": 256, "features_per_thread": 8, "tokens_per_block": 32},
+    ),
+    Kernel(
+        "mamba_chunk_cumsum",
+        "mamba_chunk_cumsum",
+        "Cascade Mamba2 chunk dt processing and inclusive FP32 cumsum of "
+        "dt * A over each chunk, with optional bias/softplus and dt limits",
+        {"dt_dtype": ("bf16", "fp32"), "state_dtype": "fp32", "chunk_size": Range(lo=1)},
+    ),
+    Kernel(
+        "mamba_state_passing",
+        "mamba_state_passing",
+        "Cascade Mamba2 inter-chunk FP32 state recurrence with fast-exp "
+        "decay, optional initial/final state slots, and contiguous layouts",
+        {"state_dtype": "fp32", "layout": "contiguous"},
+    ),
+    Kernel(
+        "mamba_bmm",
+        "mamba_ssd",
+        "Cascade SSD batched BF16 WMMA for C_c @ B_c^T with FP32 "
+        "accumulation/output and zero-padded short chunks",
+        {"input_dtype": "bf16", "output_dtype": "fp32", "causal": False},
+    ),
+    Kernel(
+        "mamba_chunk_state",
+        "mamba_ssd",
+        "Cascade Mamba2 intra-chunk X^T @ (B * scale)^T with FP32 "
+        "scale/accumulation, BF16 rounding before WMMA, and strided inputs",
+        {"input_dtype": "bf16", "state_dtype": "fp32", "hdim_stride": 1, "dstate_stride": 1},
+    ),
+    Kernel(
+        "mamba_chunk_scan",
+        "mamba_ssd",
+        "Cascade Mamba2 causal intra-chunk scan with previous-state and "
+        "intra-chunk WMMA dots, FP32 scaling, per-head D, and BF16 output",
+        {"input_dtype": "bf16", "state_dtype": "fp32", "chunk_size_max": 128, "dstate_max": 128, "z": False},
+    ),
+    Kernel(
+        "mamba_selective_scan_update",
+        "mamba_ssd",
+        "Cascade single-token Mamba2 SSM update: tied-head dt/A/D scalars, "
+        "grouped B/C, FP32 rank-1 state update and output dot, with strided "
+        "state slots and CUDA-graph-safe indices",
+        {"state_dtype": "fp32", "dstate_max": 128, "tie_hdim": True, "speculative": False},
     ),
     # ----------------------------------------------------------- short conv
     Kernel(
@@ -1995,6 +2190,77 @@ KERNELS: list[Kernel] = [
         },
     ),
     Kernel(
+        "raon_moe_w4_decode",
+        "raon1_moe_w4_hip",
+        "Raon-1-mini W4A16-g32 (compressed-tensors pack-quantized) experts "
+        "for decode and verify batches between the raon1_route route and "
+        "combine: w13 (interleaved gate / up rows, SiTU-GLU in the epilogue) "
+        "and w2, each touched expert's rows read once for up to tb tokens "
+        "routed to it (moe_decode's leader-slot routing, no layout). Weights "
+        "packed int32 [E, N, K/8] (uint8 [E, N, K/2] byte view) with bf16 "
+        "scales [E, N, K/32]; each nibble unpacked to exact signed bf16 "
+        "(q - 8), v_dot2_f32_bf16 products summed per 32-k group and scaled "
+        "once in fp32 in an order fixed by the lane mapping alone. Row-major "
+        "layout only (no ktile view); w13 tb <= 8, w2 tb <= 8",
+        {
+            **_BF16,
+            "tokens": Range(lo=1, hi=64),
+            "top_k": Range(lo=1, hi=8),
+            "weight_format": "w4a16",
+            "group_size": (32,),
+            "k": (2560, 1088),
+        },
+        {
+            "threads": 256,
+            "rows_per_wave": {"w13": 16, "w2": 16},
+            "loads_in_flight_per_wave": {"w13": 10, "w2": 17},
+            "token_width": (1, 2, 4, 8),
+        },
+    ),
+    Kernel(
+        "raon_moe_w8_decode",
+        "raon1_moe_w8_hip",
+        "Raon-1-mini W8A16 (compressed-tensors pack-quantized uint8b128, "
+        "group_size 32 / 64 / 128) routed experts for decode and verify "
+        "batches between the raon1_route route and combine: w13 (interleaved "
+        "gate / up rows, SiTU-GLU in the epilogue) and w2, each touched "
+        "expert's rows read once for up to tb tokens routed to it. Weights "
+        "packed int32 [E, N, K/4] (uint8 [E, N, K] byte view, stored q + 128) "
+        "with bf16 scales [E, N, K/group_size]; each byte unpacked to exact "
+        "signed bf16 (q - 128), v_dot2_f32_bf16 products summed per 16-k "
+        "slice and scaled once in fp32 in an order fixed by the lane mapping "
+        "alone. Row-major layout; w13 tb <= 4, w2 tb <= 4",
+        {
+            **_BF16,
+            "tokens": Range(lo=1, hi=64),
+            "top_k": Range(lo=1, hi=8),
+            "weight_format": "w8a16",
+            "group_size": (32, 64, 128),
+            "k": (2560, 1088),
+        },
+        {
+            "threads": 256,
+            "rows_per_wave": {"w13": 16, "w2": 8},
+            "loads_in_flight_per_wave": {"w13": 10, "w2": 17},
+            "token_width": (1, 2, 4),
+        },
+    ),
+    Kernel(
+        "raon_situ_glu_interleaved",
+        "raon1_ct_prefill_hip",
+        "Raon-1-mini SiTU-GLU of interleaved (gate, up) column pairs "
+        "[R, 2I] bf16 -> [R, I] bf16 on the compressed-tensors prefill path "
+        "(M > 64 tokens), between the fork's Triton W4A16 grouped GEMMs: bit "
+        "for bit the fork's eager fp32 situ_glu_interleaved (every fp32 op "
+        "rounded on its own, device-library tanhf / expf as eager PyTorch's "
+        "fp32 kernels call them, one round-to-nearest-even bf16 store). One "
+        "4-byte load and one bf16 store per output element. On by default "
+        "(STRIX_DISABLE=raon1_ct_prefill_hip keeps the fork's eager fp32 "
+        "pointwise chain)",
+        {**_BF16},
+        {"threads": 256, "elems_per_thread": 1},
+    ),
+    Kernel(
         "raon_moe_sweep",
         "raon1_moe_sweep",
         "Raon-1-mini MXFP8 experts (ktile layout) for decode and verify "
@@ -2636,6 +2902,16 @@ KERNELS: list[Kernel] = [
         "same decode and rounding as w4a16_wmma_gemm's staging. For prefill M "
         "the plugin decodes once and runs hipBLASLt",
         {"weight_bits": 4, "group_size": (32, 64, 128), "dtype": "bf16"},
+        {"threads": 256},
+    ),
+    Kernel(
+        "w8a16_dequant",
+        "w8a16_dequant",
+        "W8A16 uint8b128 [N, K] (excess-128, optional row padding) + bf16/fp16 "
+        "group or per-channel scales -> bf16/fp16 [N, K], one thread per 16-byte "
+        "chunk. Keeps W8A16 prefill lossless (16-bit activations on hipBLASLt) "
+        "without int8 activation quantization on outlier channels",
+        {"weight_bits": 8, "group_size": (0, 32, 64, 128), "dtype": ("bf16", "fp16")},
         {"threads": 256},
     ),
     Kernel(
@@ -3467,6 +3743,32 @@ KERNELS: list[Kernel] = [
         {"tile": "32 groups/block, 8 lanes/group, 8 bf16/lane"},
     ),
     Kernel(
+        "mamba_gated_rmsnorm_bf16",
+        "mamba_gated_rmsnorm_bf16",
+        "Wave32 grouped gated RMSNorm (group_size in 256/512/1024) for Mamba2 "
+        "Mixer2RMSNormGated (norm_before_gate=False, silu), accepting strided "
+        "gate directly from packed in_proj (zero copy); zero LDS, bf16/fp32 weights",
+        {
+            "group_size": (256, 512, 1024),
+            "hidden": Range(lo=256, multiple=256),
+            "dtype": "bf16",
+            "weight_dtype": ("bf16", "fp32"),
+        },
+        {"tile": "4 groups/block, 32 lanes/group, 1/2/4 uint4/lane, zero LDS"},
+    ),
+    Kernel(
+        "rht2_bf16",
+        "rht2_bf16",
+        "Fused 2-pass randomized block-128 Walsh-Hadamard transform (s1 -> H128 -> "
+        "block transpose -> s2 -> H128) in FP32 LDS for crushing activation outliers "
+        "and ReLU^2 DC spikes before per-row INT8 NPU quantization",
+        {
+            "hidden": Range(lo=128, hi=8192, multiple=128),
+            "dtype": "bf16",
+        },
+        {"tile": "1 CTA/row, 4 wave32 (128 threads), FP32 LDS transpose"},
+    ),
+    Kernel(
         "gdp_decode_fused_gates_bf16",
         "gdp_decode_fused_gates_bf16",
         "Gated DeltaProduct decode with inline gate computation (decay and "
@@ -3619,6 +3921,45 @@ KERNELS: list[Kernel] = [
             "k_multiple": 256,
         },
         {"tile": "wave32 nibble decode"},
+    ),
+    Kernel(
+        "suffix_cascade_propose",
+        "suffix_cascade",
+        "zero-host-sync GPU suffix matcher (ballot early-exit local scan + cross-request corpus voting) fused with neural/suffix draft cascade merge",
+        {
+            "dtype": "int32",
+            "max_depth": Range(1, 32),
+            "width": Range(1, 64),
+        },
+        {"tile": "256 threads (8 waves), ballot early-exit scan + LDS corpus vote"},
+    ),
+    Kernel(
+        "suffix_corpus_ingest",
+        "suffix_cascade",
+        "order-independent GPU corpus ring ingestion and 2/4-token hash index update for cross-request suffix decoding",
+        {
+            "dtype": "int32",
+        },
+        {"tile": "256 threads (8 waves), atomic_max_i64 bucket slots"},
+    ),
+    Kernel(
+        "suffix_observe",
+        "suffix_cascade",
+        "online adaptive-verification acceptance stat update for suffix-proposed drafts",
+        {
+            "dtype": "int64",
+        },
+        {"tile": "32 threads (1 wave) per request"},
+    ),
+    Kernel(
+        "suffix_cascade_sync_logits",
+        "suffix_cascade",
+        "exact one-hot draft_logits sync (0.0 at suffix token, -inf elsewhere) for lossless stochastic rejection sampling on sparse or dense DraftLogitsCache",
+        {
+            "dtype": ("fp32", "bf16"),
+            "width": Range(1, 64),
+        },
+        {"tile": "1 wave sparse / 256 threads dense with O(1) trailing slot tracking"},
     ),
 ]
 

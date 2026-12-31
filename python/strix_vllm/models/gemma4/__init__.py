@@ -1,13 +1,20 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""Gemma-4: router/expert routing hooks (routing)."""
+"""Gemma-4: router/expert routing hooks (routing) and XDNA2 NPU prefill (npu)."""
 
 from .. import ModelPlugin
 
 
 def _register_pre_dense() -> None:
-    from . import routing
+    from . import overlay, routing
 
+    overlay.register()
     routing.register()
+
+
+def _register_npu() -> None:
+    from . import npu
+
+    npu.register()
 
 
 PLUGIN = ModelPlugin(
@@ -38,4 +45,5 @@ PLUGIN = ModelPlugin(
         "Gemma4UnifiedForConditionalGeneration",
     ),
     register_pre_dense=_register_pre_dense,
+    register_npu=_register_npu,
 )

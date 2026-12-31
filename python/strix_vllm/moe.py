@@ -15,6 +15,12 @@ up to ~1k tokens, ~30 TFLOPS at prefill sizes), with the gate nonlinearity
 (SiLU, or GELU-tanh for gemma-4's `gelu_pytorch_tanh`) fused into the w13
 epilogue; configurations it does not cover stay on vLLM's TritonExperts.
 
+moe_gemm_relu2 (architecture-gated): Cascade's non-gated ReLU² BF16 experts
+use the full-width grouped WMMA path at every batch size. The direct
+`moe_decode` mode `"bf16"` path is available only with
+`STRIX_ENABLE=moe_bf16_decode`; grouped WMMA is faster at the measured decode
+shapes.
+
 moe_w4a16: the same two GEMMs for compressed-tensors int4 experts
 (torch.ops.strix.moe_gemm_w4a16). The quantized MoE method and its experts
 class are not CustomOps, so register() rebinds the module global that vLLM's
@@ -368,7 +374,10 @@ def register() -> None:
 # importable (and patchable) here. Imported last: the family modules import this
 # module for the helpers above.
 from strix_vllm.moe_bf16 import (  # noqa: E402,F401
+    _bf16_decode_opt_in,
     _make_experts_cls,
+    _relu2_decode_ok,
+    _relu2_gate,
 )
 from strix_vllm.moe_wna16 import (  # noqa: E402,F401
     _make_wna16_experts_cls,

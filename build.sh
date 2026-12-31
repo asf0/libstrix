@@ -9,6 +9,10 @@
 # libstrix_npu.so; without it the CMake cache keeps its value (empty: the
 # runtime then needs the variable at run time).
 #
+# STRIX_W8S_LEGACY=0 omits the legacy wvSplitK schedule in w8a16_skinny_gemm.hip
+# (1,152 kernels / ~20 MB of .hip_fatbin); default ON locally so dev/bench tests
+# keep the wvSplitK oracle, OFF in docker/Dockerfile release images.
+#
 # STRIX_DISPATCH_ONLY=1 builds only the C++ dispatch layer of _C.so
 # (csrc/dispatch, csrc/registry, and the NPU runtime csrc/npu; no HIP kernels)
 # in build-dispatch/ (BUILD_DIR), writing build-dispatch/strix/_C.so and
@@ -24,7 +28,7 @@ mkdir -p "$TMPDIR"
 # a second GPU (an R9700, gfx1201) may be present next to the gfx1151.
 export PYTORCH_ROCM_ARCH="${PYTORCH_ROCM_ARCH:-${STRIX_GPU_ARCH:-gfx1151}}"
 opts=()
-[ -n "${STRIX_NPU_CHAIN_ELF_DIR:-}" ] && opts=(-DSTRIX_NPU_CHAIN_ELF_DIR="$STRIX_NPU_CHAIN_ELF_DIR")
+[ -n "${STRIX_NPU_CHAIN_ELF_DIR:-}" ] && opts+=(-DSTRIX_NPU_CHAIN_ELF_DIR="$STRIX_NPU_CHAIN_ELF_DIR")
 if [ "${STRIX_DISPATCH_ONLY:-0}" = 1 ]; then
   build=${BUILD_DIR:-build-dispatch}
   opts+=(-DSTRIX_DISPATCH_ONLY=ON)
@@ -38,5 +42,6 @@ cmake -S . -B "$build" -G Ninja \
   -DCMAKE_CXX_COMPILER="$ROCM_PATH/lib/llvm/bin/clang++" \
   -DPython_EXECUTABLE="$(command -v python)" \
   -DSTRIX_GPU_ARCH="${STRIX_GPU_ARCH:-gfx1151}" \
+  -DSTRIX_W8S_LEGACY="${STRIX_W8S_LEGACY:-ON}" \
   "${opts[@]}"
 cmake --build "$build" -j "${MAX_JOBS:-8}"

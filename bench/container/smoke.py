@@ -13,7 +13,7 @@ pushing an image.
 
     python bench/container/smoke.py                       # every recipe
     python bench/container/smoke.py --fast                # the fast tier (one recipe per coverage cell)
-    python bench/container/smoke.py qwen3.8-27b-fp8-dflash2.yaml muse-glimmer-30b-fp8-dflash2.yaml
+    python bench/container/smoke.py qwen3.8-27b-fp8-dflash2.yaml muse-glimmer-1.5-30b-gsq-dflash2.yaml
 """
 
 from __future__ import annotations
@@ -32,33 +32,32 @@ from common import RECIPES, Server, parse_target, recipe_command, recipe_env
 
 # The fast tier: one recipe per coverage cell, cheapest first. Every entry
 # owns a cell no other recipe covers, so the roster is the coverage floor
-# (16 recipes): all 14 model families (Qwen4, Qwen3.8-Flash-Next, Qwen3.6 MoE,
+# (a broad roster): all model families (Qwen4, Qwen3.8-Flash-Next, Qwen3.6 MoE,
 # Qwen3.8-27B dense, MiniCPM-V-4.7, Inkling 2 Mini, LFM2.5, Flint, Muse-Glimmer
-# 1.0/1.5, gemma-4 26B/31B, Raon-1-mini, Mistral 5 NemoChonk, Nemotron-3.5-Bolt,
-# Qwen3-Embedding), all quant/kernel paths (bf16, FP8, W8A8, INT8, Strix-W4-G16
-# + W8A16 mixed, fractional_q4, MXFP4/W4, AWQ-Int4, QAT-Int4), pooling runner,
+# 1.5, gemma-4 26B/31B, Raon-1-mini, Mistral 5 NemoChonk, Nemotron-3.5-Bolt,
+# Nemotron-Labs-Cascade-3, Qwen3-Embedding), all quant/kernel paths (bf16, FP8, W8A8,
+# Strix-W4-G16 + W8A16 mixed, fractional_q4, MXFP4/W4, GSQ-W5), pooling runner,
 # and every speculator/offload/NPU path (MTP, DFlash2, DSpark, assistant
-# drafter, disk PLE offload, all 5 auto-NPU families). The full tier stays the
+# drafter, disk PLE offload, all 6 auto-NPU families). The full tier stays the
 # default so release checks remain exhaustive.
 FAST_RECIPES = [
     "qwen3-embedding-4b.yaml",                # Qwen3-Embedding; pooling runner
-    "nemotron-3.5-bolt-e4b.yaml",             # Nemotron-3.5-Bolt; FP16_ACT_UNSAFE + dense_w8
-    "inkling-2-mini-dflash2.yaml",            # Inkling 2 Mini; DFlash2 draft
-    "qwen4-35b-a3b-mixed16.yaml",             # Qwen4; Strix-W4-G16 + W8A16 mixed MoE; MTP; banks3 NPU
-    "gemma-4-26b-a4b-awq-int4.yaml",          # gemma-4-26B; assistant drafter; AWQ-Int4
-    "gemma-4-31b-qat-int4.yaml",              # QAT-Int4
-    "lfm2.5-24b-a2b-fp8-dspark.yaml",         # LFM2.5; external DSpark draft; FP8
-    "qwen3.8-flash-next-dflash2.yaml",        # Flash-Next; banks NPU; disk PLE offload
-    "qwen3.8-27b-int8.yaml",                  # INT8 (W8A16)
-    "qwen3.6-35b-a3b-fp8-dflash2.yaml",       # Qwen3.6 MoE; FP8; DFlash2
-    "flint-fp8.yaml",                         # Flint
-    "muse-glimmer-30b-fp8-dflash2.yaml",      # Muse-Glimmer 1.0 FP8 (skips NPU)
-    "muse-glimmer-1.5-30b-int4-dflash2.yaml", # Muse-Glimmer 1.5; fractional_q4; DFlash2; NPU down_proj
-    "muse-glimmer-1.5-30b-gsq-dflash2.yaml",  # Muse-Glimmer 1.5; GSQ-RCO W5/W8 overlay; DFlash2; NPU
-    "minicpm-v-4.7-35b-a3b-fp8.yaml",         # MiniCPM-V-4.7; external DSpark draft
-    "raon-1-mini-dflash2.yaml",               # Raon-1-mini; bf16; DFlash2; NPU
-    "nemochonk-nano-95b-w4.yaml",             # Mistral 5 NemoChonk; MXFP4/W4; MTP=2; NPU
-    "nemochonk-nano-95b-gsq.yaml",            # Mistral 5 NemoChonk; GSQ-RCO W5 + Depth-5 MTP overlay; NPU
+    "bolt-e4b.yaml",                          # Nemotron-3.5-Bolt; FP16_ACT_UNSAFE + dense_w8
+    "cascade-3-30b.yaml",                     # NemotronH Cascade-3; native HIP Mamba2 + ReLU2 BF16 MoE
+    "inkling-2-mini-df2.yaml",                # Inkling 2 Mini; DFlash2 draft
+    "qwen4-35b-strix-w4.yaml",                # Qwen4; Strix-W4-G16; baked Depth-5 MTP; banks3 NPU
+    "gemma-4-26b-fp8.yaml",                   # gemma-4-26B; assistant drafter; FP8; bf16 KV
+    "gemma-4-31b-fp8-df.yaml",                # gemma-4-31B; DFlash; FP8; bf16 KV
+    "lfm2.5-24b-fp8-ds.yaml",                 # LFM2.5; external DSpark draft; FP8
+    "flashnext-gsq-df2.yaml",                 # Flash-Next GSQ; banks NPU; disk PLE offload
+    "qwen3.8-27b-fp8-df2.yaml",               # Qwen3.8-27B dense; FP8; DFlash2; NPU
+    "qwen3.6-35b-fp8-df2.yaml",               # Qwen3.6 MoE; FP8; DFlash2
+    "flint-1.1-gsq-df2.yaml",                 # Flint 1.1 GSQ-W4A16; DFlash2
+    "glimmer-1.5-int4-df2.yaml",              # Muse-Glimmer 1.5; fractional_q4; DFlash2; NPU down_proj
+    "glimmer-1.5-strix-w5-df2.yaml",          # Muse-Glimmer 1.5; standalone baked GSQ-RCO W5/W8; DFlash2; NPU
+    "minicpm-4.7-35b-fp8-ds.yaml",            # MiniCPM-V-4.7; external DSpark draft
+    "raon-1-mini-df2.yaml",                   # Raon-1-mini; bf16; DFlash2; NPU
+    "nemochonk-95b-strix-w5.yaml",            # Mistral 5 NemoChonk; standalone baked GSQ-RCO W5 + Depth-5 MTP; NPU
 ]
 
 TOOLS = [{
@@ -182,6 +181,7 @@ def npu_state(log: str, asked: bool) -> str:
         ln for ln in off
         if "no supported GDN projection weights" in ln
         or "no eligible BF16/fq4" in ln
+        or "no bf16 K = " in ln  # Raon-1: CT checkpoints keep projections packed
     ]
     if asked:
         if off:

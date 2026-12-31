@@ -64,6 +64,7 @@ using env::Parse;
 using env::When;
 
 constexpr int64_t kMaxSkinnyBatchSize = 5;
+constexpr int64_t kW8SkinnyMaxRows = 8;
 constexpr int64_t kW4A16MinM = 128;
 
 // W4A16: up to this many rows run strix::w4a16_skinny_gemm (bf16/fp16
@@ -111,15 +112,14 @@ int64_t w4_stream_min_rows(int64_t group_size) {
 // busy, and the skinny / W4A8 ops keep those shapes.
 constexpr int64_t kW4StreamMinN = 2048;
 
-// W8A16 rows kW8StreamMinRows..32 (batched decode, speculative verify) on
-// strix::w8a16_stream_gemm instead of the W8A8 WMMA op: bf16 activations and
-// the exact dequantized weight on the WMMA, every weight byte read once for
-// all rows (the W8A8 op quantizes the activations to int8 per (row,
-// 128-group) first). Measured +4.6% at n=4 on Qwen3.8-27B-INT8 (capturing the
-// 9..32-row regime while avoiding the -0.9% dip at 64 rows). Default on;
-// STRIX_DISABLE=w8a16_stream disables; STRIX_W8A16_STREAM_MIN moves the lower
-// bound.
-constexpr int64_t kW8StreamMaxRows = 32;
+// W8A16 rows kW8StreamMinRows..kW8StreamMaxRows (batched decode, speculative
+// verify) on strix::w8a16_stream_gemm: bf16 activations and the exact
+// dequantized weight on the WMMA, every weight byte read once for all rows.
+// Default on up to 64 rows (32 under STRIX_ENABLE=w8a16_w8a8 where W8A8 WMMA
+// takes over); STRIX_DISABLE=w8a16_stream disables; STRIX_W8A16_STREAM_MIN
+// moves the lower bound.
+constexpr int64_t kW8StreamMaxRows = 64;
+constexpr int64_t kW8StreamMaxRowsW8a8 = 32;
 
 // ---- first-call environment -------------------------------------------------
 
@@ -157,6 +157,11 @@ FlagVar kW8StreamOn{"STRIX_DISABLE", [] {
                       return !env::disabled("w8a16_stream") &&
                              op_registered("strix::w8a16_stream_gemm");
                     }};
+// Opt-in STRIX_ENABLE=w8a16_w8a8: use lossy int8-activation w8a8_wmma_gemm on
+// W8A16 prefill instead of lossless w8a16_dequant + hipBLASLt.
+FlagVar kW8UseW8a8{"STRIX_ENABLE", [] {
+                     return env::enabled("w8a16_w8a8") && !env::disabled("w8a16_w8a8");
+                   }};
 // int(os.environ.get("STRIX_W8A16_STREAM_MIN", "") or 9), 9 on ValueError
 env::Var<int64_t> kW8StreamMin{"linear", "STRIX_W8A16_STREAM_MIN", 9, Parse::kFallback,
                                When::kFirstCall};
@@ -168,6 +173,7 @@ env::Var<int64_t> kW8StreamMin{"linear", "STRIX_W8A16_STREAM_MIN", 9, Parse::kFa
 using Gemm = Tensor(CT, CT, CT, COT, int64_t, int64_t);
 const OpHandle<Gemm> kW8Skinny{"strix::w8a16_skinny_gemm"};
 const OpHandle<Gemm> kW8Stream{"strix::w8a16_stream_gemm"};
+const OpHandle<Tensor(CT, CT, int64_t)> kW8Dequant{"strix::w8a16_dequant"};
 const OpHandle<Tensor(CT, CT, CT)> kW8a8Wmma{"strix::w8a8_wmma_gemm"};
 const OpHandle<Gemm> kW4Skinny{"strix::w4a16_skinny_gemm"};
 const OpHandle<Gemm> kW4Stream{"strix::w4a16_stream_gemm"};
@@ -204,7 +210,8 @@ int64_t w4_skinny_cfg(int64_t m, int64_t n) {
 // range, bf16 activations and scales, group 128 or per channel.
 bool w8a16_stream_ok(int64_t m, int64_t group_size, bool x_bf16, bool s_bf16) {
   if (!kW8StreamOn.get()) return false;
-  return kW8StreamMin.get() <= m && m <= kW8StreamMaxRows && (group_size == 0 || group_size == 128) &&
+  const int64_t max_rows = kW8UseW8a8.get() ? kW8StreamMaxRowsW8a8 : kW8StreamMaxRows;
+  return kW8StreamMin.get() <= m && m <= max_rows && (group_size == 0 || group_size == 128) &&
          x_bf16 && s_bf16;
 }
 
@@ -236,23 +243,40 @@ void check_2d(const char* op, CT x, CT w_q) {
                     x.dim(), "-D and ", w_q.dim(), "-D");
 }
 
-enum class W8Kind { kStream, kSkinny, kDequant32, kWmma, kError };
+enum class W8Kind { kStream, kSkinny, kDequant, kWmma, kError };
 struct W8Plan {
   W8Kind kind;
   std::optional<Tensor> scales;  // kWmma
 };
 
-// linear._apply_impl's branches, in its order.
+// W8A16 keeps 16-bit activations across every batch size by default:
+//   - 1..5 (and 6..8 when dtype/group match): w8a16_skinny_gemm
+//   - 9..64 (bf16, group 0 / 128): w8a16_stream_gemm
+//   - group 32 and prefill M > 64 (or any M not taken above): w8a16_dequant +
+//     hipBLASLt (lossless 16-bit activations, avoiding int8 activation
+//     quantization on outlier-heavy late layers of GSQ/W8A16 models).
+// Opt-in STRIX_ENABLE=w8a16_w8a8 selects w8a8_wmma_gemm for group 0 / 128.
 W8Plan plan_w8a16(CT x, CT w_q, CT w_s, int64_t group_size) {
   const int64_t m = x.size(0);
+  const bool use_w8a8 = kW8UseW8a8.get();
   if (kW8StreamOk(m, group_size, x.scalar_type() == at::kBFloat16,
                   w_s.scalar_type() == at::kBFloat16))
     return {W8Kind::kStream, std::nullopt};
   if (m <= kMaxSkinnyBatchSize) return {W8Kind::kSkinny, std::nullopt};
-  // w8a8_wmma_gemm folds weight scales per 128-element group only (its
-  // 32-element path is the int4 variant's), and no other strix W8 kernel takes
-  // 32-element groups: decode the weight once, run hipBLASLt.
-  if (group_size == 32) return {W8Kind::kDequant32, std::nullopt};
+  if (!use_w8a8 && m <= kW8SkinnyMaxRows && w_s.scalar_type() == x.scalar_type() &&
+      (group_size == 0 || group_size == 32 || group_size == 64 || group_size == 128))
+    return {W8Kind::kSkinny, std::nullopt};
+  if (group_size == 32) return {W8Kind::kDequant, std::nullopt};
+  if (!use_w8a8) {
+    const int64_t n = w_q.size(0), k = w_q.size(1);
+    const bool ok =
+        k % kW8A8GroupSize == 0 &&
+        ((group_size == 0 && w_s.numel() == n) ||
+         (group_size == kW8A8GroupSize && w_s.dim() == 2 && w_s.size(0) == n &&
+          w_s.size(1) == k / kW8A8GroupSize));
+    if (!ok) return {W8Kind::kError, std::nullopt};
+    return {W8Kind::kDequant, std::nullopt};
+  }
   auto s = w8a8_scales(w_q, w_s, group_size, std::nullopt, {kW8A8GroupSize});
   if (!s) return {W8Kind::kError, std::nullopt};
   return {W8Kind::kWmma, std::move(s)};
@@ -296,13 +320,29 @@ Tensor linear_w8a16(CT x_in, CT w_q, CT w_s, COT bias, int64_t cu_count, int64_t
       return kW8Stream(x, w_q, w_s, bias, group_size, -1);
     case W8Kind::kSkinny:
       return kW8Skinny(w_q, x.contiguous(), w_s, bias, cu_count, group_size);
-    case W8Kind::kDequant32: {
+    case W8Kind::kDequant: {
       const int64_t n = w_q.size(0), k = w_q.size(1);
-      // pack_w8_rows pads row strides when K % 1024 == 0, so cast to contiguous
-      // activation dtype first before viewing into 32-element groups.
-      Tensor w = w_q.to(x.scalar_type()).contiguous().view({n, k / 32, 32});
-      w.sub_(128).mul_(w_s.to(x.scalar_type()).reshape({n, k / 32, 1}));
-      return dequant_linear(x, w.reshape({n, k}), bias);
+      const auto dt = x.scalar_type();
+      Tensor s = w_s.scalar_type() == dt ? w_s : w_s.to(dt);
+      if (group_size == 0 && s.dim() == 2 && s.size(1) == 1) s = s.reshape({n});
+      if (!s.is_contiguous()) s = s.contiguous();
+      Tensor w;
+      if (w_q.is_cuda() && (dt == at::kBFloat16 || dt == at::kHalf) && w_q.stride(1) == 1 &&
+          w_q.stride(0) % 16 == 0 &&
+          reinterpret_cast<uintptr_t>(w_q.data_ptr()) % 16 == 0 && k % 16 == 0 &&
+          op_registered("strix::w8a16_dequant")) {
+        w = kW8Dequant(w_q, s, group_size);
+      } else if (group_size == 0) {
+        w = w_q.to(dt).contiguous();
+        w.sub_(128).mul_(s.reshape({n, 1}));
+      } else {
+        // pack_w8_rows pads row strides when K % 1024 == 0, so cast to contiguous
+        // activation dtype first before viewing into groups.
+        w = w_q.to(dt).contiguous().view({n, k / group_size, group_size});
+        w.sub_(128).mul_(s.reshape({n, k / group_size, 1}));
+        w = w.reshape({n, k});
+      }
+      return dequant_linear(x, w, bias);
     }
     case W8Kind::kWmma:
       return add_bias(kW8a8Wmma(w_q, x.contiguous(), *p.scales), bias);
@@ -320,8 +360,8 @@ std::tuple<std::string, int64_t> w8a16_choose(CT x, CT w_q, CT w_s, COT, int64_t
       return {"w8a16_stream_gemm", -1};
     case W8Kind::kSkinny:
       return {"w8a16_skinny_gemm", 0};
-    case W8Kind::kDequant32:
-      return {"dequant_linear", 0};
+    case W8Kind::kDequant:
+      return {"w8a16_dequant", 0};
     case W8Kind::kWmma:
       return {"w8a8_wmma_gemm", 0};
     case W8Kind::kError:
@@ -341,6 +381,21 @@ struct W4Plan {
 // skinny / stream ops need the activation cloned.
 W4Plan plan_w4a16(CT x, CT w_q, CT w_s, int64_t group_size) {
   const int64_t m = x.size(0);
+  const int64_t k = 2 * w_q.size(1);
+  if (k % kW8A8GroupSize != 0) {
+    // K % 128 != 0 (e.g. K = 576 or 1088 with group_size = 32): stream / WMMA /
+    // W4A8 ops require K % 128 == 0, while w4a16_skinny_gemm and w4a16_dequant
+    // handle K % 64 == 0 with bf16 scales.
+    if (group_size == 32 && k % 64 == 0 && w_s.scalar_type() == at::kBFloat16) {
+      // w4a16_skinny_gemm supports up to 16 rows (avoiding weight materialization
+      // at b=16 decode / DFlash2 n=4 verify where w4a16_stream_gemm cannot run).
+      if (m <= 16 && x.scalar_type() == at::kBFloat16)
+        return {W4Kind::kSkinny, kW4SkinnyCfg(m, w_q.size(0)), std::nullopt};
+      return {W4Kind::kDequant, 0, std::nullopt};
+    }
+    if (m <= kMaxSkinnyBatchSize) return {W4Kind::kWvSplitK, 0, std::nullopt};
+    return {W4Kind::kError, 0, std::nullopt};
+  }
   const bool stream = w4_stream_min_rows(group_size) <= m && m <= kW4StreamMaxRows &&
                       kW4StreamOk(x, w_q, w_s, group_size);
   if (m <= kW4SkinnyMaxRows && w_s.scalar_type() == x.scalar_type() && !stream)

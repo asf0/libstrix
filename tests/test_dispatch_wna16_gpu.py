@@ -100,12 +100,15 @@ def bias_of(n, dtype=BF16):
 
 # --------------------------------------------------------------------- bitwise
 
-W8_ENVS = [None, {"STRIX_DISABLE": "w8a16_stream"},
-           {"STRIX_W8A16_STREAM_MIN": "4"}]
+W8_ENVS = [
+    {"STRIX_ENABLE": "w8a16_w8a8"},
+    {"STRIX_ENABLE": "w8a16_w8a8", "STRIX_DISABLE": "w8a16_stream"},
+    {"STRIX_ENABLE": "w8a16_w8a8", "STRIX_W8A16_STREAM_MIN": "4"},
+]
 W8_MS = [1, 3, 5, 6, 8, 9, 16, 32, 33, 64, 65, 200, 2048]
 
 
-@pytest.mark.parametrize("env", W8_ENVS, ids=["default", "no_stream", "stream_min4"])
+@pytest.mark.parametrize("env", W8_ENVS, ids=["w8a8", "no_stream", "stream_min4"])
 @pytest.mark.parametrize("n,k", [(256, 1024), (5120, 2048), (640, 1152)])
 def test_w8a16_bitwise(clean_env, env, n, k):
     L = clean_env(env)
@@ -215,9 +218,11 @@ def test_compile_equals_eager_no_recompile(w4, group):
 
 
 @pytest.mark.parametrize("w4", [False, True], ids=["w8a16", "w4a16"])
-def test_scale_cache_hits_on_repeated_compiled_calls(w4):
-    # W8A16: 40 rows (past kW8StreamMaxRows=32) take the W8A8 WMMA op, W4A16:
-    # 100 rows the W4A8 op; both read the cached fp32 scales.
+def test_scale_cache_hits_on_repeated_compiled_calls(clean_env, w4):
+    # W8A16 (under STRIX_ENABLE=w8a16_w8a8): 40 rows (past kW8StreamMaxRows=32)
+    # take the W8A8 WMMA op, W4A16: 100 rows the W4A8 op; both read the cached
+    # fp32 scales.
+    clean_env(None if w4 else {"STRIX_ENABLE": "w8a16_w8a8"})
     n = k = 2048
     group, m = 128, (100 if w4 else 40)
     stack = W8Stack(n, k, group, w4=w4)

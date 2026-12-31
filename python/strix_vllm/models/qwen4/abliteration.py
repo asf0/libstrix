@@ -24,8 +24,10 @@ from strix_vllm import disabled
 from strix_vllm.abliteration_runtime import (
     bind_layer,
     get_spec,
+    has_bound_attn_projection,
     has_bound_projection,
     project_bound,
+    project_bound_attn,
 )
 
 _CLEARED = "_strix_qwen4_abliteration_cleared"
@@ -39,15 +41,26 @@ _MTP_CALL_HOOK = "_strix_qwen4_abliteration_mtp_call"
 _FINAL_MIXER_HOOK = "_strix_qwen4_abliteration_final_mixer"
 _COMBINE_HOOK = "_strix_qwen4_abliteration_combine"
 _COMBINE_ORIG = "_strix_qwen4_abliteration_original_combine"
+_CAM_HOOK = "_strix_qwen4_abliteration_cam"
+_CAM_ORIG = "_strix_qwen4_abliteration_original_cam"
 _CLEARED_OWNER = "_strix_qwen4_abliteration_cleared_owner"
 _CLEARED_PREVIOUS = "_strix_qwen4_abliteration_cleared_previous"
 _BOUND_OWNER = "_strix_qwen4_abliteration_bound"
 _DIRECTION_BUF = "_strix_ablate_r"
+_ALPHAS_BUF = "_strix_ablate_alphas"
+_ALPHA_ATTR = "_strix_ablate_alpha"
+_ATTN_DIRECTION_BUF = "_strix_ablate_attn_r"
+_ATTN_ALPHAS_BUF = "_strix_ablate_attn_alphas"
+_ATTN_ALPHA_ATTR = "_strix_ablate_attn_alpha"
+_OWNED_BUFFERS = frozenset(
+    (_DIRECTION_BUF, _ALPHAS_BUF, _ATTN_DIRECTION_BUF, _ATTN_ALPHAS_BUF)
+)
 _CLEARED_UNSET = object()
 
 _registered = False
 _active = False
 _active_indices: frozenset[int] = frozenset()
+_active_attn_indices: frozenset[int] = frozenset()
 _mtp_registered = False
 _registration_spec: Any = None
 _DEVICE_SPECS: dict[tuple[int, torch.device], tuple[Any, Any]] = {}
@@ -124,11 +137,41 @@ def _layer_device(layer) -> torch.device | None:
         if parameter.device.type != "meta":
             return parameter.device
     for name, buffer in layer.named_buffers():
-        # Our previous direction is not evidence of the layer's current device:
-        # it can be on CPU while a subsequent load places the layer on a GPU.
-        if name != _DIRECTION_BUF and buffer.device.type != "meta":
+        # Our previous direction/alpha buffers are not evidence of the layer's
+        # current device: they can be on CPU while a subsequent load places the
+        # layer on a GPU.
+        if name not in _OWNED_BUFFERS and buffer.device.type != "meta":
             return buffer.device
     return None
+
+
+def _wrap_combine_and_mix(orig_cam, hc, layer):
+    def wrapped(hidden_states, block_output, injection):
+        if not has_bound_attn_projection(layer):
+            return orig_cam(hidden_states, block_output, injection)
+        if block_output is None and injection is None:
+            combined = hidden_states
+        else:
+            if (block_output is None) != (injection is None):
+                raise ValueError("Qwen4 HC block output and injection must be paired")
+            combined = hc.combine(hidden_states, block_output, injection)
+        projected = project_bound_attn(combined, layer)
+        return hc.mix(projected)
+
+    wrapped._strix_qwen4_abliteration_cam = True
+    wrapped._strix_qwen4_abliteration_original_cam = orig_cam
+    return wrapped
+
+
+def _mark_attn_hook(layer) -> None:
+    """Wrap ``mlp_hyper_connection.combine_and_mix`` to project post-attention state."""
+
+    hc = getattr(layer, "mlp_hyper_connection", None)
+    if hc is None:
+        return
+    if getattr(hc.combine_and_mix, _CAM_HOOK, False):
+        return
+    hc.combine_and_mix = _wrap_combine_and_mix(hc.combine_and_mix, hc, layer)
 
 
 def _mark_cleared(layer) -> None:
@@ -150,16 +193,21 @@ def _mark_cleared(layer) -> None:
 
 
 def _clear_qwen4_layer(layer) -> None:
-    """Clear only Qwen4's deepstack guard and binding ownership markers."""
+    """Clear only Qwen4's deepstack/post-attn hooks and binding ownership markers."""
 
     hc = getattr(layer, "mlp_hyper_connection", None)
     if hc is not None:
-        combine = hc.combine
+        combine = getattr(hc, "combine", None)
         owns_combine = getattr(combine, _COMBINE_HOOK, False)
         if owns_combine:
             original = getattr(combine, _COMBINE_ORIG, None)
             if original is not None and hc.combine is combine:
                 hc.combine = original
+        cam = getattr(hc, "combine_and_mix", None)
+        if getattr(cam, _CAM_HOOK, False):
+            original_cam = getattr(cam, _CAM_ORIG, None)
+            if original_cam is not None and hc.combine_and_mix is cam:
+                hc.combine_and_mix = original_cam
         if owns_combine or getattr(hc, _CLEARED_OWNER, False):
             previous = getattr(hc, _CLEARED_PREVIOUS, _CLEARED_UNSET)
             if previous is _CLEARED_UNSET:
@@ -204,12 +252,31 @@ def _validate_branch_width(layer, spec, index: int) -> None:
             f"Qwen4 abliteration layer {index}: direction width "
             f"{spec.hidden_size} does not match HC hidden size {hidden_size}"
         )
-    direction = spec.directions[index]
-    if direction.numel() != spec.hidden_size:
-        raise ValueError(
-            f"Qwen4 abliteration layer {index}: direction has "
-            f"{direction.numel()} elements, expected {spec.hidden_size}"
-        )
+    if index in spec.directions:
+        direction = spec.directions[index]
+        if int(direction.shape[-1]) != spec.hidden_size:
+            raise ValueError(
+                f"Qwen4 abliteration layer {index}: direction width "
+                f"{int(direction.shape[-1])}, expected {spec.hidden_size}"
+            )
+    if spec.attn_directions and index in spec.attn_directions:
+        attn_dir = spec.attn_directions[index]
+        if int(attn_dir.shape[-1]) != spec.hidden_size:
+            raise ValueError(
+                f"Qwen4 abliteration layer {index}: post-attn direction width "
+                f"{int(attn_dir.shape[-1])}, expected {spec.hidden_size}"
+            )
+
+
+def _ensure_buffer_device(
+    layer, device: torch.device, buf_name: str, alpha_attr: str | None = None
+) -> None:
+    buf = getattr(layer, buf_name, None)
+    if isinstance(buf, torch.Tensor) and buf.device != device:
+        moved = buf.to(device=device).contiguous()
+        layer._buffers[buf_name] = moved
+        if alpha_attr is not None:
+            setattr(layer, alpha_attr, moved)
 
 
 def _bind_one(
@@ -222,7 +289,9 @@ def _bind_one(
 
     if _is_placeholder(layer):
         return False
-    if index not in spec.active_alphas:
+    has_post = index in spec.active_alphas
+    has_attn = index in spec.active_attn_alphas
+    if not has_post and not has_attn:
         _clear_one(layer, index)
         return False
     hc = getattr(layer, "mlp_hyper_connection", None)
@@ -230,6 +299,14 @@ def _bind_one(
         raise RuntimeError(
             f"Qwen4 abliteration layer {index} is active but has no usable "
             "mlp_hyper_connection.combine"
+        )
+    if has_attn and (
+        not callable(getattr(hc, "combine_and_mix", None))
+        or not callable(getattr(hc, "mix", None))
+    ):
+        raise RuntimeError(
+            f"Qwen4 abliteration layer {index} has active post_attn projection "
+            "but mlp_hyper_connection lacks combine_and_mix/mix"
         )
     _validate_branch_width(layer, spec, index)
     device = _layer_device(layer)
@@ -241,24 +318,30 @@ def _bind_one(
         if cached is not None and cached[0] is spec:
             layer_spec = cached[1]
         else:
-            layer_spec = (
-                spec
-                if all(t.device == device for t in spec.directions.values())
-                else spec.to(device)
-            )
+            all_on_dev = all(t.device == device for t in spec.directions.values())
+            if spec.attn_directions:
+                all_on_dev = all_on_dev and all(
+                    t.device == device for t in spec.attn_directions.values()
+                )
+            layer_spec = spec if all_on_dev else spec.to(device)
             # Retain the spec in the cache value so an id cannot be reused for a
             # different overlay while this entry is live.
             device_specs[key] = (spec, layer_spec)
+    _clear_qwen4_layer(layer)
     bind_layer(layer, layer_spec, index)
     # bind_layer probes only direct parameters/buffers.  On a rebind its probe
     # can see our old CPU direction and move the new direction back to CPU even
     # though bind_model found the real layer device above.  Correct that at load
     # time; forward never moves tensors.
     if device is not None:
-        direction = getattr(layer, _DIRECTION_BUF, None)
-        if isinstance(direction, torch.Tensor) and direction.device != device:
-            layer._buffers[_DIRECTION_BUF] = direction.to(device=device).contiguous()
-    _mark_cleared(layer)
+        _ensure_buffer_device(layer, device, _DIRECTION_BUF)
+        _ensure_buffer_device(layer, device, _ALPHAS_BUF, _ALPHA_ATTR)
+        _ensure_buffer_device(layer, device, _ATTN_DIRECTION_BUF)
+        _ensure_buffer_device(layer, device, _ATTN_ALPHAS_BUF, _ATTN_ALPHA_ATTR)
+    if has_post:
+        _mark_cleared(layer)
+    if has_attn:
+        _mark_attn_hook(layer)
     setattr(layer, _BOUND_OWNER, True)
     return True
 
@@ -348,18 +431,23 @@ def bind_model(model, spec=_UNSET) -> int:
     their global-index mapping.  Returns the number of active layers bound.
     """
 
-    global _active, _active_indices, _registration_spec
+    global _active, _active_indices, _active_attn_indices, _registration_spec
     explicit = spec is not _UNSET
     if spec is _UNSET:
         spec = get_spec()
     if explicit:
         _registration_spec = spec
         _active_indices = frozenset() if spec is None else frozenset(spec.active_alphas)
-        _active = spec is not None and bool(spec.active_alphas)
+        _active_attn_indices = (
+            frozenset() if spec is None else frozenset(spec.active_attn_alphas)
+        )
+        _active = spec is not None and bool(
+            spec.active_alphas or spec.active_attn_alphas
+        )
     if spec is None:
         return _clear_model(model)
-    if getattr(spec, "direction_count", 1) != 1 or getattr(spec, "k", 1) != 1:
-        raise ValueError("Qwen4 abliteration supports only the v1 K=1 operator")
+    if not (1 <= getattr(spec, "direction_count", 1) <= 4) or not (1 <= getattr(spec, "k", 1) <= 4):
+        raise ValueError("Qwen4 abliteration supports K in 1..4")
     if not _has_layer_stack(model):
         raw_index = getattr(model, "layer_idx", None)
         index = -1 if raw_index is None else int(raw_index)
@@ -607,14 +695,14 @@ def _install_mtp_hooks() -> bool:
 def register() -> None:
     """Install Qwen4 post-layer hooks when an active overlay is requested."""
 
-    global _registered, _active, _active_indices, _registration_spec
+    global _registered, _active, _active_indices, _active_attn_indices, _registration_spec
     if _registered or disabled("abliteration"):
         return
     if not os.environ.get("STRIX_ABLITERATION_OVERLAY", "").strip():
         return
     # Resolve and validate once, at registration, never in a forward pass.
     spec = get_spec()
-    if spec is None or not spec.active_alphas:
+    if spec is None or not (spec.active_alphas or spec.active_attn_alphas):
         return
     _registration_spec = spec
     try:
@@ -676,5 +764,6 @@ def register() -> None:
     if not pinned_amd:
         _install_mtp_hooks()
     _active_indices = frozenset(spec.active_alphas)
+    _active_attn_indices = frozenset(spec.active_attn_alphas)
     _active = True
     _registered = True

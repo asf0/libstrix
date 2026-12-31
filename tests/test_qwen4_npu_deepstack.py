@@ -135,12 +135,16 @@ def test_banks3_maybe_forward_fallback_forwards_all_args(monkeypatch):
     assert got["args"] == (inner, input_ids, positions, None, embeds, qsl, ngram, deepstack)
 
 
-@pytest.mark.parametrize("hidden_size, want_path", [(2560, "banks2"), (2048, "banks3")])
+@pytest.mark.parametrize(
+    "hidden_size, env_mode, want_path",
+    [(2560, "auto", "banks3"), (2048, "auto", "banks3"), (2560, "banks", "banks2")],
+)
 def test_qwen4_npu_register_hooks_qwen4_exp_model_and_is_idempotent(
-    monkeypatch, hidden_size, want_path
+    monkeypatch, hidden_size, env_mode, want_path
 ):
     """register() patches only Qwen4ExpModel.forward and passes deepstack_input_embeds."""
     _fake_forward_context(monkeypatch)
+    monkeypatch.setenv("STRIX_NPU_QWEN4_MODE", env_mode)
 
     class FakeModel:
         def __init__(self, hs: int):

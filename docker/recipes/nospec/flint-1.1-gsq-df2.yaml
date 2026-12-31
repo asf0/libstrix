@@ -1,0 +1,21 @@
+# Draft-free overlay for flint-1.1-gsq-df2: drops the recipe's --speculative-config,
+# for the no-speculation baseline of spec_equiv.py. Compose replaces
+# `command` wholesale, so this repeats the recipe's flags minus that line.
+#
+#   docker compose -f flint-1.1-gsq-df2.yaml -f nospec/flint-1.1-gsq-df2.yaml up -d
+#
+# Test-only: not a recipe users run, so it is not in docs/docker.md's table.
+services:
+  flint-1.1-gsq-df2:
+    command:
+      - /models/flint-v1.1-GSQ-W4A16
+      - --attention-backend=TRITON_ATTN
+      - --kv-cache-dtype=${KV_CACHE_DTYPE:-int8_per_token_head}
+      - --gpu-memory-utilization=${GPU_UTIL:-0.80}
+      - --max-model-len=${MAX_MODEL_LEN:-262144}
+      - --max-num-batched-tokens=${MAX_BATCHED_TOKENS:-8192}
+      - --max-num-seqs=${MAX_NUM_SEQS:-8}
+      - --enable-auto-tool-choice
+      - --tool-call-parser=glm45
+      - --reasoning-parser=glm45
+      - '--override-generation-config={"temperature": 1.0, "top_p": 0.95, "top_k": 20}'

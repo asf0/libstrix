@@ -1,0 +1,38 @@
+# MiniCPM-V-4.7-35B-A3B Strix-Mix-H128 (Strix Halo exclusive: 37L LUT16-g32+H128
+# routed experts + 3L RCO INT8+H128 MoE [31,32,36] + baked W8A16-g32+H128 dense
+# overlay, 22.3 GiB) + speculative decoding with the DSpark draft
+# (openbmb/MiniCPM-V-4.7-35B-A3B-DSpark, mounted next to the target under /models).
+# SPEC_TOKENS sets the draft tokens per step (at most 15).
+#
+#   docker compose -f minicpm-4.7-35b-strix-mix-ds.yaml up -d
+#
+# Overrides go in .env (see .env.example) or the shell.
+services:
+  minicpm-4.7-35b-strix-mix-ds:
+    extends:
+      file: common.yaml
+      service: strix
+    environment:
+      MTP: ${MTP:-0}
+      STRIX_MOE_INT8_W8A16: ${STRIX_MOE_INT8_W8A16:-1}
+      STRIX_LM_HEAD_W8: ${STRIX_LM_HEAD_W8:-w4rescore}
+      STRIX_DRAFT_HEAD_W4: ${STRIX_DRAFT_HEAD_W4:-128}
+    command:
+      - /models/MiniCPM-V-4.7-35B-A3B-Strix-Mix-H128
+      - '--speculative-config={"method": "dspark", "model": "/models/MiniCPM-V-4.7-35B-A3B-DSpark", "num_speculative_tokens": ${SPEC_TOKENS:-5}, "num_speculative_tokens_per_batch_size": [[1, 2, 5], [3, 8, 3]]}'
+      - --mm-encoder-attn-backend=TRITON_ATTN
+      - --attention-backend=TRITON_ATTN
+      - --kv-cache-dtype=${KV_CACHE_DTYPE:-int8_per_token_head}
+      - --gpu-memory-utilization=${GPU_UTIL:-0.80}
+      - --max-model-len=${MAX_MODEL_LEN:-262144}
+      - --max-num-batched-tokens=${MAX_BATCHED_TOKENS:-8192}
+      - --max-num-seqs=${MAX_NUM_SEQS:-8}
+      # Tool calls and reasoning come back parsed, as chat clients expect.
+      - --enable-auto-tool-choice
+      - --tool-call-parser=qwen3_coder
+      - --reasoning-parser=minicpmv
+      # The template turns thinking off unless asked; with it off the answer
+      # carries no </think> and the reasoning parser files all of it as reasoning.
+      - '--default-chat-template-kwargs={"enable_thinking": true}'
+      # Sampling defaults (its generation_config.json); a request's own values win.
+      - '--override-generation-config={"temperature": 1.0, "top_p": 0.95, "top_k": 20}'

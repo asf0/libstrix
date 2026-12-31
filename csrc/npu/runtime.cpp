@@ -2,6 +2,9 @@
 #include "runtime.h"
 
 #include <sys/mman.h>
+#ifdef __GLIBC__
+#include <malloc.h>
+#endif
 
 #include <algorithm>
 #include <cerrno>
@@ -37,6 +40,16 @@ std::uint64_t to_ns(Clock::duration d) {
 
 std::string ticket_name(std::size_t bank, std::uint32_t ticket) {
   return "bank " + std::to_string(bank) + " ticket " + std::to_string(ticket);
+}
+
+// Return freed weight-packing buffers (multi-GiB std::vector<uint8_t> panels
+// that glibc retains on the brk heap / thread arenas after dynamically raising
+// M_MMAP_THRESHOLD) immediately back to the OS so unified-RAM headroom stays
+// accurate for vLLM's KV cache and memory guard.
+void release_host_heap() {
+#ifdef __GLIBC__
+  malloc_trim(0);
+#endif
 }
 
 // ---- Memory ----------------------------------------------------------------------
@@ -115,6 +128,9 @@ struct Work {
   std::size_t slot = 0;  // index of the layer in the runtime's layer list
   Shape shape = Shape::GdnIn;
   std::uint32_t rows = 0;  // rows of the program to run
+  bool grouped = false;
+  std::size_t group_idx = 0;
+  std::vector<GroupedItem> items;
   void* a_ready = nullptr;
   Clock::time_point kicked_at;
 };
@@ -176,30 +192,44 @@ Options Options::from_env() {
 Builder::Builder(std::size_t rows_max, std::size_t k) : rows_max_(rows_max), k_(k) {
   if (rows_max == 0 || rows_max > 65536) fail("rows_max " + std::to_string(rows_max) + " is not in 1..65536");
   if (k > 65536 || !valid_chain_k(static_cast<std::uint32_t>(k)))
-    fail("k " + std::to_string(k) + " must be a multiple of 128 in 1536..3200");
+    fail("k " + std::to_string(k) + " must be a multiple of 128 in 512..3200");
 }
 
 void Builder::add_layer(std::size_t layer, Shape shape, const std::uint16_t* weight, std::size_t n_live) {
+  add_layer_k(layer, shape, weight, n_live, k_);
+}
+
+void Builder::add_layer_k(std::size_t layer, Shape shape, const std::uint16_t* weight, std::size_t n_live,
+                          std::size_t k) {
   const std::string what = "layer " + std::to_string(layer) + " " + shape_name(shape);
   if (n_live == 0 || n_live > shape_pitch(shape))
     fail(what + ": " + std::to_string(n_live) + " output columns, the shape holds 1.." +
          std::to_string(shape_pitch(shape)));
+  if (k > 65536 || !valid_chain_k(static_cast<std::uint32_t>(k)))
+    fail(what + ": k " + std::to_string(k) + " must be a multiple of 128 in 512..3200");
   if (std::any_of(layers_.begin(), layers_.end(),
                   [&](const LayerWeights& l) { return l.layer == layer && l.shape == shape; }))
     fail(what + " is already in the builder");
-  layers_.push_back({layer, shape, quantize_weight(weight, n_live, k_)});
+  layers_.push_back({layer, shape, quantize_weight(weight, n_live, k)});
 }
 
 void Builder::add_layer_i8(std::size_t layer, Shape shape, const std::int8_t* codes, const float* scales,
                            std::size_t n_live) {
+  add_layer_i8_k(layer, shape, codes, scales, n_live, k_);
+}
+
+void Builder::add_layer_i8_k(std::size_t layer, Shape shape, const std::int8_t* codes, const float* scales,
+                             std::size_t n_live, std::size_t k) {
   const std::string what = "layer " + std::to_string(layer) + " " + shape_name(shape);
   if (n_live == 0 || n_live > shape_pitch(shape))
     fail(what + ": " + std::to_string(n_live) + " output columns, the shape holds 1.." +
          std::to_string(shape_pitch(shape)));
+  if (k > 65536 || !valid_chain_k(static_cast<std::uint32_t>(k)))
+    fail(what + ": k " + std::to_string(k) + " must be a multiple of 128 in 512..3200");
   if (std::any_of(layers_.begin(), layers_.end(),
                   [&](const LayerWeights& l) { return l.layer == layer && l.shape == shape; }))
     fail(what + " is already in the builder");
-  layers_.push_back({layer, shape, quantized_weight_from_i8(codes, scales, n_live, k_)});
+  layers_.push_back({layer, shape, quantized_weight_from_i8(codes, scales, n_live, k)});
 }
 
 void Builder::set_shift(Shape shape, int shift) {
@@ -214,6 +244,55 @@ std::uint32_t Builder::shift(Shape shape) const {
   for (const LayerWeights& l : layers_)
     if (l.shape == shape) widest = std::max(widest, l.weight.max_column_l1);
   return shift_for(127 * widest);
+}
+
+void Builder::add_moe_expert(std::size_t group_id, std::size_t expert, const std::uint16_t* weight,
+                             std::size_t n_live) {
+  const std::string what = "moe group " + std::to_string(group_id) + " expert " + std::to_string(expert);
+  if (n_live == 0 || n_live > shape_pitch(Shape::GdnIn))
+    fail(what + ": " + std::to_string(n_live) + " output columns, the shape holds 1.." +
+         std::to_string(shape_pitch(Shape::GdnIn)));
+  for (const MoeExpertWeight& e : moe_experts_) {
+    if (e.group_id != group_id) continue;
+    if (e.expert == expert) fail(what + " is already in the builder");
+    if (e.weight.n_live != n_live)
+      fail(what + ": n_live " + std::to_string(n_live) + " differs from group's " +
+           std::to_string(e.weight.n_live));
+  }
+  moe_experts_.push_back({group_id, expert, quantize_weight(weight, n_live, k_)});
+}
+
+void Builder::add_moe_expert_i8(std::size_t group_id, std::size_t expert, const std::int8_t* codes,
+                                const float* scales, std::size_t n_live) {
+  const std::string what = "moe group " + std::to_string(group_id) + " expert " + std::to_string(expert);
+  if (n_live == 0 || n_live > shape_pitch(Shape::GdnIn))
+    fail(what + ": " + std::to_string(n_live) + " output columns, the shape holds 1.." +
+         std::to_string(shape_pitch(Shape::GdnIn)));
+  for (const MoeExpertWeight& e : moe_experts_) {
+    if (e.group_id != group_id) continue;
+    if (e.expert == expert) fail(what + " is already in the builder");
+    if (e.weight.n_live != n_live)
+      fail(what + ": n_live " + std::to_string(n_live) + " differs from group's " +
+           std::to_string(e.weight.n_live));
+  }
+  moe_experts_.push_back({group_id, expert, quantized_weight_from_i8(codes, scales, n_live, k_)});
+}
+
+void Builder::set_moe_shift(int shift) {
+  if (shift < -1 || shift > 31) fail("moe shift " + std::to_string(shift) + " is not in -1..31");
+  moe_shift_ = shift;
+}
+
+std::uint32_t Builder::moe_shift() const {
+  if (moe_shift_ >= 0) return static_cast<std::uint32_t>(moe_shift_);
+  std::uint64_t widest = 0;
+  for (const MoeExpertWeight& e : moe_experts_) widest = std::max(widest, e.weight.max_column_l1);
+  return shift_for(127 * widest);
+}
+
+void Builder::set_moe_arenas(std::size_t a_bytes, std::size_t c_bytes) {
+  moe_min_a_bytes_ = a_bytes;
+  moe_min_c_bytes_ = c_bytes;
 }
 
 std::uint32_t shift_for(std::uint64_t max_abs) {
@@ -320,10 +399,10 @@ class Ledger {
   // ---- work queue ----
   void set_capacity(std::size_t n) { capacity_ = n; }
 
-  bool post(const Work& w) {
+  bool post(Work w) {
     std::lock_guard g(mu_);
     if (queue_closed_ || queue_.size() >= capacity_) return false;
-    queue_.push_back(w);
+    queue_.push_back(std::move(w));
     work_cv_.notify_all();
     return true;
   }
@@ -341,7 +420,7 @@ class Ledger {
       work_cv_.wait(g, ready);
     if (closed) *closed = queue_closed_ && queue_.empty();
     if (queue_.empty()) return std::nullopt;
-    Work w = queue_.front();
+    Work w = std::move(queue_.front());
     queue_.pop_front();
     return w;
   }
@@ -454,7 +533,18 @@ struct BankMemory {
 
 struct ResidentLayer {
   Shape shape = Shape::GdnIn;
+  std::uint32_t k = kProgramK;
+  std::uint32_t shift = 0;
   std::vector<std::vector<std::uint8_t>> panels;  // packed; emptied as they move to the NPU
+};
+
+struct ResidentMoeGroup {
+  std::size_t group_id = 0;
+  std::size_t experts = 0;
+  std::size_t panels = 0;
+  std::uint32_t pitch = 0;
+  // Packed panels in [expert * panels + panel] order; emptied as they move to the NPU.
+  std::vector<std::vector<std::uint8_t>> panels_data;
 };
 
 struct SubmitterSetup {
@@ -464,6 +554,8 @@ struct SubmitterSetup {
   std::shared_ptr<Ledger> ledger;
   Options options;
   std::vector<ResidentLayer> layers;
+  std::vector<ResidentMoeGroup> moe_groups;
+  std::uint32_t moe_shift = 0;
   std::vector<BankMemory> banks;
   std::uint32_t k = kProgramK;
   std::array<std::uint32_t, kShapes> full_rows{};
@@ -477,7 +569,8 @@ class Submitter {
  public:
   explicit Submitter(SubmitterSetup& s)
       : ledger_(*s.ledger), gpu_(*s.gpu), provider_(*s.provider), opt_(s.options), nbanks_(s.banks.size()),
-        k_(s.k), full_rows_(s.full_rows), loaded_(std::move(s.loaded)), dev_(*s.sys, opt_.device_path) {
+        k_(s.k), moe_shift_(s.moe_shift), full_rows_(s.full_rows), loaded_(std::move(s.loaded)),
+        dev_(*s.sys, opt_.device_path) {
     dev_.map_heap();
     if (opt_.power) apply_power(*opt_.power);
     qos_.priority = opt_.priority;
@@ -488,13 +581,48 @@ class Submitter {
     }
     // Weight panels go into SHMEM BOs; each host copy is freed once copied.
     for (ResidentLayer& l : s.layers) {
-      layers_.push_back({l.shape, b_bos_.size(), l.panels.size()});
+      layers_.push_back({l.shape, l.k, l.shift, b_bos_.size(), l.panels.size()});
       for (auto& panel : l.panels) {
         Bo bo = dev_.shmem_bo(panel.size());
         std::memcpy(bo.host(), panel.data(), panel.size());
         bo.flush();
         b_bos_.push_back(std::move(bo));
         std::vector<std::uint8_t>().swap(panel);
+      }
+      std::vector<std::vector<std::uint8_t>>().swap(l.panels);
+    }
+    std::vector<ResidentLayer>().swap(s.layers);
+    // Pack each MoE group's experts contiguously into ONE SHMEM BO.
+    const std::size_t panel_bytes = chain_b_panel_bytes(k_);
+    for (ResidentMoeGroup& g : s.moe_groups) {
+      const std::size_t total = g.experts * g.panels * panel_bytes;
+      Bo bo = dev_.shmem_bo(total);
+      std::uint8_t* dst = bo.host();
+      for (std::size_t i = 0; i < g.panels_data.size(); ++i) {
+        auto& panel = g.panels_data[i];
+        std::memcpy(dst + i * panel_bytes, panel.data(), panel_bytes);
+        std::vector<std::uint8_t>().swap(panel);
+      }
+      bo.flush();
+      std::vector<std::vector<std::uint8_t>>().swap(g.panels_data);
+      moe_groups_.push_back({g.group_id, g.experts, g.panels, g.pitch, panel_bytes});
+      moe_b_bos_.push_back(std::move(bo));
+    }
+    std::vector<ResidentMoeGroup>().swap(s.moe_groups);
+    release_host_heap();
+    // Ensure contexts_[0] is initialized for Shape::GdnIn when MoE groups are
+    // present (even if there are no dense GdnIn layers), and pre-allocate
+    // reusable per-bank grouped CMD/Chain slots.
+    if (!moe_groups_.empty()) {
+      (void)program(Shape::GdnIn, full_rows_[shape_index(Shape::GdnIn)]);
+      grouped_slots_.resize(nbanks_);
+      for (GroupedSlot& slot : grouped_slots_) {
+        slot.commands.reserve(kMaxGroupedCommands);
+        for (std::size_t i = 0; i < kMaxGroupedCommands; ++i)
+          slot.commands.push_back(std::make_unique<Command>(dev_));
+        slot.chains.reserve(kMaxGroupedChains);
+        for (std::size_t i = 0; i < kMaxGroupedChains; ++i)
+          slot.chains.push_back(std::make_unique<Chain>(dev_));
       }
     }
     // Build the full-row chain of every layer and bank now, so the first kick
@@ -529,8 +657,21 @@ class Submitter {
  private:
   struct Layer {
     Shape shape;
+    std::uint32_t k;
+    std::uint32_t shift;
     std::size_t first_b;
     std::size_t panels;
+  };
+  struct MoeGroup {
+    std::size_t group_id = 0;
+    std::size_t experts = 0;
+    std::size_t panels = 0;
+    std::uint32_t pitch = 0;
+    std::size_t panel_bytes = 0;
+  };
+  struct GroupedSlot {
+    std::vector<std::unique_ptr<Command>> commands;
+    std::vector<std::unique_ptr<Chain>> chains;
   };
   struct Loaded {
     Shape shape;
@@ -548,8 +689,9 @@ class Submitter {
   };
   struct Running {
     Work work;
-    BuiltChain* chain = nullptr;
-    std::uint64_t point = 0;
+    std::size_t context = 0;
+    std::vector<const Chain*> chains;  // 1 for dense, 1..kMaxGroupedChains for grouped
+    std::uint64_t point = 0;           // timeline point of the final submitted chain
     Clock::time_point submitted;
   };
 
@@ -606,6 +748,7 @@ class Submitter {
     // Lean streams are valid on a fresh context only if loading the PDI leaves
     // the state they assume.
     needs_full_.push_back(p.streams_lean && !p.lean_after_load);
+    last_k_.push_back(0);
     contexts_.push_back(std::move(ctx));
     return contexts_.size() - 1;
   }
@@ -636,29 +779,54 @@ class Submitter {
 
   // Layer `l`'s chain on `bank` with the program of `rows` rows: per panel one
   // command over the bank's A, the panel's weights and the panel's columns of
-  // the bank's C. `full` picks the program's recovery streams. Cached.
-  BuiltChain& chain(std::size_t l, std::size_t bank, std::uint32_t rows, bool full) {
-    const auto key = std::make_tuple(l, bank, rows, full);
-    if (const auto it = chains_.find(key); it != chains_.end()) return it->second;
+  // the bank's C. `mode`: 0 = fast lean (K unchanged, omits K tables/mem BDs),
+  // 1 = k-switch lean (panel 0 writes K tables/mem BDs, panels 1..P-1 fast lean),
+  // 2 = full recovery. Cached.
+  BuiltChain& chain(std::size_t l, std::size_t bank, std::uint32_t rows, int mode) {
     const Layer& layer = layers_.at(l);
     Loaded& prog = program(layer.shape, rows);
+    if (!provider_.shared_pdi() && mode == 0) mode = 1;
+    if (mode == 2 && !prog.info.streams_lean) mode = 1;
+    const auto key = std::make_tuple(l, bank, rows, mode);
+    if (const auto it = chains_.find(key); it != chains_.end()) return it->second;
     const Bo& a = a_bos_.at(bank);
     const Bo& c = c_bos_.at(bank * kShapes + shape_index(layer.shape));
-    if (prog.info.a_bytes > a.size()) fail("the program reads more A than the arena holds");
-    full = full && prog.info.streams_lean;
+    const bool custom_k = layer.k != k_;
+    const std::uint64_t a_need = custom_k ? chain_a_bytes(rows, layer.k) : prog.info.a_bytes;
+    const std::uint64_t b_need = custom_k ? chain_b_panel_bytes(layer.k) : prog.info.b_bytes;
+    if (a_need > a.size()) fail("the program reads more A than the arena holds");
+    const bool full = mode == 2;
     BuiltChain built;
     built.context = prog.context;
     built.lean = prog.info.streams_lean && !full;
     built.full = full;
+    const bool use_fast_api = provider_.shared_pdi() && prog.info.streams_lean;
+    const Bo* p0_stream = nullptr;
+    const Bo* rest_stream = nullptr;
+    if (use_fast_api) {
+      if (mode == 2) {
+        p0_stream = &grouped_stream_bo(rows, layer.k, prog.info.pitch, layer.shift, 2);
+        rest_stream = &grouped_stream_bo(rows, layer.k, prog.info.pitch, layer.shift, 0);
+      } else if (mode == 1) {
+        p0_stream = &grouped_stream_bo(rows, layer.k, prog.info.pitch, layer.shift, 1);
+        rest_stream = &grouped_stream_bo(rows, layer.k, prog.info.pitch, layer.shift, 0);
+      } else {
+        p0_stream = &grouped_stream_bo(rows, layer.k, prog.info.pitch, layer.shift, 0);
+        rest_stream = p0_stream;
+      }
+    }
     const std::vector<Bo>& streams = full ? prog.full : prog.normal;
     std::vector<const Command*> order;
     for (std::size_t p = 0; p < layer.panels; ++p) {
       const std::uint64_t c_at = prog.info.c_offset.at(p);
       if (c_at > c.size() || prog.info.c_span > c.size() - c_at) fail("panel output falls outside the C arena");
       const Bo& b = b_bos_.at(layer.first_b + p);
-      if (b.size() != prog.info.b_bytes) fail("weight panel and program disagree on the panel size");
+      if (b.size() != b_need) fail("weight panel and program disagree on the panel size");
       const ArgRef args[3] = {{&a, 0}, {&b, 0}, {&c, c_at}};
-      built.commands.push_back(std::make_unique<Command>(dev_, streams.size() == 1 ? streams[0] : streams.at(p), args));
+      const Bo& stream_bo =
+          use_fast_api ? *(p == 0 ? p0_stream : rest_stream)
+                       : (streams.size() == 1 ? streams[0] : streams.at(p));
+      built.commands.push_back(std::make_unique<Command>(dev_, stream_bo, args));
       order.push_back(built.commands.back().get());
     }
     built.chain = std::make_unique<Chain>(dev_, order);
@@ -689,39 +857,130 @@ class Submitter {
     return true;
   }
 
+  // `mode`: 0 = fast lean (no K tables/mem BDs), 1 = k-switch lean, 2 = full recovery.
+  const Bo& grouped_stream_bo(std::uint32_t rows, std::uint32_t k, std::uint32_t pitch, std::uint32_t shift,
+                              int mode) {
+    const auto key = std::make_tuple(rows, k, pitch, shift, mode);
+    if (const auto it = stream_bos_.find(key); it != stream_bos_.end()) return it->second;
+    const std::vector<std::uint8_t> bytes =
+        mode == 2 ? provider_.full_stream(rows, pitch, shift, k)
+                  : provider_.lean_stream(rows, pitch, shift, k, mode == 1);
+    return stream_bos_.emplace(key, dev_.dev_bo(bytes)).first->second;
+  }
+
   // Hands the staged work to the driver. True when the stage is free again
   // (submitted, or settled as failed); false when it waits for its A or for a
   // chain of another context to finish.
   bool try_submit() {
-    const Work w = *next_;
+    const std::size_t bank = next_->bank;
+    const std::uint32_t ticket = next_->ticket;
     try {
       if (broken_ && ledger_.amnesty() != broken_amnesty_) broken_.reset();  // clear_error() forgave it
       if (broken_) fail("not submitted after an earlier failure: " + *broken_);
       if (ledger_.shutting_down()) fail("the runtime closed before the chain ran");
-      if (!a_written(w, running_.empty())) return false;
-      BuiltChain* c = &chain(w.slot, w.bank, w.rows, false);
-      if (!running_.empty() && running_.back().chain->context != c->context) return false;
-      const std::size_t ctx = c->context;
-      // After a failure, or on a context whose PDI leaves no lean state, this
-      // chain runs the full streams; the next one is lean again.
-      if (c->lean && needs_full_[ctx]) c = &chain(w.slot, w.bank, w.rows, true);
-      if (last_context_ && *last_context_ != ctx) ledger_.count(&Counters::context_switches);
-      last_context_ = ctx;
-      if (!c->lean && c->full) ledger_.count(&Counters::full_chains);
-      Running r{w, c, 0, Clock::now()};
-      ledger_.count_submitted(1);
-      try {
-        r.point = contexts_[ctx]->submit(c->chain->bo(), c->chain->handles());
-      } catch (...) {
-        ledger_.count_submitted(-1);
-        throw;
+      if (!a_written(*next_, running_.empty())) return false;
+      // After any idle gap (>= 500 ms) amdxdna may have runtime-suspended and
+      // reloaded the all-zero PDI (resetting cores, routing, and locks cleanly
+      // while wiping resident K tables and mem-tile BDs). Clearing `last_k_`
+      // forces mode 1 (`include_k_state=true`) on the next panel 0.
+      if (running_.empty() && last_activity_ != Clock::time_point{} &&
+          Clock::now() - last_activity_ >= std::chrono::milliseconds(500)) {
+        std::fill(last_k_.begin(), last_k_.end(), 0u);
       }
-      needs_full_[ctx] = false;
-      running_.push_back(r);
+      if (next_->grouped) {
+        const std::size_t ctx = 0;
+        if (!running_.empty() && running_.back().context != ctx) return false;
+        const MoeGroup& group = moe_groups_.at(next_->group_idx);
+        GroupedSlot& slot = grouped_slots_.at(bank);
+        const Bo& a = a_bos_.at(bank);
+        const Bo& b = moe_b_bos_.at(next_->group_idx);
+        const Bo& c = c_bos_.at(bank * kShapes + shape_index(Shape::GdnIn));
+        const bool do_recovery = needs_full_[ctx];
+        std::size_t cmd_idx = 0;
+        for (const GroupedItem& item : next_->items) {
+          const std::uint64_t a_need = chain_a_bytes(item.rows, k_);
+          const std::uint64_t c_need = std::uint64_t{item.rows} * group.pitch * 2;
+          if (item.a_off > a.size() || a_need > a.size() - item.a_off)
+            fail("grouped item A range falls outside the A arena");
+          if (item.c_off > c.size() || c_need > c.size() - item.c_off)
+            fail("grouped item C range falls outside the C arena");
+          for (std::size_t p = 0; p < group.panels; ++p) {
+            const int smode =
+                cmd_idx == 0 ? (do_recovery ? 2 : (last_k_[ctx] == k_ ? 0 : 1)) : 0;
+            const Bo& stream_bo = grouped_stream_bo(item.rows, k_, group.pitch, moe_shift_, smode);
+            const std::uint64_t b_off = (std::uint64_t{item.expert} * group.panels + p) * group.panel_bytes;
+            const std::uint64_t c_off = item.c_off + std::uint64_t{p} * kChainPanelN * 2;
+            const ArgRef args[3] = {{&a, item.a_off}, {&b, b_off}, {&c, c_off}};
+            slot.commands[cmd_idx]->update(stream_bo, args);
+            ++cmd_idx;
+          }
+        }
+        std::vector<const Chain*> submitted_chains;
+        std::size_t chunk_idx = 0;
+        for (std::size_t start = 0; start < cmd_idx; start += kMaxChainCommands, ++chunk_idx) {
+          const std::size_t count = std::min(kMaxChainCommands, cmd_idx - start);
+          std::array<const Command*, kMaxChainCommands> ptrs{};
+          for (std::size_t i = 0; i < count; ++i) ptrs[i] = slot.commands[start + i].get();
+          slot.chains[chunk_idx]->update(std::span<const Command* const>(ptrs.data(), count));
+          submitted_chains.push_back(slot.chains[chunk_idx].get());
+        }
+        if (last_context_ && *last_context_ != ctx) ledger_.count(&Counters::context_switches);
+        last_context_ = ctx;
+        if (do_recovery) ledger_.count(&Counters::full_chains);
+        Running r{std::move(*next_), ctx, std::move(submitted_chains), 0, Clock::now()};
+        ledger_.count_submitted(1);
+        std::size_t submitted_count = 0;
+        try {
+          for (const Chain* ch : r.chains) {
+            r.point = contexts_[ctx]->submit(ch->bo(), ch->handles());
+            ++submitted_count;
+          }
+        } catch (...) {
+          if (submitted_count > 0) {
+            needs_full_[ctx] = true;
+            last_k_[ctx] = 0;
+            try {
+              (void)contexts_[ctx]->wait(r.point, static_cast<std::uint64_t>(opt_.watchdog.count()));
+            } catch (...) {
+            }
+          }
+          ledger_.count_submitted(-1);
+          throw;
+        }
+        needs_full_[ctx] = false;
+        last_k_[ctx] = k_;
+        running_.push_back(std::move(r));
+      } else {
+        const Layer& layer = layers_.at(next_->slot);
+        Loaded& prog = program(layer.shape, next_->rows);
+        const std::size_t ctx = prog.context;
+        if (!running_.empty() && running_.back().context != ctx) return false;
+        // After a failure, or on a context whose PDI leaves no lean state, this
+        // chain runs the full streams; otherwise use fast lean when K is unchanged
+        // or k-switch lean (panel 0 writes K tables/mem BDs) when K changes.
+        const int mode = (prog.info.streams_lean && needs_full_[ctx])
+                             ? 2
+                             : (provider_.shared_pdi() && last_k_[ctx] == layer.k ? 0 : 1);
+        BuiltChain* c = &chain(next_->slot, bank, next_->rows, mode);
+        if (last_context_ && *last_context_ != ctx) ledger_.count(&Counters::context_switches);
+        last_context_ = ctx;
+        if (!c->lean && c->full) ledger_.count(&Counters::full_chains);
+        Running r{std::move(*next_), ctx, {c->chain.get()}, 0, Clock::now()};
+        ledger_.count_submitted(1);
+        try {
+          r.point = contexts_[ctx]->submit(c->chain->bo(), c->chain->handles());
+        } catch (...) {
+          ledger_.count_submitted(-1);
+          throw;
+        }
+        needs_full_[ctx] = false;
+        last_k_[ctx] = layer.k;
+        running_.push_back(std::move(r));
+      }
     } catch (const std::exception& e) {
       if (!broken_) broken_amnesty_ = ledger_.amnesty();
       broken_ = e.what();
-      ledger_.settle(w.bank, w.ticket, Verdict::failed(e.what()));
+      ledger_.settle(bank, ticket, Verdict::failed(e.what()));
     }
     next_.reset();
     return true;
@@ -747,7 +1006,7 @@ class Submitter {
       auto budget = std::chrono::duration_cast<std::chrono::nanoseconds>(limit - now);
       // While there is more to submit, come back often.
       if (next_ || running_.size() < opt_.queue) budget = std::min(budget, std::chrono::nanoseconds(200'000));
-      const bool finished = contexts_[r.chain->context]->wait(
+      const bool finished = contexts_[r.context]->wait(
           r.point, static_cast<std::uint64_t>(std::max<std::int64_t>(budget.count(), 1)));
       now = Clock::now();
       if (!finished && now < limit) return;  // ask again later
@@ -757,9 +1016,11 @@ class Submitter {
         overran = true;
         fail(overdue);
       }
-      if (const std::uint32_t st = r.chain->chain->state(); st != ert::kStateCompleted)
-        fail("the NPU chain ended in ERT state " + std::to_string(st) + " at command " +
-             std::to_string(r.chain->chain->error_index()));
+      for (const Chain* ch : r.chains) {
+        if (const std::uint32_t st = ch->state(); st != ert::kStateCompleted)
+          fail("the NPU chain ended in ERT state " + std::to_string(st) + " at command " +
+               std::to_string(ch->error_index()));
+      }
       // The transaction stream ends by syncing the NPU's C writes to memory.
       v.ok = true;
       v.busy_ns = to_ns(now - began);
@@ -768,7 +1029,8 @@ class Submitter {
       broken_ = e.what();
       broken_amnesty_ = ledger_.amnesty();
       v = Verdict::failed(e.what(), overran);
-      needs_full_[r.chain->context] = true;  // the context may have stopped mid-chain
+      needs_full_[r.context] = true;  // the context may have stopped mid-chain
+      last_k_[r.context] = 0;
     }
     previous_end_ = Clock::now();
     last_activity_ = previous_end_;
@@ -784,10 +1046,12 @@ class Submitter {
   Options opt_;
   std::size_t nbanks_;
   std::uint32_t k_;
+  std::uint32_t moe_shift_ = 0;
   std::array<std::uint32_t, kShapes> full_rows_;
   std::vector<Program> loaded_;
   Qos qos_;
   std::vector<Layer> layers_;
+  std::vector<MoeGroup> moe_groups_;
   std::size_t base_contexts_ = 0;
   std::optional<Work> next_;
   std::deque<Running> running_;
@@ -813,17 +1077,21 @@ class Submitter {
 
   // Members below are destroyed in reverse order, also when the constructor
   // throws: contexts first (destroying a context ends its jobs, after which the
-  // BOs they reference may go), then chains, BOs and PDIs, the power mode, and
-  // the device last.
+  // BOs they reference may go), then chains/grouped slots, BOs and PDIs, the
+  // power mode, and the device last.
   Device dev_;
   PowerBack power_back_;
   std::vector<Bo> pdi_bos_;
   std::vector<std::vector<std::uint8_t>> context_pdi_;
   std::vector<std::uint32_t> context_tiles_;
   std::vector<bool> needs_full_;  // the next chain on that context runs the recovery streams
+  std::vector<std::uint32_t> last_k_;  // last K submitted on each context (0 = none/reset)
   std::deque<Loaded> programs_;
   std::vector<Bo> a_bos_, c_bos_, b_bos_;
-  std::map<std::tuple<std::size_t, std::size_t, std::uint32_t, bool>, BuiltChain> chains_;
+  std::vector<Bo> moe_b_bos_;
+  std::map<std::tuple<std::uint32_t, std::uint32_t, std::uint32_t, std::uint32_t, int>, Bo> stream_bos_;
+  std::map<std::tuple<std::size_t, std::size_t, std::uint32_t, int>, BuiltChain> chains_;
+  std::vector<GroupedSlot> grouped_slots_;
   std::vector<std::unique_ptr<HwCtx>> contexts_;
 };
 
@@ -883,6 +1151,14 @@ Program without_payload(Program p) {
 // ---- Runtime ---------------------------------------------------------------------
 
 struct Runtime::Impl {
+  struct MoeGroupInfo {
+    std::size_t group_id = 0;
+    std::size_t experts = 0;
+    std::size_t panels = 0;
+    std::uint32_t pitch = 0;
+    std::vector<float> scales;  // flat [experts * pitch], 0 past n_live
+  };
+
   Sys* sys = nullptr;
   std::shared_ptr<Gpu> gpu;
   std::shared_ptr<ProgramProvider> provider;
@@ -896,6 +1172,10 @@ struct Runtime::Impl {
   std::vector<std::pair<std::size_t, Shape>> layers;  // resident (layer, shape), in builder order
   std::vector<std::vector<float>> scales;             // per entry of `layers`
   std::vector<std::size_t> panels;                    // per entry of `layers`: panels its chains run
+  std::vector<std::uint32_t> layer_shifts;            // per entry of `layers`: resolved right-shift
+  std::vector<MoeGroupInfo> moe_groups;               // sorted by group_id
+  std::uint32_t moe_shift = 0;
+  std::size_t moe_pinned_bytes = 0;
   std::shared_ptr<Ledger> ledger;
   std::thread thread;
   bool closed = false;
@@ -914,6 +1194,11 @@ struct Runtime::Impl {
     if (it == layers.end()) fail("layer " + std::to_string(layer) + " " + shape_name(shape) + " is not resident");
     return static_cast<std::size_t>(it - layers.begin());
   }
+  std::size_t moe_group_index(std::size_t group_id) const {
+    for (std::size_t i = 0; i < moe_groups.size(); ++i)
+      if (moe_groups[i].group_id == group_id) return i;
+    fail("moe group " + std::to_string(group_id) + " is not resident");
+  }
   void setup(Builder&& builder, std::size_t nbanks);
 };
 
@@ -924,7 +1209,8 @@ std::unique_ptr<Runtime> Runtime::open(Builder&& builder, std::shared_ptr<Gpu> g
     fail("the chain watchdog must be more than 0 and at most 3000 ms");
   if (options.queue < 1 || options.queue > 4) fail("STRIX_NPU_QUEUE must be 1..4");
   if (banks == 0) fail("the runtime needs one bank or more");
-  if (builder.layers().empty()) fail("the builder holds no layers");
+  if (builder.layers().empty() && builder.moe_experts().empty())
+    fail("the builder holds no layers or MoE experts");
   if (!gpu || !provider) fail("the runtime needs the GPU interface and a program provider");
   std::unique_ptr<Runtime> rt(new Runtime());
   rt->impl_ = std::make_unique<Impl>();
@@ -941,16 +1227,37 @@ void Runtime::Impl::setup(Builder&& builder, std::size_t nbanks) {
   rows_max = builder.rows_max();
   k = static_cast<std::uint32_t>(builder.k());
   provider->request_k(k);
-  // Each shape with layers: its full-row program sets the arena sizes and the
-  // panel count of its layers.
+
+  // Validate MoE groups up front (contiguous experts 0..E-1, consistent n_live)
+  // before loading programs or opening devices.
+  std::map<std::size_t, std::vector<MoeExpertWeight*>> moe_by_group;
+  for (MoeExpertWeight& e : builder.moe_experts()) moe_by_group[e.group_id].push_back(&e);
+  for (auto& [gid, list] : moe_by_group) {
+    std::sort(list.begin(), list.end(),
+              [](const MoeExpertWeight* a, const MoeExpertWeight* b) { return a->expert < b->expert; });
+    const std::size_t n_live = list[0]->weight.n_live;
+    for (std::size_t i = 0; i < list.size(); ++i) {
+      if (list[i]->expert != i)
+        fail("moe group " + std::to_string(gid) + ": experts must be contiguous 0.." +
+             std::to_string(list.size() - 1));
+      if (list[i]->weight.n_live != n_live || n_live == 0 || n_live > shape_pitch(Shape::GdnIn))
+        fail("moe group " + std::to_string(gid) + ": invalid or mismatched n_live");
+    }
+  }
+  const bool have_moe = !moe_by_group.empty();
+  moe_shift = builder.moe_shift();
+
+  // Each shape with layers (plus Shape::GdnIn whenever MoE groups exist so
+  // contexts_[0] and c_arena[0] exist): its full-row program sets the arena
+  // sizes and the panel count of its layers.
   std::vector<Program> loaded;
   std::array<std::size_t, kShapes> which{};
   for (std::size_t si = 0; si < kShapes; ++si) {
     const Shape shape = static_cast<Shape>(si);
-    const bool used = std::any_of(builder.layers().begin(), builder.layers().end(),
-                                  [&](const LayerWeights& l) { return l.shape == shape; });
-    if (!used) continue;
-    provider->request_shift(shape, builder.shift(shape));
+    const bool has_dense = std::any_of(builder.layers().begin(), builder.layers().end(),
+                                       [&](const LayerWeights& l) { return l.shape == shape; });
+    if (!has_dense && !(si == 0 && have_moe)) continue;
+    provider->request_shift(shape, has_dense ? builder.shift(shape) : moe_shift);
     const std::uint32_t rows = provider->padded_rows(shape, static_cast<std::uint32_t>(rows_max));
     Program p = provider->load(shape, rows);
     validate_program(p, shape, rows, k);
@@ -961,6 +1268,9 @@ void Runtime::Impl::setup(Builder&& builder, std::size_t nbanks) {
     which[si] = loaded.size();
     loaded.push_back(std::move(p));
   }
+  a_bytes = std::max(a_bytes, builder.moe_min_a_bytes());
+  c_bytes[0] = std::max(c_bytes[0], builder.moe_min_c_bytes());
+
   std::vector<ResidentLayer> resident;
   for (LayerWeights& l : builder.layers()) {
     const Program& p = loaded[which[shape_index(l.shape)]];
@@ -969,13 +1279,59 @@ void Runtime::Impl::setup(Builder&& builder, std::size_t nbanks) {
            std::to_string(l.weight.n_live) + " output columns, its program " + std::to_string(p.pitch));
     // Only the panels holding live columns: a chain of fewer commands, and
     // fewer resident panels.
+    const auto lk = static_cast<std::uint32_t>(l.weight.k);
+    if (lk != k && !provider->shared_pdi())
+      fail("layer " + std::to_string(l.layer) + ": per-layer k=" + std::to_string(lk) +
+           " requires BuiltinProvider (shared PDI)");
+    const int forced_shift = builder.shift_override(l.shape);
+    const std::uint32_t lshift =
+        (forced_shift < 0 && provider->shared_pdi())
+            ? shift_for(127 * l.weight.max_column_l1)
+            : p.shift;
+    a_bytes = std::max<std::size_t>(a_bytes, chain_a_bytes(p.rows, lk));
     const std::size_t live_panels = (l.weight.n_live + p.panel_n - 1) / p.panel_n;
-    resident.push_back({l.shape, pack_chain_layer(l.weight, live_panels)});
+    resident.push_back({l.shape, lk, lshift, pack_chain_layer(l.weight, live_panels)});
     panels.push_back(live_panels);
+    layer_shifts.push_back(lshift);
     layers.emplace_back(l.layer, l.shape);
     scales.push_back(column_scales(l.weight, p.pitch));
     std::vector<std::int8_t>().swap(l.weight.codes);  // in the panels now
+    std::vector<float>().swap(l.weight.scales);
   }
+  std::vector<LayerWeights>().swap(builder.layers());
+
+  std::vector<ResidentMoeGroup> resident_moe;
+  const std::size_t panel_bytes = chain_b_panel_bytes(k);
+  for (auto& [gid, list] : moe_by_group) {
+    const std::size_t n_live = list[0]->weight.n_live;
+    const std::size_t group_panels = (n_live + kChainPanelN - 1) / kChainPanelN;
+    const std::uint32_t group_pitch = static_cast<std::uint32_t>(group_panels * kChainPanelN);
+    ResidentMoeGroup rg;
+    rg.group_id = gid;
+    rg.experts = list.size();
+    rg.panels = group_panels;
+    rg.pitch = group_pitch;
+    rg.panels_data.reserve(list.size() * group_panels);
+    MoeGroupInfo info;
+    info.group_id = gid;
+    info.experts = list.size();
+    info.panels = group_panels;
+    info.pitch = group_pitch;
+    info.scales.reserve(list.size() * group_pitch);
+    for (MoeExpertWeight* e : list) {
+      auto expert_panels = pack_chain_layer(e->weight, group_panels);
+      for (auto& p : expert_panels) rg.panels_data.push_back(std::move(p));
+      auto sc = column_scales(e->weight, group_pitch);
+      info.scales.insert(info.scales.end(), sc.begin(), sc.end());
+      std::vector<std::int8_t>().swap(e->weight.codes);
+      std::vector<float>().swap(e->weight.scales);
+    }
+    moe_pinned_bytes += list.size() * group_panels * panel_bytes;
+    moe_groups.push_back(std::move(info));
+    resident_moe.push_back(std::move(rg));
+  }
+  std::vector<MoeExpertWeight>().swap(builder.moe_experts());
+  release_host_heap();
   // A shape without layers still gets a page per bank: every bank then has
   // the same set of BOs.
   std::array<std::size_t, kShapes> c_map{};
@@ -1011,12 +1367,15 @@ void Runtime::Impl::setup(Builder&& builder, std::size_t nbanks) {
   s.ledger = ledger;
   s.options = options;
   s.layers = std::move(resident);
+  s.moe_groups = std::move(resident_moe);
+  s.moe_shift = moe_shift;
   s.k = k;
   s.full_rows = full_rows;
   s.loaded = std::move(loaded);
   std::future<void> started = s.started.get_future();
   thread = std::thread(submit_thread, std::move(s));
   started.get();  // the thread's setup error, if any; ~Runtime joins it
+  release_host_heap();
 }
 
 Runtime::Runtime() = default;
@@ -1053,13 +1412,15 @@ std::size_t Runtime::chain_rows(Shape shape, std::size_t rows) {
   auto [it, fresh] = m.available.try_emplace({shape, want}, false);
   if (fresh) it->second = m.provider->has(shape, want);
   if (!it->second) return full;
-  // Variants are counted per (shape, row count): one context each, so the
-  // Submitter's extra-context cap covers every shape's shifts, not just one
-  // shape's.
-  const std::pair<Shape, std::uint32_t> variant{shape, want};
-  if (std::find(m.variants.begin(), m.variants.end(), variant) != m.variants.end()) return want;
-  if (m.variants.size() == kMaxRowVariants) return full;
-  m.variants.push_back(variant);
+  // When programs share one PDI across shapes/rows (BuiltinProvider), every
+  // row count reuses the same hardware context so the extra-context cap does
+  // not apply. Otherwise cap admitted variants at kMaxRowVariants.
+  if (!m.provider->shared_pdi()) {
+    const std::pair<Shape, std::uint32_t> variant{shape, want};
+    if (std::find(m.variants.begin(), m.variants.end(), variant) != m.variants.end()) return want;
+    if (m.variants.size() == kMaxRowVariants) return full;
+    m.variants.push_back(variant);
+  }
   return want;
 }
 
@@ -1083,6 +1444,30 @@ const std::vector<float>& Runtime::layer_scales(std::size_t layer, Shape shape) 
 std::size_t Runtime::layer_panels(std::size_t layer, Shape shape) const {
   return impl_->panels[impl_->slot(layer, shape)];
 }
+
+std::uint32_t Runtime::layer_shift(std::size_t layer, Shape shape) const {
+  return impl_->layer_shifts[impl_->slot(layer, shape)];
+}
+
+const std::vector<float>& Runtime::moe_scales(std::size_t group_id) const {
+  return impl_->moe_groups[impl_->moe_group_index(group_id)].scales;
+}
+
+std::size_t Runtime::moe_experts(std::size_t group_id) const {
+  return impl_->moe_groups[impl_->moe_group_index(group_id)].experts;
+}
+
+std::size_t Runtime::moe_panels(std::size_t group_id) const {
+  return impl_->moe_groups[impl_->moe_group_index(group_id)].panels;
+}
+
+std::size_t Runtime::moe_pitch(std::size_t group_id) const {
+  return impl_->moe_groups[impl_->moe_group_index(group_id)].pitch;
+}
+
+std::uint32_t Runtime::moe_shift() const { return impl_->moe_shift; }
+
+std::size_t Runtime::moe_pinned_bytes() const { return impl_->moe_pinned_bytes; }
 
 void Runtime::set_keepalive(std::chrono::milliseconds ms) {
   if (ms.count() < 0 || ms > std::chrono::hours(1)) fail("keep-alive must be 0..3600000 ms");
@@ -1164,6 +1549,65 @@ std::uint32_t Runtime::kick(std::size_t layer, Shape shape, std::size_t bank, st
   return ticket;
 }
 
+std::uint32_t Runtime::kick_grouped(std::size_t group_id, std::size_t bank,
+                                    std::vector<GroupedItem> items, void* stream) {
+  Impl& m = *impl_;
+  check_error();
+  const std::size_t group_idx = m.moe_group_index(group_id);
+  const Impl::MoeGroupInfo& group = m.moe_groups[group_idx];
+  BankBuffers& b = m.bank(bank);
+  if (items.empty()) fail("kick_grouped: items must not be empty");
+  const std::size_t total_cmds = items.size() * group.panels;
+  if (total_cmds > kMaxGroupedCommands)
+    fail("kick_grouped: " + std::to_string(total_cmds) + " commands exceeds kMaxGroupedCommands (" +
+         std::to_string(kMaxGroupedCommands) + ")");
+  const std::uint32_t kc = chain_kc(m.k);
+  for (const GroupedItem& item : items) {
+    if (item.expert >= group.experts)
+      fail("kick_grouped: expert " + std::to_string(item.expert) + " out of range 0.." +
+           std::to_string(group.experts - 1));
+    if (item.rows == 0 || item.rows % kChainRows != 0)
+      fail("kick_grouped: item rows " + std::to_string(item.rows) + " must be a positive multiple of 16");
+    if ((chain_steps(item.rows, m.k) - kc) / kc > 256)
+      fail("kick_grouped: item rows " + std::to_string(item.rows) + " exceeds B replay repeat limit");
+    const std::uint64_t a_need = chain_a_bytes(item.rows, m.k);
+    if (item.a_off > m.a_bytes || a_need > m.a_bytes - item.a_off)
+      fail("kick_grouped: item A range falls outside the A arena");
+    const std::uint64_t c_need = std::uint64_t{item.rows} * group.pitch * 2;
+    if (item.c_off > m.c_bytes[0] || c_need > m.c_bytes[0] - item.c_off)
+      fail("kick_grouped: item C range falls outside the C arena");
+  }
+  std::lock_guard g(m.mu);
+  // Without prepare_bank, the previous readers must already have finished.
+  if (b.use == BankUse::Kicked || (b.use == BankUse::Retired && !m.gpu->event_query(b.readers_done.get())))
+    fail("bank " + std::to_string(bank) + ": the readers of its last kick were not retired");
+  if (b.use != BankUse::Unused) m.ledger->await(bank, b.ticket, kHostWaitLimit);
+  if (b.ticket >= 0x7FFFFFFFu) fail("bank " + std::to_string(bank) + " has used all its tickets; reopen the runtime");
+  const std::uint32_t ticket = b.ticket + 1;
+  const Clock::time_point now = Clock::now();
+  m.ledger->issue(bank, ticket);
+  b.ticket = ticket;
+  b.use = BankUse::Kicked;
+  try {
+    m.gpu->event_record(b.a_ready.get(), stream);
+    Work w;
+    w.bank = bank;
+    w.ticket = ticket;
+    w.shape = Shape::GdnIn;
+    w.grouped = true;
+    w.group_idx = group_idx;
+    w.items = std::move(items);
+    w.a_ready = b.a_ready.get();
+    w.kicked_at = now;
+    if (!m.ledger->post(std::move(w))) fail("the submit queue is full or closed");
+  } catch (const std::exception& e) {
+    m.ledger->settle(bank, ticket, Verdict::failed(e.what()));
+    b.use = BankUse::Retired;
+    throw;
+  }
+  return ticket;
+}
+
 void Runtime::wait_gpu(std::size_t bank, std::uint32_t seq, void* stream) {
   Impl& m = *impl_;
   m.ledger->require(bank, seq);
@@ -1235,6 +1679,7 @@ void Runtime::close() {
     fail(*problem);
   }
   m.banks.clear();
+  release_host_heap();
   if (m.ledger) m.ledger->throw_fault();
 }
 

@@ -501,22 +501,22 @@ __global__ __launch_bounds__(kThreads) void gdp_chunk_u3_scan_kernel(
       s_egl_tok[tid] = __expf(s_gc_tok[kToks - 1] - s_gc_tok[tid]);
     if (more) STRIX_PREFETCH_KQ(c + 1);
 
-    // X = K @ S (tt < 3), QS = Q @ S (tt == 0 only!).
-    f32x8 x_acc[kNT] = {}, qs_acc[kNT] = {};
-    if (tt < 3) {
+    // Phase 1 (100% balanced across all 8 waves):
+    //   tt < 3 (waves 0..5): X[tt*16..+16] = K[tt*16..+16] @ S^T  (16 WMMAs each)
+    //   tt == 3 (waves 6..7): QS[0..15]    = Q[0..15]       @ S^T  (16 WMMAs each)
+    const uint16_t* const a_ptr = (tt < 3) ? (s_k + tt * 16 * kPD) : s_q;
+    f32x8 xq_acc[kNT] = {};
 #pragma nounroll
-      for (int d = 0; d < kD; d += 16) {
-        const bf16x16 ka = load_frag_v2(s_k + tt * 16 * kPD + d, kPD, lane);
-        bf16x16 qa;
-        if (tt == 0) qa = load_frag_v2(s_q + d, kPD, lane);
+    for (int d = 0; d < kD; d += 16) {
+      const bf16x16 af = load_frag_v2(a_ptr + d, kPD, lane);
 #pragma unroll
-        for (int j = 0; j < kNT; ++j) {
-          const bf16x16 sb =
-              load_frag_v2(s_st + (tv0 + j) * 16 * kPD + d, kPD, lane);
-          x_acc[j] = wmma_bf16(ka, sb, x_acc[j]);
-          if (tt == 0) qs_acc[j] = wmma_bf16(qa, sb, qs_acc[j]);
-        }
+      for (int j = 0; j < kNT; ++j) {
+        const bf16x16 sb =
+            load_frag_v2(s_st + (tv0 + j) * 16 * kPD + d, kPD, lane);
+        xq_acc[j] = wmma_bf16(af, sb, xq_acc[j]);
       }
+    }
+    if (tt < 3) {
 #pragma unroll
       for (int j = 0; j < kNT; ++j)
 #pragma unroll
@@ -525,11 +525,15 @@ __global__ __launch_bounds__(kThreads) void gdp_chunk_u3_scan_kernel(
           const int vv = (tv0 + j) * 16 + acc_col(lane);
           const float bt = s_beta[t], eg = s_eg_tok[t / kU];
           s_yt[vv * kPC + t] =
-              to_bf16(bt * from_bf16(rv[j * 8 + e]) - bt * eg * x_acc[j][e]);
-          if (tt == 0) {
-            const int r = acc_row(e, lane);
-            qs_acc[j][e] *= scale * s_eg_tok[r];
-          }
+              to_bf16(bt * from_bf16(rv[j * 8 + e]) - bt * eg * xq_acc[j][e]);
+        }
+    } else {
+#pragma unroll
+      for (int j = 0; j < kNT; ++j)
+#pragma unroll
+        for (int e = 0; e < 8; ++e) {
+          const int r = acc_row(e, lane);
+          xq_acc[j][e] *= scale * s_eg_tok[r];
         }
     }
     barrier();
@@ -570,16 +574,16 @@ __global__ __launch_bounds__(kThreads) void gdp_chunk_u3_scan_kernel(
     }
     barrier();
 
-    // O_last = scale * exp(gc) * Q @ S + P_last @ Vn (tt == 0 only!)
-    if (tt == 0) {
+    // O_last = scale * exp(gc) * Q @ S + P_last @ Vn (tt == 3 waves 6..7)
+    if (tt == 3) {
 #pragma nounroll
       for (int jj = 0; jj < kC; jj += 16) {
         const bf16x16 pa = load_frag_v2(s_p + jj, kPC, lane);
 #pragma unroll
         for (int j = 0; j < kNT; ++j)
-          qs_acc[j] = wmma_bf16(
+          xq_acc[j] = wmma_bf16(
               pa, load_frag_v2(s_vnt + (tv0 + j) * 16 * kPC + jj, kPC, lane),
-              qs_acc[j]);
+              xq_acc[j]);
       }
 #pragma unroll
       for (int j = 0; j < kNT; ++j)
@@ -588,7 +592,7 @@ __global__ __launch_bounds__(kThreads) void gdp_chunk_u3_scan_kernel(
           const int r = acc_row(e, lane);
           if (r < rows_tok)
             o[(t0_tok + r) * ldo_t + h * ldo_h + vbase + (tv0 + j) * 16 +
-              acc_col(lane)] = to_bf16(qs_acc[j][e]);
+              acc_col(lane)] = to_bf16(xq_acc[j][e]);
         }
     }
 
@@ -598,7 +602,7 @@ __global__ __launch_bounds__(kThreads) void gdp_chunk_u3_scan_kernel(
     for (int j = 0; j < kNS; ++j)
 #pragma unroll
       for (int e = 0; e < 8; ++e) s_acc[j][e] *= egl_chunk;
-#pragma nounroll
+#pragma unroll
     for (int t = 0; t < kC; t += 16) {
       const bf16x16 kt = load_frag_kt_scaled_u3(s_k, s_egl_tok, dt * 16, t, lane);
 #pragma unroll

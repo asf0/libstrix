@@ -1,5 +1,114 @@
 # Changelog
 
+## v0.3.7 (2026-12-31): Multi-K XDNA2 NPU across 9 families, dynamic speculation defaults, GSQ-RCO v4.5 & Strix-Mix-H128 fleet, Cascade-3, `strix_ablate_v2`, upstream vLLM sync
+
+Fork commit: `c1a571ff80` (branch `dev`, rebased 390 commits past `v0.3.6` onto upstream vLLM `cfafcf1416`).
+
+### Highlights
+
+- **Multi-`K` (`512..3200`) single-context XDNA2 NPU prefill across 9 model families (41 auto-on + 1 opt-in recipes):** Unified the AIE2P chain-GEMM core ELFs and C++ runtime onto one shared all-zero PDI context (`0` hardware context switches across mixed `K`), adding per-layer auto `shift`, `3.45×` smaller fast-lean streams (`last_k_` tracking), zero-padding elimination, async `K=512` `shared_down`, runtime Walsh-Hadamard rotation (`1.2–3.5×` lower pure NPU KLD with `0` C16 saturations), and `~8 GiB` glibc heap trimming. Expanded NPU coverage to **LFM2.5**, **Gemma-4-26B/31B**, **Nemotron-3.5-Bolt-E4B**, **Nemotron-Labs-Cascade-3**, **Qwen3.6 / MiniCPM-V-4.7** (`banks3`), **Qwen3.8-27B** (4-site dense MLP), **Qwen3.8-Flash-Next** (4-bank 3-chunk), and opt-in **Flint v1.1** — cutting 8k prompt TTFT by **2.0–33.8%** (up to **`+51%`** prefill throughput) across all 42 NPU recipes at `0%` decode overhead.
+- **Dynamic speculation defaults wired across 25 recipes + zero-sync HIP GPU suffix cascade:** Per-family A/B sweeps wired the fastest concurrency-aware speculation policy into every recipe (`MTP_SCHEDULE` on `qwen4-35b*`, `num_speculative_tokens_per_batch_size` on `qwen3.6-35b*` & `minicpm-4.7-35b*`, `enable_adaptive_verification` on `gemma-4-31b*` & `glimmer-1.5*` for **`+15.0–21.6%`** at `n=8`, and `STRIX_SUFFIX_CASCADE` on `gemma-4-26b*` & `flint-1.1-gsq-df2` for **`+4.4–11.9%`** at `n=8`, up to **`294.1 tok/s`**), alongside new 16-token `gdn_decode_mtp_bf16` verify and universal `STRIX_DRAFT_HEAD_QUANT` / `STRIX_DRAFT_MOE_QUANT` MTP controls.
+- **Universal GSQ-RCO v4.5 & Strix-Mix-H128 fleet + Cascade-3 onboarding (47-recipe roster):** Added full native gfx1151 HIP + XDNA2 NPU support for **Nemotron-Labs-Cascade-3-30B-A3B** (`5.16×` 32k prefill vs. stock), lossless `w8a16_dequant` + hipBLASLt prefill, `K=1536` / `K=2560` / `K=640` `moe_w4a16_decode` (including `w4_lut16` 125B MoE decode), zero-spill fused `hadamard128=True` norms/activations, and verified universal `GSQ-W4A16` / `GSQ-W8` and Strix Halo–exclusive `Strix-Mix-H128` / `Strix-W5-H128` recipes across all active families (`44/44` intact `smoke.py` PASS, paired GSM8K `p > 0.05` vs. BF16/ref).
+- **`strix_ablate_v2` multi-rank (`K=1..4`) dual-hook runtime abliteration:** Added zero-spill wave32 `proj_ablate_multi_bf16` (orthonormal basis `K ∈ 1..4`, per-direction alphas, exact Pythagorean norm preservation, CUDA-graph capture safe) with `post_attn`, `post_layer`, and `post_attn_and_post_layer` hooks across both GPU and XDNA2 NPU paths on Qwen4 and Mistral-5 / NemoChonk (`100%` backward-compatible with `strix_ablate_v1`).
+- **Spill-free QSA prefill, NemoChonk prefill speedups, leaner release binaries, & upstream vLLM sync (`c1a571ff80`):** Streaming K-pairs in `qsa_rows_attn_bf16` eliminates all 13–15 VGPR spills (bit-identical, **`-4.3–4.8%`** cached/batched QSA prefill); balanced `gdp_chunk_u3` (`-21.5%` scan) + direct `fp16` `sparse_mqa_fp8` + NPU `o_proj` speed up NemoChonk prefill; `STRIX_W8S_LEGACY=0` trims `~20 MiB` of legacy `.hip_fatbin` from release images; and `strix-vllm` syncs 390 commits including `raon1_mini` CT W4A16/W8A16, adaptive verification, and `muse_glimmer.common.model`.
+
+### Performance & Efficiency
+
+Post-rebase fleet highlights (`strix-vllm` `c1a571ff80`, `GPU_UTIL=0.80`, shipped dynamic speculation + auto-NPU on; full 43-recipe speed, 42-recipe NPU, and accuracy tables in [docs/performance.md](docs/performance.md)):
+
+| Model | Served decode w/ draft (`n = 1 / 4 / 8`) | Prefill `2k / 32k / 64k` (`tok/s`) | 8k NPU TTFT (`off → on`) | Accuracy (KLD vs. ref / GSM8K `n=250`) |
+| --- | ---: | ---: | ---: | --- |
+| **Qwen3.6-35B-A3B Strix-Mix-H128** | **122.0 / 212.1 / 254.1** | `4,240 / 4,002 / 2,966` | `1.972 → 1.540 s` (**`-21.9%`**) | — |
+| **MiniCPM-V-4.7-35B Strix-Mix-H128** | **114.9 / 209.5 / 244.7** | `4,258 / 4,030 / 2,972` | `1.981 → 1.552 s` (**`-21.7%`**) | — |
+| **Qwen3.6-35B-A3B GSQ-W4A16** | **107.9 / 197.9 / 244.5** | `4,284 / 4,035 / 2,954` | `1.946 → 1.546 s` (**`-20.6%`**) | `0.04754` vs. BF16 (stock parity) |
+| **gemma-4-26B-A4B GSQ-W4A16** | **93.0 / 207.6 / 285.5** | `4,055 / 3,188 / 2,473` | `2.337 → 2.138 s` (**`-8.5%`**) | `0.0684` vs. BF16 |
+| **gemma-4-26B-A4B FP8** | **92.4 / 199.0 / 294.1** | `4,592 / 3,484 / 2,667` | `2.238 → 2.025 s` (**`-9.5%`**) | — |
+| **Qwen4-35B-A3B Strix-Mix-H128** | **85.4 / 159.9 / 199.9** | `3,454 / 4,074 / 3,774` | `2.339 → 1.954 s` (**`-16.5%`**) | `0.03556` NPU vs. `0.03695` GPU |
+| **Qwen4-35B-A3B GSQ-W4A16** | **78.9 / 147.4 / 190.7** | `3,501 / 4,026 / 3,731` | `2.345 → 1.969 s` (**`-16.0%`**) | `0.04215` vs. BF16; **245/250** (`p=0.625`) |
+| **Raon-1-mini GSQ-W4A16** | **82.5 / 161.6 / 199.4** | `4,000 / 3,318 / 2,500` | `2.078 → 1.976 s` (**`-4.9%`**) | `0.00725` pure NPU (`had=1`) |
+| **LFM2.5-24B-A2B FP8** | **88.1 / 152.2 / 223.1** | `5,785 / 5,363 / 4,240` | `1.375 → 1.295 s` (**`-5.8%`**) | `0.03120` 8k NPU KLD (`PPL -0.49%`) |
+| **Agent-Venus-35B-A3B Strix-Mix-H128** | **75.9 / 143.3 / 188.5** | `3,430 / 4,040 / 3,710` | `2.330 → 1.958 s` (**`-16.0%`**) | — |
+| **NemoChonk-Nano-95B Strix-W5** | **57.4 / 112.4 / 138.6** | `2,749 / 3,225 / 3,054` | `2.658 → 2.419 s` (**`-9.0%`**) | `0.00644` 32k KLD |
+| **Flint v1.1 GSQ-W4A16** *(opt-in NPU)* | **54.3 / 121.3 / 181.7** | `4,039 / 3,455 / 2,502` | `1.699 → 1.585 s` (**`-6.7%`**) | `0.19796` vs. BF16; **206/250** (`p=0.383`) |
+| **Qwen3.8-Flash-Next GSQ-W4A16** | **51.9 / 87.7 / 105.3** | `1,705 / 2,051 / 1,974` | `5.041 → 3.841 s` (**`-23.8%`**) | `0.09671` vs. AWQ; **244/250** (`p=1.000`) |
+| **Agent-Venus-125B-A6B Strix-Mix-H128** | **39.8 / 71.3 / 85.0** | `1,578 / 1,887 / 1,799` | `5.327 → 4.027 s` (**`-24.4%`**) | `0.02279` NPU vs. GPU; **245/250** (`p=0.250`) |
+| **Qwen3.8-27B GSQ-W4A16** | **45.1 / 121.0 / 146.9** | `810 / 803 / 685` | `11.127 → 8.310 s` (**`-25.3%`**) | `0.00144` vs. stock |
+| **Qwen3.8-27B Strix-Mix-H128** | **40.8 / 113.3 / 129.6** | `839 / 817 / 695` | `10.909 → 8.079 s` (**`-25.9%`**) | `0.00939` NPU vs. GPU |
+| **Muse-Glimmer-1.5-30B GSQ-W4A16** | **35.8 / 97.8 / 143.4** | `961 / 907 / 830` | `11.797 → 8.151 s` (**`-30.9%`**) | — |
+| **gemma-4-31B GSQ-W4A16** | **33.6 / 104.0 / 147.4** | `701 / 597 / 492` | `15.568 → 10.677 s` (**`-31.4%`**) | `0.05162` NPU KLD |
+| **gemma-4-31B Strix-Mix-H128** | **31.3 / 91.7 / 135.4** | `744 / 628 / 514` | `15.557 → 10.303 s` (**`-33.8%`**) | `0.13577` NPU KLD |
+| **Nemotron-Labs-Cascade-3-30B-A3B** *(no draft)* | `41.6 / 67.6 / 82.1` | `4,223 / 4,683 / 3,805` | `1.970 → 1.716 s` (**`-12.9%`**) | `0.01129 / 0.01467` 2k/32k KLD (`5.16×` stock) |
+
+Dynamic speculation A/B winners wired into recipes (`spec_speed.py`, `n=1 / 4 / 8` tok/s, `spec_equiv` PASS):
+
+| Family | Static Baseline (`n = 1 / 4 / 8`) | Wired Dynamic Default (`n = 1 / 4 / 8`) | `n = 8` Gain |
+| --- | ---: | ---: | ---: |
+| **gemma-4-31B** (`enable_adaptive_verification`) | `31.0 / 85.4 / 112.1` | **`30.7 / 91.6 / 136.3`** | **`+21.6%`** |
+| **Muse-Glimmer-1.5** (`enable_adaptive_verification`) | `27.7 / 78.6 / 102.7` | **`27.6 / 83.2 / 118.1`** | **`+15.0%`** |
+| **Flint v1.1** (`STRIX_SUFFIX_CASCADE=e4/1/3`, `K=7`) | `55.6 / 119.3 / 162.8` | **`54.3 / 121.3 / 181.7`** | **`+11.9%`** |
+| **gemma-4-26B** (`STRIX_SUFFIX_CASCADE=e4/1/4`, `K=7`) | `94.0 / 206.3 / 287.2` | **`95.2 / 212.5 / 299.7`** | **`+4.4%`** |
+| **Qwen3.6-35B** (`[[1,2,7],[3,4,5],[5,8,3]]`) | `109.7 / 192.6 / 225.7` | **`110.9 / 202.3 / 241.0`** | **`+6.8%`** |
+| **MiniCPM-V-4.7** (`[[1,2,5],[3,8,3]]`, `K=5`) | `97.9 / 172.0 / 210.0` | **`98.1 / 179.9 / 222.0`** | **`+5.7%`** |
+| **Qwen4-35B** (`MTP=3`, `MTP_SCHEDULE=[[1,4,3],[5,8,2]]`) | `84.4 / 161.4 / 191.5` | **`85.4 / 159.9 / 199.9`** | **`+4.4%`** |
+
+Bit-identical `qsa_rows_attn_bf16` K-pair streaming (paired end-to-end medians, `0` invalid cells, all 95% CIs exclude 0):
+
+| Model (`G`) | Workload | Before | After | Delta (95% CI) |
+| --- | --- | --- | --- | --- |
+| **Qwen4-35B-A3B (`G=8`)** | Cached append `64k + 2k` / `112k + 2k` | `0.9776 s` / `1.5461 s` | **`0.9357 s` / `1.4777 s`** | **-4.37%** / **-4.38%** |
+| **Qwen4-35B-A3B (`G=8`)** | Batched prefill `4×4096` / `4×8192` | `5.1738 s` / `10.7199 s` | **`4.9477 s` / `10.2155 s`** | **-4.30%** / **-4.82%** |
+| **Qwen4-35B-A3B (`G=8`)** | Cold prefill `64k` / `112k` | `20.8511 s` / `39.8891 s` | **`20.5820 s` / `38.6519 s`** | **-1.30%** / **-3.10%** |
+| **Qwen3.8-Flash-Next (`G=12`)** | Cached `64k + 2k` / `4×4096` / cold `64k` | `2.2096 s` / `10.7402 s` / `44.6696 s` | **`2.1564 s` / `10.4988 s` / `44.2241 s`** | **-2.35%** / **-2.22%** / **-1.03%** |
+
+### New Models & Recipes
+
+Expanded the compose roster to **47 recipes** (44 active verified in `smoke.py` + 3 archived local-shard recipes, full memory/KV table in [docs/docker.md](docs/docker.md)):
+
+- **New architectures & bases:**
+  - [cascade-3-30b.yaml](docker/recipes/cascade-3-30b.yaml) (`nvidia/Nemotron-Labs-Cascade-3-30B-A3B`, full native HIP Mamba2 SSD + ReLU² MoE + `rht2_bf16` XDNA2 NPU prefill)
+  - [flint-1.1-gsq-df2.yaml](docker/recipes/flint-1.1-gsq-df2.yaml) (`Flint v1.1` GSQ-RCO v4.5 W4A16 + DFlash2 + `STRIX_SUFFIX_CASCADE=e4/1/3`, opt-in NPU)
+  - [agent-venus-35b-gsq.yaml](docker/recipes/agent-venus-35b-gsq.yaml), [agent-venus-35b-strix-mix.yaml](docker/recipes/agent-venus-35b-strix-mix.yaml), [agent-venus-125b-gsq.yaml](docker/recipes/agent-venus-125b-gsq.yaml), [agent-venus-125b-strix-mix.yaml](docker/recipes/agent-venus-125b-strix-mix.yaml) (Agent-Venus 35B-A3B & 125B-A6B disk-PLE MoEs, universal GSQ-W4A16 & Strix-Mix-H128)
+- **Universal stock-vLLM GSQ-RCO v4 / v4.5 recipes (`-gsq`, `-gsq-w8`):** [qwen4-35b-gsq.yaml](docker/recipes/qwen4-35b-gsq.yaml), [glimmer-1.5-gsq-df2.yaml](docker/recipes/glimmer-1.5-gsq-df2.yaml), [gemma-4-26b-gsq.yaml](docker/recipes/gemma-4-26b-gsq.yaml), [gemma-4-31b-gsq-df.yaml](docker/recipes/gemma-4-31b-gsq-df.yaml), [bolt-e4b-gsq-w8.yaml](docker/recipes/bolt-e4b-gsq-w8.yaml), [qwen3.6-35b-gsq-df2.yaml](docker/recipes/qwen3.6-35b-gsq-df2.yaml), [minicpm-4.7-35b-gsq-ds.yaml](docker/recipes/minicpm-4.7-35b-gsq-ds.yaml), [flashnext-gsq-df2.yaml](docker/recipes/flashnext-gsq-df2.yaml), [qwen3.8-27b-gsq-df2.yaml](docker/recipes/qwen3.8-27b-gsq-df2.yaml), [raon-1-mini-gsq-df2.yaml](docker/recipes/raon-1-mini-gsq-df2.yaml), [lfm2.5-24b-gsq-ds.yaml](docker/recipes/lfm2.5-24b-gsq-ds.yaml).
+- **Strix Halo–exclusive Hadamard-128 & W5 recipes (`-strix-mix`, `-strix-w5`):** [qwen4-35b-strix-mix.yaml](docker/recipes/qwen4-35b-strix-mix.yaml), [nemochonk-95b-strix-w5.yaml](docker/recipes/nemochonk-95b-strix-w5.yaml), [glimmer-1.5-strix-w5-df2.yaml](docker/recipes/glimmer-1.5-strix-w5-df2.yaml), [gemma-4-31b-strix-mix-df.yaml](docker/recipes/gemma-4-31b-strix-mix-df.yaml), [qwen3.6-35b-strix-mix-df2.yaml](docker/recipes/qwen3.6-35b-strix-mix-df2.yaml), [minicpm-4.7-35b-strix-mix-ds.yaml](docker/recipes/minicpm-4.7-35b-strix-mix-ds.yaml), [qwen3.8-27b-strix-mix-df2.yaml](docker/recipes/qwen3.8-27b-strix-mix-df2.yaml), [qwen3.8-27b-strix-w5-df2.yaml](docker/recipes/qwen3.8-27b-strix-w5-df2.yaml).
+
+### Features
+
+- **`strix_ablate_v2` multi-rank & dual-hook runtime abliteration:** Extended `STRIX_ABLITERATION_OVERLAY` to `strix_ablate_v2` (`K ∈ 1..4` orthonormal basis via `proj_ablate_multi_bf16`, per-direction `alphas <= 1.5`, `hook_point ∈ {post_layer, post_attn, post_attn_and_post_layer}`), wiring `post_attn` + `post_layer` across GPU and NPU paths on Qwen4 (`mlp_hyper_connection.combine_and_mix`) and Mistral-5 / NemoChonk (`ops.py` + `npu.py`).
+- **Dynamic speculation & GPU suffix cascade:** Added `MTP_SCHEDULE` support in `docker/entrypoint.sh` / `common.yaml`, zero-host-sync `STRIX_SUFFIX_CASCADE` HIP GPU suffix→neural cascade (`7–11 µs/step` up to 131k, tail-extension hybrid `e4/1/K` with dynamic-width `K_neural ↔ W` FULL CUDA graphs), 16-token `gdn_decode_mtp_bf16` verify, and universal MTP `STRIX_DRAFT_HEAD_VOCAB` / `STRIX_DRAFT_HEAD_QUANT` (`w4|w4rescore|w8|w2|w2rescore|bf16`) and opt-in `STRIX_DRAFT_MOE_QUANT=w4|w8`.
+- **Overlays, prefetch, & quantization tooling:** Added baked `strix_overlay.safetensors` auto-loading & prefetch (`overlay_io.py`, `prefetch.py`), Cascade overlay (`models/cascade/overlay.py`), VLM shard deferral, opt-in grouped-MoE NPU co-execution (`STRIX_ENABLE=npu_moe`), `STRIX_W8S_LEGACY=0` lean release builds, and GSQ-RCO v4 quantization/baking scripts (`bench/model/colab_*_gsq_rco.py`, `bake_strix_overlays.py`, `upgrade_dense_local.py`).
+- **Benchmarking (`bench/model/hot_ab.py` & `docs/hot-ab.md`):** Added cached-context mode (`--serve --prefix-caching`, `--append-tokens`, `--cached-decode`, `--shared-prefix`, KV capacity checks, hash-tracked LRU eviction recovery), per-kernel AMDHSA VGPR/spill diffs (`hip_notes.py`), live dispatch env-knob sweeper (`strix_env.py`), speculative `draft_step_ms`, `hwmon` drift telemetry, and host memory guards.
+
+### Bug Fixes
+
+- **125B `Qwen4Exp` `w4_lut16` MoE decode (`csrc/moe/moe_decode.hip`):** Added `K=2560/640` (`KU=80/20`) `w4_lut16` streaming decode dispatch, unblocking `Agent-Venus-125B-A6B-Strix-Mix-H128` (`+24%` decode vs. GSQ) and `Qwen3.8-Flash-Next-Strix-Mix-H128`.
+- **~8 GiB glibc heap retention after XDNA2 NPU panel packing (`csrc/npu/runtime.cpp`, `python/strix_vllm/npu.py`):** Explicitly freed `Builder::layers()` / `SubmitterSetup::layers` and called `malloc_trim(0)` + `torch.cuda.empty_cache()` after SHMEM transfer (`EngineCore` `AnonPages` drops `17 GiB → 6 GiB` on `gemma-4-31b-strix-mix-df`, keeping `MemAvailable >= 12 GiB` at `GPU_UTIL=0.80`).
+- **Multi-stream caching-allocator race in Mistral 5 NPU prefill (`mistral5/npu.py`):** Allocated NPU epilogue outputs on `side_stream` with `record_stream(cur)`, eliminating intermittent 2k KLD drift and 32k NaNs (`0.00644` 32k KLD, `12/12` `kv_pressure.py` PASS).
+- **NPU runtime & lifecycle hardening:** Reset `last_k_` after `>= 500 ms` `amdxdna` idle-suspend gaps, validated `kick` input widths, exposed `rt.diag_active()` so `STRIX_NPU_DIAG` no longer permanently disables fused epilogues, fixed `shared_down.record_stream(side)` and per-chunk rotation slicing, ensured `profile_run` runs at full `max_num_batched_tokens` to prevent locked `FusedMoE` workspace crashes, fixed `muse_glimmer.common.model` import path after upstream rebase, fixed `mistral5` `post_attn` abliteration import & multi-rank registry order, fixed `moe_wna16._act_quant_i8` split-module binding, and fixed `hot_ab` cached prefix LRU tracking & Mamba `align`-mode prefix lengths.
+
+### Trade-offs & Breaking Changes
+
+- **Standardized compose recipe naming across all 47 recipes:** Adopted concise family names (dropping `-aXb` active-param tags), short drafter suffixes (`-df2` = DFlash2, `-df` = DFlash, `-ds` = DSpark), `-gsq` / `-gsq-w8` for universal stock-vLLM GSQ-RCO v4/v4.5 checkpoints, and `-strix-w4` / `-strix-w8` / `-strix-mix` / `-strix-w5` for Strix Halo–exclusive custom quants and overlays (e.g., `qwen4-35b-strix-mix.yaml`, `nemochonk-95b-strix-w5.yaml`, `glimmer-1.5-gsq-df2.yaml`, `flashnext-gsq-df2.yaml`, `bolt-e4b.yaml`, `cascade-3-30b.yaml`).
+- **Trimmed superseded third-party & legacy compose recipes:** Removed `flint-fp8.yaml` (superseded by `flint-1.1-gsq-df2.yaml`), `muse-glimmer-30b-fp8-dflash2.yaml` (superseded by `glimmer-1.5-*`), `nemochonk-nano-95b-{gsq,w4}.yaml` (consolidated into `nemochonk-95b-strix-w5.yaml`), `gemma-4-26b-a4b-awq-int4.yaml`, `gemma-4-31b-qat-int4.yaml`, and `qwen3.8-27b-{int8,awq-int4}.yaml`. **All underlying `libstrix` HIP kernels remain in the library and continue to auto-dispatch** for users serving those checkpoints directly or with custom compose files.
+
+<details>
+<summary>Technical & kernel details</summary>
+
+- **Abliteration v2 (`csrc/norm/proj_ablate.hip`, `python/strix_vllm/abliteration*.py`, `models/{qwen4,mistral5}/`):** Added `strix::proj_ablate_multi_bf16` (`K ∈ 1..4` orthonormal basis, per-direction alphas, Pythagorean norm preservation, wave32 `uint4`/`float4`, CUDA-graph safe, `csrc/registry/kernels.py` priority ahead of `proj_ablate_bf16` when `K` specified), `strix_ablate_v2` loader/runtime (`hook_point` `post_layer` / `post_attn` / `post_attn_and_post_layer`), Qwen4 `mlp_hyper_connection.combine_and_mix` + Mistral-5 `ops.py`/`npu.py` dual hooks.
+- **Dynamic speculation & suffix cascade (`csrc/spec/suffix_cascade.hip`, `csrc/gdn/gdn_decode_mtp_bf16.hip`, `python/strix_vllm/{suffix_cascade,draft_head}.py`, `docker/{entrypoint.sh,recipes/}`):** Added 9 zero-spill wave32 suffix-cascade kernels (`7–11 µs/step` up to 131k, ballot local scan + corpus ring + SuffixDecoding vote + dynamic `K_neural ↔ W` FULL CUDA graphs), extended `gdn_decode_mtp_bf16` to `MaxTok=16` (`160/160` variants `0` spills), added `STRIX_DRAFT_HEAD_VOCAB`/`STRIX_DRAFT_HEAD_QUANT`/`STRIX_DRAFT_MOE_QUANT`, added `MTP_SCHEDULE` in `docker/entrypoint.sh`/`common.yaml`, and wired winning dynamic-spec defaults across 25 recipes (`spec_equiv` PASS).
+- **Multi-`K` XDNA2 NPU runtime & 9-family prefill (`csrc/npu/`, `csrc/npu_gpu/npu_moe_ops.hip`, `python/strix_vllm/{npu,npu_moe}.py`, `models/{cascade,flint,gemma4,lfm2,mistral5,muse_glimmer,qwen3_5,qwen4,raon1}/*npu*.py`):** Unified Multi-`K` (`512..3200`, step 128) AIE2P chain-GEMM core ELFs on one shared all-zero PDI context (`0` context switches), `5,580 B` fast-lean streams (`last_k_` + `>= 500 ms` idle-suspend reset), per-layer auto `shift`, `rt.diag_active()`, `malloc_trim(0)` heap release, shared CT/FP8/overlay extraction (`fp8_params`/`linear_spec`/`extract_bf16_rows`/`chunked_mm`), shared `hadamard128`/`rht2_bf16` rotation (`STRIX_NPU_*_HADAMARD`), async `K=512` `shared_down` on `qwen4`/`qwen3_5` `banks3`, zero-padding elimination across all families, auto-on LFM2.5 (`SC_SWAP=1` ShortConv overlap), auto-on Gemma-4-26B/31B & Bolt-E4B, 4-site dense `Qwen3.8-27B` & `gemma-4-31B`, 5-site `Muse-Glimmer-1.5`, `NemoChonk` `o_proj` + allocator-race fix, `Raon-1-mini` `FREE_PANELS=1` (`+1.79 GiB` KV), opt-in `flint/npu.py`, and opt-in `STRIX_ENABLE=npu_moe`.
+- **Cascade-3, GSQ-RCO v4, & Strix-Mix-H128 HIP kernels (`csrc/`):**
+  - `csrc/mamba/*`, `csrc/norm/{mamba_gated_rmsnorm,rht2}_bf16.hip`, `csrc/moe/moe_gemm_bf16.hip`, `models/cascade/`: native HIP Mamba2 SSD (`chunk_cumsum`, `chunk_state`, `chunk_scan`, `state_passing`, `bmm`, `selective_scan_update`), `kActRelu2NoMul` BF16 MoE, `cascade_routing`, `mamba_gated_rmsnorm_bf16` (30 VGPR), `rht2_bf16` (27 VGPR), and `models/cascade/overlay.py`.
+  - `csrc/gemm/w8a16_dequant.hip`, `csrc/dispatch/linear_wna16.cpp`: spill-free single-pass `w8a16_dequant` + hipBLASLt lossless default for `linear_w8a16` (`STRIX_ENABLE=w8a16_w8a8` opt-in).
+  - `csrc/moe/moe_decode.hip`, `csrc/dispatch/moe_common.cpp`: `K=1536` (`KU=48`, `g=32`, LFM2.5 & Qwen3.6/MiniCPM-V-4.7), `K=2560`/`640` (`g=32`, `TB=2` LDS cap, Flash-Next GSQ), `K=2560`/`640` `w4_lut16` (`KU=80/20`, 125B `Qwen4Exp` Strix-Mix-H128), Raon-1 CT W4A16/W8A16 `K%64` MoE kernels, and `{1280, 2560}` prefill tile thresholds.
+  - `csrc/norm/{gemma_rmsnorm_bf16,flint_ops_bf16,qwen3_5_qk_norm_rope_gate}.hip`, `python/strix_vllm/{overlay_io,prefetch}.py`, `models/{gemma4,muse_glimmer,qwen3_5,qwen4,mistral5}/overlay.py`: zero-spill `hadamard128=True` wave32 fusion across `gemma_rmsnorm_bf16`, `flint_rms_norm_bf16`, `flint_silu_and_mul_bf16`, `gelu_tanh_and_mul_bf16`, and `fused_sigmoid_gate_mul_bf16` for CUDA-graphed decode/verify (`apply_prerotated`), baked `strix_overlay.safetensors` auto-resolution & prefetch, and VLM shard deferral.
+  - `csrc/attn/qsa_rows_bf16.hip`: K-pair streaming (`bf16x16 kf[2]`) eliminating all 13–15 VGPR spills (`256 → 212–215` VGPRs, `0 B` priv, bit-identical).
+  - `csrc/gdn/gdp_chunk_u3_k128_v64_c48_bf16.hip`, `csrc/attn/sparse_mqa_fp8.hip`: balanced 8-wave GDP u3 scan (`-21.5%`), direct `e4m3 -> fp16` `wmma_f16` + 4-wave 32-head shared-KV `sparse_mqa_fp8`.
+  - `CMakeLists.txt`, `build.sh`, `docker/Dockerfile`, `csrc/gemm/{w8a8,mxfp8}_wmma_gemm.hip`: `STRIX_W8S_LEGACY=0` release pruning and dead W4 instantiation removal.
+- **`asf0/strix-vllm` fork sync (`c1a571ff80`, 390 commits past `d8f4f920b9`):** Upstream vLLM `cfafcf1416`, `raon1_mini` CT W4A16 + per-layer W8A16 MoE (`0350abed30`), adaptive verification (`1bd5951a94`), `muse_glimmer.common.model` support (`28e6fee`), and KV cache mock config fix (`c1a571ff80`).
+- **Benchmark harness & tests:** `bench/model/{hip_notes,hot_ab,hot_candidates/strix_env,bake_strix_overlays,colab_*_gsq_rco,upgrade_dense_local}.py`, `.agents/skills/` workflows & freshness tests, `tests/test_{proj_ablate,w4_lut16,model_plugins,moe_split,raon1_npu_cpp,lfm2_npu,strix_h128_overlays,suffix_cascade,draft_head_mtp,hot_env,hot_hip_build,universal_gsq_rco}.py`.
+
+</details>
+
 ## v0.3.6 (2026-12-22): GSQ-RCO W5/LUT16 quantization overlays & HIP kernels, Depth-5 MTP distillation, runtime abliteration overlays, Issue #3 loader/memory fixes, upstream vLLM sync
 
 Fork commit: `d8f4f920b9` (branch `dev`, rebased onto upstream vLLM `2414464a76`).

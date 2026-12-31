@@ -383,8 +383,8 @@ def _register_mtp_decode() -> None:
 
 
 # Tokens per request strix::gdn_decode_mtp_bf16 takes (kMaxMtpTokens in
-# csrc/gdn/gdn_decode_mtp_bf16.hip); the fork's Triton port takes 16.
-MTP_HIP_MAX_TOKENS = 8
+# csrc/gdn/gdn_decode_mtp_bf16.hip); matches the fork's Triton port (16).
+MTP_HIP_MAX_TOKENS = 16
 _MTP_STATE_DTYPES = (torch.float32, torch.bfloat16)
 
 

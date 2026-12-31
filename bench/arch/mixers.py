@@ -19,6 +19,9 @@ column is the function the plugin replaces. Where the kernel table
 (`strix.explain`) has no row for the geometry, only stock is timed and the
 note gives the table's reason. The decode step has no strix kernel.
 
+Mamba2 (NemotronH `mixer.*`) is listed as a pointer only: its recurrence and
+state update stay on vLLM's Triton path, with no libstrix timing case yet.
+
 Floors (floor_kind "read") are the bytes a memory-bound sub-op must move,
 reads and writes, at the read bandwidth; chunk is compute-bound and has none.
 Small states and activations are copied and every timed call walks all
@@ -69,10 +72,10 @@ import torch
 import torch.nn.functional as F
 
 from .attn import budget_bytes
-from .schema import CONV, DECODE_MAX_ROWS, DECODE_SEQS, GDN, HIP, INKLING, QSA, VLLM, Layer, Options, Timing
+from .schema import CONV, DECODE_MAX_ROWS, DECODE_SEQS, GDN, HIP, INKLING, MAMBA, QSA, VLLM, Layer, Options, Timing
 from .timing import copies_for, free, read_floor_us, time_us
 
-FAMILIES = (GDN, QSA, INKLING, CONV)
+FAMILIES = (GDN, MAMBA, QSA, INKLING, CONV)
 
 GIB = 1 << 30
 # RMSNormGated eps of the Qwen GDN layers (config rms_norm_eps).
@@ -104,6 +107,13 @@ def cases(layers: list[Layer], opts: Options) -> Iterator[Timing]:
         if layer.family in by_family:
             by_family[layer.family].append(layer)
     yield from _gdn_cases(by_family[GDN], opts)
+    for layer in by_family[MAMBA]:
+        yield Timing(
+            layer.key,
+            MAMBA,
+            0,
+            note="Mamba2 recurrence/state update uses vLLM's Triton path; no libstrix timing case",
+        )
     for layer in by_family[QSA]:
         yield Timing(
             layer.key, QSA, 0, note=QSA_NOTE + " | ".join(QSA_COMMANDS),

@@ -564,7 +564,7 @@ def budget_data(inv: Inventory, timings: list[Timing]) -> list[dict[str, Any]]:
 
 MULTIPLIER_NOTE = (
     "Each cell sums one call's time x the calls a step makes: Layer.calls_per_step "
-    "(instances x loop passes) for linear, attention, MLA, GDN, KDA, mHC and conv layers; for MoE the "
+    "(instances x loop passes) for linear, attention, MLA, GDN, Mamba2, KDA, mHC and conv layers; for MoE the "
     "blocks a token passes (calls_per_step / top_k), each Timing being a whole expert pass "
     "for the step's tokens; the LM head counts 1 row in a prefill chunk. Cells read "
     "`strix (share of the strix total) / stock`, microseconds; * = some layers have no stock "

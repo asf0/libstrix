@@ -1172,6 +1172,53 @@ def _register_qsa_gate_mul() -> None:
             op_func=_qsa_gate_mul,
             fake_impl=_qsa_gate_mul_fake,
         )
+    if not hasattr(torch.ops.vllm, "strix_qsa_sigmoid_gate_mul_h128"):
+
+        def _qsa_gate_mul_h128(x: torch.Tensor, gate: torch.Tensor) -> torch.Tensor:
+            if (
+                x.is_cuda
+                and x.dtype == torch.bfloat16
+                and gate.dtype == torch.bfloat16
+                and x.dim() == 2
+                and x.shape == gate.shape
+                and x.device == gate.device
+                and x.is_contiguous()
+                and gate.is_contiguous()
+                and x.shape[1] % 128 == 0
+            ):
+                out = torch.empty_like(x)
+                if x.numel() > 0:
+                    hip_op(out, x, gate, True)
+                return out
+            y = x * torch.sigmoid(gate)
+            if y.is_cuda and y.dtype == torch.bfloat16 and y.shape[-1] % 128 == 0:
+                yc = y.reshape(-1, y.shape[-1]).contiguous()
+                out = torch.empty_like(yc)
+                if yc.numel() > 0:
+                    torch.ops.strix.hadamard128(yc, out)
+                return out.reshape_as(y)
+            from strix_vllm import npu as _npu
+
+            return _npu.rotate_bf16(y.reshape(-1, y.shape[-1]), 1).reshape_as(y)
+
+        def _qsa_gate_mul_h128_fake(
+            x: torch.Tensor, gate: torch.Tensor
+        ) -> torch.Tensor:
+            return torch.empty_like(x)
+
+        direct_register_custom_op(
+            op_name="strix_qsa_sigmoid_gate_mul_h128",
+            op_func=_qsa_gate_mul_h128,
+            fake_impl=_qsa_gate_mul_h128_fake,
+        )
+
+    def _can_fuse_oproj_h128(o_proj) -> bool:
+        return (
+            getattr(o_proj, "_strix_hadamard128", False)
+            and getattr(o_proj, "tp_size", 1) == 1
+            and getattr(o_proj, "bias", None) is None
+            and hasattr(getattr(o_proj, "quant_method", None), "apply_prerotated")
+        )
 
     def forward(
         self,
@@ -1194,11 +1241,18 @@ def _register_qsa_gate_mul() -> None:
                 qkv=qkv,
                 gate=gate,
             )
+            o_proj = self.o_proj
+            if _can_fuse_oproj_h128(o_proj):
+                flat_output = torch.ops.vllm.strix_qsa_sigmoid_gate_mul_h128(
+                    attn_output.view(num_tokens, -1),
+                    gate.view(num_tokens, -1),
+                )
+                return o_proj.quant_method.apply_prerotated(o_proj, flat_output)
             flat_output = torch.ops.vllm.strix_qsa_sigmoid_gate_mul(
                 attn_output.view(num_tokens, -1),
                 gate.view(num_tokens, -1),
             )
-            output, _ = self.o_proj(flat_output)
+            output, _ = o_proj(flat_output)
             return output
 
         q, k, v, gate = self._project_qkv_gate(qkv, positions)
@@ -1208,11 +1262,17 @@ def _register_qsa_gate_mul() -> None:
         attn_output = torch.empty_like(query)
         self._run_qsa(hidden_states, positions, query, key, value, attn_output)
         flat_output = attn_output.view(num_tokens, -1)
+        o_proj = self.o_proj
         if gate is not None:
+            if _can_fuse_oproj_h128(o_proj):
+                flat_output = torch.ops.vllm.strix_qsa_sigmoid_gate_mul_h128(
+                    flat_output, gate
+                )
+                return o_proj.quant_method.apply_prerotated(o_proj, flat_output)
             flat_output = torch.ops.vllm.strix_qsa_sigmoid_gate_mul(
                 flat_output, gate
             )
-        output, _ = self.o_proj(flat_output)
+        output, _ = o_proj(flat_output)
         return output
 
     forward._strix_gate_mul = True

@@ -176,10 +176,16 @@ def test_ubatch_and_core_hook_contracts():
 
 def test_muse_glimmer_and_gemma4_contracts():
     from vllm.model_executor.models.gemma4 import Gemma4ForCausalLM
-    from vllm.model_executor.models.muse_glimmer import (
-        MuseGlimmerForCausalLM,
-        MuseGlimmerModel,
-    )
+    try:
+        from vllm.models.muse_glimmer.common.model import (
+            MuseGlimmerForCausalLM,
+            MuseGlimmerModel,
+        )
+    except ImportError:
+        from vllm.model_executor.models.muse_glimmer import (
+            MuseGlimmerForCausalLM,
+            MuseGlimmerModel,
+        )
 
     inspect.signature(MuseGlimmerForCausalLM.forward).bind(
         None, object(), object(), None, None
@@ -258,3 +264,47 @@ def test_rocm_model_ast_contracts():
     # Inkling 2 AMD & Flint
     assert _ast_has_class("models/inkling2/amd/model.py", "Inkling2Model")
     assert (VLLM_ROOT / "models/flint/model.py").is_file()
+
+
+def test_hot_ab_prefix_cache_contracts():
+    """Contracts used by bench/model/hot_ab.py's cached-context workload:
+    - SamplingParams.skip_reading_prefix_cache (cold isolation)
+    - TokensPrompt / EngineCoreRequest cache_salt (multi-owner residency)
+    - EngineCore.scheduler -> KVCacheManager manager-level eviction & capacity
+    """
+    from vllm import SamplingParams
+    from vllm.inputs import TokensPrompt
+
+    sp = SamplingParams(max_tokens=1, skip_reading_prefix_cache=True)
+    assert sp.skip_reading_prefix_cache is True
+    assert "cache_salt" in TokensPrompt.__annotations__
+
+    # EngineCoreRequest & InputProcessor cache_salt plumbing
+    req_src = (VLLM_ROOT / "v1/engine/__init__.py").read_text(encoding="utf-8")
+    assert "cache_salt" in req_src
+    inp_src = (VLLM_ROOT / "v1/engine/input_processor.py").read_text(encoding="utf-8")
+    assert "cache_salt" in inp_src
+
+    # KVCacheManager manager-level eviction and pool/coordinator attributes
+    pos, _, _ = _ast_method_sig("v1/core/kv_cache_manager.py", "KVCacheManager", "evict_blocks")
+    assert pos == ["self", "block_ids"]
+    pos, _, _ = _ast_method_sig(
+        "v1/core/kv_cache_manager.py", "KVCacheManager", "evict_blocks_by_group"
+    )
+    assert pos == ["self", "block_ids"]
+    pos, _, _ = _ast_method_sig(
+        "v1/core/kv_cache_manager.py", "KVCacheManager", "reset_prefix_cache"
+    )
+    assert pos == ["self"]
+
+    pos, _, _ = _ast_method_sig("v1/core/block_pool.py", "BlockPool", "evict_blocks")
+    assert pos == ["self", "block_ids"]
+    kvc_src = (VLLM_ROOT / "v1/core/kv_cache_manager.py").read_text(encoding="utf-8")
+    assert "self.block_pool" in kvc_src and "self.coordinator" in kvc_src
+    coord_src = (VLLM_ROOT / "v1/core/kv_cache_coordinator.py").read_text(encoding="utf-8")
+    assert "single_type_managers" in coord_src
+    bp_src = (VLLM_ROOT / "v1/core/block_pool.py").read_text(encoding="utf-8")
+    assert "self.blocks" in bp_src and "num_gpu_blocks" in bp_src
+    kv_utils = (VLLM_ROOT / "v1/core/kv_cache_utils.py").read_text(encoding="utf-8")
+    assert "block_id" in kv_utils and "block_hash" in kv_utils
+    assert "kv_cache_size_tokens" in kv_utils

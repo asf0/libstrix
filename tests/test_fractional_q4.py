@@ -72,7 +72,10 @@ def test_reference_linear_matches_exact_including_chunked():
 
 
 def test_vision_dequant_int4_affine_and_int8_sym():
-    from vllm.model_executor.models.muse_glimmer import MuseGlimmerForCausalLM
+    try:
+        from vllm.models.muse_glimmer.common.model import MuseGlimmerForCausalLM
+    except ImportError:
+        from vllm.model_executor.models.muse_glimmer import MuseGlimmerForCausalLM
 
     torch.manual_seed(2)
     n, k = 16, 128

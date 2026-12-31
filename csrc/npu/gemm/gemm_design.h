@@ -98,7 +98,7 @@ constexpr unsigned slot_offset(unsigned j, unsigned kc) { return 2 * (j * kc / 2
 
 struct Shape {
   uint32_t rows = 0;   // a multiple of 16
-  uint32_t k = 2560;   // a multiple of 128, 1536..3200 (the mem tiles hold two column tiles of B each)
+  uint32_t k = 2560;   // a multiple of 128, 512..3200 (the mem tiles hold two column tiles of B each)
   uint32_t shift = 0;  // 0..31
   uint32_t pitch = kPanelN;  // row-major C: int16 elements per row, even, >= panel_n()
   bool c_row_major = true;   // false: block-major C (see the header comment)
@@ -175,6 +175,7 @@ struct BdDef {
   aie::Tile tile;
   unsigned id;
   aie::Bd bd;
+  bool per_command = false;  // written in txn streams instead of the PDI
 };
 struct Start {
   Channel channel;
@@ -195,6 +196,7 @@ struct CoreDef {
   aie::Tile tile;
   Role role;
   std::vector<uint32_t> params;  // written at CHAIN_PARAM_OFFSET
+  bool write_run_params = true;  // write steps & shift per command (rows/shift-independent PDI)
 };
 struct Array {
   Shape shape;
@@ -248,5 +250,10 @@ Elfs load_elfs(const std::string& dir);
 // without cores (bringup.h).
 aie::Design make_design(const Array& a, const Elfs& elfs);
 aie::Program build_program(const Shape& s, const Elfs& elfs);
+// Builds the exact same txn_lean bytes as make_design(make_array(s), elfs).build().txn_lean
+// directly with aie::TxnWriter, without building a PDI, loading ELFs, or running the router.
+// When `include_k_state` is false, omits K-only tables (TAB_CONV, TAB_INIT) and K-only
+// mem-tile BDs (guarded, bd+1, fill 20..21) that already match the previous command's K.
+std::vector<uint8_t> build_lean_stream(const Shape& s, bool include_k_state = true);
 
 }  // namespace strix::npu::gemm

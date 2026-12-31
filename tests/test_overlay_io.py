@@ -9,7 +9,13 @@ from pathlib import Path
 
 import pytest
 
-from strix_vllm.overlay_io import parse_hf_uri, resolve_overlay_path
+from strix_vllm.overlay_io import (
+    BAKED_OVERLAY_FILENAME,
+    detect_baked_overlay_spec,
+    parse_hf_uri,
+    resolve_baked_overlay,
+    resolve_overlay_path,
+)
 
 
 def test_parse_hf_uri_variants():
@@ -149,3 +155,50 @@ def test_resolve_hf_downloads_when_missing_or_pinned(tmp_path, monkeypatch):
     )
     assert out2 == cached
     assert calls[-1][2] == "rev9"
+
+
+def test_resolve_baked_overlay_local_and_remote(tmp_path, monkeypatch):
+    # Plain local dir without strix_overlay returns None with zero Hub calls.
+    plain_dir = tmp_path / "plain"
+    plain_dir.mkdir()
+    (plain_dir / "config.json").write_text('{"model_type": "muse_glimmer"}')
+    dummy = types.SimpleNamespace(config=types.SimpleNamespace(_name_or_path=str(plain_dir)))
+    assert detect_baked_overlay_spec(dummy, plain_dir) is None
+    assert resolve_baked_overlay(dummy, plain_dir) is None
+
+    # Local dir with strix_overlay.safetensors auto-detects without env var.
+    baked_dir = tmp_path / "baked"
+    baked_dir.mkdir()
+    ov_file = baked_dir / BAKED_OVERLAY_FILENAME
+    ov_file.write_bytes(b"baked")
+    (baked_dir / "params.json").write_text('{"strix_overlay": "strix_overlay.safetensors"}')
+    assert detect_baked_overlay_spec(dummy, baked_dir) == BAKED_OVERLAY_FILENAME
+    assert resolve_baked_overlay(dummy, baked_dir) == ov_file
+
+    # Remote HF repo ID without config.strix_overlay makes zero Hub calls.
+    calls = []
+    fake_hf = types.ModuleType("huggingface_hub")
+    fake_hf.hf_hub_download = lambda **kw: calls.append(kw) or str(ov_file)  # type: ignore[attr-defined]
+    monkeypatch.setitem(sys.modules, "huggingface_hub", fake_hf)
+
+    remote_plain = types.SimpleNamespace(config=types.SimpleNamespace(_name_or_path="org/plain"))
+    assert resolve_baked_overlay(remote_plain, "org/plain") is None
+    assert calls == []
+
+    # Remote HF repo ID declaring strix_overlay downloads from that repo.
+    remote_baked = types.SimpleNamespace(
+        config=types.SimpleNamespace(
+            _name_or_path="asf0/NemoChonk-Nano-95B-Strix-W5",
+            strix_overlay="strix_overlay.safetensors",
+        )
+    )
+    out = resolve_baked_overlay(remote_baked, "asf0/NemoChonk-Nano-95B-Strix-W5", revision="main")
+    assert out == ov_file
+    assert calls == [
+        {
+            "repo_id": "asf0/NemoChonk-Nano-95B-Strix-W5",
+            "filename": "strix_overlay.safetensors",
+            "revision": "main",
+            "token": None,
+        }
+    ]

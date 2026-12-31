@@ -92,19 +92,26 @@ def snapshot_of(L):
 
 
 def w4_geometry_want(L, silu, group, act, t, n, k):
-    """The copy's moe_w4a16_decode table answer, with Qwen4, Gemma-4, and Flash-Next <= 48."""
+    """The copy's moe_w4a16_decode table answer, with Qwen4, Gemma-4, and Flash-Next."""
     if group == 32 and act == "gelu_tanh":
         return t == 1 and n >= 128 and n % 128 == 0 and (
             (k == 2816 and silu) or (k == 704 and not silu)
         )
+    if group == 32 and act == "silu" and k == 1536 and not silu:
+        return 1 <= t <= 48 and n >= 128 and n % 128 == 0
     if k in W4_DECODE_Q4_K:
         k = W4_DECODE_Q4_K[k]
         if group in (16, 32, 64):
             group = 128
         if 16 < t <= W4_DECODE_KERNEL_MAX:
             t = 16
-    elif k in (2560, 640) and 16 < t <= 48:
-        t = 16
+    elif k in (2560, 640):
+        if group == 32:
+            group = 128
+            if 16 < t <= 64:
+                t = 16
+        elif 16 < t <= 48:
+            t = 16
     return L._w4_decode_geometry(silu, group, act, t, n, k)
 
 
@@ -179,7 +186,13 @@ def fp8_raw_blocks_want(L, t, n, k):
 
 
 def wna16_blocks_want(L, t, n, k):
-    """Frozen legacy wna16_blocks plus the Gemma-4-26B-A4B AWQ (1408, 2816) tiles."""
+    """Frozen legacy wna16_blocks plus the Gemma-4-26B-A4B and Flash-Next g=32 V2 tiles."""
+    if (n, k) == (1280, 2560):
+        if t <= 256:
+            return (64, 64)
+        if t <= 2048:
+            return (64, 128)
+        return (128, 128)
     if (n, k) == (1408, 2816):
         if t <= 256:
             return (64, 64)
@@ -197,7 +210,9 @@ def test_fp8_raw_and_wna16_blocks():
     assert moe.fp8_raw_blocks(4096, 1408, 2816) == (128, 128)
     assert moe.fp8_raw_blocks(4096, 1024, 2048) == (128, 128)
     assert moe.fp8_raw_blocks(4096, 2048, 512) == (128, 128)
-    assert moe.wna16_blocks(100, 1280, 2560) == L.wna16_blocks(100, 1280, 2560)
+    assert moe.wna16_blocks(100, 1280, 2560) == (64, 64)
+    assert moe.wna16_blocks(2048, 1280, 2560) == (64, 128)
+    assert moe.wna16_blocks(4096, 1280, 2560) == (128, 128)
     assert moe.wna16_blocks(4, 1408, 2816) == (64, 64)
     assert moe.wna16_blocks(512, 1408, 2816) == (64, 128)
     assert moe.wna16_blocks(1024, 1408, 2816) == (128, 128)

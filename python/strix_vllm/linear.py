@@ -158,8 +158,14 @@ def register() -> None:
                 return False, "strix W4A16 takes symmetric uint4b8 weights"
             if c.group_size not in (-1, 32, 128):
                 return False, f"group_size {c.group_size} not in (-1, 32, 128)"
-            if c.partition_weight_shape[0] % 128:
-                return False, "K must be a multiple of 128"
+            k = c.partition_weight_shape[0]
+            if k % 128:
+                if not (
+                    c.group_size == 32
+                    and c.act_type == torch.bfloat16
+                    and k % 64 == 0
+                ):
+                    return False, "K must be a multiple of 128"
             return True, None
 
         def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
@@ -176,9 +182,10 @@ def register() -> None:
             # QAT) and took the host under the memory guard.
             w_q, w_s, _ = self._get_weight_params(layer)
             g = self.config.group_size
-            torch.ops.strix.w8a8_scales(
-                w_q, w_s, 0 if g == -1 else g, 2 * w_q.size(1), [128, 32]
-            )
+            if (2 * w_q.size(1)) % 128 == 0:
+                torch.ops.strix.w8a8_scales(
+                    w_q, w_s, 0 if g == -1 else g, 2 * w_q.size(1), [128, 32]
+                )
 
         def apply_weights(
             self,

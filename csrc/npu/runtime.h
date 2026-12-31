@@ -79,6 +79,22 @@ inline constexpr std::chrono::milliseconds kDefaultWatchdog{300};
 // Smaller row counts that may get a program (and context) of their own; any
 // other row count runs the full-row program.
 inline constexpr std::size_t kMaxRowVariants = 4;
+// Grouped-MoE execution limits: up to 4 chained submissions of 36 commands each.
+inline constexpr std::size_t kMaxGroupedChains = 4;
+inline constexpr std::size_t kMaxGroupedCommands = kMaxGroupedChains * kMaxChainCommands;
+
+struct GroupedItem {
+  std::uint32_t expert = 0;  // 0..E_npu-1 in the MoE group
+  std::uint32_t rows = 0;    // padded positive multiple of 16
+  std::uint64_t a_off = 0;   // byte offset in bank's A arena
+  std::uint64_t c_off = 0;   // byte offset in bank's C arena (Shape::GdnIn)
+};
+
+struct MoeExpertWeight {
+  std::size_t group_id = 0;
+  std::size_t expert = 0;
+  QuantizedWeight weight;
+};
 
 struct Options {
   std::chrono::nanoseconds watchdog = kDefaultWatchdog;  // in (0, kHostWaitLimit]
@@ -103,32 +119,63 @@ struct LayerWeights {
 class Builder {
  public:
   // Programs of up to `rows_max` rows (1..65536) and input width `k` (a
-  // multiple of 128 in 1536..3200; default 2560).
+  // multiple of 128 in 512..3200; default 2560).
   explicit Builder(std::size_t rows_max, std::size_t k = kProgramK);
   // Layer `layer`'s fused weight for `shape`: `n_live` rows of `k` bf16 values
   // (raw bits, vLLM's [out, in] layout), quantized here. Outputs past n_live
   // are zero.
   void add_layer(std::size_t layer, Shape shape, const std::uint16_t* weight, std::size_t n_live);
+  // Per-layer input width `k` (multiple of 128 in 512..3200; shares the single
+  // hardware context with zero context switches on BuiltinProvider).
+  void add_layer_k(std::size_t layer, Shape shape, const std::uint16_t* weight, std::size_t n_live,
+                   std::size_t k);
   // Layer `layer`'s pre-quantized weight for `shape`: `n_live` rows of `k`
   // signed int8 codes and `n_live` fp32 per-channel scales (zero re-quantization
   // loss for W8A8 checkpoints). Outputs past n_live are zero.
   void add_layer_i8(std::size_t layer, Shape shape, const std::int8_t* codes, const float* scales,
                     std::size_t n_live);
+  void add_layer_i8_k(std::size_t layer, Shape shape, const std::int8_t* codes, const float* scales,
+                      std::size_t n_live, std::size_t k);
   // The shift of the programs built for `shape` (0..31), or -1 (the default):
   // the smallest shift at which no sum of these weights with activation codes
   // in [-127, 127] saturates (|sum| <= 127 * the largest column L1 norm of the
   // shape's layers). Programs read from a directory keep their own.
   void set_shift(Shape shape, int shift);
+  int shift_override(Shape shape) const { return shift_[shape_index(shape)]; }
   std::uint32_t shift(Shape shape) const;
+  // MoE expert weight for `group_id` / `expert`: `n_live` rows of `k` bf16
+  // values (quantized here), or pre-quantized int8 codes + fp32 scales.
+  // Outputs past n_live are zero. Experts in a group must share n_live and be
+  // contiguous 0..E-1 at Runtime::open.
+  void add_moe_expert(std::size_t group_id, std::size_t expert, const std::uint16_t* weight,
+                      std::size_t n_live);
+  void add_moe_expert_i8(std::size_t group_id, std::size_t expert, const std::int8_t* codes,
+                         const float* scales, std::size_t n_live);
+  // Shift for grouped MoE programs (0..31), or -1 for auto from max column L1
+  // across all MoE experts.
+  void set_moe_shift(int shift);
+  std::uint32_t moe_shift() const;
+  // Raises minimum per-bank A arena and Shape::GdnIn C arena sizes so grouped
+  // MoE fits alongside dense layers.
+  void set_moe_arenas(std::size_t a_bytes, std::size_t c_bytes);
+
   std::size_t rows_max() const { return rows_max_; }
   std::size_t k() const { return k_; }
   std::vector<LayerWeights>& layers() { return layers_; }
+  std::vector<MoeExpertWeight>& moe_experts() { return moe_experts_; }
+  const std::vector<MoeExpertWeight>& moe_experts() const { return moe_experts_; }
+  std::size_t moe_min_a_bytes() const { return moe_min_a_bytes_; }
+  std::size_t moe_min_c_bytes() const { return moe_min_c_bytes_; }
 
  private:
   std::size_t rows_max_;
   std::size_t k_;
   std::vector<LayerWeights> layers_;
   std::array<int, kShapes> shift_{-1, -1};
+  std::vector<MoeExpertWeight> moe_experts_;
+  int moe_shift_ = -1;
+  std::size_t moe_min_a_bytes_ = 0;
+  std::size_t moe_min_c_bytes_ = 0;
 };
 
 // The smallest shift (0..31) at which no |sum| <= max_abs saturates int16:
@@ -184,6 +231,17 @@ class Runtime {
   const std::vector<float>& layer_scales(std::size_t layer, Shape shape) const;
   // Panels (commands) a chain of layer (`layer`, `shape`) runs and keeps resident.
   std::size_t layer_panels(std::size_t layer, Shape shape) const;
+  // Resolved int32->int16 right-shift of layer (`layer`, `shape`).
+  std::uint32_t layer_shift(std::size_t layer, Shape shape) const;
+  // MoE group metadata: flat [E_npu * pitch] fp32 scales (0 past n_live),
+  // expert count, panels per expert, C pitch (panels * 1200), resolved shift,
+  // and total SHMEM bytes pinned across all MoE groups.
+  const std::vector<float>& moe_scales(std::size_t group_id) const;
+  std::size_t moe_experts(std::size_t group_id) const;
+  std::size_t moe_panels(std::size_t group_id) const;
+  std::size_t moe_pitch(std::size_t group_id) const;
+  std::uint32_t moe_shift() const;
+  std::size_t moe_pinned_bytes() const;
   // Idle time after which the submit thread keeps the device awake (see
   // STRIX_NPU_KEEPALIVE_MS); 0 turns it off. Takes effect at once.
   void set_keepalive(std::chrono::milliseconds ms);
@@ -193,6 +251,10 @@ class Runtime {
   // Returns the kick's ticket number.
   std::uint32_t kick(std::size_t layer, Shape shape, std::size_t bank, std::size_t rows,
                      void* stream);
+  // Runs a grouped MoE batch on `group_id` using `bank`'s A and Shape::GdnIn C
+  // arenas on hardware context 0. Returns the kick's ticket number.
+  std::uint32_t kick_grouped(std::size_t group_id, std::size_t bank,
+                             std::vector<GroupedItem> items, void* stream);
   void wait_gpu(std::size_t bank, std::uint32_t seq, void* stream);
   void retire(std::size_t bank, std::uint32_t seq, void* stream);
   // Blocks until (bank, seq) is settled; returns its NPU busy time in ns.

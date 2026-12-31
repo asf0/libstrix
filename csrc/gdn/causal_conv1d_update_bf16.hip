@@ -40,6 +40,27 @@ __device__ __forceinline__ uint4 pack8(const float* f) {
                     pack_bf16x2(f[4], f[5]), pack_bf16x2(f[6], f[7]));
 }
 
+__device__ __forceinline__ void load8_maybe_aligned(const uint16_t* q, float* f,
+                                                     bool aligned) {
+  if (aligned) {
+    unpack8(*reinterpret_cast<const uint4*>(q), f);
+  } else {
+#pragma unroll
+    for (int i = 0; i < 8; ++i) f[i] = __uint_as_float(uint32_t(q[i]) << 16);
+  }
+}
+
+__device__ __forceinline__ void store8_maybe_aligned(uint16_t* q, const float* f,
+                                                      bool aligned) {
+  if (aligned) {
+    *reinterpret_cast<uint4*>(q) = pack8(f);
+  } else {
+#pragma unroll
+    for (int i = 0; i < 8; ++i)
+      q[i] = static_cast<uint16_t>(pack_bf16x2(f[i], 0.f) & 0xffffu);
+  }
+}
+
 struct ConvUpdateParams {
   // `out` and `x` are not marked __restrict__ so in-place (out == x) works.
   uint16_t* out;
@@ -54,7 +75,7 @@ struct ConvUpdateParams {
   int64_t s_line, s_dim, s_tok;
   int64_t idx_stride, nacc_stride;
   int dim, npos, ntok, seqlen, null_block_id;
-  bool st_vec, has_null_block;
+  bool st_vec, has_null_block, x_aligned, out_aligned;
 };
 
 __device__ __forceinline__ void load_state(const ConvUpdateParams& p, int line, int pos,
@@ -140,7 +161,7 @@ __global__ __launch_bounds__(kThreads) void causal_conv1d_update_kernel(
 
   for (int t = 0; t < qlen; ++t) {
     float xv[kVec], y[kVec];
-    unpack8(*reinterpret_cast<const uint4*>(x_base + int64_t(t) * p.x_tok), xv);
+    load8_maybe_aligned(x_base + int64_t(t) * p.x_tok, xv, p.x_aligned);
     if (is_spec) store_state(p, ci, kS - 1 + t, f0, xv);
 #pragma unroll
     for (int i = 0; i < kVec; ++i) {
@@ -154,7 +175,7 @@ __global__ __launch_bounds__(kThreads) void causal_conv1d_update_kernel(
       for (int j = 0; j < kS - 1; ++j) h[j][i] = h[j + 1][i];
       h[kS - 1][i] = xv[i];
     }
-    *reinterpret_cast<uint4*>(o_base + int64_t(t) * p.o_tok) = pack8(y);
+    store8_maybe_aligned(o_base + int64_t(t) * p.o_tok, y, p.out_aligned);
   }
 
   if (!is_spec) {
@@ -202,9 +223,8 @@ void causal_conv1d_update_bf16(
   TORCH_CHECK(out.sizes() == x.sizes(), "out/x shape mismatch");
   for (const torch::Tensor* t : {&x, static_cast<const torch::Tensor*>(&out)}) {
     TORCH_CHECK(t->scalar_type() == ScalarType::BFloat16 && t->size(1) == dim &&
-                    t->stride(1) == 1 && t->stride(0) % 8 == 0 &&
-                    reinterpret_cast<uintptr_t>(t->data_ptr()) % 16 == 0,
-                "x/out must be 16-byte aligned bf16 with unit feature stride");
+                    t->stride(1) == 1 && t->stride(0) % 8 == 0,
+                "x/out must be bf16 with unit feature stride");
     if (t->dim() == 3)
       TORCH_CHECK(t->size(2) == 1 || t->stride(2) % 8 == 0,
                   "3D x/out token stride must be 8-element aligned");
@@ -218,8 +238,9 @@ void causal_conv1d_update_bf16(
               "conv_states must be bf16 [lines, dim, >= W - 1]");
   if (conv_state_indices)
     TORCH_CHECK(conv_state_indices->scalar_type() == ScalarType::Int &&
-                    conv_state_indices->dim() == 1,
-                "conv_state_indices must be 1D int32");
+                    (conv_state_indices->dim() == 1 ||
+                     (conv_state_indices->dim() == 2 && conv_state_indices->size(1) >= 1)),
+                "conv_state_indices must be 1D or non-empty 2D int32");
 
   int64_t batch = x.size(0);
   if (is_varlen) {
@@ -275,6 +296,8 @@ void causal_conv1d_update_bf16(
   p.ntok = static_cast<int>(ntok);
   p.seqlen = static_cast<int>(seqlen);
   p.null_block_id = static_cast<int>(null_block_id);
+  p.x_aligned = reinterpret_cast<uintptr_t>(p.x) % 16 == 0;
+  p.out_aligned = reinterpret_cast<uintptr_t>(p.out) % 16 == 0;
   p.st_vec = p.s_dim == 1 && p.s_tok % 8 == 0 && p.s_line % 8 == 0 &&
              reinterpret_cast<uintptr_t>(p.st) % 16 == 0;
   p.has_null_block = has_null_block;

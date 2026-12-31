@@ -1,0 +1,37 @@
+# gemma-4-26B-A4B bf16 + speculative decoding with
+# Google's assistant drafter (google/gemma-4-26B-A4B-it-assistant, mounted
+# under /models): four small layers that read the target's KV cache and
+# draft one token per pass. SPEC_TOKENS sets the draft tokens per step.
+# STRIX_DRAFT_HEAD_W4 (int4 group, 0 = off) gives the drafter an int4
+# shortlist of its LM head with the top 64 rescored from the bf16 rows.
+#
+#   docker compose -f gemma-4-26b.yaml up -d
+#
+# Overrides go in .env (see .env.example) or the shell.
+services:
+  gemma-4-26b:
+    extends:
+      file: common.yaml
+      service: strix
+    environment:
+      MTP: ${MTP:-0}
+      STRIX_SUFFIX_CASCADE: ${STRIX_SUFFIX_CASCADE:-e4/1/4}
+      HF_REPO: google/gemma-4-26B-A4B-it
+      STRIX_LM_HEAD_W8: ${STRIX_LM_HEAD_W8:-w4rescore}
+      STRIX_DRAFT_HEAD_W4: ${STRIX_DRAFT_HEAD_W4:-128}
+    command:
+      - /models/gemma-4-26B-A4B-it
+      - '--speculative-config={"method": "mtp", "model": "/models/gemma-4-26B-A4B-it-assistant", "num_speculative_tokens": ${SPEC_TOKENS:-7}}'
+      - --mm-encoder-attn-backend=TRITON_ATTN
+      - --attention-backend=TRITON_ATTN
+      - --kv-cache-dtype=${KV_CACHE_DTYPE:-auto}
+      - --gpu-memory-utilization=${GPU_UTIL:-0.80}
+      - --max-model-len=${MAX_MODEL_LEN:-262144}
+      - --max-num-batched-tokens=${MAX_BATCHED_TOKENS:-8192}
+      - --max-num-seqs=${MAX_NUM_SEQS:-8}
+      # Tool calls and reasoning come back parsed, as chat clients expect.
+      - --enable-auto-tool-choice
+      - --tool-call-parser=gemma4
+      - --reasoning-parser=gemma4
+      # Sampling defaults (gemma-4 generation_config.json); a request's own values win.
+      - '--override-generation-config={"temperature": 1.0, "top_p": 0.95, "top_k": 64}'

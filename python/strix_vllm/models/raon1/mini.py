@@ -329,6 +329,298 @@ def moe_forward(self, x: torch.Tensor, alpha: float = 0.0) -> torch.Tensor:
     from strix_vllm.models.raon1 import kernels as K
     from strix_vllm.models.raon1 import moe_layout as layout
 
+    if getattr(self, "is_ct", False):
+        # compressed-tensors (GSQ) experts: the MXFP8 HIP paths would misread
+        # the packed int32 weights. Run the W4A16 HIP decode when its shapes
+        # fit and it is enabled (on by default; STRIX_DISABLE=raon1_moe_w4_hip
+        # keeps the fork path; v1 tb caps), else the fork's Triton W4A16
+        # grouped GEMM, with the steering vector applied as usual either way.
+        experts, gate = self.experts, self.gate
+        tokens, topk = x.shape[0], experts.topk
+        xc = x.contiguous()
+        use_w4 = (
+            K.opt_in("raon1_moe_w4_hip")
+            and not disabled("raon1_route")
+            and gate.renormalize
+            and 1 <= tokens <= K.HIP_MAX_TOKENS
+            and topk <= 8
+            and gate.weight.shape[0] <= 4096
+            and gate.weight.dtype == torch.bfloat16
+            and xc.dtype == torch.bfloat16
+            and xc.is_cuda
+            and xc.data_ptr() % 16 == 0
+            and K.w4_experts_ok(experts)
+        )
+        use_w8 = (
+            not use_w4
+            and K.opt_in("raon1_moe_w8_hip")
+            and not disabled("raon1_route")
+            and gate.renormalize
+            and 1 <= tokens <= K.HIP_MAX_TOKENS
+            and topk <= 8
+            and gate.weight.shape[0] <= 4096
+            and gate.weight.dtype == torch.bfloat16
+            and xc.dtype == torch.bfloat16
+            and xc.is_cuda
+            and xc.data_ptr() % 16 == 0
+            and K.w8_ct_experts_ok(experts)
+        )
+        if use_w4 or use_w8:
+            steer = self.reasoning_effort_steering if alpha else None
+            tb = hip_tb(tokens)
+            # At <= 4 tokens (b=1 decode / DFlash2 n=1 verify), w13 keeps 2
+            # WG/CU occupancy at tb <= 2; from 5 tokens on, tb=4 merges shared
+            # experts without TB=8's I-cache/VGPR overhead.
+            tb13 = min(tb, 2) if tokens <= 4 else min(tb, 4)
+            tb2 = min(tb, 4)
+            stream = None
+            if self.shared_experts is not None and K.opt_in("raon1_shared_stream"):
+                from vllm.utils.torch_utils import aux_stream
+
+                stream = aux_stream()
+            tag = "CT W4A16" if use_w4 else "CT W8A16"
+            op_name = "raon_moe_w4_decode" if use_w4 else "raon_moe_w8_decode"
+            if stream is None:
+                _log_once(
+                    "libstrix: Raon1MiniMoE (%s) <= %d tokens -> strix route + "
+                    "%s (HIP)",
+                    tag,
+                    K.HIP_MAX_TOKENS,
+                    op_name,
+                )
+                shared = self.shared_experts(xc) if self.shared_experts is not None else None
+            else:
+                _log_once(
+                    "libstrix: Raon1MiniMoE (%s) <= %d tokens -> strix route + "
+                    "%s (HIP), shared expert on the aux stream",
+                    tag,
+                    K.HIP_MAX_TOKENS,
+                    op_name,
+                )
+                main = torch.cuda.current_stream()
+                ready, done = _stream_events()
+                ready.record(main)
+                with torch.cuda.stream(stream):
+                    ready.wait(stream)
+                    shared = self.shared_experts(xc)
+                    done.record(stream)
+            ids, weights = _route(xc, gate, topk)
+            expert_fn = K.expert_w4 if use_w4 else K.expert_w8_ct
+            act = expert_fn(
+                xc,
+                ids,
+                experts.w13_weight,
+                experts.w13_weight_scale,
+                topk,
+                tb13,
+                caps=(float(experts.gate_cap), float(experts.up_cap)),
+            )
+            down = expert_fn(
+                act, ids, experts.w2_weight, experts.w2_weight_scale, 1, tb2
+            )
+            if stream is not None:
+                done.wait(main)
+            return _combine(down, ids, weights, topk, True, shared, steer, alpha)
+        # CT prefill v2 (WMMA GEMMs): fork eager router + vLLM moe_align layout
+        # + strix::moe_gemm_w4a16 grouped WMMA GEMMs (w13, w2; the packed int32
+        # weights view as the uint8 [E,N,K/2] layout the kernel expects) + the
+        # bit-exact HIP SiTU + HIP combine (identity=True: the GEMMs write C at
+        # c[sid], the original token-slot order). On by default;
+        # STRIX_DISABLE=raon1_ct_prefill_wmma falls back to the Triton-GEMM
+        # quick-win path below. Padding tokens (spec verify) get zero router
+        # weights, as vLLM does, so they contribute nothing.
+        if (
+            tokens > K.HIP_MAX_TOKENS
+            and K.opt_in("raon1_ct_prefill_wmma")
+            and xc.dtype == torch.bfloat16
+            and xc.is_cuda
+            and xc.data_ptr() % 16 == 0
+            and K.w4_experts_shape_ok(experts)
+            and K._has_op("moe_gemm_w4a16")
+            and K._has_op("moe_wna16_blocks")
+            and K._has_op("raon_situ_glu_interleaved")
+        ):
+            from vllm import envs
+            from vllm.forward_context import (
+                get_forward_context,
+                is_forward_context_available,
+            )
+            from vllm.model_executor.layers.fused_moe.moe_align_block_size import (
+                moe_align_block_size,
+            )
+            from vllm.models.raon1_mini.amd.ops.moe import select_experts
+
+            _log_once(
+                "libstrix: Raon1MiniMoE (CT W4A16) > %d tokens -> moe_align + "
+                "moe_gemm_w4a16 WMMA GEMMs + HIP SiTU / combine",
+                K.HIP_MAX_TOKENS,
+            )
+            late = None
+            if (
+                shared_late is not _no_shared_late
+                and self.shared_experts is not None
+                and tokens > K.HIP_MAX_TOKENS
+            ):
+                late = shared_late(self, xc)
+            top, weights = select_experts(
+                xc,
+                gate.weight_f32,
+                gate.e_score_correction_bias,
+                topk,
+                gate.renormalize,
+                gate.route_scale,
+            )
+            is_padding = None
+            if envs.VLLM_MOE_SKIP_PADDING and is_forward_context_available():
+                is_padding = get_forward_context().is_padding
+            if is_padding is not None:
+                weights = weights.masked_fill(is_padding[:tokens, None], 0.0)
+            e = experts.w13_weight.shape[0]
+            n13 = experts.w13_weight.shape[1]
+            bm, bn13 = torch.ops.strix.moe_wna16_blocks(tokens, n13, 2560)
+            srt, eid, npost = moe_align_block_size(top, bm, e)
+            gate_up = torch.empty(
+                (tokens * topk, n13), dtype=torch.bfloat16, device=xc.device
+            )
+            torch.ops.strix.moe_gemm_w4a16(
+                gate_up,
+                xc,
+                experts.w13_weight.view(torch.uint8),
+                experts.w13_weight_scale,
+                srt,
+                eid,
+                npost,
+                None,
+                topk,
+                bm,
+                bn13,
+            )
+            act = K.situ_prefill_hip(
+                gate_up, float(experts.gate_cap), float(experts.up_cap)
+            )
+            del gate_up
+            _, bn2 = torch.ops.strix.moe_wna16_blocks(tokens, 2560, 1088)
+            down = torch.empty(
+                (tokens * topk, 2560), dtype=torch.bfloat16, device=xc.device
+            )
+            torch.ops.strix.moe_gemm_w4a16(
+                down,
+                act,
+                experts.w2_weight.view(torch.uint8),
+                experts.w2_weight_scale,
+                srt,
+                eid,
+                npost,
+                None,
+                1,
+                bm,
+                bn2,
+            )
+            shared = None
+            if late is not None:
+                shared = late()
+            elif self.shared_experts is not None:
+                shared = self.shared_experts(xc)
+            steer = self.reasoning_effort_steering if alpha else None
+            return _combine(
+                down,
+                top.to(torch.int32).reshape(-1).contiguous(),
+                weights.reshape(-1).contiguous(),
+                topk,
+                True,
+                shared,
+                steer,
+                alpha,
+            )
+
+        # CT prefill fallback (more than HIP_MAX_TOKENS tokens, when the W4 WMMA
+        # path above is disabled or the layer is promoted CT W8A16): the fork's
+        # tiled layout, router and Triton W4A16 / CT W8A16 grouped GEMMs, but
+        # the SiTU-GLU on strix::raon_situ_glu_interleaved (bit for bit the
+        # fork's eager fp32 chain) and the weighted combine on
+        # strix::raon_combine_bf16 with identity=False, plus NPU shared_late
+        # overlap. On by default; STRIX_DISABLE=raon1_ct_prefill_hip keeps the
+        # fork's eager pointwise chain end to end.
+        ct_prefill_w4 = K.w4_experts_shape_ok(experts)
+        ct_prefill_w8 = not ct_prefill_w4 and K.w8_ct_experts_shape_ok(experts)
+        if (
+            tokens > K.HIP_MAX_TOKENS
+            and K.opt_in("raon1_ct_prefill_hip")
+            and xc.dtype == torch.bfloat16
+            and xc.is_cuda
+            and xc.data_ptr() % 16 == 0
+            and (ct_prefill_w4 or ct_prefill_w8)
+            and K._has_op("raon_situ_glu_interleaved")
+        ):
+            from vllm.models.raon1_mini.amd.ops.moe import (
+                ct_w8a16_grouped_gemm,
+                w4a16_grouped_gemm,
+            )
+
+            gemm_fn = w4a16_grouped_gemm if ct_prefill_w4 else ct_w8a16_grouped_gemm
+            group_size = getattr(experts, "group_size", 32)
+            tag = "CT W4A16" if ct_prefill_w4 else "CT W8A16"
+            _log_once(
+                "libstrix: Raon1MiniMoE (%s) > %d tokens -> fork layout + "
+                "Triton %s GEMMs + HIP SiTU / combine",
+                tag,
+                K.HIP_MAX_TOKENS,
+                "W4A16" if ct_prefill_w4 else "CT W8A16",
+            )
+            late = None
+            if (
+                shared_late is not _no_shared_late
+                and self.shared_experts is not None
+                and tokens > K.HIP_MAX_TOKENS
+            ):
+                late = shared_late(self, xc)
+            plan = experts.plan(tokens)
+            routing = self.route(xc, plan.tile, plan.max_ctas)
+            gate_up = gemm_fn(
+                xc,
+                experts.w13_weight,
+                experts.w13_weight_scale,
+                routing.tiles,
+                plan.tile,
+                plan.max_ctas,
+                row_token=routing.row_token,
+                group_size=group_size,
+            )
+            act = K.situ_prefill_hip(
+                gate_up, float(experts.gate_cap), float(experts.up_cap)
+            )
+            del gate_up
+            down = gemm_fn(
+                act,
+                experts.w2_weight,
+                experts.w2_weight_scale,
+                routing.tiles,
+                plan.tile,
+                plan.max_ctas,
+                group_size=group_size,
+            )
+            shared = None
+            if late is not None:
+                shared = late()
+            elif self.shared_experts is not None:
+                shared = self.shared_experts(xc)
+            steer = self.reasoning_effort_steering if alpha else None
+            return _combine(
+                down,
+                routing.src2dst,
+                routing.weights.reshape(-1),
+                topk,
+                False,
+                shared,
+                steer,
+                alpha,
+            )
+        out = _FORK["moe"](self, x)
+        if alpha:
+            c = self.reasoning_effort_steering
+            out = (out.float() + float(alpha) * c.float()).to(out.dtype)
+        return out
+
     x = x.contiguous()
     experts, gate = self.experts, self.gate
     ktile = layout.is_ktile(experts)
@@ -819,19 +1111,28 @@ def _has_mhc_ops() -> bool:
 def load_weights(self, weights):
     """`Raon1MiniForCausalLM.load_weights`, then the routed experts repacked
     into the ktile layout where every expert path reads it
-    (raon1_moe_layout.wanted). The fork's loader writes checkpoint rows, so
-    experts already in ktile (a reload) go back to rows first."""
+    (raon1_moe_layout.wanted), and the NPU bf16 panels built from the raw
+    compressed-tensors projection tensors (raon1/npu.py panel_tee). The fork's
+    loader writes checkpoint rows, so experts already in ktile (a reload) go
+    back to rows first."""
     from strix_vllm.models.raon1 import moe_layout as layout
+    from strix_vllm.models.raon1 import npu as raon_npu
 
     experts = layout.find_experts(self)
     for ex in experts:
         layout.restore(ex)
+    tee = raon_npu.panel_tee(self, weights) if raon_npu.enabled() else None
+    if tee is not None:
+        weights = tee
     loaded = _FORK["load_weights"](self, weights)
+    if tee is not None:
+        raon_npu.finalize_panels(self, tee)
     packed = 0
-    for ex in experts:
-        if layout.wanted(ex):
-            layout.repack(ex)
-            packed += 1
+    if not disabled("raon1_moe_ktile"):
+        for ex in experts:
+            if layout.wanted(ex):
+                layout.repack(ex)
+                packed += 1
     if packed:
         torch.cuda.empty_cache()  # the repack's per-chunk scratch
         _log_once(
@@ -954,9 +1255,13 @@ def register() -> None:
     if not disabled("raon1_moe") and "moe" not in _FORK:
         _FORK["moe"] = moe.Raon1MiniMoE.forward
         moe.Raon1MiniMoE.forward = moe_forward
-        if not disabled("raon1_moe_ktile") and hasattr(model.Raon1MiniForCausalLM, "load_weights"):
-            _FORK["load_weights"] = model.Raon1MiniForCausalLM.load_weights
-            model.Raon1MiniForCausalLM.load_weights = load_weights
+    if (
+        ((not disabled("raon1_moe") and not disabled("raon1_moe_ktile")) or not disabled("npu"))
+        and "load_weights" not in _FORK
+        and hasattr(model.Raon1MiniForCausalLM, "load_weights")
+    ):
+        _FORK["load_weights"] = model.Raon1MiniForCausalLM.load_weights
+        model.Raon1MiniForCausalLM.load_weights = load_weights
     if not disabled("mhc") and _has_mhc_ops() and "model" not in _FORK:
         _FORK["model"] = model.Raon1MiniModel.forward
         model.Raon1MiniModel.forward = model_forward

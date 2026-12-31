@@ -119,29 +119,19 @@ __attribute__((amdgpu_waves_per_eu(4))) void qsa_rows_attn_kernel(
   if (n_steps > 0) fetch_v(vt, vpg);
   vt = token(BN + vkey);
   vpg = page_of(vt);
-  // K fragments load at the start of each step (loading them a step earlier
-  // keeps them live through the softmax: 145 against 127 ms); their index and
-  // page a step ahead, issued before the step's math (after it: 140 ms).
-  bf16x16 kf[kHalf / 16];
-  auto load_k = [&](int t, int pg) {
-    const uint16_t* kp = t >= 0 ? kc + int64_t(pg) * sk_b +
-                                                     int64_t(t % block_size) * sk_s +
-                                                     kvh * sk_h + half * kHalf
-                                               : nullptr;
-#pragma unroll
-    for (int kk = 0; kk < kHalf / 16; ++kk) {
-      if (kp) {
-        kf[kk] = load_frag_bf16(kp + kk * 16, 0, 0);
-      } else {
-#pragma unroll
-        for (int i = 0; i < 16; ++i) kf[kk][i] = 0;
-      }
-    }
-  };
+  // K fragments stream in pairs inside the WMMA loop (16 VGPRs live instead of
+  // all 8 fragments / 64 VGPRs at once), eliminating 13-15 VGPR spills (256 ->
+  // 212-215 VGPRs, 0 B private) while keeping the same WMMA order (bit-identical)
+  // and speeding up Qwen4 cached append / batched prefill by 4.3-4.8%, cold 112k
+  // by 3.1%, and Flash-Next (G=12) append / batched by 2.2-2.4%. Their index and
+  // page still load a step ahead, issued before the step's math (after it: 140 ms).
   int kt = token(lo), kpg = page_of(kt);  // this step's key of this lane
   for (int step = 0; step < max_steps; ++step) {
     const int k0 = step * BN;
-    load_k(kt, kpg);
+    const uint16_t* kp = kt >= 0 ? kc + int64_t(kpg) * sk_b +
+                                       int64_t(kt % block_size) * sk_s +
+                                       kvh * sk_h + half * kHalf
+                                 : nullptr;
     barrier();  // the previous step is done with s_vt / s_x
 #pragma unroll
     for (int i = 0; i < kLoads; ++i) {
@@ -165,7 +155,20 @@ __attribute__((amdgpu_waves_per_eu(4))) void qsa_rows_attn_kernel(
 
     f32x8 s = f32x8{};
 #pragma unroll
-    for (int kk = 0; kk < kHalf / 16; ++kk) s = wmma_bf16(kf[kk], qf[kk], s);
+    for (int kk0 = 0; kk0 < kHalf / 16; kk0 += 2) {
+      bf16x16 kf[2];
+#pragma unroll
+      for (int j = 0; j < 2; ++j) {
+        if (kp) {
+          kf[j] = load_frag_bf16(kp + (kk0 + j) * 16, 0, 0);
+        } else {
+#pragma unroll
+          for (int i = 0; i < 16; ++i) kf[j][i] = 0;
+        }
+      }
+#pragma unroll
+      for (int j = 0; j < 2; ++j) s = wmma_bf16(kf[j], qf[kk0 + j], s);
+    }
 
 #pragma unroll
     for (int e = 0; e < 8; ++e) {

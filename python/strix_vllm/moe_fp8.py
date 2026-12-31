@@ -18,6 +18,7 @@ import torch
 from strix_vllm import (
     fp16_activations_ok,
     fp16_intermediate_unsafe,
+    npu_moe,
 )
 
 
@@ -160,6 +161,86 @@ def _make_fp8_experts_cls(raw: bool = True, decode: bool = True):
             slots = tokens * top_k
             cache2 = _resize_cache(workspace13, (slots, n // 2))
             cache3 = _resize_cache(workspace2, (slots, k))
+            moe_ctx = npu_moe.active()
+            if (
+                moe_ctx is not None
+                and not decode_route
+                and route == strix._C.MOE_FP8_ROUTE_GEMM
+                and activation in (MoEActivation.SILU, MoEActivation.GELU_TANH)
+            ):
+                act_kind = 1 if activation == MoEActivation.GELU_TANH else 0
+                weights_f32 = (
+                    None
+                    if apply_router_weight_on_input
+                    else topk_weights.reshape(-1).to(torch.float32)
+                )
+                s2_norm = (
+                    self.w2_scale.to(torch.float32).contiguous()
+                    if self.block_shape
+                    else self.w2_scale.reshape(w2.size(0), w2.size(1)).contiguous()
+                )
+
+                def _run_gpu(s_ids, e_ids, n_p):
+                    torch.ops.strix.moe_fp8_run(
+                        cache2,
+                        cache3,
+                        hidden_states,
+                        w1,
+                        w2,
+                        self.w1_scale,
+                        self.w2_scale,
+                        self.block_shape,
+                        topk_weights,
+                        topk_ids,
+                        s_ids,
+                        e_ids,
+                        n_p,
+                        route,
+                        bm,
+                        bn,
+                        activation.value,
+                        apply_router_weight_on_input,
+                        self._raw,
+                        self._raw_w2,
+                    )
+
+                def _run_w2(s_ids, e_ids, n_p):
+                    torch.ops.strix.moe_gemm_fp8(
+                        cache3,
+                        cache2,
+                        w2,
+                        s2_norm,
+                        s_ids,
+                        e_ids,
+                        n_p,
+                        weights_f32,
+                        1,
+                        bm,
+                        bn,
+                        False,
+                        "silu",
+                    )
+
+                if npu_moe.run_split(
+                    moe_ctx,
+                    hidden_states,
+                    topk_ids,
+                    sorted_ids,
+                    expert_ids,
+                    num_post,
+                    bm,
+                    act_kind,
+                    cache2,
+                    _run_gpu,
+                    _run_w2,
+                ):
+                    self.moe_sum(
+                        cache3.view(tokens, top_k, k),
+                        output,
+                        topk_ids,
+                        expert_map,
+                    )
+                    return
             torch.ops.strix.moe_fp8_run(
                 cache2,
                 cache3,

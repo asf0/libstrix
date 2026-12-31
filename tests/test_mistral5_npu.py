@@ -12,15 +12,86 @@ DEV = "cuda"
 
 def test_targets_parsing():
     assert m5_npu.targets("") == frozenset(
-        {"in_proj", "shared", "mlp", "qkv", "down"}
+        {"in_proj", "shared", "shared_down", "mlp", "mlp_down", "qkv", "o_proj", "down"}
     )
     assert m5_npu.targets("shared") == frozenset({"shared"})
+    # shared_down auto-enables shared
+    assert m5_npu.targets("shared_down") == frozenset({"shared", "shared_down"})
+    assert m5_npu.targets("in_proj, shared_down, down") == frozenset(
+        {"in_proj", "shared", "shared_down", "down"}
+    )
+    assert m5_npu.targets(
+        "in_proj, shared, shared_down, mlp, mlp_down, qkv, o_proj, down"
+    ) == frozenset(
+        {"in_proj", "shared", "shared_down", "mlp", "mlp_down", "qkv", "o_proj", "down"}
+    )
     assert m5_npu.targets("in_proj, shared, qkv") == frozenset(
         {"in_proj", "shared", "qkv"}
     )
     assert m5_npu.targets("shared, down") == frozenset({"shared", "down"})
     with pytest.raises(ValueError, match="STRIX_NPU_MISTRAL5"):
         m5_npu.targets("shared,bogus")
+
+
+def test_sd_hadamard_parsing():
+    assert m5_npu._parse_sd_hadamard("") == 0
+    assert m5_npu._parse_sd_hadamard("0") == 0
+    assert m5_npu._parse_sd_hadamard("2") == 2
+    with pytest.raises(ValueError, match="STRIX_NPU_MISTRAL5_SD_HADAMARD"):
+        m5_npu._parse_sd_hadamard("1")
+    with pytest.raises(ValueError, match="STRIX_NPU_MISTRAL5_SD_HADAMARD"):
+        m5_npu._parse_sd_hadamard("3")
+
+
+@pytest.mark.parametrize(
+    "k,k_in,expect_widths",
+    [
+        (3072, 256, (3072,)),        # 1-chunk non-native -> zero-padded to k
+        (3072, 2048, (2048,)),       # 1-chunk native K -> unpadded
+        (3072, 3072, (3072,)),       # 1-chunk exact
+        (3072, 3328, (3072, 3072)),  # 2-chunk non-native tail (256) -> zero-padded
+        (3072, 4096, (3072, 1024)),  # NemoChonk shared_experts.w2 (3072 + native 1024)
+        (3072, 6144, (3072, 3072)),  # 2-chunk exact
+    ],
+)
+def test_split_pad_k_chunks(k, k_in, expect_widths):
+    g = torch.Generator(device="cpu").manual_seed(17 + k_in)
+    n_out, rows = 64, 16
+    w = torch.randn((n_out, k_in), dtype=torch.bfloat16, generator=g)
+    x = torch.randn((rows, k_in), dtype=torch.bfloat16, generator=g)
+
+    w_chunks = m5_npu._split_pad_k_chunks(w, k)
+    x_chunks = m5_npu._split_pad_k_chunks(x, k)
+    assert len(w_chunks) == len(expect_widths)
+    assert len(x_chunks) == len(expect_widths)
+    for wc, xc, ew in zip(w_chunks, x_chunks, expect_widths):
+        assert wc.shape == (n_out, ew) and wc.is_contiguous()
+        assert xc.shape == (rows, ew) and xc.is_contiguous()
+
+    if len(expect_widths) == 1:
+        assert torch.equal(w_chunks[0][:, :k_in], w)
+        if expect_widths[0] > k_in:
+            assert torch.equal(w_chunks[0][:, k_in:], torch.zeros((n_out, expect_widths[0] - k_in), dtype=torch.bfloat16))
+    else:
+        assert torch.equal(w_chunks[0], w[:, :k])
+        tail = k_in - k
+        assert torch.equal(w_chunks[1][:, :tail], w[:, k:])
+        if expect_widths[1] > tail:
+            assert torch.equal(w_chunks[1][:, tail:], torch.zeros((n_out, expect_widths[1] - tail), dtype=torch.bfloat16))
+
+    ref = x.float() @ w.float().t()
+    got = sum(xc.float() @ wc.float().t() for xc, wc in zip(x_chunks, w_chunks))
+    torch.testing.assert_close(got, ref, atol=1e-4, rtol=1e-4)
+
+
+def test_split_pad_k_chunks_bounds():
+    k = 3072
+    with pytest.raises(ValueError):
+        m5_npu._split_pad_k_chunks(torch.zeros((4, 0), dtype=torch.bfloat16), k)
+    with pytest.raises(ValueError):
+        m5_npu._split_pad_k_chunks(torch.zeros((4, 2 * k + 1), dtype=torch.bfloat16), k)
+    with pytest.raises(ValueError):
+        m5_npu._split_pad_k_chunks(torch.zeros((k,), dtype=torch.bfloat16), k)
 
 
 def test_pick_step_rows():
@@ -236,6 +307,32 @@ def test_run_split_gpu_single_dequant(kind, n, k, rows, split_s, monkeypatch):
     assert torch.equal(out[r:, :c_npu], torch.zeros_like(out[r:, :c_npu]))
 
 
+def test_mistral5_extract_and_linear_hadamard128(monkeypatch):
+    """Verify _extract_bf16_slice and _run_linear_col_slice handle _strix_hadamard128."""
+    h = torch.tensor([[1.0]], dtype=torch.float32)
+    for _ in range(7):
+        h = torch.cat([torch.cat([h, h], dim=1), torch.cat([h, -h], dim=1)], dim=0)
+    h = h / (128.0 ** 0.5)
+
+    def _fake_rot(x: torch.Tensor, mode: int) -> torch.Tensor:
+        assert mode == 1
+        return (x.float().reshape(-1, 128) @ h).to(x.dtype).reshape(x.shape)
+
+    monkeypatch.setattr(m5_npu.npu, "rotate_bf16", _fake_rot)
+
+    gen = torch.Generator(device="cpu").manual_seed(314)
+    n, k = 16, 256
+    w_orig = (torch.randn((n, k), generator=gen) * 0.1).to(torch.bfloat16)
+    w_rot = _fake_rot(w_orig, 1)
+
+    mod = torch.nn.Module()
+    mod.weight = torch.nn.Parameter(w_rot, requires_grad=False)
+    mod._strix_hadamard128 = True
+
+    unrot = m5_npu._extract_bf16_slice(mod, "bf16", n)
+    torch.testing.assert_close(unrot.float(), w_orig.float(), atol=5e-3, rtol=1e-2)
+
+
 @pytest.mark.parametrize("tail_rows", [0, 37])
 def test_shared_finish_fused_clamped_relu2(tail_rows, monkeypatch):
     if not torch.cuda.is_available():
@@ -272,6 +369,12 @@ def test_shared_finish_fused_clamped_relu2(tail_rows, monkeypatch):
 
         def info(self, shape, prog):
             return types.SimpleNamespace(pitch=n_out, shift=0)
+
+        def shift_of(self, layer, shape):
+            return 0
+
+        def diag_active(self):
+            return False
 
         def retire(self, seq, bank):
             self.retired.append((seq, bank))

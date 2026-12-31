@@ -25,7 +25,7 @@ launch-bound and get no memory floor.
     bench/container/run.sh python bench/kernels/p4_bench.py --all --json /work/profiles/p4/t0.json
     python bench/kernels/p4_bench.py --self-test      # CPU: timer loop, floors, every case's cost
 
-One GPU job at a time (`flock /home/ubuntu/local-llm/worktrees/.gpu.lock`).
+One GPU job at a time (use `bench/run_guarded.sh` on the host).
 """
 
 from __future__ import annotations

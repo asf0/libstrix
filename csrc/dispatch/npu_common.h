@@ -98,6 +98,13 @@ inline constexpr int kError = 40;
 // registered (npu_set_logger(fn), fn(name, level, msg)); stderr when none is.
 void log(const char* logger, int level, const std::string& msg);
 
+struct GroupedItemSpec {
+  uint32_t expert = 0;
+  uint32_t rows = 0;
+  uint64_t a_off = 0;
+  uint64_t c_off = 0;
+};
+
 // The C ABI of libstrix_npu.so (ABI version 3) as a C++ interface: every
 // function returns 0 on success and -1 on failure (a null pointer or 0 where
 // it returns a pointer or a size); last_error() has the message of the last
@@ -115,9 +122,30 @@ class RuntimeApi {
   }
   virtual int builder_add_layer(void* b, size_t layer, int shape, const uint16_t* weight,
                                 size_t n_live) = 0;
+  virtual int builder_add_layer_k(void* b, size_t layer, int shape, const uint16_t* weight,
+                                  size_t n_live, size_t /*k*/) {
+    return builder_add_layer(b, layer, shape, weight, n_live);
+  }
   virtual int builder_add_layer_i8(void* b, size_t layer, int shape, const int8_t* codes,
                                    const float* scales, size_t n_live) = 0;
+  virtual int builder_add_layer_i8_k(void* b, size_t layer, int shape, const int8_t* codes,
+                                     const float* scales, size_t n_live, size_t /*k*/) {
+    return builder_add_layer_i8(b, layer, shape, codes, scales, n_live);
+  }
   virtual int builder_set_shift(void* b, int shape, int shift) = 0;
+  virtual int builder_add_moe_expert(void* /*b*/, size_t /*group_id*/, size_t /*expert*/,
+                                     const uint16_t* /*weight*/, size_t /*n_live*/) {
+    return -1;
+  }
+  virtual int builder_add_moe_expert_i8(void* /*b*/, size_t /*group_id*/, size_t /*expert*/,
+                                        const int8_t* /*codes*/, const float* /*scales*/,
+                                        size_t /*n_live*/) {
+    return -1;
+  }
+  virtual int builder_set_moe_shift(void* /*b*/, int /*shift*/) { return -1; }
+  virtual int builder_set_moe_arenas(void* /*b*/, size_t /*a_bytes*/, size_t /*c_bytes*/) {
+    return -1;
+  }
   virtual void builder_free(void* b) = 0;
   // Consumes the builder, also on failure.
   virtual void* open(void* b, const char* pci, size_t banks, uint64_t watchdog_ms) = 0;
@@ -128,9 +156,23 @@ class RuntimeApi {
   virtual int program_info(void* rt, int shape, size_t rows, ProgramInfo* out) = 0;
   virtual int layer_scales(void* rt, size_t layer, int shape, float* out, size_t n) = 0;
   virtual size_t layer_panels(void* rt, size_t layer, int shape) = 0;
+  virtual int layer_shift(void* /*rt*/, size_t /*layer*/, int /*shape*/) { return -1; }
   virtual int prepare_bank(void* rt, size_t bank, void* stream) = 0;
   virtual int kick(void* rt, size_t layer, int shape, size_t bank, size_t rows, void* stream,
                    uint32_t* seq) = 0;
+  virtual int kick_grouped(void* /*rt*/, size_t /*group_id*/, size_t /*bank*/,
+                           const GroupedItemSpec* /*items*/, size_t /*count*/, void* /*stream*/,
+                           uint32_t* /*seq*/) {
+    return -1;
+  }
+  virtual int moe_scales(void* /*rt*/, size_t /*group_id*/, float* /*out*/, size_t /*n*/) {
+    return -1;
+  }
+  virtual size_t moe_experts(void* /*rt*/, size_t /*group_id*/) { return 0; }
+  virtual size_t moe_panels(void* /*rt*/, size_t /*group_id*/) { return 0; }
+  virtual size_t moe_pitch(void* /*rt*/, size_t /*group_id*/) { return 0; }
+  virtual uint32_t moe_shift(void* /*rt*/) { return 0; }
+  virtual size_t moe_pinned_bytes(void* /*rt*/) { return 0; }
   virtual int wait_gpu(void* rt, size_t bank, uint32_t seq, void* stream) = 0;
   virtual int retire(void* rt, size_t bank, uint32_t seq, void* stream) = 0;
   virtual int wait_host(void* rt, size_t bank, uint32_t seq, uint64_t* busy_ns) = 0;

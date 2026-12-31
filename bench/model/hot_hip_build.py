@@ -57,6 +57,9 @@ import tempfile
 import time
 from pathlib import Path
 
+sys.path.insert(0, str(Path(__file__).resolve().parent))
+import hip_notes  # noqa: E402
+
 ROOT = Path(__file__).resolve().parents[2]
 CSRC = ROOT / "csrc"
 DEFAULT_OUT = ROOT / "profiles/hot-ab/hip"
@@ -271,6 +274,111 @@ def existing(spec: Spec, out=DEFAULT_OUT) -> Path | None:
     """The library of `spec` when it was built before (library and .json)."""
     lib = spec.library(out)
     return lib if lib.is_file() and lib.with_suffix(".so.json").is_file() else None
+
+
+_SO_NOTES_CACHE: dict[tuple[str, int, int, str], list[dict]] = {}
+
+
+def extract_kernels(lib: Path, arch: str, llvm_bin=None) -> list[dict] | None:
+    """Raw AMDHSA kernel notes from `lib`, or None when LLVM tools or a
+    `.hip_fatbin` section are unavailable (e.g. unit tests with a fake clang)."""
+    try:
+        return hip_notes.inspect_so(
+            Path(lib), hip_notes.target_for_arch(arch), llvm_bin=llvm_bin, demangle=True
+        )
+    except (FileNotFoundError, RuntimeError, OSError):
+        return None
+
+
+def _cached_so_kernels(so_path: Path, arch: str, llvm_bin=None) -> list[dict] | None:
+    so_path = Path(so_path)
+    try:
+        st = so_path.stat()
+    except OSError:
+        return None
+    key = (str(so_path.resolve()), st.st_mtime_ns, st.st_size, arch)
+    if key not in _SO_NOTES_CACHE:
+        res = extract_kernels(so_path, arch, llvm_bin=llvm_bin)
+        if res is None:
+            return None
+        _SO_NOTES_CACHE[key] = res
+    return _SO_NOTES_CACHE[key]
+
+
+def ensure_kernels(lib: Path, arch: str, llvm_bin=None) -> list[dict] | None:
+    """Return `kernels` from `<lib>.so.json`, backfilling older side-library
+    metadata on the host when LLVM tools are present."""
+    lib = Path(lib)
+    meta_path = lib.with_suffix(".so.json")
+    try:
+        meta = json.loads(meta_path.read_text())
+    except (FileNotFoundError, json.JSONDecodeError):
+        return None
+    if isinstance(meta.get("kernels"), list):
+        return meta["kernels"]
+    kernels = extract_kernels(lib, arch, llvm_bin=llvm_bin)
+    if kernels is None:
+        return None
+    meta["kernels"] = kernels
+    with contextlib.suppress(OSError):
+        meta_path.write_text(json.dumps(meta, indent=1) + "\n")
+    return kernels
+
+
+def is_unedited_spec(spec: Spec, csrc: Path = CSRC) -> bool:
+    """Whether `spec` builds the shipped unedited source for `spec.op` with no
+    extra sources or `-D` overrides."""
+    if spec.defines or spec.extra:
+        return False
+    try:
+        shipped = find_source(spec.op, csrc)
+    except ValueError:
+        return False
+    return spec.src.resolve() == shipped.resolve()
+
+
+def reference_kernels(
+    spec: Spec,
+    out=DEFAULT_OUT,
+    root: Path = ROOT,
+    llvm_bin=None,
+    arm_refs: dict[str, tuple[str, list[dict]]] | None = None,
+    allow_c_so: bool = True,
+) -> tuple[list[dict] | None, str, bool]:
+    """Resolve the baseline kernel notes to diff `spec` against.
+
+    Returns `(kernels, reference_label, scope_to_arm)`:
+    1. An unedited `.hip` arm of the same op in the same job (`arm_refs`,
+       when `spec` itself is not that exact arm).
+    2. An already-built unedited side library for `spec.op` under `out`
+       (when different from `spec.library(out)`).
+    3. `root/python/strix/_C.so` (cached per process by path/mtime/size,
+       scoped to kernels present in the side library).
+    4. `(None, "none", True)` when no reference is available.
+    """
+    lib = spec.library(out)
+    if arm_refs and spec.op in arm_refs:
+        ref_arm, ref_k = arm_refs[spec.op]
+        if ref_k is not None:
+            return ref_k, f"arm:{ref_arm} (unedited side lib)", False
+    csrc = Path(root) / "csrc"
+    try:
+        base_spec = plan(spec.op, csrc=csrc, arch=spec.arch)
+    except (ValueError, FileNotFoundError):
+        base_spec = None
+    if base_spec is not None:
+        ref_lib = existing(base_spec, out)
+        if ref_lib is not None and ref_lib.resolve() != lib.resolve():
+            ref_k = ensure_kernels(ref_lib, spec.arch, llvm_bin=llvm_bin)
+            if ref_k is not None:
+                return ref_k, f"{ref_lib.name} (unedited side lib)", False
+    if allow_c_so:
+        c_so = Path(root) / "python" / "strix" / "_C.so"
+        if c_so.is_file():
+            ref_k = _cached_so_kernels(c_so, spec.arch, llvm_bin=llvm_bin)
+            if ref_k is not None:
+                return ref_k, "python/strix/_C.so", True
+    return None, "none", True
 
 
 def _torch_dir() -> Path:
@@ -543,7 +651,11 @@ def build(spec: Spec, out=DEFAULT_OUT, force: bool = False, pch: bool = True,
     lib = spec.library(out)
     meta = lib.with_suffix(".so.json")
     if existing(spec, out) and not force:
-        return {"lib": lib, "built": False, "compile_s": None, "pch": None}
+        llvm_bin = None
+        with contextlib.suppress(ToolchainError):
+            llvm_bin = Path(toolchain()[0]).parent
+        kernels = ensure_kernels(lib, spec.arch, llvm_bin=llvm_bin)
+        return {"lib": lib, "built": False, "compile_s": None, "pch": None, "kernels": kernels}
     clang, torch_dir = toolchain()
     out.mkdir(parents=True, exist_ok=True)
     unit = lib.with_suffix(".hip")
@@ -593,15 +705,19 @@ def build(spec: Spec, out=DEFAULT_OUT, force: bool = False, pch: bool = True,
         raise BuildError(f"{spec.op}: the compile failed (exit {rc})", rc)
     os.replace(tmp, lib)
     compile_s = time.perf_counter() - t0
-    meta.write_text(json.dumps({
+    kernels = extract_kernels(lib, spec.arch, llvm_bin=Path(clang).parent)
+    meta_rec = {
         "namespace": spec.namespace, "op": spec.op, "schema": spec.schema, "src": str(spec.src),
         "extra_src": [str(e) for e in spec.extra], "headers": [str(h) for h in spec.headers],
         "defines": list(spec.defines), "arch": spec.arch,
         "compile_s": round(compile_s, 2), "pch": state,
-    }, indent=1) + "\n")
+    }
+    if kernels is not None:
+        meta_rec["kernels"] = kernels
+    meta.write_text(json.dumps(meta_rec, indent=1) + "\n")
     log(f"hot_hip_build: {lib.name} built in {compile_s:.1f} s (precompiled headers: {state}"
         + (f", built in {pch_s:.1f} s" if pch_s else "") + ")")
-    return {"lib": lib, "built": True, "compile_s": compile_s, "pch": state}
+    return {"lib": lib, "built": True, "compile_s": compile_s, "pch": state, "kernels": kernels}
 
 
 def main(argv: list[str] | None = None) -> int:
@@ -621,6 +737,8 @@ def main(argv: list[str] | None = None) -> int:
     ap.add_argument("--no-pch", action="store_true", help="compile without precompiled headers")
     ap.add_argument("--pch-dir", type=Path,
                     help="precompiled header cache (default: <out>/.pch)")
+    ap.add_argument("--resources", action="store_true",
+                    help="print per-kernel raw AMDHSA notes / diff against reference to stderr")
     a = ap.parse_args(argv)
 
     spec = plan(a.op, a.src, a.extra_src, a.defines, a.csrc, a.schema, a.arch)
@@ -630,6 +748,16 @@ def main(argv: list[str] | None = None) -> int:
         raise SystemExit(str(e)) from None
     except BuildError as e:
         return e.returncode
+    if a.resources and res.get("kernels") is not None:
+        llvm_bin = None
+        with contextlib.suppress(ToolchainError):
+            llvm_bin = Path(toolchain()[0]).parent
+        base_k, ref_label, scoped = reference_kernels(
+            spec, a.out, root=a.csrc.parent, llvm_bin=llvm_bin
+        )
+        diff = hip_notes.diff_kernels(base_k, res["kernels"], scope_to_arm=scoped)
+        for line in hip_notes.format_diff_lines(diff, reference=ref_label):
+            print(f"hot_hip_build: {line}", file=sys.stderr, flush=True)
     print(res["lib"])
     return 0
 

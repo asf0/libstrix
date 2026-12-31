@@ -1,0 +1,34 @@
+# Flint v1.1 GSQ-W4A16 (asf0/flint-v1.1-GSQ-W4A16: compressed-tensors
+# pack-quantized MoE v4 W4A16-g32 routed experts + 100% W8A16-g128 dense
+# backbone, 23.3 GiB packed) + speculative decoding with the DFlash 2 draft
+# (incoai/Flint-DFlash2, mounted next to the target under /models).
+# SPEC_TOKENS sets the draft tokens per step (at most 7: the draft's block
+# size is 8; 3 is the measured best). Text only; GLM parsers (glm45).
+#
+#   docker compose -f flint-1.1-gsq-df2.yaml up -d
+#
+# Overrides go in .env (see .env.example) or the shell.
+services:
+  flint-1.1-gsq-df2:
+    extends:
+      file: common.yaml
+      service: strix
+    environment:
+      MTP: ${MTP:-0}
+      STRIX_SUFFIX_CASCADE: ${STRIX_SUFFIX_CASCADE:-e4/1/3}
+      HF_REPO: asf0/flint-v1.1-GSQ-W4A16
+    command:
+      - /models/flint-v1.1-GSQ-W4A16
+      - '--speculative-config={"method": "dflash", "model": "/models/Flint-DFlash2", "num_speculative_tokens": ${SPEC_TOKENS:-7}}'
+      - --attention-backend=TRITON_ATTN
+      - --kv-cache-dtype=${KV_CACHE_DTYPE:-int8_per_token_head}
+      - --gpu-memory-utilization=${GPU_UTIL:-0.80}
+      - --max-model-len=${MAX_MODEL_LEN:-262144}
+      - --max-num-batched-tokens=${MAX_BATCHED_TOKENS:-8192}
+      - --max-num-seqs=${MAX_NUM_SEQS:-8}
+      # Tool calls and reasoning come back parsed, as chat clients expect.
+      - --enable-auto-tool-choice
+      - --tool-call-parser=glm45
+      - --reasoning-parser=glm45
+      # Sampling defaults (its generation_config.json); a request's own values win.
+      - '--override-generation-config={"temperature": 1.0, "top_p": 0.95, "top_k": 20}'

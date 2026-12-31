@@ -57,7 +57,7 @@
 #define CHAIN_GROUP_ROWS 8
 #define CHAIN_CHUNK_K 64
 #define CHAIN_KC_DEFAULT 40         /* K = 2560 */
-#define CHAIN_KC_MIN 24             /* 12 distinct even start steps */
+#define CHAIN_KC_MIN 8              /* K >= 512 (up to 3 slots/phase) */
 #define CHAIN_KC_MAX 124            /* table space: K <= 7936 */
 
 #define CHAIN_DM_BASE 0x70000       /* own data memory as the core sees it */
@@ -74,6 +74,8 @@
 #define CHAIN_B1_OFFSET 0xc000
 #define CHAIN_OUT_OFFSET 0xe000
 #define CHAIN_OUT_BYTES (CHAIN_GROUP_ROWS * CHAIN_TN * 2)   /*  1280 */
+#define CHAIN_OUT_RING 3                                    /* 0xe000, 0xe800, 0xf000 in window 3 */
+#define CHAIN_OUT_STRIDE 0x800                              /*  2048 B stride (1 << 11) */
 
 #define CHAIN_A_SLOT_BYTES 512
 #define CHAIN_A_STEP_BYTES (CHAIN_SLOTS * CHAIN_A_SLOT_BYTES) /* 6144 */
@@ -83,20 +85,21 @@
 /*
  * Parameters, written by the array configuration before the cores start
  * (words at CHAIN_PARAM_OFFSET + 4 * index):
- *   0  steps    steps of one command; even
+ *   0  steps    steps of one command; even (written per command)
  *   1  shift    right shift of the int32 sums before rounding (half up)
- *               and saturation to int16
+ *               and saturation to int16 (written per command)
  *   2  kc       steps per row group (K / 64); even, CHAIN_KC_MIN..MAX
- *   3  reserved
- *   CHAIN_TAB_CONV + p  (p = 0..kc-1): core address of the slot converted
- *               before a step with n % kc == p (n >= kc), or 0
- *   CHAIN_TAB_INIT + p: slot that starts a new row group in such a step,
- *               or -1
+ *   3  groups   row groups per worker (rows / 16; written per command)
+ *   CHAIN_TAB_CONV + p  (p = 0..kc-1): (core address of first slot converted
+ *               before a step with n % kc == p (n >= kc)) | count (1..3), or 0
+ *   CHAIN_TAB_INIT + p: 12-bit bitmask of slots that start a new row group
+ *               in step phase p (bit j = 1 iff CHAIN_SLOT_OFFSET(j, kc) == p)
  * Slot j starts groups at steps n with n % kc == CHAIN_SLOT_OFFSET(j, kc).
  */
 #define CHAIN_PARAM_STEPS 0
 #define CHAIN_PARAM_SHIFT 1
 #define CHAIN_PARAM_KC 2
+#define CHAIN_PARAM_GROUPS 3
 #define CHAIN_TAB_CONV 4
 #define CHAIN_TAB_INIT (4 + CHAIN_KC_MAX)
 #define CHAIN_PARAM_WORDS (4 + 2 * CHAIN_KC_MAX)            /* 1008 B */
@@ -139,6 +142,7 @@
 #define CHAIN_LOCK_B_EMPTY_INIT 2
 #define CHAIN_LOCK_OUT_READY 8
 #define CHAIN_LOCK_OUT_DONE 9
+#define CHAIN_LOCK_OUT_DONE_INIT CHAIN_OUT_RING
 #define CHAIN_LOCK_A_EMPTY(c) (2 * (c))
 #define CHAIN_LOCK_A_FULL(c) (2 * (c) + 1)
 #define CHAIN_LOCK_A_PASS 4

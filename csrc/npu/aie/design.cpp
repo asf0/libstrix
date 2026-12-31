@@ -97,6 +97,16 @@ void Design::write_data(Tile t, uint32_t offset, std::span<const uint32_t> words
   data_[t].push_back({offset, {words.begin(), words.end()}});
 }
 
+void Design::run_write_data(Tile t, uint32_t offset, std::span<const uint32_t> words) {
+  check_tile(t, "run_write_data");
+  TileKind k = tile_kind(t);
+  if (k == TileKind::Shim) throw Error("run_write_data: shim tiles have no data memory");
+  if (words.empty()) throw Error("run_write_data: empty write");
+  if (offset % 4 || offset + 4ull * words.size() > limits(k).mem_bytes)
+    throw Error("run_write_data: range outside the tile's data memory");
+  run_data_[t].push_back({offset, {words.begin(), words.end()}});
+}
+
 void Design::lock(Tile t, unsigned id, unsigned value) {
   check_tile(t, "lock");
   lock_offset(tile_kind(t), id);
@@ -114,6 +124,18 @@ void Design::bd(Tile t, unsigned id, const Bd& desc) {
   if (k == TileKind::Core && desc.addr + 4ull * desc.len_words > limits(k).mem_bytes && desc.dim[0].wrap == 0)
     throw Error("bd: transfer runs past the compute tile's data memory");
   bds_[t][id] = desc;
+}
+
+void Design::run_bd(Tile t, unsigned id, const Bd& desc) {
+  check_tile(t, "run_bd");
+  TileKind k = tile_kind(t);
+  if (k == TileKind::Shim) throw Error("run_bd: shim BDs are per command, use shim_transfer");
+  bd_offset(k, id);
+  encode_bd(k, desc);
+  if (desc.use_next && desc.next >= limits(k).bds) throw Error("run_bd: next BD out of range");
+  if (k == TileKind::Core && desc.addr + 4ull * desc.len_words > limits(k).mem_bytes && desc.dim[0].wrap == 0)
+    throw Error("run_bd: transfer runs past the compute tile's data memory");
+  run_bds_[t][id] = desc;
 }
 
 void Design::start(Tile t, Dir d, unsigned channel, unsigned first_bd, unsigned repeat) {
@@ -233,8 +255,22 @@ void Design::emit_dynamic(Sink& out) const {
     }
 }
 
-// The per-command part: shim BDs, address patches, shim channel starts, waits.
+// The per-command part: per-command data/BDs, channel starts, shim BDs,
+// address patches, shim channel starts, waits.
 void Design::emit_run(TxnWriter& out) const {
+  for (const auto& [t, loads] : run_data_)
+    for (const auto& [off, words] : loads) {
+      if (words.size() == 1)
+        out.write(tile_addr(t, off), words[0]);
+      else
+        out.block_write(tile_addr(t, off), words);
+    }
+  for (const auto& [t, m] : run_bds_)
+    for (const auto& [id, desc] : m) {
+      TileKind k = tile_kind(t);
+      std::vector<uint32_t> w = encode_bd(k, desc);
+      out.block_write(tile_addr(t, bd_offset(k, id)), w);
+    }
   for (const Start& s : run_starts_) {
     TileKind k = tile_kind(s.tile);
     out.write(tile_addr(s.tile, dma_queue_offset(k, s.dir, s.channel)), dma_queue_word(k, s.bd, s.repeat, false));
@@ -273,15 +309,27 @@ void Design::emit_run(TxnWriter& out) const {
 }
 
 Program Design::build() const {
-  for (const std::vector<Start>* v : {&starts_, &run_starts_})
-    for (const Start& s : *v) {
-      auto t = bds_.find(s.tile);
-      if (t == bds_.end() || !t->second.count(s.bd)) throw Error("start: " + tile_name(s.tile) + " BD " + std::to_string(s.bd) + " is not defined");
+  auto has_bd = [&](Tile t, unsigned id, bool allow_run) {
+    if (auto it = bds_.find(t); it != bds_.end() && it->second.count(id)) return true;
+    if (allow_run) {
+      if (auto it = run_bds_.find(t); it != run_bds_.end() && it->second.count(id)) return true;
     }
+    return false;
+  };
+  for (const Start& s : starts_)
+    if (!has_bd(s.tile, s.bd, false))
+      throw Error("start: " + tile_name(s.tile) + " BD " + std::to_string(s.bd) + " is not defined");
+  for (const Start& s : run_starts_)
+    if (!has_bd(s.tile, s.bd, true))
+      throw Error("start: " + tile_name(s.tile) + " BD " + std::to_string(s.bd) + " is not defined");
   for (const auto& [t, m] : bds_)
     for (const auto& [id, desc] : m)
       if (desc.use_next && !m.count(desc.next))
         throw Error(tile_name(t) + " BD " + std::to_string(id) + " chains to undefined BD " + std::to_string(desc.next));
+  for (const auto& [t, m] : run_bds_)
+    for (const auto& [id, desc] : m)
+      if (desc.use_next && !has_bd(t, desc.next, true))
+        throw Error(tile_name(t) + " run BD " + std::to_string(id) + " chains to undefined BD " + std::to_string(desc.next));
   std::set<Tile> token_shims = token_routes_;
   for (const Transfer& t : transfers_)
     if (t.wait) token_shims.insert(t.shim);

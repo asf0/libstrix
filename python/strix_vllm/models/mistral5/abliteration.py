@@ -20,12 +20,22 @@ from strix_vllm.abliteration import AbliterationSpec
 from strix_vllm.abliteration_runtime import (
     bind_layer,
     get_spec,
+    has_bound_attn_projection,
     has_bound_projection,
     project_bound,
+    project_bound_attn,
 )
 
 _SPEC: AbliterationSpec | None = None
 _BOUND_OWNER = "_strix_abliteration_bound"
+_OWNED_BUFFERS = frozenset(
+    (
+        "_strix_ablate_r",
+        "_strix_ablate_alphas",
+        "_strix_ablate_attn_r",
+        "_strix_ablate_attn_alphas",
+    )
+)
 
 
 def active() -> bool:
@@ -117,7 +127,7 @@ def _layer_device(layer: torch.nn.Module) -> torch.device | None:
         if tensor.device.type != "meta":
             return tensor.device
     for name, tensor in layer.named_buffers():
-        if name != "_strix_ablate_r" and tensor.device.type != "meta":
+        if name not in _OWNED_BUFFERS and tensor.device.type != "meta":
             return tensor.device
     return None
 
@@ -194,9 +204,11 @@ def bind_model(root: torch.nn.Module, spec: AbliterationSpec | None) -> None:
             _clear_bound_owner(root)
         return
 
-    active = spec.active_alphas
+    active_post = spec.active_alphas
+    active_attn = spec.active_attn_alphas
+    active_any = set(active_post) | set(active_attn)
     if (
-        any(layer_idx in active for layer_idx, _ in indexed_layers)
+        any(layer_idx in active_any for layer_idx, _ in indexed_layers)
         and _uses_fp32_residuals(owner)
     ):
         raise ValueError(
@@ -204,10 +216,18 @@ def bind_model(root: torch.nn.Module, spec: AbliterationSpec | None) -> None:
             "use BF16 residual streams or disable STRIX_ABLITERATION_OVERLAY"
         )
 
+    def _ensure_dev(layer: torch.nn.Module, dev: torch.device, buf: str, attr: str | None = None) -> None:
+        t = getattr(layer, buf, None)
+        if isinstance(t, torch.Tensor) and t.device != dev:
+            moved = t.to(device=dev).contiguous()
+            layer._buffers[buf] = moved
+            if attr is not None:
+                setattr(layer, attr, moved)
+
     specs_by_device: dict[torch.device, AbliterationSpec] = {}
     bound_any = False
     for layer_idx, layer in indexed_layers:
-        if layer_idx not in active:
+        if layer_idx not in active_any:
             bind_layer(layer, None, layer_idx)
             _clear_bound_owner(layer)
             continue
@@ -218,20 +238,46 @@ def bind_model(root: torch.nn.Module, spec: AbliterationSpec | None) -> None:
         else:
             layer_spec = specs_by_device.get(device)
             if layer_spec is None:
-                if any(
+                needs_move = any(
                     tensor.device != device for tensor in spec.directions.values()
-                ):
-                    layer_spec = spec.to(device)
-                else:
-                    layer_spec = spec
+                )
+                if spec.attn_directions:
+                    needs_move = needs_move or any(
+                        tensor.device != device
+                        for tensor in spec.attn_directions.values()
+                    )
+                layer_spec = spec.to(device) if needs_move else spec
                 specs_by_device[device] = layer_spec
         bind_layer(layer, layer_spec, layer_idx)
+        if device is not None:
+            _ensure_dev(layer, device, "_strix_ablate_r")
+            _ensure_dev(layer, device, "_strix_ablate_alphas", "_strix_ablate_alpha")
+            _ensure_dev(layer, device, "_strix_ablate_attn_r")
+            _ensure_dev(layer, device, "_strix_ablate_attn_alphas", "_strix_ablate_attn_alpha")
         setattr(layer, _BOUND_OWNER, True)
         bound_any = True
     if bound_any:
         setattr(owner, _BOUND_OWNER, True)
     else:
         _clear_bound_owner(owner)
+
+
+def project_post_attn(streams: torch.Tensor, layer: torch.nn.Module) -> torch.Tensor:
+    """Project every D-sized branch of the post-attention residual stream."""
+
+    if not has_bound_attn_projection(layer):
+        return streams
+    if streams.dtype == torch.float32:
+        raise TypeError(
+            "Mistral5 abliteration does not support residual_in_fp32=True; "
+            "use BF16 residual streams or disable the overlay"
+        )
+    if streams.dtype != torch.bfloat16:
+        raise TypeError(
+            "Mistral5 abliteration requires BF16 residual streams, "
+            f"got {streams.dtype}"
+        )
+    return project_bound_attn(streams, layer)
 
 
 def project_post_layer(streams: torch.Tensor, layer: torch.nn.Module) -> torch.Tensor:

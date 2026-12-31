@@ -44,6 +44,7 @@ def _env(monkeypatch):
         monkeypatch.delenv(var, raising=False)
     monkeypatch.setenv("STRIX_NPU_PCI", "0000:c5:00.0")
     monkeypatch.setenv("STRIX_NPU_RAON", "in_proj,shared,mlp")
+    monkeypatch.setenv("STRIX_NPU_RAON_HADAMARD", "0")
     monkeypatch.setitem(raon1_mini._FORK, "moe", object())
     monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: False)
     monkeypatch.setattr(torch.cuda, "Stream", lambda *a, **k: None)
@@ -217,7 +218,8 @@ def both(monkeypatch, steps, faults=None, **kw):
         assert ln == lo + [("close",)]
     else:
         assert lo == ln
-    assert ro == rn
+    # Live raon1/npu.py logs the active Hadamard rotation mode in its banner.
+    assert ro == [(lvl, msg.replace(", hadamard=0", "")) for lvl, msg in rn]
     assert len(go) == len(gn)
     for a, b in zip(go, gn):
         assert a[0] == b[0], (a[:2], b[:2])

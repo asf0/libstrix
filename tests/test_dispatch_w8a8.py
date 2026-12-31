@@ -339,16 +339,18 @@ class _Parent:
 
 @pytest.fixture
 def vllm_stub(monkeypatch):
-    for name, attr, value in [
+    for name, attrs in [
+        ("vllm.config", {"get_current_vllm_config_or_none": lambda: None}),
         ("vllm.model_executor.kernels.linear.int8.triton",
-         "TritonInt8LinearKernel", _Parent),
+         {"TritonInt8LinearKernel": _Parent}),
         # tests/legacy/int8.py (frozen at 0.2.0) imports the pre-#68505 name.
         ("vllm.model_executor.kernels.linear.scaled_mm.triton",
-         "TritonInt8ScaledMMLinearKernel", _Parent),
-        ("vllm.utils.platform_utils", "num_compute_units", lambda: 40),
+         {"TritonInt8ScaledMMLinearKernel": _Parent}),
+        ("vllm.utils.platform_utils", {"num_compute_units": lambda: 40}),
     ]:
         mod = types.ModuleType(name)
-        setattr(mod, attr, value)
+        for attr, value in attrs.items():
+            setattr(mod, attr, value)
         monkeypatch.setitem(sys.modules, name, mod)
     for var in ("STRIX_ENABLE", "STRIX_DISABLE"):
         monkeypatch.delenv(var, raising=False)

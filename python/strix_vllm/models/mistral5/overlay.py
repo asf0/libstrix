@@ -19,13 +19,14 @@ from __future__ import annotations
 import json
 import os
 from collections.abc import Iterable
+import functools
 from pathlib import Path
 
 import torch
 from safetensors import safe_open
 
 from strix_vllm import disabled
-from strix_vllm.overlay_io import resolve_overlay_path
+from strix_vllm.overlay_io import resolve_baked_overlay, resolve_overlay_path
 
 
 def _log(msg: str) -> None:
@@ -46,6 +47,15 @@ def _num_cus(device: torch.device) -> int:
 def _make_linear_methods():
     from vllm.model_executor.layers.linear import LinearMethodBase
 
+    def _maybe_h128(layer: torch.nn.Module, x_2d: torch.Tensor) -> torch.Tensor:
+        if getattr(layer, "_strix_hadamard128", False):
+            if not torch.compiler.is_compiling() and (x_2d.data_ptr() & 7) != 0:
+                x_2d = x_2d.clone()
+            x_h = torch.empty_like(x_2d)
+            torch.ops.strix.hadamard128(x_2d, x_h)
+            return x_h
+        return x_2d
+
     class _StrixLut16LinearMethod(LinearMethodBase):
         """LUT16-G32 W4A16 linear routed to torch.ops.strix.linear_lut16."""
 
@@ -55,11 +65,12 @@ def _make_linear_methods():
         def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
             return None
 
-        def apply(
+        def _apply_impl(
             self,
             layer: torch.nn.Module,
             x: torch.Tensor,
-            bias: torch.Tensor | None = None,
+            bias: torch.Tensor | None,
+            prerotated: bool,
         ) -> torch.Tensor:
             orig_shape = x.shape
             x_2d = x.reshape(-1, orig_shape[-1])
@@ -67,10 +78,28 @@ def _make_linear_methods():
                 x_2d = x_2d.to(torch.bfloat16)
             if not x_2d.is_contiguous():
                 x_2d = x_2d.contiguous()
+            if not prerotated:
+                x_2d = _maybe_h128(layer, x_2d)
             out = torch.ops.strix.linear_lut16(
                 x_2d, layer.weight, layer.weight_scale, bias
             )
             return out.reshape(*orig_shape[:-1], layer.weight.size(0))
+
+        def apply(
+            self,
+            layer: torch.nn.Module,
+            x: torch.Tensor,
+            bias: torch.Tensor | None = None,
+        ) -> torch.Tensor:
+            return self._apply_impl(layer, x, bias, False)
+
+        def apply_prerotated(
+            self,
+            layer: torch.nn.Module,
+            x: torch.Tensor,
+            bias: torch.Tensor | None = None,
+        ) -> torch.Tensor:
+            return self._apply_impl(layer, x, bias, True)
 
     class _StrixW4G32LinearMethod(LinearMethodBase):
         """Symmetric W4A16 group-32 linear routed to torch.ops.strix.linear_w4a16."""
@@ -84,11 +113,12 @@ def _make_linear_methods():
         def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
             return None
 
-        def apply(
+        def _apply_impl(
             self,
             layer: torch.nn.Module,
             x: torch.Tensor,
-            bias: torch.Tensor | None = None,
+            bias: torch.Tensor | None,
+            prerotated: bool,
         ) -> torch.Tensor:
             orig_shape = x.shape
             x_2d = x.reshape(-1, orig_shape[-1])
@@ -96,6 +126,8 @@ def _make_linear_methods():
                 x_2d = x_2d.to(torch.bfloat16)
             if not x_2d.is_contiguous():
                 x_2d = x_2d.contiguous()
+            if not prerotated:
+                x_2d = _maybe_h128(layer, x_2d)
             out = torch.ops.strix.linear_w4a16(
                 x_2d,
                 layer.weight,
@@ -105,6 +137,22 @@ def _make_linear_methods():
                 self.group_size,
             )
             return out.reshape(*orig_shape[:-1], layer.weight.size(0))
+
+        def apply(
+            self,
+            layer: torch.nn.Module,
+            x: torch.Tensor,
+            bias: torch.Tensor | None = None,
+        ) -> torch.Tensor:
+            return self._apply_impl(layer, x, bias, False)
+
+        def apply_prerotated(
+            self,
+            layer: torch.nn.Module,
+            x: torch.Tensor,
+            bias: torch.Tensor | None = None,
+        ) -> torch.Tensor:
+            return self._apply_impl(layer, x, bias, True)
 
     class _StrixW8G32LinearMethod(LinearMethodBase):
         """Symmetric W8A16 group-32/128/per-channel linear via linear_w8a16."""
@@ -118,11 +166,12 @@ def _make_linear_methods():
         def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
             return None
 
-        def apply(
+        def _apply_impl(
             self,
             layer: torch.nn.Module,
             x: torch.Tensor,
-            bias: torch.Tensor | None = None,
+            bias: torch.Tensor | None,
+            prerotated: bool,
         ) -> torch.Tensor:
             orig_shape = x.shape
             x_2d = x.reshape(-1, orig_shape[-1])
@@ -130,6 +179,8 @@ def _make_linear_methods():
                 x_2d = x_2d.to(torch.bfloat16)
             if not x_2d.is_contiguous():
                 x_2d = x_2d.contiguous()
+            if not prerotated:
+                x_2d = _maybe_h128(layer, x_2d)
             out = torch.ops.strix.linear_w8a16(
                 x_2d,
                 layer.weight,
@@ -140,6 +191,22 @@ def _make_linear_methods():
             )
             return out.reshape(*orig_shape[:-1], layer.weight.size(0))
 
+        def apply(
+            self,
+            layer: torch.nn.Module,
+            x: torch.Tensor,
+            bias: torch.Tensor | None = None,
+        ) -> torch.Tensor:
+            return self._apply_impl(layer, x, bias, False)
+
+        def apply_prerotated(
+            self,
+            layer: torch.nn.Module,
+            x: torch.Tensor,
+            bias: torch.Tensor | None = None,
+        ) -> torch.Tensor:
+            return self._apply_impl(layer, x, bias, True)
+
     class _StrixW5LinearMethod(LinearMethodBase):
         """W5A16 group-32 linear routed to torch.ops.strix.linear_w5."""
 
@@ -149,11 +216,12 @@ def _make_linear_methods():
         def process_weights_after_loading(self, layer: torch.nn.Module) -> None:
             return None
 
-        def apply(
+        def _apply_impl(
             self,
             layer: torch.nn.Module,
             x: torch.Tensor,
-            bias: torch.Tensor | None = None,
+            bias: torch.Tensor | None,
+            prerotated: bool,
         ) -> torch.Tensor:
             orig_shape = x.shape
             x_2d = x.reshape(-1, orig_shape[-1])
@@ -161,10 +229,28 @@ def _make_linear_methods():
                 x_2d = x_2d.to(torch.bfloat16)
             if not x_2d.is_contiguous():
                 x_2d = x_2d.contiguous()
+            if not prerotated:
+                x_2d = _maybe_h128(layer, x_2d)
             out = torch.ops.strix.linear_w5(
                 x_2d, layer.weight, layer.weight_scale, bias
             )
             return out.reshape(*orig_shape[:-1], layer.weight.size(0))
+
+        def apply(
+            self,
+            layer: torch.nn.Module,
+            x: torch.Tensor,
+            bias: torch.Tensor | None = None,
+        ) -> torch.Tensor:
+            return self._apply_impl(layer, x, bias, False)
+
+        def apply_prerotated(
+            self,
+            layer: torch.nn.Module,
+            x: torch.Tensor,
+            bias: torch.Tensor | None = None,
+        ) -> torch.Tensor:
+            return self._apply_impl(layer, x, bias, True)
 
     return (
         _StrixLut16LinearMethod,
@@ -174,13 +260,15 @@ def _make_linear_methods():
     )
 
 
-def _resolve_module(root: torch.nn.Module, path: str) -> torch.nn.Module | None:
+def _resolve_module_with_path(
+    root: torch.nn.Module, path: str
+) -> tuple[torch.nn.Module, str] | None:
     """Resolve `model.layers.0.mlp.w1` under either CausalLM or ConditionalGen."""
-    candidates = [root]
+    candidates: list[tuple[torch.nn.Module, str]] = [(root, "")]
     lm = getattr(root, "language_model", None)
     if isinstance(lm, torch.nn.Module):
-        candidates.append(lm)
-    for base in candidates:
+        candidates.append((lm, "language_model."))
+    for base, base_prefix in candidates:
         mod: object = base
         ok = True
         for part in path.split("."):
@@ -189,8 +277,13 @@ def _resolve_module(root: torch.nn.Module, path: str) -> torch.nn.Module | None:
                 ok = False
                 break
         if ok and isinstance(mod, torch.nn.Module):
-            return mod
+            return mod, f"{base_prefix}{path}"
     return None
+
+
+def _resolve_module(root: torch.nn.Module, path: str) -> torch.nn.Module | None:
+    resolved = _resolve_module_with_path(root, path)
+    return resolved[0] if resolved is not None else None
 
 
 def _module_device(mod: torch.nn.Module) -> torch.device:
@@ -227,11 +320,27 @@ def _unpack_u4_nibbles_to_i32(w_u8: torch.Tensor) -> torch.Tensor:
     return out
 
 
+def _mark_module_loaded(
+    mod: torch.nn.Module,
+    full_path: str,
+    loaded_weights: set[str] | None,
+) -> None:
+    """Record overlaid parameters and clear stacked-shard tracking for DefaultModelLoader."""
+    pop_missing = getattr(mod, "pop_missing_shards", None)
+    if callable(pop_missing):
+        pop_missing()
+    if loaded_weights is None:
+        return
+    for pname, _ in mod.named_parameters(recurse=False):
+        loaded_weights.add(f"{full_path}.{pname}")
+
+
 def apply_dense_overlay(
     root: torch.nn.Module,
     overlay_path: str | Path,
     *,
     method_factory=_make_linear_methods,
+    loaded_weights: set[str] | None = None,
 ) -> dict[str, int]:
     """Apply a strix_m5_overlay_v1 dense overlay safetensors onto `root`."""
     path = resolve_overlay_path(overlay_path, env_name="STRIX_MISTRAL5_OVERLAY")
@@ -251,9 +360,10 @@ def apply_dense_overlay(
         manifest = json.loads(meta["manifest"])
         for prefix, spec in manifest.items():
             fmt = spec["format"]
-            mod = _resolve_module(root, prefix)
-            if mod is None:
+            resolved = _resolve_module_with_path(root, prefix)
+            if resolved is None:
                 raise KeyError(f"overlay target module not found: {prefix}")
+            mod, full_path = resolved
             dev = _module_device(mod)
 
             if fmt == "norm":
@@ -262,6 +372,7 @@ def apply_dense_overlay(
                 if orig is None:
                     raise KeyError(f"overlay norm module has no weight: {prefix}")
                 orig.data.copy_(w_new.to(device=orig.device, dtype=orig.dtype))
+                _mark_module_loaded(mod, full_path, loaded_weights)
                 counts["norm"] += 1
                 continue
 
@@ -346,14 +457,105 @@ def apply_dense_overlay(
                 counts["w8g32"] += 1
             else:
                 raise ValueError(f"unsupported overlay format {fmt!r} on {prefix}")
+            mod._strix_hadamard128 = bool(spec.get("hadamard128", False))
+            _mark_module_loaded(mod, full_path, loaded_weights)
 
     if torch.cuda.is_available():
         torch.cuda.empty_cache()
     _log(
-        f"mistral5 dense overlay {path.name}: "
+        f"dense overlay {path.name}: "
         + ", ".join(f"{k}={v}" for k, v in counts.items() if v)
     )
     return counts
+
+
+def install_dense_overlay_hooks(
+    classes: Iterable[type],
+    *,
+    env_var: str,
+    baked_env_name: str,
+    log_label: str,
+    logger_fn=_log,
+    post_apply_fn=None,
+) -> int:
+    """Wrap `__init__` and `load_weights` on `classes` for explicit or baked dense overlays."""
+    hooked = 0
+    for cls in classes:
+        if cls is None:
+            continue
+        orig_init = cls.__init__
+        if not getattr(orig_init, "_strix_overlay_init", False):
+
+            def _make_init(fn):
+                @functools.wraps(fn)
+                def _init(self, *args, **kwargs):
+                    fn(self, *args, **kwargs)
+                    vllm_cfg = kwargs.get("vllm_config")
+                    mcfg = getattr(vllm_cfg, "model_config", None)
+                    if mcfg is not None:
+                        self._strix_model_source = mcfg.model
+                        self._strix_model_revision = mcfg.revision
+                    lm_child = getattr(self, "language_model", None)
+                    if lm_child is not None:
+                        # AutoWeightsLoader invokes child.load_weights per-shard
+                        # on multimodal wrappers; defer overlay application to the
+                        # parent wrapper after all shards finish loading.
+                        lm_child._strix_overlay_deferred_to_parent = True
+
+                _init._strix_overlay_init = True  # type: ignore[attr-defined]
+                return _init
+
+            cls.__init__ = _make_init(orig_init)
+
+        orig = cls.load_weights
+        if getattr(orig, "_strix_overlay", False):
+            continue
+
+        def _make_loader(orig_fn):
+            @functools.wraps(orig_fn)
+            def _load_weights(self, weights):
+                loaded = orig_fn(self, weights)
+                if getattr(self, "_strix_overlay_deferred_to_parent", False):
+                    return loaded
+                lm = getattr(self, "language_model", None)
+                already = getattr(self, "_strix_dense_overlay_applied", False) or (
+                    lm is not None
+                    and getattr(lm, "_strix_dense_overlay_applied", False)
+                )
+                if not already:
+                    ov_spec: str | Path | None = (
+                        os.environ.get(env_var, "").strip() or None
+                    )
+                    if ov_spec is None:
+                        ov_spec = resolve_baked_overlay(
+                            self,
+                            getattr(self, "_strix_model_source", None),
+                            revision=getattr(self, "_strix_model_revision", None),
+                            env_name=baked_env_name,
+                        )
+                    if ov_spec is not None:
+                        counts = apply_dense_overlay(
+                            self,
+                            ov_spec,
+                            loaded_weights=loaded if isinstance(loaded, set) else None,
+                        )
+                        self._strix_dense_overlay_applied = True
+                        if lm is not None:
+                            lm._strix_dense_overlay_applied = True
+                        if post_apply_fn is not None:
+                            post_apply_fn(self)
+                        logger_fn(
+                            f"{log_label} dense overlay {os.path.basename(str(ov_spec))}: "
+                            + ", ".join(f"{k}={v}" for k, v in counts.items() if v)
+                        )
+                return loaded
+
+            _load_weights._strix_overlay = True  # type: ignore[attr-defined]
+            return _load_weights
+
+        cls.load_weights = _make_loader(orig)
+        hooked += 1
+    return hooked
 
 
 def _compute_mxfp8_qscale(weight: torch.Tensor, template_scale: torch.Tensor) -> torch.Tensor:
@@ -430,32 +632,79 @@ def register() -> None:
     dense_path = os.environ.get("STRIX_MISTRAL5_OVERLAY", "").strip()
     mtp_path = os.environ.get("STRIX_MISTRAL5_MTP_OVERLAY", "").strip()
     norm_scale = float(os.environ.get("STRIX_MISTRAL5_MTP_NORM_SCALE", "1.0"))
-    if not dense_path and not mtp_path and norm_scale == 1.0:
-        return
 
-    if dense_path:
-        from vllm.models.mistral.mistral5.amd import model as ml5_model
+    # Always hook Mistral5 load_weights so standalone checkpoints with a baked
+    # `strix_overlay.safetensors` auto-load without STRIX_MISTRAL5_OVERLAY.
+    from vllm.models.mistral.mistral5.amd import model as ml5_model
 
-        for cls_name in ("Mistral5ForCausalLM", "Mistral5ForConditionalGeneration"):
-            cls = getattr(ml5_model, cls_name, None)
-            if cls is None:
-                continue
-            orig = cls.load_weights
-            if getattr(orig, "_strix_overlay", False):
-                continue
+    for cls_name in ("Mistral5ForCausalLM", "Mistral5ForConditionalGeneration"):
+        cls = getattr(ml5_model, cls_name, None)
+        if cls is None:
+            continue
+        orig_init = cls.__init__
+        if not getattr(orig_init, "_strix_overlay_init", False):
+            def _make_init(fn):
+                @functools.wraps(fn)
+                def _init(self, *args, **kwargs):
+                    fn(self, *args, **kwargs)
+                    vllm_cfg = kwargs.get("vllm_config")
+                    mcfg = getattr(vllm_cfg, "model_config", None)
+                    if mcfg is not None:
+                        self._strix_model_source = mcfg.model
+                        self._strix_model_revision = mcfg.revision
+                    lm_child = getattr(self, "language_model", None)
+                    if lm_child is not None:
+                        # AutoWeightsLoader invokes child.load_weights per-shard
+                        # on multimodal wrappers; defer overlay application to the
+                        # parent wrapper after all shards finish loading.
+                        lm_child._strix_overlay_deferred_to_parent = True
 
-            def _make_loader(orig_fn, path_str):
-                def _load_weights(self, weights):
-                    loaded = orig_fn(self, weights)
-                    if not getattr(self, "_strix_dense_overlay_applied", False):
-                        apply_dense_overlay(self, path_str)
-                        self._strix_dense_overlay_applied = True
+                _init._strix_overlay_init = True  # type: ignore[attr-defined]
+                return _init
+
+            cls.__init__ = _make_init(orig_init)
+
+        orig = cls.load_weights
+        if getattr(orig, "_strix_overlay", False):
+            continue
+
+        def _make_loader(orig_fn):
+            @functools.wraps(orig_fn)
+            def _load_weights(self, weights):
+                loaded = orig_fn(self, weights)
+                if getattr(self, "_strix_overlay_deferred_to_parent", False):
                     return loaded
+                lm = getattr(self, "language_model", None)
+                already = getattr(self, "_strix_dense_overlay_applied", False) or (
+                    lm is not None
+                    and getattr(lm, "_strix_dense_overlay_applied", False)
+                )
+                if not already:
+                    ov_spec: str | Path | None = (
+                        os.environ.get("STRIX_MISTRAL5_OVERLAY", "").strip() or None
+                    )
+                    if ov_spec is None:
+                        ov_spec = resolve_baked_overlay(
+                            self,
+                            getattr(self, "_strix_model_source", None),
+                            revision=getattr(self, "_strix_model_revision", None),
+                            env_name="mistral5_baked_overlay",
+                        )
+                    if ov_spec is not None:
+                        apply_dense_overlay(
+                            self,
+                            ov_spec,
+                            loaded_weights=loaded if isinstance(loaded, set) else None,
+                        )
+                        self._strix_dense_overlay_applied = True
+                        if lm is not None:
+                            lm._strix_dense_overlay_applied = True
+                return loaded
 
-                _load_weights._strix_overlay = True  # type: ignore[attr-defined]
-                return _load_weights
+            _load_weights._strix_overlay = True  # type: ignore[attr-defined]
+            return _load_weights
 
-            cls.load_weights = _make_loader(orig, dense_path)
+        cls.load_weights = _make_loader(orig)
 
     if mtp_path or norm_scale != 1.0:
         from vllm.models.mistral.mistral5.amd import mtp as ml5_mtp

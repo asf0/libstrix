@@ -177,18 +177,30 @@ def tail_program(variant):
     """Scalar work of a step, in program order: (slot, operation)."""
     x = lambda *op: ("x", op)
     ops = [
-        # phase p = (p + 1) % kc, and the slot to convert before the next step (0: none)
+        # Per-command steps, shift and groups are written into PARAM[0,1,3] by
+        # txn_lean before shim DMAs wake the core from the previous command's
+        # barrier, so reloading them here lets one PDI serve any row count and
+        # any shift with zero resets.
+        ("lda", ("lds", "r17", "p6", 4 * (ABI["PARAM_STEPS"] - ABI["TAB_CONV"]))),
+        ("lda", ("lds", "r10", "p6", 4 * (ABI["PARAM_SHIFT"] - ABI["TAB_CONV"]))),
+        ("m", ("mov", "s0", "r10")),
+        ("lda", ("lds", "r1", "p6", 4 * (ABI["PARAM_GROUPS"] - ABI["TAB_CONV"]))),
+        x("eq", "r27", "r15", "r20"),
+        x("sel.nez", "r12", "r1", "r12", "r27"),
+        # phase p = (p + 1) % kc, and TAB_CONV[p] = (slot_ptr | count) (0: none)
         x("add", "r16", "r16", 1), x("eq", "r4", "r16", "r18"), x("add", "r4", "r4", -1), x("and", "r16", "r16", "r4"),
-        x("lshl", "r5", "r16", "r21"), ("m", ("mov", "dj0", "r5")), ("lda", ("lds", "p4", "p6", "dj0")),
-        # n = n + 1; convert only from the second pass of the table on
+        x("lshl", "r5", "r16", "r21"), ("m", ("mov", "dj0", "r5")), ("lda", ("lds", "r6", "p6", "dj0")),
+        x("and", "r1", "r6", "r3"), x("sub", "r6", "r6", "r1"), ("m", ("mov", "p4", "r6")),
+        # n = n + 1; convert min(count, rem_groups) slots only from the second pass on
         x("add", "r15", "r15", 1), x("geu", "r19", "r15", "r18"),
-        ("m", ("mov", "r6", "p4")), x("ne", "r6", "r6", "r20"), x("and", "r19", "r19", "r6"),
+        x("ltu", "r27", "r12", "r1"), x("sel.nez", "r1", "r12", "r1", "r27"),
+        x("sub", "r4", "r20", "r19"), x("and", "r19", "r1", "r4"),
+        x("sub", "r12", "r12", "r19"),
         # the command is over after `steps` steps: n = p = 0
         x("eq", "r26", "r15", "r17"), x("add", "r26", "r26", -1), x("and", "r15", "r15", "r26"),
         x("and", "r16", "r16", "r26"),
-        # the slot that starts a row group in the next step (-1: none)
+        # 12-bit bitmask of slots that start a row group in the next step
         x("lshl", "r5", "r16", "r21"), ("m", ("mov", "dj0", "r5")), ("lda", ("lds", "r7", "p7", "dj0")),
-        x("movx", "r3", -1),
         # B: the last load of this step moves p1 to the other buffer
         ("m", ("mov", "m3", "r22")), x("sub", "r22", "r24", "r22"),
     ]
@@ -250,16 +262,29 @@ def step_ops(g, variant):
             first_read = 16 * (NPAIR * t - 1)
             if g - first_read in PUSH_AT:
                 put(b, "st", ("mcd", PUSH_AT.index(g - first_read)))
-    # r2: the control word of the first VMACs of slot t, zero-accumulator in the slot that starts.
+    # r2: the control word of the first VMACs of slot t, zero-accumulator when bit t of r7 is set.
     for t in range(SLOTS):
         if g == ROW * t - 14:
-            put(b, "x", ("add", "r3", "r3", 1))
+            put(b, "x", ("and", "r4", "r7", "r9"))
         if g == ROW * t - 12:
-            put(b, "x", ("eq", "r4", "r3", "r7"))
-        if g == ROW * t - 9:
             put(b, "x", ("or", "r2", "r4", "r0"))
+        if g == ROW * t - 9:
+            put(b, "x", ("lshl", "r7", "r7", "r8"))
     if g == 5:
         put(b, "x", ("movx", "r1", TRIPS))
+    # Multi-K single-context reload on step 0 (r15 == 0): reload PARAM_KC into r18
+    # and refresh r7 with the new command's TAB_INIT[0] >> 1 (slot 0 always starts
+    # on step 0, and slot 1 does not read r7 until g = 66).
+    if g == 4:
+        put(b, "lda", ("lds", "r4", "p7", 0))
+    if g == 6:
+        put(b, "x", ("eq", "r27", "r15", "r20"))
+    if g == 7:
+        put(b, "lda", ("lds", "r18", "p6", 4 * (ABI["PARAM_KC"] - ABI["TAB_CONV"])))
+    if g == 12:
+        put(b, "x", ("lshl", "r4", "r4", "r8"))
+    if g == 14:
+        put(b, "x", ("sel.nez", "r7", "r4", "r7", "r27"))
     if 16 <= g < T0 and (g - 16) % ROW == LOOP_DEC:
         put(b, "x", ("add", "r1", "r1", -1))
     if 16 <= g < T0 and (g - 16) % ROW == LOOP_JNZ:
@@ -277,11 +302,78 @@ def merge(*bundles):
     return out
 
 
+def conv_parts(variant):
+    """Split block K into (pre, slot_loop, post) so 1..3 consecutive slots can
+    convert in a single seam via `jnz r19, conv_loop` using the 3-buffer output
+    staging ring (0xe000, 0xe800, 0xf000) in window 3."""
+    locks = step_locks(variant, False)
+    rel = [op for op in locks if op[0] == "rel"]
+    after = [op for op in locks if op[0] == "acq"]
+
+    def make_at(buf):
+        def at(c):
+            while len(buf) <= c:
+                buf.append({})
+            return buf[c]
+        return at
+
+    # K_PRE: old step tail + releases + pair 59 store + MEM_LOCK gap before acq OUT_DONE.
+    pre = [dict(step_ops(T1 + c, variant)) for c in range(OLD)]
+    at_pre = make_at(pre)
+    for j, op in enumerate(rel):
+        put(at_pre(FIRST_LOCK + LOCK_GAP * j), "x", op)
+    st0 = FIRST_LOCK + LOCK_GAP * (len(rel) - 1) + LOCK_MEM
+    x59, y59 = ROT[(PAIRS - 1) % NPAIR]
+    for i in range(8):
+        put(at_pre(st0 + i), "st", ("vst", x59 if i < 4 else y59, i % 4, ("idx", 64 * i)))
+    at_pre(st0 + 7 + MEM_LOCK - 1)
+
+    # K_SLOT (conv_loop): acq OUT_DONE -> 40 quarters SRS into OUT ring slot ->
+    # rel OUT_READY -> jnz r19, conv_loop (+ 5 delay slots).
+    slot = []
+    at_slot = make_at(slot)
+    put(at_slot(0), "x", ("acq", "OUT_DONE"))
+    put(at_slot(1), "x", ("lshl", "r4", "r11", "r14"))
+    put(at_slot(3), "x", ("add", "r4", "r4", "r31"))
+    put(at_slot(5), "m", ("mov", "p5", "r4"))
+    ready = {(d, q): LOCK_MEM for d in range(3) for q in range(4)}
+    load, store = LOCK_MEM - 1, LOCK_MEM - 1
+    for i in range(40):
+        reg = min(ready, key=lambda r: (ready[r], r))
+        load = max(load + 1, ready[reg])
+        store = max(store + 1, load + LD_BM)
+        ready[reg] = store - 6
+        put(at_slot(load), "lda", ("vldbm", reg[0], reg[1], "p4", 64))
+        put(at_slot(store), "st", ("srs", reg[0], reg[1]))
+    # Advance output ring index r11 = (r11 + 1) % 3 and decrement r19 in free x slots.
+    put(at_slot(10), "x", ("add", "r11", "r11", 1))
+    put(at_slot(12), "x", ("eq", "r4", "r11", "r13"))
+    put(at_slot(14), "x", ("add", "r4", "r4", -1))
+    put(at_slot(16), "x", ("and", "r11", "r11", "r4"))
+    put(at_slot(18), "x", ("add", "r19", "r19", -1))
+    release = store + MEM_LOCK_SRS
+    put(at_slot(release), "x", ("rel", "OUT_READY"))
+    put(at_slot(release + 1), "x", ("jnz", "r19", "conv_loop"))
+    at_slot(release + 1 + JUMP_DELAY)
+
+    # K_POST: acquires for next step + LEAD loads.
+    post = []
+    at_post = make_at(post)
+    for j, op in enumerate(after):
+        put(at_post(LOCK_GAP * j), "x", op)
+    start = LOCK_GAP * (len(after) - 1) + LOCK_MEM
+    for i in range(LEAD):
+        at_post(start + i)
+        post[start + i] = merge(post[start + i], step_ops(i - LEAD, variant))
+    return pre, slot, post
+
+
 def seam_block(variant, conv, first=False):
-    """Block S (`conv` False), K (`conv` True) or F (`first`: the cycles before the first step): the last OLD
-    cycles of a step, the step boundary's lock requests, for K one slot through SRS into the staging area, then
-    the first LEAD cycles of the next step. The lock requests are LOCK_GAP apart with no memory access in the
-    MEM_LOCK cycles before and the LOCK_MEM cycles after each (the VMACs of the step's end go on meanwhile)."""
+    """Block S (`conv` False), K (`conv` True, single-slot concatenation of
+    conv_parts) or F (`first`: the cycles before the first step)."""
+    if conv:
+        pre, slot, post = conv_parts(variant)
+        return pre + slot + post
     k = [] if first else [dict(step_ops(T1 + c, variant)) for c in range(OLD)]
 
     def at(c):
@@ -290,36 +382,10 @@ def seam_block(variant, conv, first=False):
         return k[c]
 
     locks = step_locks(variant, first)
-    if conv:      # the conversion's group must leave before an acquire of the next step can block (else the
-        rel = [op for op in locks if op[0] == "rel"]     # last group of a command waits for the next command)
-        locks, after = rel + [("acq", "OUT_DONE")], [op for op in locks if op[0] == "acq"]
     pos = [(0 if first else FIRST_LOCK) + LOCK_GAP * j for j in range(len(locks))]
     for c, op in zip(pos, locks):
         put(at(c), "x", op)
     start = pos[-1] + LOCK_MEM                           # first memory access after the window
-    if conv:
-        put(at(pos[-1] + 1), "x", ("movxm", "p5", OUT_BASE))
-        # The step's pair 59 (dm3 X, dm4 Y) is stored first, at [p3, #imm] (block P stores it again): the slot
-        # converted may be slot 11. Then quarter i of the slot is loaded (in cycles without a C store: they may
-        # share a window) into a free quarter of dm0..dm2 and stored through SRS LD_BM or more cycles later; a load
-        # into a quarter may issue 6 cycles before its last read (it writes at stage 7).
-        x59, y59 = ROT[(PAIRS - 1) % NPAIR]
-        for i in range(8):
-            put(at(start + i), "st", ("vst", x59 if i < 4 else y59, i % 4, ("idx", 64 * i)))
-        ready = {(d, q): start + 8 for d in range(3) for q in range(4)}
-        load, store = start + 7, start + 7
-        for i in range(40):
-            reg = min(ready, key=lambda r: (ready[r], r))
-            load = max(load + 1, ready[reg])
-            store = max(store + 1, load + LD_BM)
-            ready[reg] = store - 6
-            put(at(load), "lda", ("vldbm", reg[0], reg[1], "p4", 64))
-            put(at(store), "st", ("srs", reg[0], reg[1]))
-        release = store + MEM_LOCK_SRS
-        put(at(release), "x", ("rel", "OUT_READY"))
-        for j, op in enumerate(after):
-            put(at(release + LOCK_GAP * (j + 1)), "x", op)
-        start = release + LOCK_GAP * len(after) + LOCK_MEM
     for i in range(LEAD):
         at(start + i)
         k[start + i] = merge(k[start + i], step_ops(i - LEAD, variant))
@@ -335,12 +401,13 @@ def setup(variant):
            x("movxm", "m1", 64 - B_BYTES), x("movxm", "m2", 64 - C_BYTES),
            x("movxm", "r22", B_SWAP[0]),
            x("movxm", "r24", B_SWAP[0] + B_SWAP[1]),
-           ("lda", ("lds", "r17", "p4", 4 * ABI["PARAM_STEPS"])), ("lda", ("lds", "r5", "p4", 4 * ABI["PARAM_SHIFT"])),
-           ("lda", ("lds", "r18", "p4", 4 * ABI["PARAM_KC"])), ("lda", ("lds", "r7", "p7", 0)),
-           x("movx", "r0", CONF), x("movx", "r8", -1), x("movx", "r9", 1), x("movx", "r14", 4),
+           x("movxm", "r31", OUT_BASE),
+           ("lda", ("lds", "r18", "p4", 4 * ABI["PARAM_KC"])), x("movx", "r7", 1),
+           x("movx", "r0", CONF), x("movx", "r3", 3), x("movx", "r8", -1), x("movx", "r9", 1),
+           x("movx", "r11", 0), x("movx", "r12", 0), x("movx", "r13", ABI["OUT_RING"]), x("movx", "r14", 11),
            x("movx", "r15", 0), x("movx", "r16", 0), x("movx", "r19", 0), x("movx", "r20", 0), x("movx", "r21", 2),
-           x("movx", "r3", -1), x("movx", "r6", 9),
-           ("m", ("mov", "s0", "r5")), ("m", ("mov", "crsat", "r9")), ("m", ("mov", "crrnd", "r6")),
+           x("movx", "r6", 9),
+           ("m", ("mov", "crsat", "r9")), ("m", ("mov", "crrnd", "r6")),
            ("m", ("mov", "crscden", "r9")), ("m", ("mov", "crmcden", "r9"))]
     if variant in A_VIEW:
         ops += [x("movx", "r25", 0), x("movx", "r28", ABI["A_RING"]), x("movx", "r29", 12),
@@ -369,14 +436,22 @@ def program(variant):
     assert all(t == trips[0] for t in trips), "the loop body is not the same in every trip"
     block("body", trips[0])
     block("tail", [step_ops(g, variant) for g in range(T0, T1)], ("jz", "r19", "seam"))
-    block("conv", seam_block(variant, True), ("j", "peel"))
+    pre, slot, post = conv_parts(variant)
+    block("conv", pre)
+    block("conv_loop", slot)
+    block("conv_post", post, ("j", "peel"))
     del labels["peel_first"]
     return code, labels
 
 
 def k_extra(variant):
-    """Cycles a conversion adds to a step boundary."""
+    """Cycles a single-slot conversion adds to a step boundary."""
     return len(seam_block(variant, True)) - len(seam_block(variant, False))
+
+
+def k_slot_cycles(variant):
+    """Cycles added by each extra slot converted in the same seam (K < 1536)."""
+    return len(conv_parts(variant)[1])
 
 
 def step_period(variant):
@@ -403,6 +478,8 @@ def text_x(op, labels, name):
         return f"movx {op[1]}, #{op[2]}", False
     if kind in ("acq", "rel"):
         return f"{kind} {fmt_id(op[1])}, {op[2]}", False
+    if kind == "sel.nez":
+        return f"sel.nez {op[1]}, {op[2]}, {op[3]}, {op[4]}", False
     return f"{kind} {op[1]}, {op[2]}, {fmt_id(op[3])}", False
 
 
@@ -635,11 +712,15 @@ class Core:
                 jump = self.labels[x[2]] if self.get(x[1]) == 0 else None
             elif kind == "jnz":
                 jump = self.labels[x[2]] if self.get(x[1]) != 0 else None
+            elif kind == "sel.nez":
+                self.set(x[1], self.get(x[2]) if self.get(x[4]) != 0 else self.get(x[3]), self.alu_latency)
             else:
                 p, q = self.get(x[2]), self.value(x[3])
                 r = {"add": lambda: wrap32(p + q), "eq": lambda: int(p == q), "ne": lambda: int(p != q),
-                     "geu": lambda: int(p % 2**32 >= q % 2**32), "and": lambda: p & q, "or": lambda: p | q,
-                     "xor": lambda: p ^ q, "lshl": lambda: wrap32(p << q), "sub": lambda: wrap32(p - q)}[kind]()
+                     "geu": lambda: int(p % 2**32 >= q % 2**32), "ltu": lambda: int(p % 2**32 < q % 2**32),
+                     "and": lambda: p & q, "or": lambda: p | q, "xor": lambda: p ^ q,
+                     "lshl": lambda: wrap32((p << q) if q >= 0 else ((p % 2**32) >> (-q))),
+                     "sub": lambda: wrap32(p - q)}[kind]()
                 self.set(x[1], r, self.alu_latency)
         if m:
             self.set("lc" if m[0] == "lc" else m[1], self.get(m[1] if m[0] == "lc" else m[2]), self.alu_latency)
@@ -660,33 +741,49 @@ class Core:
 class Env:
     """One worker's surroundings for the check: memories, the DMAs as lock-driven refills, the cascade."""
 
-    def __init__(self, variant, commands, kc, shift, rng):
-        self.variant, self.kc, self.shift = variant, kc, shift
+    def __init__(self, variant, commands, rng):
+        self.variant = variant
         self.mem = {DM: rng.integers(0, 256, 0x10000, dtype=np.uint8)}
         if variant in A_VIEW:
             self.mem[A_VIEW[variant]] = rng.integers(0, 256, 0x10000, dtype=np.uint8)
-        self.commands = commands                              # list of (steps, a, b): arrays [steps, 6144], [steps, 5120]
+        self.commands = commands                              # list of (steps, shift, kc, ngroups, a, b)
+        # PDI writes all-zero PARAM (steps, shift, kc, groups, TAB_CONV, TAB_INIT);
+        # each command's txn_lean writes them right before shim DMAs deliver that
+        # command's first B chunk.
         words = np.zeros(ABI["PARAM_WORDS"], "<i4")
-        words[ABI["PARAM_STEPS"]], words[ABI["PARAM_SHIFT"]], words[ABI["PARAM_KC"]] = commands[0][0], shift, kc
-        words[ABI["TAB_INIT"]:ABI["TAB_INIT"] + kc] = -1
-        for j in range(SLOTS):
-            words[ABI["TAB_CONV"] + slot_offset(j, kc)] = C_BASE + j * SLOT_BYTES
-            words[ABI["TAB_INIT"] + slot_offset(j, kc)] = j
         self.mem[DM][ABI["PARAM_OFFSET"]:ABI["PARAM_OFFSET"] + 4 * len(words)] = words.view(np.uint8)
-        self.lock = {OWN + LOCK_OWN_IDS["OUT_DONE"]: 1}
+        self.lock = {OWN + LOCK_OWN_IDS["OUT_DONE"]: ABI["OUT_RING"]}
+        self.out_idx = 0
         self.b_held, self.a_held, self.b_new, self.a_new = [], [], None, None
         self.b_fills = self.a_fills = 0                       # steps handed to the core so far
         self.b_owner = [None, None]                           # cycle of the second acquire while the core holds it
         self.b_last = [-100, -100]
         self.a_owner, self.a_last = [None] * 3, [-100] * 3
         self.total = sum(c[0] for c in commands)
-        self.stream_a = np.concatenate([c[1].reshape(-1, 64) for c in commands])
+        self.stream_a = np.concatenate([c[4].reshape(-1, 64) for c in commands])
         self.popped = self.pushed = 0
         self.groups = []
 
+    def _write_cmd_params(self, steps, shift, kc, ngroups):
+        words = np.zeros(ABI["PARAM_WORDS"], "<i4")
+        words[ABI["PARAM_STEPS"]] = steps
+        words[ABI["PARAM_SHIFT"]] = shift
+        words[ABI["PARAM_KC"]] = kc
+        words[ABI["PARAM_GROUPS"]] = ngroups
+        for j in range(SLOTS):
+            p = slot_offset(j, kc)
+            words[ABI["TAB_INIT"] + p] |= 1 << j
+            if words[ABI["TAB_CONV"] + p] == 0:
+                words[ABI["TAB_CONV"] + p] = (C_BASE + j * SLOT_BYTES) | 1
+            else:
+                words[ABI["TAB_CONV"] + p] += 1
+        self.mem[DM][ABI["PARAM_OFFSET"]:ABI["PARAM_OFFSET"] + 4 * len(words)] = words.view(np.uint8)
+
     def data(self, index, which):
-        for steps, a, b in self.commands:
+        for steps, shift, kc, ngroups, a, b in self.commands:
             if index < steps:
+                if index == 0 and which == 1:
+                    self._write_cmd_params(steps, shift, kc, ngroups)
                 return (a, b)[which][index]
             index -= steps
         raise Stop()
@@ -709,8 +806,8 @@ class Env:
                     self.b_held.append(self.b_new)
                 return
             if own == LOCK_OWN_IDS["OUT_DONE"]:
-                assert self.lock[lock] == 1, "conversion before the previous group left"
-                self.lock[lock] = 0
+                assert self.lock[lock] >= 1, "conversion before the previous group left"
+                self.lock[lock] -= 1
                 return
             raise AssertionError(f"acquire of own lock {own}")
         a = lock - A_LOCK[self.variant]
@@ -740,9 +837,11 @@ class Env:
                     self.b_owner[b] = None
                 return
             if own == LOCK_OWN_IDS["OUT_READY"]:
-                out = self.mem[DM][OUT_BASE - DM:OUT_BASE - DM + ABI["OUT_BYTES"]]
+                off = OUT_BASE - DM + self.out_idx * ABI["OUT_STRIDE"]
+                out = self.mem[DM][off:off + ABI["OUT_BYTES"]]
                 self.groups.append(out.view("<i2").copy())
-                self.lock[OWN + LOCK_OWN_IDS["OUT_DONE"]] = 1
+                self.out_idx = (self.out_idx + 1) % ABI["OUT_RING"]
+                self.lock[OWN + LOCK_OWN_IDS["OUT_DONE"]] += 1
                 return
             raise AssertionError(f"release of own lock {own}")
         a = lock - A_LOCK[self.variant]
@@ -773,7 +872,9 @@ class Env:
     def write(self, address, data, t):
         off = address - DM
         c0 = C_BASE - DM
-        assert c0 <= off < c0 + SLOTS * SLOT_BYTES or OUT_BASE - DM <= off < OUT_BASE - DM + ABI["OUT_BYTES"], \
+        out0 = OUT_BASE - DM
+        out_end = out0 + (ABI["OUT_RING"] - 1) * ABI["OUT_STRIDE"] + ABI["OUT_BYTES"]
+        assert c0 <= off < c0 + SLOTS * SLOT_BYTES or out0 <= off < out_end, \
             f"store outside the C slots and the staging area ({address:#x})"
         self.mem[DM][off:off + len(data)] = data
 
@@ -794,17 +895,19 @@ def command_steps(groups, kc):
     return kc * (last // SLOTS) + slot_offset(last % SLOTS, kc) + kc
 
 
-def reference(commands, kc, shift):
+def reference(commands):
     """The int16 groups in the order a worker hands them out."""
     out = []
-    for steps, a, b in commands:
+    for steps, shift, kc, ngroups, a, b in commands:
         acc = np.zeros((SLOTS, 8, ABI["TN"]), np.int64)
+        emitted = 0
         for n in range(steps + 1):
             for j in range(SLOTS):
                 if n % kc == slot_offset(j, kc):
-                    if n >= kc:
+                    if n >= kc and emitted < ngroups:
                         v = np.clip((acc[j] + ((1 << shift) >> 1)) >> shift, -32768, 32767)
                         out.append(v.reshape(8, NPAIR * 2, 8).transpose(1, 0, 2).reshape(-1).astype(np.int16))
+                        emitted += 1
                     acc[j] = 0
             if n == steps:
                 break
@@ -815,29 +918,44 @@ def reference(commands, kc, shift):
     return out
 
 
-def check(variant, alu_latency=1, load_latency=LD_S, kc=24, groups=(17, 17), shift=3, seed=0):
+def check(variant, alu_latency=1, load_latency=LD_S, kcs=(24, 24, 24), groups=(17, 1, 25), shifts=(3, 5, 2), seed=0):
+    if isinstance(kcs, int):
+        kcs = (kcs,) * len(groups)
     rng = np.random.default_rng(seed)
     commands = []
-    for g in groups:
+    for kc, g, sh in zip(kcs, groups, shifts):
         steps = command_steps(g, kc)
-        commands.append((steps, rng.integers(0, 256, (steps, ABI["A_STEP_BYTES"]), dtype=np.uint8),
+        commands.append((steps, sh, kc, g, rng.integers(0, 256, (steps, ABI["A_STEP_BYTES"]), dtype=np.uint8),
                          rng.integers(0, 256, (steps, B_BYTES), dtype=np.uint8)))
-    env = Env(variant, commands, kc, shift, rng)
+    env = Env(variant, commands, rng)
     core = Core(variant, env, alu_latency, load_latency)
     try:
         while True:
             core.step()
     except Stop:
         pass
-    want = reference(commands, kc, shift)
-    assert len(env.groups) == len(want) == sum(groups), f"{variant}: {len(env.groups)} groups, {len(want)} expected"
+    want = reference(commands)
+    assert len(env.groups) == len(want) == sum(groups), f"{variant} kcs={kcs}: {len(env.groups)} groups, {len(want)} expected"
     for i, (got, ref) in enumerate(zip(env.groups, want)):
-        assert np.array_equal(got, ref), f"{variant}: group {i} differs from the reference"
+        assert np.array_equal(got, ref), f"{variant} kcs={kcs}: group {i} differs from the reference"
     assert core.steps == env.total, (core.steps, env.total)
     if variant != "tail":
         assert env.pushed == env.total * SLOTS * KB, f"{variant}: {env.pushed} blocks passed on"
     assert core.same_window == 0, f"{variant}: {core.same_window} cycles with two accesses to one window"
-    ideal = env.total * step_period(variant) + sum(groups) * k_extra(variant)
+    # Ideal cycles: each step boundary with >=1 conversion adds k_extra(v) for the
+    # first slot and k_slot_cycles(v) for each additional slot converted in that seam.
+    conv_seams = 0
+    for steps, _sh, kc, ngroups, _a, _b in commands:
+        rem = ngroups
+        for n in range(kc, steps + 1):
+            p = n % kc
+            cnt = sum(1 for j in range(SLOTS) if slot_offset(j, kc) == p)
+            take = min(cnt, rem)
+            if take > 0:
+                conv_seams += 1
+                rem -= take
+    extra_slots = sum(groups) - conv_seams
+    ideal = env.total * step_period(variant) + conv_seams * k_extra(variant) + extra_slots * k_slot_cycles(variant)
     return core.t, ideal, len(core.code)
 
 
@@ -863,6 +981,7 @@ def sched_header():
                   f"#define CHAIN_STEP_PERIOD_{up} {step_period(v)}    /* first VMAC to first VMAC, no conversion */",
                   f"#define CHAIN_SEAM_CYCLES_{up} {len(sb)}",
                   f"#define CHAIN_CONV_CYCLES_{up} {k_extra(v)}       /* added to a step boundary by a finished row group */",
+                  f"#define CHAIN_CONV_SLOT_CYCLES_{up} {k_slot_cycles(v)}  /* added by each extra slot in the same seam */",
                   f"#define CHAIN_CONV_ACQUIRE_{up} {where(kb, lock('acq', 'OUT_DONE'))[0] - len(kb) + LEAD}"
                   "      /* OUT_DONE, relative to the next step's first VMAC minus the conversion */",
                   f"#define CHAIN_CONV_RELEASE_{up} {where(kb, lock('rel', 'OUT_READY'))[0] - len(kb) + LEAD}     /* OUT_READY */"]
@@ -944,6 +1063,22 @@ def model_events(variant):
                 srs += 1
         return out
 
+    def part_events(bundles, old_prefix=False, new_suffix=False):
+        out, srs = [], 0
+        new0 = len(bundles) - LEAD if new_suffix else len(bundles)
+        for c, b in enumerate(bundles):
+            if old_prefix and c < OLD:
+                out += [(c, e, a) for e, a in of(T1 + c, step_ops(T1 + c, variant), "old")]
+            if c >= new0:
+                out += [(c, e, a) for e, a in of(c - new0 - LEAD, step_ops(c - new0 - LEAD, variant), "new")]
+            x = b.get("x")
+            if x and (x[0], x[1]) in LOCK_KIND:
+                out.append((c, LOCK_KIND[(x[0], x[1])], 0))
+            if b.get("st", ("",))[0] == "srs":
+                out.append((c, "SRS", srs))
+                srs += 1
+        return out
+
     blocks = {"E": (len(setup(variant)), [])}
     f = seam_block(variant, False, first=True)
     blocks["F"] = (len(f), seam_events(f, True))
@@ -955,6 +1090,10 @@ def model_events(variant):
     blocks["S"] = (len(sb), seam_events(sb, False))
     kb = seam_block(variant, True)
     blocks["K"] = (len(kb), seam_events(kb, False))
+    kpre, kslot, kpost = conv_parts(variant)
+    blocks["K_PRE"] = (len(kpre), part_events(kpre, old_prefix=True))
+    blocks["K_SLOT"] = (len(kslot), part_events(kslot))
+    blocks["K_POST"] = (len(kpost), part_events(kpost, new_suffix=True))
     # Runs of B loads become one event with the run length.
     for name, (length, evs) in blocks.items():
         out = []
@@ -1006,10 +1145,12 @@ def main():
     args = parser.parse_args()
     for v in VARIANTS:
         for alu, load in ((1, LD_S),) if args.quick else ((1, LD_S), (2, LD_S + 1)):
-            cycles, ideal, bundles = check(v, alu, load)
-            print(f"{v:6}: {bundles} bundles; {cycles} cycles for {ideal} of steps and conversions "
-                  f"(scalar latency {alu}, scalar load {load}); step {STEP} cycles = 512.0 multiply-accumulates "
-                  f"per cycle, conversion {k_extra(v)} cycles per row group", file=sys.stderr)
+            for kcs in ((24, 12, 8),) if args.quick else (8, 10, 12, 14, 16, 24, (40, 12, 8), (8, 44, 16)):
+                cycles, ideal, bundles = check(v, alu, load, kcs=kcs)
+                if kcs in (24, (24, 12, 8)):
+                    print(f"{v:6}: {bundles} bundles; {cycles} cycles for {ideal} of steps and conversions "
+                          f"(scalar latency {alu}, scalar load {load}); step {STEP} cycles = 512.0 multiply-accumulates "
+                          f"per cycle, conversion {k_extra(v)} cycles (+{k_slot_cycles(v)}/extra slot)", file=sys.stderr)
     if args.output and not args.check:
         for v in VARIANTS:
             with open(os.path.join(args.output, f"gemm_chain_{v}.S"), "w") as f:

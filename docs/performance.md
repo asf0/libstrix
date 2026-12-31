@@ -15,168 +15,209 @@ and vLLM versions.
 
 ## Setup and method
 
-- **Base image:** vLLM 0.35 (`strix-vllm` fork `d8f4f920b9` on upstream main `2414464a76`; prior roster sweeps on `3ffc4c0b67`),
-  torch 2.14.0+rocm10.1.0, HIP 7.16.
+- **Base image:** vLLM 0.35 (`strix-vllm` fork `c1a571ff80` + `libstrix` post-rebase
+  sweep `profiles/refresh-2026-12-27/`), torch 2.14.0+rocm10.1.0, HIP 7.16.
 - **Depth (`bench/model/profile_model.py`):** 1 request per depth in a fresh
   engine (random tokens, 128 decode steps, `--max-num-seqs 1`, prefix caching
-  off, 8,192-tok chunks or 16,384 on Qwen4/Flash-Next; 2k/32k take faster of 2).
-  Batched decode (`b=16 @ 8k`) runs 16 concurrent 8,192-tok prompts with 128
-  decode steps (no draft).
-- **Served (`bench/container/spec_equiv.py`):** shipped recipes (`GPU_UTIL=0.80`),
-  8 coding prompts x 256 tokens greedy (1, 4, 8 concurrent requests);
-  `spec_speed.py` runs 16 prompts (plus `--thinking` at 512 tokens); `ttft.py`
-  measures served prefill TTFT (`max_tokens=1`).
-- **Quality (`bench/model/kld_check.py`, `bench/container/gsm8k.py`):** 512-tok
-  wikitext tail mean KLD over top-20 logprobs and paired greedy GSM8K (`n = 250`
-  or `1,319`, McNemar test).
+  off, `GPU_UTIL=0.80` or `0.75` on 125B disk-PLE models, 8,192-tok chunks or
+  16,384 on Qwen4/Agent-Venus/Flash-Next; 2k/32k take faster of 2; Bolt-E4B 64k
+  depth is `64,512` to fit `MAX_MODEL_LEN=65536`). Batched decode (`b=16 @ 8k`)
+  runs 16 concurrent 8,192-tok prompts with 128 decode steps (no draft).
+- **Served (`bench/container/spec_speed.py`, `spec_equiv.py`):** shipped recipes
+  (`GPU_UTIL=0.80`), 16 fixed chat prompts × 256 tokens greedy (1, 4, 8
+  concurrent requests), paired back-to-back without draft (`MTP=0` or
+  `nospec/`) vs with each recipe's default speculator; `spec_equiv.py` verifies
+  greedy token equivalence on 8 coding prompts.
+- **NPU A/B (`profile_model.py`, `profiles/refresh-2026-12-27/npu_ab/`):** paired
+  `STRIX_DISABLE=npu` vs auto-NPU on (`STRIX_ENABLE=npu` for opt-in Flint v1.1)
+  at 2,048 and 8,192 tokens on the same image.
+- **Quality (`bench/model/kld_check.py`, `profiles/kld/gsq_eval/eval_bos_and_speed.py`,
+  `eval_gsm8k_offline.py`, `bench/container/gsm8k.py`):** 512-tok wikitext tail
+  mean KLD over top-20 logprobs and paired greedy GSM8K (`n = 250` or `1,319`,
+  McNemar test).
 - **Stock:** `STRIX_DISABLE=all` (or upstream `899a1689e2` where noted).
 
 ## Summary (with speculative decoding)
 
-Shipped defaults (`GPU_UTIL=0.80`, XDNA2 NPU prefill auto-enabled on all 20
-NPU-capable recipes: Qwen4-35B-A3B, NemoChonk-Nano-95B, Muse-Glimmer-1.5-30B,
-Qwen3.6, Qwen3.8-Flash-Next AWQ, Qwen3.8-27B, and Raon-1-mini), tok/s. Served
-decode uses `spec_equiv.py` (with drafter on); prefill is from
-`profile_model.py`:
+Shipped defaults across all 39 speculating recipes (`GPU_UTIL=0.80`, XDNA2 NPU
+prefill auto-enabled on all 41 active auto-NPU recipes; tok/s). Served decode
+uses `spec_speed.py --concurrency 4,8`; prefill is from `profile_model.py`:
 
 | model | served decode w/ draft (1 / 4 / 8) | draft gain (1 / 8) | prefill 2k / 32k / 64k |
 | --- | --- | --- | --- |
-| Qwen4-35B-A3B | **53.7 / 91.3 / 110.6** | 1.46× / 1.29× | 3,084 / 4,219 / 3,825 |
-| Qwen4-35B-A3B FP8 | **80.4 / 152.5 / 184.7** | 1.51× / 1.33× | 3,651 / 4,280 / 3,870 |
-| Qwen4-35B-A3B Strix-W8 | **78.2 / 143.1 / 176.3** | 1.52× / 1.27× | 3,380 / 4,054 / 3,710 |
-| Qwen4-35B-A3B Strix-W4-G16 | **85.4 / 157.8 / 199.1** | 1.56× / 1.22× | 3,525 / 4,154 / 3,768 |
-| Qwen4-35B-A3B Strix-Mixed16 | **82.5 / 157.3 / 194.1** | 1.55× / 1.28× | 3,501 / 4,141 / 3,759 |
-| NemoChonk-Nano-95B | **47.8 / 106.9 / 134.7** | 1.37× / 1.07× | 2,612 / 3,034 / 2,929 |
-| NemoChonk-Nano-95B Strix-W8 | **47.5 / 106.0 / 126.3** | 1.37× / 1.05× | 2,560 / 3,015 / 2,918 |
-| NemoChonk-Nano-95B Strix-W4 | **56.7 / 122.0 / 139.6** | 1.20× / 1.08× | 2,632 / 3,060 / 2,959 |
-| NemoChonk-Nano-95B GSQ-W5 | **52.2 / 105.0 / 134.2** | 1.26× / 1.00× | 2,501 / 2,989 / 2,813 |
-| Muse-Glimmer-1.5-30B | **25.7 / 88.1 / 113.7** | 3.02× / 1.80× | 930 / 854 / 785 |
-| Muse-Glimmer-1.5-30B INT4 | **44.6 / 139.6 / 155.4** | 2.90× / 1.39× | 912 / 882 / 810 |
-| Muse-Glimmer-1.5-30B GSQ-W5 | **29.5 / 92.9 / 109.3** | 3.14× / 1.50× | 869 / 869 / 798 |
-| gemma-4-26B-A4B | **62.6 / 132.7 / 166.3** | 1.68× / 1.83× | 4,055 / 3,282 / 2,459 |
-| gemma-4-26B-A4B AWQ | **107.6 / 269.6 / 343.8** | 1.75× / 1.73× | 4,032 / 3,117 / 2,376 |
-| gemma-4-26B-A4B FP8 | **92.5 / 222.3 / 266.6** | 1.93× / 1.72× | 3,992 / 3,107 / 2,384 |
-| gemma-4-31B | **16.0 / 56.5 / 73.8** | 3.27× / 2.22× | 643 / 512 / 424 |
-| gemma-4-31B FP8 | **22.9 / 70.2 / 95.4** | 3.09× / 2.00× | 554 / 488 / 408 |
-| gemma-4-31B QAT W4A16 | **26.6 / 86.3 / 127.7** | 2.16× / 1.72× | 561 / 462 / 390 |
-| Qwen3.6-35B-A3B | **70.0 / 140.6 / 146.5** | 1.47× / 1.45× | 3,992 / 3,709 / 2,799 |
-| Qwen3.6-35B-A3B FP8 | **103.0 / 228.7 / 222.9** | 1.66× / 1.40× | 4,080 / 3,539 / 2,690 |
-| MiniCPM-V-4.7 FP8 | **107.0 / 227.8 / 230.3** | 1.70× / 1.37× | 4,339 / 3,652 / 2,782 |
-| Qwen3.8-Flash-Next AWQ | **51.1 / 101.9 / 107.2** | 1.69× / 1.54× | 1,519 / 1,652 / 1,587 |
-| Qwen3.8-27B | **18.4 / 68.2 / 93.2** | 4.00× / 2.80× | 798 / 685 / 601 |
-| Qwen3.8-27B INT8 | **30.8 / 112.2 / 142.8** | 3.54× / 2.46× | 720 / 627 / 555 |
-| Qwen3.8-27B AWQ INT4 | **51.0 / 177.0 / 180.8** | 3.13× / 1.83× | 698 / 614 / 545 |
-| Qwen3.8-27B FP8 | **28.6 / 106.7 / 142.1** | 3.21× / 2.81× | 683 / 652 / 575 |
-| Raon-1-mini | **68.3 / 142.5 / 158.8** | 1.44× / 1.26× | 4,339 / 3,368 / 2,542 |
-| Inkling 2 Mini | **72.1 / 172.5 / 187.8** | 1.49× / 1.46× | 2,702 / 2,475 / 2,200 |
-| LFM2.5-24B-A2B FP8 | **90.6 / 187.9 / 226.0** | 1.35× / 1.40× | 5,802 / 5,029 / 3,989 |
-| Flint FP8 | **83.5 / 156.9 / 195.0** | 1.25× / 1.10× | 4,741 / 3,610 / 2,570 |
-| Muse-Glimmer-30B FP8 | **26.5 / 81.3 / 89.6** | 2.98× / 1.64× | 708 / 704 / 654 |
+| Qwen4-35B-A3B | **52.5 / 84.8 / 106.8** | 1.38× / 1.25× | 3,057 / 4,089 / 3,816 |
+| Qwen4-35B-A3B FP8 | **81.8 / 142.9 / 185.4** | 1.52× / 1.32× | 3,638 / 4,135 / 3,829 |
+| Qwen4-35B-A3B GSQ-W4A16 | **78.9 / 147.4 / 190.7** | 1.50× / 1.30× | 3,501 / 4,026 / 3,731 |
+| Qwen4-35B-A3B Strix-Mix-H128 | **85.4 / 159.9 / 199.9** | 1.56× / 1.23× | 3,454 / 4,074 / 3,774 |
+| Agent-Venus-35B-A3B GSQ-W4A16 | **69.7 / 131.3 / 171.6** | 1.33× / 1.24× | 3,454 / 3,978 / 3,666 |
+| Agent-Venus-35B-A3B Strix-Mix-H128 | **75.9 / 143.3 / 188.5** | 1.39× / 1.23× | 3,430 / 4,040 / 3,710 |
+| Agent-Venus-125B-A6B GSQ-W4A16 | **32.1 / 50.7 / 61.6** | 1.38× / 1.28× | 1,428 / 1,813 / 1,734 |
+| Agent-Venus-125B-A6B Strix-Mix-H128 | **39.8 / 71.3 / 85.0** | 1.37× / 1.19× | 1,578 / 1,887 / 1,799 |
+| NemoChonk-Nano-95B | **50.8 / 106.7 / 128.5** | 1.38× / 1.00× | 2,749 / 3,262 / 3,141 |
+| NemoChonk-Nano-95B Strix-W5 | **57.4 / 112.4 / 138.6** | 1.30× / 1.01× | 2,749 / 3,225 / 3,054 |
+| Muse-Glimmer-1.5-30B | **24.9 / 76.8 / 112.6** | 2.90× / 1.77× | 981 / 877 / 805 |
+| Muse-Glimmer-1.5-30B GSQ-W4A16 | **35.8 / 97.8 / 143.4** | 2.71× / 1.52× | 961 / 907 / 830 |
+| Muse-Glimmer-1.5-30B Strix-W5 | **27.8 / 79.2 / 113.4** | 2.93× / 1.57× | 980 / 959 / 874 |
+| gemma-4-26B-A4B | **62.7 / 126.1 / 179.1** | 1.66× / 1.99× | 4,414 / 3,624 / 2,725 |
+| gemma-4-26B-A4B FP8 | **92.4 / 199.0 / 294.1** | 1.86× / 1.91× | 4,592 / 3,484 / 2,667 |
+| gemma-4-26B-A4B GSQ-W4A16 | **93.0 / 207.6 / 285.5** | 1.90× / 1.78× | 4,055 / 3,188 / 2,473 |
+| gemma-4-31B | **16.4 / 52.7 / 81.5** | 3.35× / 2.38× | 726 / 566 / 462 |
+| gemma-4-31B FP8 | **23.7 / 70.5 / 103.4** | 3.20× / 2.08× | 694 / 595 / 491 |
+| gemma-4-31B GSQ-W4A16 | **33.6 / 104.0 / 147.4** | 3.03× / 2.10× | 701 / 597 / 492 |
+| gemma-4-31B Strix-Mix-H128 | **31.3 / 91.7 / 135.4** | 3.07× / 2.09× | 744 / 628 / 514 |
+| Qwen3.6-35B-A3B | **71.4 / 118.6 / 134.7** | 1.48× / 1.34× | 4,104 / 3,930 / 2,928 |
+| Qwen3.6-35B-A3B FP8 | **103.7 / 173.9 / 218.6** | 1.63× / 1.38× | 4,423 / 4,075 / 3,032 |
+| Qwen3.6-35B-A3B GSQ-W4A16 | **107.9 / 197.9 / 244.5** | 1.72× / 1.50× | 4,284 / 4,035 / 2,954 |
+| Qwen3.6-35B-A3B Strix-Mix-H128 | **122.0 / 212.1 / 254.1** | 1.86× / 1.35× | 4,240 / 4,002 / 2,966 |
+| MiniCPM-V-4.7-35B FP8 | **98.9 / 175.9 / 220.9** | 1.50× / 1.33× | 4,654 / 4,138 / 3,009 |
+| MiniCPM-V-4.7-35B GSQ-W4A16 | **98.6 / 185.3 / 220.3** | 1.54× / 1.23× | 4,312 / 4,013 / 2,952 |
+| MiniCPM-V-4.7-35B Strix-Mix-H128 | **114.9 / 209.5 / 244.7** | 1.71× / 1.21× | 4,258 / 4,030 / 2,972 |
+| Qwen3.8-Flash-Next GSQ-W4A16 | **51.9 / 87.7 / 105.3** | 1.79× / 1.30× | 1,705 / 2,051 / 1,974 |
+| Qwen3.8-27B | **18.1 / 54.4 / 85.5** | 3.93× / 2.57× | 794 / 759 / 656 |
+| Qwen3.8-27B FP8 | **28.1 / 92.7 / 123.1** | 3.19× / 2.43× | 513 / 683 / 599 |
+| Qwen3.8-27B GSQ-W4A16 | **45.1 / 121.0 / 146.9** | 3.32× / 1.80× | 810 / 803 / 685 |
+| Qwen3.8-27B Strix-W5-H128 | **38.1 / 105.3 / 124.3** | 3.43× / 1.80× | 834 / 817 / 695 |
+| Qwen3.8-27B Strix-Mix-H128 | **40.8 / 113.3 / 129.6** | 3.29× / 1.70× | 839 / 817 / 695 |
+| Raon-1-mini | **63.9 / 118.2 / 160.9** | 1.51× / 1.32× | 4,312 / 3,380 / 2,537 |
+| Raon-1-mini GSQ-W4A16 | **82.5 / 161.6 / 199.4** | 1.47× / 1.18× | 4,000 / 3,318 / 2,500 |
+| Inkling 2 Mini | **63.8 / 133.0 / 163.6** | 1.50× / 1.34× | 2,829 / 2,500 / 2,221 |
+| LFM2.5-24B-A2B FP8 | **88.1 / 152.2 / 223.1** | 1.27× / 1.36× | 5,785 / 5,363 / 4,240 |
+| LFM2.5-24B-A2B GSQ-W4A16 | **69.4 / 120.5 / 167.6** | 1.17× / 1.25× | 4,752 / 4,725 / 3,827 |
+| Flint v1.1 GSQ-W4A16 | **54.3 / 121.3 / 181.7** | 1.08× / 1.29× | 4,039 / 3,455 / 2,502 |
 
-*No-draft-only recipes (`Nemotron-3.5-Bolt-E4B` and `LFM2.5-24B-A2B`) are listed in [Speed by depth (no draft)](#speed-by-depth-no-draft).*
+*No-draft-only recipes (`Nemotron-3.5-Bolt-E4B`, `Nemotron-3.5-Bolt-E4B GSQ-W8`, `Nemotron-Labs-Cascade-3-30B-A3B`, and `LFM2.5-24B-A2B`) are listed in [Speed by depth (no draft)](#speed-by-depth-no-draft) (served `spec_speed.py` at `n = 1 / 4 / 8`: `Bolt-E4B` `46.2 / 157.6 / 292.0`, `Bolt-E4B GSQ-W8` `46.2 / 157.8 / 287.2`, `Cascade-3-30B` `41.6 / 67.6 / 82.1`, `LFM2.5-24B` `44.7 / 72.5 / 92.0 tok/s`).*
 
-- **Speculation:** Speeds every recipe (`1.20–4.00×` at 1 request, `1.05–2.81×` at 8), led by `gemma-4-26B-A4B AWQ` `107.6 / 343.8`, `MiniCPM-V-4.7 FP8` `107.0 / 230.3`, `Qwen3.6-35B-A3B FP8` `103.0 / 222.9`, `gemma-4-26B-A4B FP8` `92.5 / 266.6`, `LFM2.5-24B-A2B FP8` `90.6 / 226.0`, and `Qwen4 Strix-W4-G16` `85.4 / 199.1 tok/s`.
-- **Prefill:** 3.99–5.80k tok/s at 2k on MoE models (`2.38–4.25k` at 64k), `4,054–4,280 tok/s` across all five Qwen4 variants (`bf16` / `FP8` / `Strix-*`) at 32k depth with `banks3` NPU prefill (`3,710–3,870` at 64k), `3,015–3,060 tok/s` at 32k NPU on NemoChonk-Nano-95B (`2,918–2,959` at 64k), `2,702` on Inkling 2 Mini, `1,519–1,652` on Flash-Next, `854–930 tok/s` at 2k/32k NPU on Muse-Glimmer-1.5-30B (`785–810` at 64k), and `554–798` on dense 27B/31B.
-- **Flagship 131k depth (no draft, NPU on where supported):** `Qwen4-35B-A3B Strix-W4-G16` `3,397` prefill / `54.3` decode, `Qwen3.6-35B-A3B FP8` `1,855 / 46.1`, `Raon-1-mini` `1,713 / 39.6`, `gemma-4-26B-A4B AWQ` `1,611 / 45.4`, and `NemoChonk-Nano-95B Strix-W4` `2,783 / 49.2`.
+- **Speculation:** Speeds every speculating recipe (`1.08–3.93×` at `n=1`, up to `2.57×` at `n=8`), led at `n=1` by `Qwen3.6-35B-A3B Strix-Mix-H128` **`122.0 / 212.1 / 254.1`**, `MiniCPM-V-4.7-35B Strix-Mix-H128` **`114.9 / 209.5 / 244.7`**, `Qwen3.6-35B-A3B GSQ-W4A16` **`107.9 / 197.9 / 244.5`**, `gemma-4-26B-A4B GSQ-W4A16` **`93.0 / 207.6 / 285.5`** (`FP8` **`92.4 / 199.0 / 294.1`**), `Qwen4-35B-A3B Strix-Mix-H128` **`85.4 / 159.9 / 199.9`**, and `Raon-1-mini GSQ-W4A16` **`82.5 / 161.6 / 199.4 tok/s`**. Dense 27B–31B models reach **`45.1 / 146.9`** (`Qwen3.8-27B GSQ-W4A16`), **`35.8 / 143.4`** (`Muse-Glimmer-1.5 GSQ-W4A16`), and **`33.6 / 147.4 tok/s`** (`gemma-4-31B GSQ-W4A16`).
+- **Universal GSQ vs. Strix-Mix-H128:** On MoE models, Strix Halo–exclusive `Strix-Mix-H128` (`LUT16+H128` + baked `W8+H128` dense overlay) outperforms universal `GSQ-W4A16` on both speed and accuracy (`Qwen3.6` `122.0` vs `107.9`, `MiniCPM-V-4.7` `114.9` vs `98.6`, `Qwen4` `85.4` vs `78.9`, `Agent-Venus-35B` `75.9` vs `69.7`, `Agent-Venus-125B` `39.8` vs `32.1 tok/s`). On dense 27B–31B models, `GSQ-W4A16` is fastest (`45.1` / `35.8` / `33.6`), while `Strix-Mix-H128` and `Strix-W5-H128` trade ~10–22% decode speed for 2–4× lower KLD.
+- **Prefill:** `4.0–5.8k tok/s` at 2k on MoE models (`2.5–4.3k` at 64k), `4,026–4,135 tok/s` across all Qwen4 variants at 32k (`3,978–4,040` on Agent-Venus-35B, `4,683` on Cascade-3-30B, `3,225–3,262` on NemoChonk-95B), `1,813–2,051` at 32k on 125B disk-PLE models, `877–981` on Muse-Glimmer-1.5, and `694–839` on dense 27B/31B.
 
 ## Speed by depth (no draft)
 
-Default KV (`int8_per_token_head`; Qwen3.8-Flash-Next and Qwen4-35B-A3B `fp8` KV;
-NemoChonk-Nano-95B `auto` `fp8_ds_mla` KV), tok/s, all 33 generation recipes at
-`GPU_UTIL=0.80` (`profile_model.py`, drafter off, auto-NPU on across all 20
-NPU-capable recipes):
+Default KV (`int8_per_token_head`; Qwen4, Agent-Venus, and Flash-Next `fp8` KV;
+NemoChonk `auto` `fp8_ds_mla` KV; gemma-4-26B and quantized gemma-4-31B `auto`
+bf16 KV), tok/s, all 43 active generation recipes at `GPU_UTIL=0.80` (`0.75` on
+125B disk-PLE models; `profile_model.py`, drafter off, auto-NPU on across all
+41 active auto-NPU recipes):
 
 | model | prefill 2k / 32k / 64k | decode 2k / 32k / 64k | b=16 @ 8k |
 | --- | --- | --- | ---: |
-| Qwen4-35B-A3B | 3,084 / 4,219 / 3,825 | 40.1 / 39.2 / 38.4 | 184 |
-| Qwen4-35B-A3B FP8 | 3,651 / 4,280 / 3,870 | 54.6 / 53.9 / 53.4 | 317 |
-| Qwen4-35B-A3B Strix-W8 | 3,380 / 4,054 / 3,710 | 52.7 / 52.1 / 51.6 | 280 |
-| Qwen4-35B-A3B Strix-W4-G16 | 3,525 / 4,154 / 3,768 | 56.1 / 55.5 / 55.0 | 306 |
-| Qwen4-35B-A3B Strix-Mixed16 | 3,501 / 4,141 / 3,759 | 54.5 / 53.9 / 53.4 | 286 |
-| NemoChonk-Nano-95B | 2,612 / 3,034 / 2,929 | 37.3 / 37.0 / 36.7 | 269 |
-| NemoChonk-Nano-95B Strix-W8 | 2,560 / 3,015 / 2,918 | 36.9 / 36.6 / 36.3 | 270 |
-| NemoChonk-Nano-95B Strix-W4 | 2,632 / 3,060 / 2,959 | 51.6 / 50.9 / 50.4 | 285 |
-| NemoChonk-Nano-95B GSQ-W5 | 2,501 / 2,989 / 2,813 | 44.7 / 44.2 / 43.7 | 284 |
-| Muse-Glimmer-1.5-30B | 930 / 854 / 785 | 8.5 / 8.5 / 8.4 | 112 |
-| Muse-Glimmer-1.5-30B INT4 | 912 / 882 / 810 | 15.5 / 15.2 / 15.0 | 206 |
-| Muse-Glimmer-1.5-30B GSQ-W5 | 869 / 869 / 798 | 9.5 / 9.4 / 9.3 | 133 |
-| gemma-4-26B-A4B | 4,055 / 3,282 / 2,459 | 37.6 / 35.7 / 33.8 | 154 |
-| gemma-4-26B-A4B AWQ | 4,032 / 3,117 / 2,376 | 62.2 / 56.6 / 52.2 | 275 |
-| gemma-4-26B-A4B FP8 | 3,992 / 3,107 / 2,384 | 48.8 / 45.7 / 42.9 | 259 |
-| gemma-4-31B | 643 / 512 / 424 | 4.8 / 4.7 / 4.5 | 54 |
-| gemma-4-31B FP8 | 554 / 488 / 408 | 7.3 / 7.0 / 6.7 | 75 |
-| gemma-4-31B QAT W4A16 | 561 / 462 / 390 | 12.1 / 11.2 / 10.4 | 99 |
-| Nemotron-3.5-Bolt-E4B (64k) | 4,284 / 3,386 / 2,760 | 45.9 / 41.7 / 38.1 | 421 |
-| Qwen3.6-35B-A3B | 3,992 / 3,709 / 2,799 | 48.9 / 45.6 / 42.7 | 147 |
-| Qwen3.6-35B-A3B FP8 | 4,080 / 3,539 / 2,690 | 63.9 / 57.9 / 53.4 | 218 |
-| MiniCPM-V-4.7 FP8 | 4,339 / 3,652 / 2,782 | 66.4 / 60.4 / 55.3 | 272 |
-| Qwen3.8-Flash-Next AWQ | 1,519 / 1,652 / 1,587 | 31.3 / 31.7 / 31.5 | 120 |
-| Qwen3.8-27B | 798 / 685 / 601 | 4.6 / 4.5 / 4.4 | 59 |
-| Qwen3.8-27B INT8 | 720 / 627 / 555 | 8.7 / 8.4 / 8.1 | 94 |
-| Qwen3.8-27B AWQ INT4 | 698 / 614 / 545 | 16.4 / 15.4 / 14.3 | 139 |
-| Qwen3.8-27B FP8 | 683 / 652 / 575 | 8.9 / 8.5 / 8.2 | 94 |
-| Raon-1-mini | 4,339 / 3,368 / 2,542 | 48.7 / 45.9 / 43.6 | 298 |
-| Inkling 2 Mini | 2,702 / 2,475 / 2,200 | 48.4 / 43.3 / 38.9 | 200 |
-| LFM2.5-24B-A2B | 5,418 / 5,400 / 4,246 | 47.6 / 44.2 / 41.2 | 139 |
-| LFM2.5-24B-A2B FP8 | 5,802 / 5,029 / 3,989 | 70.0 / 63.0 / 57.1 | 267 |
-| Flint FP8 | 4,741 / 3,610 / 2,570 | 67.7 / 59.0 / 52.5 | 272 |
-| Muse-Glimmer-30B FP8 | 708 / 704 / 654 | 8.9 / 8.8 / 8.7 | 117 |
+| Qwen4-35B-A3B | 3,057 / 4,089 / 3,816 | 40.1 / 39.4 / 38.9 | 201 |
+| Qwen4-35B-A3B FP8 | 3,638 / 4,135 / 3,829 | 54.6 / 53.9 / 53.4 | 306 |
+| Qwen4-35B-A3B GSQ-W4A16 | 3,501 / 4,026 / 3,731 | 53.1 / 52.5 / 52.1 | 281 |
+| Qwen4-35B-A3B Strix-Mix-H128 | 3,454 / 4,074 / 3,774 | 55.5 / 54.9 / 54.3 | 307 |
+| Agent-Venus-35B-A3B GSQ-W4A16 | 3,454 / 3,978 / 3,666 | 53.1 / 52.6 / 52.1 | 251 |
+| Agent-Venus-35B-A3B Strix-Mix-H128 | 3,430 / 4,040 / 3,710 | 55.5 / 54.9 / 54.4 | 256 |
+| Agent-Venus-125B-A6B GSQ-W4A16 | 1,428 / 1,813 / 1,734 | 24.3 / 24.0 / 23.6 | 117 |
+| Agent-Venus-125B-A6B Strix-Mix-H128 | 1,578 / 1,887 / 1,799 | 30.4 / 30.1 / 29.3 | 128 |
+| NemoChonk-Nano-95B | 2,749 / 3,262 / 3,141 | 37.4 / 37.0 / 36.7 | 275 |
+| NemoChonk-Nano-95B Strix-W5 | 2,749 / 3,225 / 3,054 | 44.9 / 44.3 / 43.9 | 285 |
+| Muse-Glimmer-1.5-30B | 981 / 877 / 805 | 8.6 / 8.5 / 8.5 | 113 |
+| Muse-Glimmer-1.5-30B GSQ-W4A16 | 961 / 907 / 830 | 13.2 / 13.1 / 12.9 | 171 |
+| Muse-Glimmer-1.5-30B Strix-W5 | 980 / 959 / 874 | 9.5 / 9.4 / 9.3 | 133 |
+| gemma-4-26B-A4B | 4,414 / 3,624 / 2,725 | 37.0 / 33.5 / 30.6 | 146 |
+| gemma-4-26B-A4B FP8 | 4,592 / 3,484 / 2,667 | 47.7 / 42.1 / 37.6 | 210 |
+| gemma-4-26B-A4B GSQ-W4A16 | 4,055 / 3,188 / 2,473 | 46.7 / 41.1 / 36.6 | 209 |
+| gemma-4-31B | 726 / 566 / 462 | 4.8 / 4.7 / 4.5 | 55 |
+| gemma-4-31B FP8 | 694 / 595 / 491 | 7.2 / 6.7 / 6.2 | 59 |
+| gemma-4-31B GSQ-W4A16 | 701 / 597 / 492 | 10.7 / 9.6 / 8.6 | 70 |
+| gemma-4-31B Strix-Mix-H128 | 744 / 628 / 514 | 9.8 / 8.8 / 8.0 | 67 |
+| Nemotron-3.5-Bolt-E4B (64k) | 4,613 / 3,572 / 2,853 | 45.9 / 41.7 / 38.1 | 422 |
+| Nemotron-3.5-Bolt-E4B GSQ-W8 (64k) | 3,872 / 3,337 / 2,692 | 45.9 / 41.7 / 38.1 | 421 |
+| Nemotron-Labs-Cascade-3-30B-A3B | 4,223 / 4,683 / 3,805 | 43.0 / 42.1 / 41.3 | 199 |
+| Qwen3.6-35B-A3B | 4,104 / 3,930 / 2,928 | 49.3 / 46.0 / 43.1 | 152 |
+| Qwen3.6-35B-A3B FP8 | 4,423 / 4,075 / 3,032 | 64.2 / 58.4 / 53.8 | 216 |
+| Qwen3.6-35B-A3B GSQ-W4A16 | 4,284 / 4,035 / 2,954 | 63.7 / 58.5 / 53.7 | 230 |
+| Qwen3.6-35B-A3B Strix-Mix-H128 | 4,240 / 4,002 / 2,966 | 66.5 / 60.5 / 55.5 | 263 |
+| MiniCPM-V-4.7-35B FP8 | 4,654 / 4,138 / 3,009 | 66.9 / 60.9 / 55.9 | 253 |
+| MiniCPM-V-4.7-35B GSQ-W4A16 | 4,312 / 4,013 / 2,952 | 65.1 / 59.5 / 54.6 | 260 |
+| MiniCPM-V-4.7-35B Strix-Mix-H128 | 4,258 / 4,030 / 2,972 | 68.1 / 61.7 / 56.4 | 298 |
+| Qwen3.8-Flash-Next GSQ-W4A16 | 1,705 / 2,051 / 1,974 | 30.3 / 30.1 / 29.8 | 131 |
+| Qwen3.8-27B | 794 / 759 / 656 | 4.6 / 4.5 / 4.4 | 59 |
+| Qwen3.8-27B FP8 | 513 / 683 / 599 | 8.9 / 8.5 / 8.2 | 95 |
+| Qwen3.8-27B GSQ-W4A16 | 810 / 803 / 685 | 13.6 / 12.8 / 12.1 | 124 |
+| Qwen3.8-27B Strix-W5-H128 | 834 / 817 / 695 | 11.1 / 10.6 / 10.1 | 109 |
+| Qwen3.8-27B Strix-Mix-H128 | 839 / 817 / 695 | 12.4 / 11.7 / 11.1 | 117 |
+| Raon-1-mini | 4,312 / 3,380 / 2,537 | 43.0 / 40.8 / 38.9 | 282 |
+| Raon-1-mini GSQ-W4A16 | 4,000 / 3,318 / 2,500 | 57.0 / 53.7 / 50.6 | 294 |
+| Inkling 2 Mini | 2,829 / 2,500 / 2,221 | 41.8 / 37.9 / 34.5 | 194 |
+| LFM2.5-24B-A2B | 5,520 / 5,530 / 4,347 | 45.5 / 42.5 / 39.8 | 150 |
+| LFM2.5-24B-A2B FP8 | 5,785 / 5,363 / 4,240 | 70.5 / 63.3 / 57.4 | 271 |
+| LFM2.5-24B-A2B GSQ-W4A16 | 4,752 / 4,725 / 3,827 | 60.4 / 55.1 / 50.5 | 202 |
+| Flint v1.1 GSQ-W4A16 | 4,039 / 3,455 / 2,502 | 50.7 / 45.7 / 41.8 | 173 |
 
-- **Decode & KV dtype:** Quantized MoEs reach up to `70.0 tok/s` at 2k (`LFM2.5-24B-A2B FP8`), `67.7` (`Flint FP8`), `66.4` (`MiniCPM-V-4.7 FP8`), `63.9` (`Qwen3.6-35B-A3B FP8`), `62.2` (`gemma-4-26B-A4B AWQ`), `56.1` (`Qwen4 Strix-W4-G16`), and `51.6` (`NemoChonk-Nano-95B Strix-W4`); dense quantized models gain 1.8–3.6× over bf16 (Qwen3.8-27B `4.6 -> 16.4`, gemma-4-31B `4.8 -> 12.1`). Default `int8_per_token_head` KV doubles capacity and lifts 64k decode over bf16 KV (Qwen3.6 FP8 `53.4` vs `40.9`, Inkling 2 Mini `38.9` vs `31.2`, Flint `52.5` vs `43.3`).
-- **Batched `b=16 @ 8k` (no draft):** Total throughput peaks at `421 tok/s` (`Nemotron-3.5-Bolt-E4B`), `317` (`Qwen4-35B-A3B FP8`), `306` (`Qwen4 Strix-W4-G16`), `298` (`Raon-1-mini`), `285` (`NemoChonk-Nano-95B Strix-W4`), `275` (`gemma-4-26B-A4B AWQ`), and `272` (`MiniCPM-V-4.7 FP8` and `Flint FP8`).
+- **Decode & KV dtype:** Quantized MoEs reach `70.5 tok/s` at 2k (`LFM2.5-24B-A2B FP8`), `68.1` (`MiniCPM-V-4.7 Strix-Mix-H128`), `66.5` (`Qwen3.6-35B Strix-Mix-H128`), `57.0` (`Raon-1-mini GSQ-W4A16`), `55.5` (`Qwen4` / `Agent-Venus-35B Strix-Mix-H128`), and `44.9` (`NemoChonk-Nano-95B Strix-W5`). Dense 27B–31B GSQ-W4A16 reaches `2.2–3.0×` bf16 (`Qwen3.8-27B` `4.6 → 13.6`, `gemma-4-31B` `4.8 → 10.7`, `Muse-Glimmer-1.5` `8.6 → 13.2 tok/s`).
+- **Batched `b=16 @ 8k` (no draft):** Total throughput peaks at `422 tok/s` (`Nemotron-3.5-Bolt-E4B`), `307` (`Qwen4-35B Strix-Mix-H128`), `306` (`Qwen4-35B FP8`), `298` (`MiniCPM-V-4.7 Strix-Mix-H128`), `294` (`Raon-1-mini GSQ-W4A16`), `285` (`NemoChonk-Nano-95B Strix-W5`), `271` (`LFM2.5-24B FP8`), and `263` (`Qwen3.6-35B Strix-Mix-H128`).
 
 ## Speculative decoding
 
-Served `spec_equiv.py` at `GPU_UTIL=0.80` (1 / 4 / 8 concurrent requests;
-29/31 pass directly with `max gap <= 0.75`, `Qwen4-35B-A3B Strix-W4-G16` has
-`2.25` within its `3.5–4.875` plain-decode prefill regret, and
-`LFM2.5-24B-A2B FP8` shows one `2.875` FP8 jitter token):
+Served `spec_speed.py --concurrency 4,8` at `GPU_UTIL=0.80` (16 prompts × 256
+tokens greedy, paired without draft vs shipped default across all 39
+speculating recipes; logs in `profiles/refresh-2026-12-27/spec_speed/`):
 
-| model | without draft (1 / 4 / 8) | with draft (1 / 4 / 8) | tok/step | max gap | draft KV |
-| --- | --- | --- | ---: | ---: | ---: |
-| Qwen4-35B-A3B | 36.9 / 64.6 / 85.5 | 53.7 / 91.3 / 110.6 | 2.55 | 0.625 | 32 % |
-| Qwen4-35B-A3B FP8 | 53.1 / 105.7 / 138.5 | 80.4 / 152.5 / 184.7 | 2.52 | 0.75 | 23 % |
-| Qwen4-35B-A3B Strix-W8 | 51.4 / 103.1 / 139.0 | 78.2 / 143.1 / 176.3 | 2.52 | 0.375 | 26 % |
-| Qwen4-35B-A3B Strix-W4-G16 | 54.6 / 114.4 / 163.4 | 85.4 / 157.8 / 199.1 | 2.52 | 2.25 | 23 % |
-| Qwen4-35B-A3B Strix-Mixed16 | 53.1 / 106.4 / 151.6 | 82.5 / 157.3 / 194.1 | 2.52 | 0.625 | 24 % |
-| NemoChonk-Nano-95B | 34.8 / 82.3 / 126.4 | 47.8 / 106.9 / 134.7 | 2.09 | 0.467 | 22 % |
-| NemoChonk-Nano-95B Strix-W8 | 34.6 / 81.8 / 120.1 | 47.5 / 106.0 / 126.3 | 2.11 | 0.365 | 21 % |
-| NemoChonk-Nano-95B Strix-W4 | 47.1 / 102.1 / 129.1 | 56.7 / 122.0 / 139.6 | 2.12 | 0.668 | 21 % |
-| NemoChonk-Nano-95B GSQ-W5 | 41.3 / 92.9 / 133.7 | 52.2 / 105.0 / 134.2 | 2.08 | 0.141 | 21 % |
-| Muse-Glimmer-1.5-30B | 8.5 / 33.1 / 63.0 | 25.7 / 88.1 / 113.7 | 3.86 | 0.188 | 58 % |
-| Muse-Glimmer-1.5-30B INT4 | 15.4 / 61.4 / 111.9 | 44.6 / 139.6 / 155.4 | 3.89 | 0.125 | 15 % |
-| Muse-Glimmer-1.5-30B GSQ-W5 | 9.4 / 34.7 / 73.1 | 29.5 / 92.9 / 109.3 | 3.97 | 0.125 | 18 % |
-| gemma-4-26B-A4B | 37.2 / 73.2 / 91.1 | 62.6 / 132.7 / 166.3 | 3.71 | 0.25 | 4 % |
-| gemma-4-26B-A4B AWQ | 61.4 / 144.3 / 198.6 | 107.6 / 269.6 / 343.8 | 3.76 | 0.125 | 2 % |
-| gemma-4-26B-A4B FP8 | 47.9 / 114.9 / 154.7 | 92.5 / 222.3 / 266.6 | 3.78 | 0.312 | 2 % |
-| gemma-4-31B | 4.9 / 16.5 / 33.3 | 16.0 / 56.5 / 73.8 | 3.81 | 0.375 | 18 % |
-| gemma-4-31B FP8 | 7.4 / 25.1 / 47.7 | 22.9 / 70.2 / 95.4 | 3.81 | 0.125 | 9 % |
-| gemma-4-31B QAT W4A16 | 12.3 / 40.9 / 74.3 | 26.6 / 86.3 / 127.7 | 2.61 | 0.125 | 11 % |
-| Qwen3.6-35B-A3B | 47.5 / 83.3 / 100.9 | 70.0 / 140.6 / 146.5 | 4.20 | 0.25 | 22 % |
-| Qwen3.6-35B-A3B FP8 | 61.9 / 125.8 / 158.7 | 103.0 / 228.7 / 222.9 | 4.30 | 0.375 | 13 % |
-| MiniCPM-V-4.7 FP8 | 62.9 / 131.6 / 167.5 | 107.0 / 227.8 / 230.3 | 3.57 | 0.25 | 38 % |
-| Qwen3.8-Flash-Next AWQ | 30.2 / 66.4 / 69.7 | 51.1 / 101.9 / 107.2 | 3.57 | 0.125 | 14 % |
-| Qwen3.8-27B | 4.6 / 17.1 / 33.3 | 18.4 / 68.2 / 93.2 | 4.72 | 0.125 | 19 % |
-| Qwen3.8-27B INT8 | 8.7 / 31.7 / 58.0 | 30.8 / 112.2 / 142.8 | 4.65 | 0.125 | 15 % |
-| Qwen3.8-27B AWQ INT4 | 16.3 / 56.7 / 98.6 | 51.0 / 177.0 / 180.8 | 4.83 | 0.125 | 13 % |
-| Qwen3.8-27B FP8 | 8.9 / 33.0 / 50.6 | 28.6 / 106.7 / 142.1 | 4.68 | 0.125 | 12 % |
-| Raon-1-mini | 47.4 / 88.6 / 126.4 | 68.3 / 142.5 / 158.8 | 2.67 | 0.25 | 26 % |
-| Inkling 2 Mini | 48.3 / 98.5 / 128.3 | 72.1 / 172.5 / 187.8 | 3.99 | 0.166 | 7 % |
-| LFM2.5-24B-A2B FP8 | 66.9 / 128.4 / 161.8 | 90.6 / 187.9 / 226.0 | 3.22 | 2.875 | 35 % |
-| Flint FP8 | 66.6 / 136.5 / 176.7 | 83.5 / 156.9 / 195.0 | 2.66 | 0.281 | 7 % |
-| Muse-Glimmer-30B FP8 | 8.9 / 35.0 / 54.6 | 26.5 / 81.3 / 89.6 | 4.21 | 0.188 | 18 % |
+| model | draft config | without draft (1 / 4 / 8) | with draft (1 / 4 / 8) | tok/step |
+| --- | --- | --- | --- | ---: |
+| Qwen4-35B-A3B | MTP `[[1,4,3],[5,8,2]]` | 38.0 / 68.2 / 85.4 | **52.5 / 84.8 / 106.8** | 2.98 |
+| Qwen4-35B-A3B FP8 | MTP `[[1,4,3],[5,8,2]]` | 53.9 / 107.8 / 140.0 | **81.8 / 142.9 / 185.4** | 2.98 |
+| Qwen4-35B-A3B GSQ-W4A16 | MTP `[[1,4,3],[5,8,2]]` | 52.5 / 108.6 / 146.9 | **78.9 / 147.4 / 190.7** | 3.00 |
+| Qwen4-35B-A3B Strix-Mix-H128 | MTP `[[1,4,3],[5,8,2]]` | 54.8 / 120.4 / 162.4 | **85.4 / 159.9 / 199.9** | 2.93 |
+| Agent-Venus-35B-A3B GSQ-W4A16 | MTP-1 | 52.4 / 105.4 / 138.2 | **69.7 / 131.3 / 171.6** | 1.82 |
+| Agent-Venus-35B-A3B Strix-Mix-H128 | MTP-1 | 54.7 / 115.7 / 152.7 | **75.9 / 143.3 / 188.5** | 1.83 |
+| Agent-Venus-125B-A6B GSQ-W4A16 | MTP-1 | 23.2 / 41.7 / 48.1 | **32.1 / 50.7 / 61.6** | 1.86 |
+| Agent-Venus-125B-A6B Strix-Mix-H128 | MTP-1 | 29.1 / 58.6 / 71.3 | **39.8 / 71.3 / 85.0** | 1.86 |
+| NemoChonk-Nano-95B | MTP-2 | 36.9 / 90.4 / 128.7 | **50.8 / 106.7 / 128.5** | 2.13 |
+| NemoChonk-Nano-95B Strix-W5 | MTP-2 | 44.2 / 101.1 / 137.7 | **57.4 / 112.4 / 138.6** | 2.15 |
+| Muse-Glimmer-1.5-30B | DFlash2 `K=7` + adaptive | 8.6 / 33.3 / 63.5 | **24.9 / 76.8 / 112.6** | 3.67 |
+| Muse-Glimmer-1.5-30B GSQ-W4A16 | DFlash2 `K=7` + adaptive | 13.2 / 49.8 / 94.5 | **35.8 / 97.8 / 143.4** | 3.88 |
+| Muse-Glimmer-1.5-30B Strix-W5 | DFlash2 `K=7` + adaptive | 9.5 / 34.7 / 72.1 | **27.8 / 79.2 / 113.4** | 3.75 |
+| gemma-4-26B-A4B | asst `e4/1/4` (`W=7`) | 37.8 / 69.0 / 90.0 | **62.7 / 126.1 / 179.1** | 3.72 |
+| gemma-4-26B-A4B FP8 | asst `e4/1/4` (`W=7`) | 49.6 / 107.9 / 154.1 | **92.4 / 199.0 / 294.1** | 3.75 |
+| gemma-4-26B-A4B GSQ-W4A16 | asst `e4/1/4` (`W=7`) | 48.9 / 113.6 / 160.3 | **93.0 / 207.6 / 285.5** | 3.73 |
+| gemma-4-31B | DFlash `K=7` + adaptive | 4.9 / 17.5 / 34.2 | **16.4 / 52.7 / 81.5** | 3.90 |
+| gemma-4-31B FP8 | DFlash `K=7` + adaptive | 7.4 / 26.8 / 49.8 | **23.7 / 70.5 / 103.4** | 3.81 |
+| gemma-4-31B GSQ-W4A16 | DFlash `K=7` + adaptive | 11.1 / 38.8 / 70.1 | **33.6 / 104.0 / 147.4** | 3.87 |
+| gemma-4-31B Strix-Mix-H128 | DFlash `K=7` + adaptive | 10.2 / 34.7 / 64.7 | **31.3 / 91.7 / 135.4** | 3.99 |
+| Qwen3.6-35B-A3B | DFlash2 `[[1,2,7],[3,4,5],[5,8,3]]` | 48.4 / 83.3 / 100.5 | **71.4 / 118.6 / 134.7** | 4.22 |
+| Qwen3.6-35B-A3B FP8 | DFlash2 `[[1,2,7],[3,4,5],[5,8,3]]` | 63.8 / 124.4 / 157.9 | **103.7 / 173.9 / 218.6** | 4.28 |
+| Qwen3.6-35B-A3B GSQ-W4A16 | DFlash2 `[[1,2,7],[3,4,5],[5,8,3]]` | 62.7 / 123.6 / 163.2 | **107.9 / 197.9 / 244.5** | 4.34 |
+| Qwen3.6-35B-A3B Strix-Mix-H128 | DFlash2 `[[1,2,7],[3,4,5],[5,8,3]]` | 65.6 / 142.4 / 188.6 | **122.0 / 212.1 / 254.1** | 4.54 |
+| MiniCPM-V-4.7-35B FP8 | DSpark `[[1,2,5],[3,8,3]]` | 66.0 / 129.1 / 166.0 | **98.9 / 175.9 / 220.9** | 3.60 |
+| MiniCPM-V-4.7-35B GSQ-W4A16 | DSpark `[[1,2,5],[3,8,3]]` | 64.2 / 129.1 / 179.0 | **98.6 / 185.3 / 220.3** | 3.52 |
+| MiniCPM-V-4.7-35B Strix-Mix-H128 | DSpark `[[1,2,5],[3,8,3]]` | 67.0 / 146.9 / 201.4 | **114.9 / 209.5 / 244.7** | 3.71 |
+| Qwen3.8-Flash-Next GSQ-W4A16 | DFlash2 `K=4` | 29.0 / 62.3 / 81.0 | **51.9 / 87.7 / 105.3** | 3.54 |
+| Qwen3.8-27B | DFlash2 `K=7` | 4.6 / 17.3 / 33.3 | **18.1 / 54.4 / 85.5** | 4.64 |
+| Qwen3.8-27B FP8 | DFlash2 `K=7` | 8.8 / 33.6 / 50.7 | **28.1 / 92.7 / 123.1** | 4.60 |
+| Qwen3.8-27B GSQ-W4A16 | DFlash2 `K=7` | 13.6 / 47.5 / 81.8 | **45.1 / 121.0 / 146.9** | 4.58 |
+| Qwen3.8-27B Strix-W5-H128 | DFlash2 `K=7` | 11.1 / 40.2 / 69.0 | **38.1 / 105.3 / 124.3** | 4.66 |
+| Qwen3.8-27B Strix-Mix-H128 | DFlash2 `K=7` | 12.4 / 43.4 / 76.2 | **40.8 / 113.3 / 129.6** | 4.52 |
+| Raon-1-mini | DFlash2 `K=3` | 42.3 / 90.2 / 122.2 | **63.9 / 118.2 / 160.9** | 2.70 |
+| Raon-1-mini GSQ-W4A16 | DFlash2 `K=3` | 56.2 / 124.7 / 169.1 | **82.5 / 161.6 / 199.4** | 2.69 |
+| Inkling 2 Mini | DFlash2 `K=7` | 42.5 / 87.7 / 122.5 | **63.8 / 133.0 / 163.6** | 3.92 |
+| LFM2.5-24B-A2B FP8 | DSpark `K=4` | 69.5 / 125.2 / 163.7 | **88.1 / 152.2 / 223.1** | 3.12 |
+| LFM2.5-24B-A2B GSQ-W4A16 | DSpark `K=4` | 59.3 / 95.7 / 134.1 | **69.4 / 120.5 / 167.6** | 3.18 |
+| Flint v1.1 GSQ-W4A16 | DFlash2 `e4/1/3` (`W=7`) | 50.3 / 85.7 / 140.6 | **54.3 / 121.3 / 181.7** | 2.73 |
 
-- **Depth behavior (`recipe_spec.py`):** DFlash 2 holds `2.7–4.4` tok/step across 2k–64k (Qwen3.6 FP8 `66.9 / 74.9 / 74.1`, Inkling 2 Mini `70.0 / 67.9 / 44.5`, gemma-4 DFlash `1.17–1.69×` ahead at 64k). DSpark acceptance drops with depth (MiniCPM-V-4.7 `2.64 -> 1.23`, `54.7 -> 11.7 tok/s`; LFM2.5 FP8 `3.35 -> 1.48`, `80.9 -> 31.0`).
-- **`spec_speed.py` (1 / 4 / 8 tok/s):** Qwen4-35B-A3B Strix-W4-G16 `80.5 / 149.1 / 200.2` (`2.47–2.52` tok/step; with `STRIX_QWEN4_MTP_OVERLAY` `83.3 / 164.1 / 201.2` at `MTP=2`, `84.0 / 161.2 / 190.4` / `2.91–2.97` tok/step at `MTP=3`), Strix-Mixed16 `78.2 / 139.9 / 178.0` (`2.46–2.48`), Strix-W8 `71.2 / 124.4 / 176.1` (`2.47–2.48`); NemoChonk-Nano-95B GSQ-W5 `57.0 / 114.7 / 141.6` (optional `LUT16` overlay `59.9 / 115.1 / 139.8`); Qwen4-35B-A3B FP8 `73.3 / 137.6 / 183.3` (`247.0` at `n=16`); Qwen3.8-Flash-Next AWQ `54.3 / 87.8 / 115.0`; Qwen3.6-35B-A3B FP8 (`w4rescore + STRIX_DRAFT_HEAD_W4=128`) `98.4 / 172.3 / 223.9` (`91.2 / 164.2 / 215.6` prior to `STRIX_DRAFT_HEAD_W4=128` + `#72349`); MiniCPM-V-4.7 FP8 `91.7 / 153.8 / 205.3`; Inkling 2 Mini `72.3 / 137.9 / 178.8`; Raon-1-mini `69.6 / 121.7 / 165.6`; LFM2.5-24B-A2B FP8 `88.2 / 150.4 / 231.2`; Flint FP8 `85.7 / 137.6 / 190.7`; gemma-4-26B-A4B AWQ (`moe_w4a16_decode`) `86.1 / 186.6` (`n=1,4`), and with default `dense_w8` `94.6 / 220.9 / 323.6` (`+9.4%` at `n=1`, `+7.8%` at `n=4`); Muse-Glimmer-1.5-30B (`K=7`) `24.5 / 74.3 / 110.2`; Muse-Glimmer-1.5-30B GSQ-W5 (`K=7`) `28.6 / 83.5 / 107.7` (optional `LUT16` overlay `32.3 / 101.1 / 126.2`); Muse-Glimmer-1.5-30B INT4 (`K=7`) `41.3 / 122.8 / 156.7` (`K=15`: `45.5` at `n=1`; `K=3`: `170.6` at `n=8`); Qwen3.8-27B AWQ INT4 `41.1 / 115.2 / 136.8`, INT8 `30.1 / 80.5 / 117.5`, FP8 `29.6 / 80.7 / 115.2`.
+### Dynamic speculation selection
 
-### Draft selection
+Each of the 14 speculating families was A/B tested across static `K`, batch-size
+schedules (`num_speculative_tokens_per_batch_size` / `MTP_SCHEDULE`), adaptive
+verification (`enable_adaptive_verification`, supported on pure `TRITON_ATTN`
+models), and the HIP GPU suffix → neural tail-extension cascade
+(`STRIX_SUFFIX_CASCADE=e4/1/K`, logs in `profiles/refresh-2026-12-27/dynspec_ab/`).
+The seven families where a dynamic method beat static `K` on general chat ship
+it as their recipe default:
 
-- **Qwen4-35B-A3B:** Native `MTP=2` beats `MTP=3` and DFlash 2 across tested variants (`bf16` `49.6/92.8` vs `45.1/82.7`; `FP8` `69.9/163.9` vs DFlash-3 `67.7/144.4`), adding `+2.3–5.2 %` prefill overhead.
-- **DFlash 2 & draft-token defaults:** Beats MTP on Qwen3.6-35B-A3B FP8 (`85.1/188.5` vs `62.7/188.1`) and Qwen3.8-27B FP8 (`29.6/132.9` vs `18.5/98.4`). Ships the fastest 1/8-req token count: Flint `3`, Flash-Next `4`, gemma-4-31B `3`, Raon-1-mini `3` (`int4` head `67.3/152.7` vs `int8` `64.8/152.0` vs `4` tok `66.6/141.1`). FP8 drafts gain at 1 request everywhere except Flint.
-- **Muse-Glimmer-1.5:** Default `SPEC_TOKENS=7` beats `K=15` at every concurrency on BF16 (`24.5–25.0 / 74.3–76.0 / 101.8–110.2` vs `24.5 / 67.8 / 76.4`) and balances `n=1/4/8` on INT4 (`41.3 / 122.8 / 156.7`; `K=15` reaches `45.5` at `n=1` and `K=3` reaches `170.6` at `n=8`).
-- **NemoChonk-Nano-95B:** Native `MTP=2` beats `MTP=3` at both `n=1` and `n=4` (`W4` `57.2 / 103.8` vs `53.1 / 92.0`); optional `w2rescore` lifts `W4` to `61.4 / 116.7` (`MTP=2`) and `Original` to `49.1 / 107.2`.
-- **gemma-4 assistant vs DFlash:** All three `gemma-4-26B-A4B` recipes use Google's 4-token assistant + `STRIX_DRAFT_HEAD_W4=128` (`52.3/160.3` bf16, `82.2/317.6` AWQ, `80.4/266.2` FP8 vs DFlash `38.5/122.2`, `62.2/223.7`, `65.4/213.0`), using `2–3 %` KV on bf16/AWQ; `gemma-4-31B FP8` keeps z-lab DFlash (`22.5/102.2`).
-- **Safety checks:** GSM8K with/without draft unchanged (McNemar `p > 0.5` everywhere); `kv_pressure.py` passed under preemption on Qwen3.6, Qwen4 (`bf16` and `FP8`), Flash-Next, LFM2.5, Flint, Raon-1-mini, NemoChonk-Nano-95B (`Strix-W4` and `GSQ-W5`), and Muse-Glimmer-1.5-30B (`BF16`, `INT4`, and `GSQ-W5`).
+| family (representative tested) | static (`1 / 4 / 8`) | dynamic winner (`1 / 4 / 8`) | method shipped |
+| --- | ---: | ---: | --- |
+| Qwen4 (`qwen4-35b-strix-mix`) | `84.6 / 151.0 / 196.8` (`K=2`) | **`85.2 / 158.6 / 198.3`** | `MTP=3`, `MTP_SCHEDULE=[[1,4,3],[5,8,2]]` |
+| Qwen3.6 (`qwen3.6-35b-strix-mix-df2`) | `121.4 / 200.6 / 238.6` (`K=7`) | **`119.8 / 199.3 / 251.8`** (`+5.5%` @ n=8) | `per_batch_size [[1,2,7],[3,4,5],[5,8,3]]` |
+| MiniCPM-V-4.7 (`minicpm-4.7-35b-strix-mix-ds`) | `112.4 / 198.3 / 236.5` (`K=4`) | **`111.9 / 202.8 / 246.0`** (`+4.0%` @ n=8) | `SPEC_TOKENS=5`, `per_batch_size [[1,2,5],[3,8,3]]` |
+| gemma-4-31B (`gemma-4-31b-strix-mix-df`) | `31.5 / 92.5 / 112.0` (`K=7`) | **`31.3 / 91.6 / 136.2`** (`+21.6%` @ n=8) | `"enable_adaptive_verification": true` |
+| Muse-Glimmer-1.5 (`glimmer-1.5-strix-w5-df2`) | `27.0 / 79.2 / 102.6` (`K=7`) | **`27.2 / 76.1 / 118.0`** (`+15.0%` @ n=8) | `"enable_adaptive_verification": true` |
+| Flint v1.1 (`flint-1.1-gsq-df2`) | `54.0 / 104.0 / 161.7` (`K=3`) | **`54.2 / 118.2 / 180.9`** (`+11.9%` @ n=8) | `SPEC_TOKENS=7`, `STRIX_SUFFIX_CASCADE=e4/1/3` |
+| gemma-4-26B (`gemma-4-26b-gsq`) | `95.1 / 202.8 / 287.2` (`K=4`) | **`94.2 / 210.1 / 299.7`** (`+4.4%` @ n=8) | `SPEC_TOKENS=7`, `STRIX_SUFFIX_CASCADE=e4/1/4` |
+
+- **Code-edit `STRIX_SUFFIX_CASCADE` (`profiles/suffix_cascade/EXPERIMENTS.md`):** On repetitive code-edit workloads, opting into `STRIX_SUFFIX_CASCADE` also boosts static-default models (`Qwen4-35B Strix-Mix` `MTP=7, e4/1/3`: `97.9/191.6 → 106.5 (+8.8%) / 231.5 (+20.8%)`, `MTP=15`: `284.0 (+48.2%)`; `Qwen3.8-27B Strix-Mix` `SPEC_TOKENS=15, e4/1/7`: `56.2/126.6 → 68.2 (+21.4%) / 148.5 (+17.3%)`, `9.73` tok/step; `NemoChonk-95B Strix-W5` `MTP=7, e4/1/2`: `56.2 → 59.2 (+5.3%)`).
+- **Safety checks (`spec_equiv.py` & `kv_pressure.py`):** Every newly wired dynamic-spec mechanism passes `spec_equiv.py` with `0` bad divergences (`flint-1.1-gsq-df2` max margin `0.109`, `gemma-4-26b-gsq` `0.125`, `gemma-4-31b-strix-mix-df` `5/8` identical / `0.125`, `glimmer-1.5-strix-w5-df2` `0.125`; `profiles/refresh-2026-12-27/spec_equiv/`). GSM8K with/without draft is unchanged (McNemar `p > 0.5`), and `kv_pressure.py` passes under preemption across all tested families.
 
 ## Against stock vLLM
 
@@ -187,97 +228,136 @@ Upstream vLLM `899a1689e2`, int8 KV, 1 request (batched: 16 sequences after 8k, 
 | Qwen3.6-35B-A3B | 1,331 → 3,589 (2.70×) | 132 → 2,558 (19.3×) | 17.6 → 32.8 (1.86×) | 12.5 → 29.3 (2.35×) | 84 → 152 (1.82×) |
 | Qwen3.6-35B-A3B FP8 | 341 → 3,541 (10.4×) | - | 4.4 → 47.2 (10.8×) | - | - |
 | Qwen3.8-27B | 423 → 709 (1.67×) | 37.6 → 539 (14.3×) | 4.34 → 4.37 (1.01×) | 3.64 → 4.14 (1.14×) | 49 → 58 (1.17×) |
-| Qwen3.8-27B INT8 | 270 → 692 (2.56×) | 36.6 → 532 (14.6×) | 3.26 → 7.77 (2.38×) | 2.84 → 6.62 (2.33×) | 40 → 84 (2.08×) |
-| Qwen3.8-27B AWQ INT4 | 335 → 688 (2.05×) | 37.3 → 528 (14.2×) | 12.84 → 12.98 (1.01×) | 8.22 → 10.06 (1.22×) | 79 → 104 (1.31×) |
 | Qwen3.8-27B FP8 | - | - | 0.57 → 7.70 (13.5×) | - | - |
 | Qwen3.8-Flash-Next AWQ | 881 → 1,604 (1.82×) | 996 → 1,646 (1.65×) | 17.3 → 26.0 (1.51×) | 17.4 → 27.6 (1.58×) | 78 → 90 (1.16×) |
 | LFM2.5-24B-A2B | 2,530 → 5,124 (2.02×) | 311 → 3,540 (11.4×) | 17.8 → 38.3 (2.15×) | 14.5 → 31.7 (2.18×) | 90 → 153 (1.71×) |
 | Flint FP8 | 471 → 4,137 (8.78×) | 127 → 2,121 (16.7×) | 13.8 → 63.0 (4.58×) | 11.0 → 48.7 (4.44×) | - |
 | gemma-4-26B-A4B | 890 → 3,877 (4.35×) | 75 → 2,336 (31.1×) | 20.3 → 25.9 (1.28×) | 7.1 → 23.5 (3.33×) | 74 → 175 (2.36×) |
-| gemma-4-26B-A4B AWQ | 867 → 3,358 (3.87×) | 76 → 2,151 (28.2×) | 28.1 → 38.2 (1.36×) | 7.8 → 33.3 (4.28×) | 78 → 225 (2.89×) |
-| gemma-4-31B QAT W4A16 | 179 → 535 (2.99×) | 17.0 → 382 (22.5×) | 8.16 → 10.76 (1.32×) | 3.09 → 9.22 (2.99×) | 17 → 93 (5.45×) |
 
-- At 256k Qwen3.6-35B-A3B prefills in `241 s` vs `7,568 s` stock (`31×`). Stock fails to load per-channel FP8 or Inkling 2 Mini.
-- **Raon-1-mini** (`strix-vllm` image, `STRIX_DISABLE=all` baseline, bf16 KV): prefill `3.66–3.77×` (`1,138–1,140 -> 4,163–4,291` at 2k/8k, `898 -> 3,305` at 32k), decode `2.52–2.68×` (`19.0 -> 47.9` at 2k, `16.7 -> 44.9` at 32k), batched after 2k / 8k: 4 seqs `56 -> 133` / `49 -> 105`, 8 seqs `91 -> 203` / `84 -> 195`, 16 seqs `131 -> 262` / `103 -> 210`, 32 seqs `194 -> 339` / `161 -> 309 tok/s`.
-- **NemoChonk-Nano-95B Strix-W4** (`strix-vllm` image, pre-plugin `MTP=3` stock baseline `25.5 / 58.7 tok/s` at `n=1/4`): served `MTP=2` `59.1 / 116.4 tok/s` (`2.32× / 1.98×` stock; `w2rescore` `61.4 / 116.7`, `2.41× / 1.99×`); `MTP=0` batched `b=16` `349.5 tok/s` at 8k and `291.1 tok/s` at 32k; 8k prefill `2,037 -> 2,769 tok/s` GPU (`1.36×`) / `3,173 tok/s` NPU (`1.56×`).
-- **Muse-Glimmer-1.5-30B** (`strix-vllm` image, `STRIX_DISABLE=all` BF16 baseline): prefill `2k / 8k / 32k` `658 / 525 / 353 → 930 / 929 / 865 tok/s` (`1.41× / 1.77× / 2.45×` with NPU); decode `4.38 → 8.6 tok/s` (`1.96×` nospec `dense_w8`) and `24.5–25.7 tok/s` (`5.9×` with DFlash2 `K=7`).
+- **Post-rebase `STRIX_DISABLE=all` parity (`c1a571ff80`, `eval_bos_and_speed.py`, 2k prefill / decode):**
+  - `Qwen4-35B-A3B GSQ-W4A16`: prefill `1,268 → 1,817 tok/s` (`1.43×`), decode `29.68 → 50.02 tok/s` (`1.69×`), KLD `0.01729`.
+  - `Agent-Venus-35B-A3B GSQ-W4A16`: prefill `1,279 → 2,633 tok/s` (`2.06×`), decode `29.68 → 50.06 tok/s` (`1.69×`), KLD `0.01992`.
+  - `Agent-Venus-125B-A6B GSQ-W4A16`: prefill `648 → 1,038 tok/s` (`1.60×`), decode `17.64 → 22.72 tok/s` (`1.29×`), KLD `0.02403`.
+  - `Qwen3.8-Flash-Next GSQ-W4A16`: prefill `633 → 1,279 tok/s` (`2.02×`), decode `17.91 → 28.32 tok/s` (`1.58×`), KLD `0.01874`.
+  - `Flint v1.1 GSQ-W4A16`: prefill `1,345 → 2,874 tok/s` (`2.14×`), decode `42.69 → 50.93 tok/s` (`1.19×`).
+- **Raon-1-mini** (`strix-vllm` image, `STRIX_DISABLE=all` baseline, bf16 KV): prefill `3.66–3.77×` (`1,138 → 4,291` at 8k, `898 → 3,305` at 32k), decode `2.52–2.68×` (`19.0 → 47.9` at 2k, `16.7 → 44.9` at 32k).
+- **Muse-Glimmer-1.5-30B** (`STRIX_DISABLE=all` BF16 baseline): prefill `2k / 8k / 32k` `658 / 525 / 353 → 930 / 929 / 865 tok/s` (`1.41× / 1.77× / 2.45×`); decode `4.38 → 8.6 tok/s` (`1.96×` nospec `dense_w8`).
+- **Nemotron-Labs-Cascade-3-30B-A3B** (`STRIX_DISABLE=all` baseline): 2k/32k prefill `2,943 / 917 → 4,223 / 4,683 tok/s` (`1.43× / 5.11×`), decode `32.1 / 29.7 → 43.0 / 42.1 tok/s` (`1.34× / 1.42×`).
 
 ## NPU prefill
 
-Served TTFT (`bench/container/ttft.py` and `profile_model.py` prefill sweeps for NemoChonk / Muse-Glimmer-1.5, `GPU_UTIL=0.80`, kernel 7.4.0-rc2; [docker.md#npu-prefill](docker.md#npu-prefill), [kernels.md#npu-prefill](kernels.md#npu-prefill)):
+Paired `STRIX_DISABLE=npu` vs auto-NPU on (`STRIX_ENABLE=npu` for opt-in Flint
+v1.1) across all 42 NPU-capable active recipes (`profile_model.py`,
+`GPU_UTIL=0.80`, `0.75` on 125B disk-PLE; logs in
+`profiles/refresh-2026-12-27/npu_ab/`; [docker.md#npu-prefill](docker.md#npu-prefill),
+[kernels.md#npu-prefill](kernels.md#npu-prefill)):
 
-Qwen4-35B-A3B served TTFT (`banks3` NPU on, `MTP=0`, `fp8` KV):
+| model | 2k off → on (tok/s, TTFT Δ) | 8k off → on (tok/s, TTFT Δ) |
+| --- | --- | --- |
+| Qwen4-35B-A3B | 3,048 → 3,043 (+0.1%) | 3,633 → **3,952** (**-8.1%**) |
+| Qwen4-35B-A3B FP8 | 3,631 → 3,599 (+0.9%) | 3,826 → **4,312** (**-11.3%**) |
+| Qwen4-35B-A3B GSQ-W4A16 | 3,230 → 3,507 (-7.9%) | 3,571 → **4,195** (**-14.9%**) |
+| Qwen4-35B-A3B Strix-Mix-H128 | 3,180 → 3,436 (-7.5%) | 3,505 → **4,256** (**-17.6%**) |
+| Agent-Venus-35B-A3B GSQ-W4A16 | 3,240 → 3,501 (-7.4%) | 3,563 → **4,201** (**-15.2%**) |
+| Agent-Venus-35B-A3B Strix-Mix-H128 | 3,165 → 3,454 (-8.3%) | 3,507 → **4,251** (**-17.5%**) |
+| Agent-Venus-125B-A6B GSQ-W4A16 | 1,410 → 1,360 (+3.7%) | 1,660 → **1,694** (**-2.0%**) |
+| Agent-Venus-125B-A6B Strix-Mix-H128 | 1,644 → 1,642 (+0.1%) | 1,838 → **2,131** (**-13.8%**) |
+| NemoChonk-Nano-95B | 2,424 → 2,695 (-10.1%) | 2,784 → **3,370** (**-17.4%**) |
+| NemoChonk-Nano-95B Strix-W5 | 2,293 → 2,713 (-15.5%) | 2,741 → **3,366** (**-18.6%**) |
+| Muse-Glimmer-1.5-30B | 808 → 976 (-17.2%) | 772 → **949** (**-18.6%**) |
+| Muse-Glimmer-1.5-30B GSQ-W4A16 | 723 → 959 (-24.7%) | 689 → **982** (**-29.9%**) |
+| Muse-Glimmer-1.5-30B Strix-W5 | 623 → 981 (-36.5%) | 692 → **1,044** (**-33.8%**) |
+| gemma-4-26B-A4B | 4,112 → 4,348 (-5.4%) | 4,362 → **4,722** (**-7.6%**) |
+| gemma-4-26B-A4B FP8 | 4,039 → 4,582 (-11.8%) | 4,165 → **4,554** (**-8.5%**) |
+| gemma-4-26B-A4B GSQ-W4A16 | 3,631 → 4,096 (-11.3%) | 3,756 → **4,068** (**-7.7%**) |
+| gemma-4-31B | 647 → 726 (-10.9%) | 610 → **687** (**-11.2%**) |
+| gemma-4-31B FP8 | 558 → 693 (-19.5%) | 581 → **696** (**-16.5%**) |
+| gemma-4-31B GSQ-W4A16 | 563 → 703 (-19.9%) | 553 → **716** (**-22.8%**) |
+| gemma-4-31B Strix-Mix-H128 | 532 → 740 (-28.1%) | 571 → **758** (**-24.7%**) |
+| Nemotron-3.5-Bolt-E4B (64k) | 4,321 → 4,623 (-6.5%) | 4,110 → **4,521** (**-9.1%**) |
+| Nemotron-3.5-Bolt-E4B GSQ-W8 (64k) | 3,568 → 3,850 (-7.3%) | 3,507 → **4,137** (**-15.2%**) |
+| Nemotron-Labs-Cascade-3-30B-A3B | 4,016 → 4,154 (-3.3%) | 4,816 → **5,491** (**-12.3%**) |
+| Qwen3.6-35B-A3B | 4,055 → 3,984 (+1.8%) | 4,744 → **5,159** (**-8.0%**) |
+| Qwen3.6-35B-A3B FP8 | 4,072 → 4,433 (-8.2%) | 4,501 → **5,539** (**-18.7%**) |
+| Qwen3.6-35B-A3B GSQ-W4A16 | 3,901 → 4,231 (-7.8%) | 4,332 → **5,175** (**-16.3%**) |
+| Qwen3.6-35B-A3B Strix-Mix-H128 | 3,857 → 4,223 (-8.7%) | 4,236 → **4,986** (**-15.0%**) |
+| MiniCPM-V-4.7-35B FP8 | 4,339 → 4,654 (-6.8%) | 4,700 → **5,600** (**-16.1%**) |
+| MiniCPM-V-4.7-35B GSQ-W4A16 | 3,779 → 4,339 (-12.9%) | 4,267 → **5,323** (**-19.8%**) |
+| MiniCPM-V-4.7-35B Strix-Mix-H128 | 3,765 → 4,267 (-11.8%) | 4,182 → **5,337** (**-21.6%**) |
+| Qwen3.8-Flash-Next GSQ-W4A16 | 1,662 → 1,684 (-1.3%) | 1,828 → **2,183** (**-16.3%**) |
+| Qwen3.8-27B | 802 → 798 (+0.5%) | 774 → **868** (**-10.8%**) |
+| Qwen3.8-27B FP8 | 687 → 513 (+33.9%) | 729 → **763** (**-4.5%**) |
+| Qwen3.8-27B GSQ-W4A16 | 696 → 814 (-14.5%) | 692 → **976** (**-29.2%**) |
+| Qwen3.8-27B Strix-W5-H128 | 637 → 825 (-22.8%) | 714 → **986** (**-27.5%**) |
+| Qwen3.8-27B Strix-Mix-H128 | 649 → 822 (-21.0%) | 706 → **989** (**-28.6%**) |
+| Raon-1-mini | 4,104 → 4,312 (-4.8%) | 4,154 → **4,469** (**-7.0%**) |
+| Raon-1-mini GSQ-W4A16 | 3,638 → 4,032 (-9.8%) | 3,835 → **4,357** (**-12.0%**) |
+| LFM2.5-24B-A2B | 5,418 → 5,361 (+1.1%) | 6,660 → **6,810** (**-2.2%**) |
+| LFM2.5-24B-A2B FP8 | 5,785 → 5,802 (-0.3%) | 6,095 → **6,628** (**-8.0%**) |
+| LFM2.5-24B-A2B GSQ-W4A16 | 4,730 → 4,785 (-1.2%) | 5,344 → **5,697** (**-6.2%**) |
+| Flint v1.1 GSQ-W4A16 *(opt-in)* | 4,039 → 4,339 (-6.9%) | 4,649 → **5,175** (**-10.2%**) |
 
-| model (`GPU_UTIL`) | 2,231 tokens | 8,124 tokens | 8,892 tokens | 15,876 tokens |
-| --- | ---: | ---: | ---: | ---: |
-| Qwen4-35B-A3B (`0.78`) | 0.69 s (3,214) | 2.01 s (4,051) | 2.19 s (4,062) | 3.87 s (4,100) |
-| Qwen4-35B-A3B FP8 (`0.75`) | 0.62 s (3,620) | 1.93 s (4,219) | 2.08 s (4,276) | 3.84 s (4,131) |
-
-| model | prompt | NPU off | NPU on |
-| --- | ---: | ---: | ---: |
-| NemoChonk-Nano-95B | 2,048 / 8,192 | 0.83 / 2.97 s (2,473 / 2,755) | 0.76 / 2.62 s (2,709 / 3,121, **-8.7–11.7 %**) |
-| NemoChonk-Nano-95B Strix-W8 | 2,048 / 8,192 | 0.86 / 3.00 s (2,393 / 2,729) | 0.79 / 2.64 s (2,596 / 3,100, **-7.8–12.0 %**) |
-| NemoChonk-Nano-95B Strix-W4 | 2,048 / 8,192 / 32,768 / 131,072 | 0.83 / 2.96 / 12.26 / 54.67 s (2,473 / 2,769 / 2,674 / 2,398) | 0.75 / 2.58 / 10.64 / 47.09 s (2,716 / 3,173 / 3,081 / 2,783, **-9.0–13.9 %**) |
-| Muse-Glimmer-1.5-30B | 2,048 / 8,192 / 32,768 | 2.55 / 10.49 / 45.08 s (804 / 781 / 727) | 2.20 / 8.82 / 37.89 s (930 / 929 / 865, **-13.5–16.0 %**) |
-| Muse-Glimmer-1.5-30B INT4 | 2,048 / 8,192 / 32,768 | 2.87 / 10.82 / 46.32 s (714 / 757 / 707) | 2.53 / 8.34 / 36.84 s (810 / 982 / 890, **-11.9–22.9 %**) |
-| Qwen3.6-35B-A3B FP8 (`STRIX_ENABLE=npu`) | 8,881 / 17,668 | 2.19 / 4.77 s (4,054 / 3,705) | 2.05 / 4.42 s (4,322 / 3,995, **-6.4–7.3 %**) |
-| Qwen3.8-Flash-Next AWQ | 8,842 / 17,628 / 32,237 / 61,475 | 4.93 / 10.15 / 19.08 / 36.88 s (1,793–1,667) | 4.66 / 9.38 / 17.57 / 33.98 s (1,898–1,809, **-5.5–7.9 %**) |
-| Qwen3.8-27B | 8,842 / 17,628 / 35,314 | 12.33 / 25.05 / 53.95 s (717 / 704 / 655) | 11.54 / 23.49 / 50.15 s (766 / 751 / 704, **-6.2–7.0 %**) |
-| Qwen3.8-27B FP8 (`STRIX_ENABLE=npu`) | 8,881 / 17,668 | 12.94 / 26.42 s (687 / 669) | 12.41 / 25.65 s (716 / 689, **-2.9–4.1 %**) |
-| Qwen3.8-27B INT8 (`STRIX_ENABLE=npu`) | 8,881 / 17,668 | 13.25 / 27.22 s (670 / 649) | 12.18 / 25.14 s (729 / 703, **-7.6–8.1 %**) |
-| Qwen3.8-27B AWQ INT4 (`STRIX_ENABLE=npu`) | 8,881 / 17,668 | 13.51 / 27.81 s (658 / 635) | 12.47 / 25.69 s (712 / 688, **-7.6–7.7 %**) |
-| Raon-1-mini (bf16 KV) | 8,911 / 17,690 / 35,379 | 2.34 / 5.08 / 11.85 s (3,802 / 3,484 / 2,985) | 2.19 / 4.83 / 11.25 s (4,073 / 3,666 / 3,146, **-4.9–6.4 %**) |
-
-- **Behavior & quality:** NPU overlaps behind GPU bank/layer work (`-3–8 %` TTFT on Qwen/Raon, `-8–14 %` on NemoChonk-Nano-95B, `-12–23 %` on Muse-Glimmer-1.5-30B; `15.43 ms / 45.7 TOPS` standalone GDN GEMM), leaves decode untouched, keeps depth-8192 NPU vs GPU KLD at `0.00187` (27B bf16), `0.00609` (27B FP8), `0.00612` (27B INT8), `0.00505` (27B AWQ INT4), `0.00409` (Qwen3.6 FP8), `0.011–0.014` (Flash-Next), depth-32k KLD at `0.00190` / `0.02408` (NemoChonk Original / W4), `0.00205 / 0.00122` (Muse-Glimmer-1.5 BF16 2k/32k), and `0.04712 / 0.03831` (Muse-Glimmer-1.5 INT4 2k/32k), and passes GSM8K (`245` off vs `246` on, `p=1.0`). MiniCPM-V-4.7 FP8 (`CompilationMode.VLLM_COMPILE: 3`) keeps GPU prefill (`2.02 / 4.31 s` vs `2.10 / 4.46 s` on NPU).
-- **Scope:** Automatic at `GPU_UTIL <= 0.82` across all five NPU families (20 recipes, all shipped at `GPU_UTIL=0.80`; `STRIX_ENABLE=npu` forces past the cap, `STRIX_DISABLE=npu` disables): Qwen4-35B-A3B (`banks3`, `2.24 GiB` pinned), Qwen3.8-Flash-Next (`2.77 GiB`), Qwen3.8-27B (`bf16`, `FP8`, `INT8`, `AWQ-INT4`; `4.87 GiB`), Qwen3.6-35B-A3B (`K=2048`, `1.27 GiB`), Raon-1-mini (`1.33 GiB`), NemoChonk-Nano-95B (`2.65–2.66 GiB`), and Muse-Glimmer-1.5-30B (`8.05 GiB` BF16, `10.46 GiB` INT4 and GSQ with `down_proj`). Muse-Glimmer 1.0 FP8 is skipped automatically.
+- **Behavior & quality:** All 42 NPU-capable recipes speed up at 8k (`-2.0%` to **`-33.8%` TTFT**, led by `Muse-Glimmer-1.5 Strix-W5` `-33.8%` / `+51.0%`, `GSQ-W4A16` `-29.9%`, `Qwen3.8-27B GSQ/Strix-Mix/Strix-W5` `-27.5–29.2%`, `gemma-4-31B Strix-Mix/GSQ` `-22.8–24.7%`, `MiniCPM-V-4.7 Strix-Mix/GSQ` `-19.8–21.6%`, `Qwen3.6 FP8/GSQ/Strix-Mix` `-15.0–18.7%`, `NemoChonk-95B` `-17.4–18.6%`, and `Qwen4 / Agent-Venus-35B Strix-Mix` `-17.5–17.6%`), running on the unified Multi-`K` (`512..3200`) single-context runtime with `0` hardware context switches, `5,580 B` fast-lean streams, and per-layer auto `shift`. Decode is untouched, `C16` saturations stay at `0`, and `kv_pressure.py` passes under preemption across every family.
 
 ## Accuracy
 
-`kld_check.py` (512-token wikitext tail vs stock unless noted) and paired greedy `gsm8k.py` (`n = 250` unless noted; McNemar `p > 0.05` everywhere):
+`kld_check.py` / `eval_bos_and_speed.py` (512-token wikitext tail vs stock or
+BF16) and paired greedy `gsm8k.py` / `eval_gsm8k_offline.py` (`n = 250` unless
+noted; McNemar `p > 0.05` everywhere):
 
-| model | KLD mean (2k / 32k, or 8k) | top-1 | GSM8K (stock → strix) |
+| model | KLD mean (2k / 32k, or 2k BOS) | top-1 | GSM8K (ref → strix) |
 | --- | --- | ---: | --- |
 | Qwen4-35B-A3B (`0.78`, NPU) | 8k: 0.01654 (2k/32k: 0.0205 / 0.0130) | 94.4–95.1% | 245 → 243 |
 | Qwen4-35B-A3B FP8 (`0.75`, NPU) | 8k: 0.01943 (vs bf16: 0.0240 / 0.0173) | 93.2–95.1% | 244 → 241 |
-| Qwen4-35B-A3B Strix-W8 (vs bf16) | 8k / 32k: 0.0158 / 0.0128 | 94.3–95.9% | 240 → 245 (`p=0.125`) |
-| Qwen4-35B-A3B Strix-W4-G16 (vs bf16) | 8k / 32k: 0.0276 / 0.0249 | 92.1–93.6% | 240 → 244 (`p=0.219`) |
-| Qwen4-35B-A3B Strix-Mixed16 (vs bf16) | 8k / 32k: 0.0229 / 0.0193 | 92.9–94.9% | 240 → 245 (`p=0.125`) |
+| Qwen4-35B-A3B GSQ-W4A16 (v4.5, NPU) | 2k vs bf16: 0.04215 (vs stock: 0.01729) | 91.2% (94.5% vs stock) | 243 → **245** (`p=0.625`) |
+| Qwen4-35B-A3B Strix-Mix-H128 (NPU) | 2k vs bf16: 0.03570 | 92.8% | 243 → **245** |
+| Agent-Venus-35B-A3B GSQ-W4A16 (v4.5, NPU) | 2k vs stock: 0.01992 | 93.3% | 239 |
+| Agent-Venus-35B-A3B Strix-Mix-H128 (NPU) | — | — | **243** |
+| Agent-Venus-125B-A6B GSQ-W4A16 (v4.5, NPU) | 2k vs stock: 0.02403 | 95.9% | 242 |
+| Agent-Venus-125B-A6B Strix-Mix-H128 (NPU) | 2k NPU vs GPU: 0.02279 | 95.5% | 242 → **245** (`p=0.250`) |
 | NemoChonk-Nano-95B (vs bf16) | 0.00176 / 0.00177 (NPU: 0.00355 / 0.00190) | 98.0–98.3% | 244 |
-| NemoChonk-Nano-95B Strix-W8 (vs bf16) | 2k: 0.00320 (NPU: 0.00413) | 97.4–97.8% | - |
-| NemoChonk-Nano-95B Strix-W4 (vs bf16) | 0.02496 / 0.02381 (NPU: 0.02623 / 0.02408) | 92.0–93.5% | - |
-| NemoChonk-Nano-95B GSQ-W5 (vs bf16, NPU) | 0.00775 / 0.00699 | 96.4–96.6% | 244 → 245 (`p=1.0`) |
+| NemoChonk-Nano-95B Strix-W5 (vs bf16, NPU) | 0.00775 / 0.00699 | 96.4–96.6% | 244 → **245** (`p=1.0`) |
 | Muse-Glimmer-1.5-30B (vs bf16, NPU) | 0.00205 / 0.00122 | 98.5–99.2% | 232 |
-| Muse-Glimmer-1.5-30B INT4 (vs bf16, NPU) | 0.04712 / 0.03831 (ref: 0.04548 / 0.03800) | 92.0–92.4% | - |
-| Muse-Glimmer-1.5-30B GSQ-W5 (vs bf16, NPU) | 0.01527 / 0.01109 | 95.6–95.7% | 232 → 237 (`p=0.125`) |
-| gemma-4-26B-A4B | 0.28 / 0.22 (128k: 0.20) | 85.5–88.5% | 247 → 247 |
-| gemma-4-26B-A4B AWQ | 0.34 / 0.23 (128k: 0.26) | 82.4–88.3% | - |
+| Muse-Glimmer-1.5-30B GSQ-W4A16 (vs bf16) | 2k: 0.03826 | 92.3% | 192 *(250-q offline)* |
+| Muse-Glimmer-1.5-30B Strix-W5 (vs bf16, NPU) | 0.01527 / 0.01109 | 95.6–95.7% | 232 → **237** (`p=0.125`) |
+| gemma-4-26B-A4B (bf16 KV) | 0.265 / 0.185 (128k int8 KV: 0.20) | 85.3–90.1% | 247 → 247 |
 | gemma-4-26B-A4B FP8 | 0.0000 / 0.17 | 90.6–100% | 242 |
-| gemma-4-31B QAT W4A16 | 0.028 / 0.0062 | 92.0–95.9% | - |
-| Nemotron-3.5-Bolt-E4B | 0.00334 / 0.00166 | 98.0–99.0% | - |
-| Qwen3.6-35B-A3B | 0.0049 / 0.0038 (128k: 0.0027) | 97.0–97.9% | 1254 → 1249 (`n=1319`), +MTP 237 → 238 |
-| Qwen3.6-35B-A3B FP8 | 0.0080 / 0.0060 (int8 KV: 0.0081 / 0.0059) | 96.4–97.0% | 240 |
-| MiniCPM-V-4.7 FP8 | 0.0052 / 0.0025 | 97.6–97.8% | 242 |
-| Qwen3.8-Flash-Next AWQ | 0.019 / 0.0091 (128k: 0.0078) | 96.8–98.1% | 242 / 244 (bf16 / int8 KV) |
+| gemma-4-26B-A4B GSQ-W4A16 (v4.5) | 2k vs stock: 0.14341 | 88.7% | 240 → 240 |
+| gemma-4-31B GSQ-W4A16 (NPU, bf16 KV) | 2k: 0.05162 | 96.1% | 248 |
+| gemma-4-31B Strix-Mix-H128 (NPU, bf16 KV) | 2k: 0.13577 (vs 0.1297 bf16 floor) | 91.8% | 248 |
+| Nemotron-3.5-Bolt-E4B | 0.00334 / 0.00166 | 98.0–99.0% | 232 |
+| Nemotron-3.5-Bolt-E4B GSQ-W8 (vs bf16) | 2k: 0.00434 | 97.9% | 232 → 231 |
+| Nemotron-Labs-Cascade-3-30B-A3B (NPU) | 0.01129 / 0.01467 (GPU: 0.00804 / 0.01039) | 95.0–96.0% | 223 → **225** (`p=0.774`) |
+| Qwen3.6-35B-A3B | 0.0049 / 0.0038 (128k: 0.0027) | 97.0–97.9% | 1254 → 1249 (`n=1319`) |
+| Qwen3.6-35B-A3B FP8 | 0.0080 / 0.0060 | 96.4–97.0% | 240 |
+| Qwen3.6-35B-A3B GSQ-W4A16 (v4, vs bf16) | 2k: 0.01761 | 94.1% | 238 → 235 |
+| Qwen3.6-35B-A3B Strix-Mix-H128 (NPU, vs bf16) | 2k: 0.01563 | 95.4% | 238 → **238** |
+| MiniCPM-V-4.7-35B FP8 | 0.0052 / 0.0025 | 97.6–97.8% | 242 |
+| MiniCPM-V-4.7-35B GSQ-W4A16 (v4, vs bf16) | 2k: 0.02305 | 95.1% | 242 → 242 |
+| MiniCPM-V-4.7-35B Strix-Mix-H128 (NPU, vs bf16) | 2k: 0.02121 | 95.0% | 242 → **243** |
+| Qwen3.8-Flash-Next GSQ-W4A16 (v4.5, NPU) | 2k vs stock: 0.01874 (vs AWQ: 0.09671, PPL `-2.87%`) | 97.0% vs stock | 243 → **244** (`p=1.000`) |
 | Qwen3.8-27B | 0.0008 / 0.0036 | 99.0–99.3% | 237 → 235 |
-| Qwen3.8-27B INT8 | 0.0022 / 0.0018 (128k: 0.0022) | 97.6–98.5% | - |
-| Qwen3.8-27B AWQ INT4 | 0.0065 / 0.0015 | 98.2–98.3% | 241 → 238 |
 | Qwen3.8-27B FP8 | 0.0032 (int8 KV: 0.0033) | 97.4–97.7% | 238 |
-| Raon-1-mini | 0.0090 / 0.10 (int8 KV 8k: 0.01649) | 90.4–96.8% | 239 → 236 (`n=1319`: 1230 → 1228/1229) |
+| Qwen3.8-27B GSQ-W4A16 (vs bf16) | 2k: 0.02846 | 93.7% | 242 |
+| Qwen3.8-27B Strix-W5-H128 (NPU, vs bf16) | 2k: 0.00628 | 97.0% | 237 |
+| Qwen3.8-27B Strix-Mix-H128 (NPU, vs bf16) | 2k: 0.00939 | 96.1% | 239 |
+| Raon-1-mini | 0.0090 / 0.10 (int8 KV 8k: 0.01649) | 90.4–96.8% | 239 → 236 (`n=1319`: 1230 → 1229) |
+| Raon-1-mini GSQ-W4A16 (vs stock CT path) | 0.0073 / 0.0791 | 91.8–96.7% | 234 → **236** (`p=0.774`) |
 | Inkling 2 Mini | 8k: 0.00248 (int8 KV: 0.0027 / 0.0027) | 97.3–99.1% | 215 → 213 |
 | LFM2.5-24B-A2B | 0.034 / 0.023 | 94.2–95.5% | 196 → 197 |
-| LFM2.5-24B-A2B FP8 | 0.077 / 0.080 (int8 KV: 0.074 / 0.089) | 88.4–91.8% | 202 |
-| Flint FP8 | int8 KV: 0.057 / 0.057 | 91.9–93.8% | 224 |
-| Muse-Glimmer-30B FP8 | 0.0030 / 0.0023 (int8 KV: 0.0030 / 0.0024) | 98.2–98.3% | 224 |
+| LFM2.5-24B-A2B FP8 | 0.077 / 0.080 | 88.4–91.8% | 202 |
+| LFM2.5-24B-A2B GSQ-W4A16 (v4.5) | 2k vs bf16: 0.06889 (vs stock: 0.02574) | 94.0% vs stock | 183 → 179 *(offline stripped)* |
+| Flint v1.1 GSQ-W4A16 (v4.5, NPU) | 2k vs bf16: 0.19796 (stock: 0.21405, vs FP8: 1.4548) | 85.4% | 201 → **206** (`p=0.383`) |
 
-- **Noise floors & FP8 arithmetic:** Qwen3.6 (`0.004–0.009` vs bf16 stock), Qwen3.8-27B (`0.0006` floor, `0.004–0.005` FP8 vs bf16), Qwen4 (`0.0174 / 0.0119` run-to-run stock floor), and QAT (`0.014` split-K floor) sit at their baselines; keeping bf16 activations (`W8A16`) puts Strix FP8 closer to bf16 than stock on Qwen3.6, Qwen4 (`0.0240` vs `0.0290`), and LFM2.5 (`0.078` vs `0.092`).
-- **Expected deltas:** gemma-4 (`2–4` ulp attention differences; GSM8K `247/247`), and Raon-1-mini (`int8_per_token_head` MLA KV `0.00525 / 0.0931`, GSM8K `235` vs `236`) stay within expected bounds.
+- **Noise floors & FP8 arithmetic:** Qwen3.6 (`0.004–0.009` vs bf16 stock), Qwen3.8-27B (`0.0006` floor, `0.004–0.005` FP8 vs bf16), and Qwen4 (`0.0174 / 0.0119` run-to-run stock floor) sit at their baselines; keeping bf16 activations (`W8A16`) puts Strix FP8 closer to bf16 than stock on Qwen3.6, Qwen4 (`0.0240` vs `0.0290`), and LFM2.5 (`0.078` vs `0.092`).
+- **Expected deltas:** gemma-4-26B-A4B is inherently sensitive to 1-ULP BF16 accumulation-order changes because outlier experts (`100+` output norm) sit on its top-8 MoE router boundary — even stock vLLM (`STRIX_DISABLE=all`, bf16 KV) diverges by `0.271` KLD between `enforce_eager` and `torch.compile`, and `0.338` vs HuggingFace BF16 eager (`libstrix` bf16 KV sits at `0.347` vs HF with identical wikitext top-1 accuracy `25.05%` and GSM8K `247/247`). Raon-1-mini stays within its 32k recurrence floor (`0.10`). Flint v1.1 GSQ-W4A16 v4.5 (`0.198–0.214` vs bf16, `7×` lower KLD than FP8's `1.455`) beats BF16 on paired GSM8K (`206/250` vs `201/250`, `p=0.383`).
 - **Qwen4 4-suite gauntlet (`bench/container/gauntlet.py`):** Across HumanEval (164), IFEval (541), MATH-500 (500), and NIAH (15/15), `Strix-W8` (`150/164`, `433/541`, `338/500`, `15/15`), `Strix-Mixed16` (`150/164`, `424/541`, `340/500`, `15/15`), and `Strix-W4-G16` (`152/164`, `430/541`, `337/500`, `15/15`) all match bf16 (`151/164`, `426/541`, `343/500`, `15/15`) with every paired McNemar `p > 0.3`.
 
 ## Checkpoint notes
 
-- **Disk-offloaded n-gram tables:** `Qwen3.8-Flash-Next AWQ` (102 GB table, `~17 GB` page-cached, `~0.3 s` cold miss latency) and `Qwen4-35B-A3B` bf16 (`2,513–2,626 tok/s` GPU 2k, `10.178–11.015 s` at 32k) vary with page cache residency.
-- **`dense_w8` / `dense_w8_verify`:** Default on for Qwen3.8-Flash-Next, Qwen4-35B-A3B, Qwen3.6-35B-A3B (`Qwen3_5Moe`), MiniCPM-V-4.7, gemma-4 (`AWQ` `spec_speed.py` `94.6 / 220.9 / 323.6 tok/s`, FP8 `89.1 / 180.8 / 259.0`, 31B `15.5 / 40.0` at GSM8K `248/248`), LFM2.5, Flint, Inkling 2 Mini, Raon-1-mini, and Mistral 5 / NemoChonk-Nano. Also `STRIX_LM_HEAD_W8=w4rescore` + `STRIX_DRAFT_HEAD_W4=128` ship across non-Qwen4 DFlash/DSpark/assistant recipes (`qwen3.8-27b-awq-int4` `spec_equiv` `47.7 / 166.5`, `8/8` identical).
-- **NemoChonk-Nano-95B:** Ships `w4rescore` by default; optional `w2rescore` (252 MB int2 head) reaches `2k` KLD `0.00186` (Original) / `0.02492` (W4). `nemochonk-nano-95b-gsq` layers the GSQ-RCO `W5A16-G32 + W8A16` dense (`2.37 GiB`, 32k KLD `0.00699`, `3.4×` lower than `Strix-W4`, 131k NPU prefill `2,735 tok/s` / decode `42.8 tok/s`) and Depth-5 MTP (`147 MiB`) overlays over the stock checkpoint; swapping `STRIX_MISTRAL5_OVERLAY` to `nemochonk-gsq-rco-lut16.safetensors` (`2.10 GiB`) lifts `spec_speed.py` to `59.9 / 115.1 / 139.8 tok/s` at `0.01266 / 0.01002` 2k/32k KLD (`95.4–95.5%` top-1).
-- **Muse-Glimmer-1.5-30B:** QAT `fractional_q4` Python reference KLD is `0.04548 / 0.03800` (2k/32k vs BF16); the `fq4` HIP kernels + XDNA2 NPU overlap stay within `0.0016 / 0.0003`. `muse-glimmer-1.5-30b-gsq-dflash2` layers the GSQ-RCO `W5A16-G32 + W8A16` dense overlay (`30.0 GiB` total weights, `49.9 GiB` KV, video on, `0.01527 / 0.01109` 2k/32k KLD — `3.5×` lower than INT4 at 32k, `95.6–95.7%` top-1); swapping `STRIX_MUSE_OVERLAY` to `muse-glimmer-1.5-30b-gsq-rco-lut16.safetensors` (`27.6 GiB` weights, `52.6 GiB` KV) reaches `32.3 / 101.1 / 126.2 tok/s` on `spec_speed.py` (`lut16_stream_gemm` at `236 GB/s`) at `0.02641 / 0.02023` 2k/32k KLD (`93.3–94.4%` top-1).
-- **Qwen4-35B-A3B:** Plain decode diverges slightly from prefill (`3.5–4.875` nats regret), so speculation is scored against prefill regret; `moe_decode` / `qsa_decode` stay invariant across batch sizes.
-- **Stock reference adjustments:** `Flash-Next` stock keeps `gdn_conv`; `Inkling 2 Mini` reference keeps `inkling2_moe_hip,inkling2_loop_hip`; per-channel FP8 / Inkling 2 Mini cannot run on upstream stock.
+- **Disk-offloaded n-gram tables:** `Qwen3.8-Flash-Next GSQ-W4A16`, `Agent-Venus-125B` (47.7 GiB FP8 PLE table), and `Qwen4-35B-A3B` bf16 stream n-gram tables from disk; prefill/TTFT varies slightly with page cache residency.
+- **`dense_w8` / `dense_w8_verify`:** Default on across Qwen4 / Agent-Venus / Flash-Next, Qwen3.6, MiniCPM-V-4.7, gemma-4, Bolt-E4B, Cascade-3, LFM2.5, Flint, Inkling 2 Mini, Raon-1-mini, and NemoChonk-Nano. `STRIX_LM_HEAD_W8=w4rescore` + `STRIX_DRAFT_HEAD_W4=128` ship across quantized and DFlash/DSpark/assistant recipes.
+- **NemoChonk-Nano-95B:** Ships `w4rescore` by default; optional `w2rescore` (252 MB int2 head) reaches `2k` KLD `0.00186` (stock). `nemochonk-95b-strix-w5` bakes the GSQ-RCO `W5A16-G32 + W8A16` dense (`32k` KLD `0.00699`) and Depth-5 MTP directly into the standalone checkpoint.
+- **Muse-Glimmer-1.5-30B:** `glimmer-1.5-gsq-df2` serves universal `W4A16-g32 + W8A16`; `glimmer-1.5-strix-w5-df2` serves the standalone baked `GSQ-RCO W5+W8` H128 checkpoint (`0.01527 / 0.01109` 2k/32k KLD).
+- **Qwen4-35B-A3B & Agent-Venus:** Plain decode diverges slightly from prefill (`3.5–4.875` nats regret), so speculation is scored against prefill regret; `moe_decode` / `qsa_decode` stay invariant across batch sizes.
+- **Stock reference adjustments:** `Inkling 2 Mini` reference keeps `inkling2_moe_hip,inkling2_loop_hip`; per-channel FP8 / Inkling 2 Mini cannot run on upstream stock.

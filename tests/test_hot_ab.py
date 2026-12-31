@@ -17,7 +17,7 @@ CANDIDATES = sorted(
     p for p in (ROOT / "bench" / "model" / "hot_candidates").glob("*.py")
     if not p.name.startswith("_")
 )
-TARGET = "inkling-2-mini-dflash2"
+TARGET = "inkling-2-mini-df2"
 
 
 def test_recipe_kwargs():
@@ -73,19 +73,19 @@ def test_recipe_tokenizer_and_engram_config():
     # Qwen4-35B-A3B: its own tokenizer (remote code), fp8 KV, the checkpoint's MTP
     # head (MTP defaults to 2); the bf16 n-gram table on disk, the FP8 one in
     # GPU memory.
-    kwargs, _ = util.recipe_llm_kwargs("qwen4-35b-a3b", {})
+    kwargs, _ = util.recipe_llm_kwargs("qwen4-35b", {})
     assert kwargs["engram_config"] == {"disk_offload": True}
     assert kwargs["speculative_config"] == {"method": "mtp", "num_speculative_tokens": 2}
-    kwargs, _ = util.recipe_llm_kwargs("qwen4-35b-a3b-fp8", {})
+    kwargs, _ = util.recipe_llm_kwargs("qwen4-35b-fp8", {})
     assert kwargs["model"] == "/models/Qwen4-35B-A3B-FP8"
     assert "tokenizer" not in kwargs
     assert kwargs["trust_remote_code"] is True
     assert kwargs["engram_config"] == {"disk_offload": False, "cpu_offload": False}
     assert kwargs["kv_cache_dtype"] == "fp8"
     assert kwargs["speculative_config"] == {"method": "mtp", "num_speculative_tokens": 2}
-    kwargs, _ = util.recipe_llm_kwargs("qwen4-35b-a3b-fp8:MTP=0", {})
+    kwargs, _ = util.recipe_llm_kwargs("qwen4-35b-fp8:MTP=0", {})
     assert "speculative_config" not in kwargs
-    ignored = util.recipe_ignored_flags("qwen4-35b-a3b-fp8")
+    ignored = util.recipe_ignored_flags("qwen4-35b-fp8")
     assert not any(f.startswith(("--trust-remote-code", "--engram-config")) for f in ignored)
 
 
@@ -142,15 +142,15 @@ def _hot_ab():
 
 def test_recipe_new_flags_and_replayssm(tmp_path):
     # Flags used by current recipes and REPLAYSSM=1 propagation.
-    kwargs, _ = util.recipe_llm_kwargs("qwen3.6-35b-a3b-fp8-dflash2", {})
+    kwargs, _ = util.recipe_llm_kwargs("qwen3.6-35b-fp8-df2", {})
     assert kwargs["attention_backend"] == "TRITON_ATTN"
     assert kwargs["mm_encoder_attn_backend"] == "TRITON_ATTN"
     assert kwargs["use_replayssm"] is True
-    kwargs_nospec, _ = util.recipe_llm_kwargs("qwen3.6-35b-a3b-fp8-dflash2:NO_SPEC=1", {})
+    kwargs_nospec, _ = util.recipe_llm_kwargs("qwen3.6-35b-fp8-df2:NO_SPEC=1", {})
     assert "speculative_config" not in kwargs_nospec
     assert "use_replayssm" not in kwargs_nospec
 
-    kwargs_fn, _ = util.recipe_llm_kwargs("qwen3.8-flash-next-dflash2", {})
+    kwargs_fn, _ = util.recipe_llm_kwargs("flashnext-gsq-df2", {})
     assert kwargs_fn["kv_cache_memory_bytes"] == 9234179686
     assert "use_replayssm" not in kwargs_fn
 
@@ -162,14 +162,24 @@ def test_recipe_new_flags_and_replayssm(tmp_path):
 
 
 def test_session_gpu_util_clears_kv_cache_memory_bytes(monkeypatch):
+    import os
+
     hot_ab = _hot_ab()
-    monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
-    monkeypatch.delenv("STRIX_HOT_CANDIDATE", raising=False)
-    s_default = hot_ab.Session("qwen3.8-flash-next-dflash2")
-    assert "kv_cache_memory_bytes" in s_default.kwargs
-    s_override = hot_ab.Session("qwen3.8-flash-next-dflash2", gpu_util=0.7)
-    assert s_override.kwargs["gpu_memory_utilization"] == 0.7
-    assert "kv_cache_memory_bytes" not in s_override.kwargs
+    orig = dict(os.environ)
+    try:
+        monkeypatch.setenv("VLLM_ENABLE_V1_MULTIPROCESSING", "0")
+        monkeypatch.delenv("STRIX_HOT_CANDIDATE", raising=False)
+        s_default = hot_ab.Session("flashnext-gsq-df2")
+        assert s_default.kwargs["hf_overrides"] == {"aux_hidden_state": "hc_mean"}
+        assert "kv_cache_memory_bytes" in s_default.kwargs
+        s_override = hot_ab.Session("flashnext-gsq-df2", gpu_util=0.7)
+        assert s_override.kwargs["gpu_memory_utilization"] == 0.7
+        assert "kv_cache_memory_bytes" not in s_override.kwargs
+    finally:
+        for k in list(os.environ):
+            if k not in orig:
+                os.environ.pop(k, None)
+        os.environ.update(orig)
 
 
 def test_first_divergence():
@@ -932,13 +942,13 @@ def test_job_paths_resolve_against_the_checkout(tmp_path):
 def test_submit_refuses_engine_flags_and_serve_refuses_job_flags(tmp_path, capsys):
     hot_ab = _hot_ab()
     with pytest.raises(SystemExit) as e:
-        hot_ab.main(["--submit", str(tmp_path), "--recipe", "raon-1-mini-dflash2",
+        hot_ab.main(["--submit", str(tmp_path), "--recipe", "raon-1-mini-df2",
                      "--gpu-util", "0.6", "--out", "x.json"])
     assert e.value.code == 2
     err = capsys.readouterr().err
     assert "--recipe, --gpu-util: engine settings" in err and "--serve" in err
     with pytest.raises(SystemExit) as e:
-        hot_ab.main(["--serve", str(tmp_path), "--recipe", "raon-1-mini-dflash2", "--rounds", "3"])
+        hot_ab.main(["--serve", str(tmp_path), "--recipe", "raon-1-mini-df2", "--rounds", "3"])
     assert e.value.code == 2
     assert "--rounds: per-run settings; give them to --submit" in capsys.readouterr().err
     assert not (tmp_path / "queue").exists()
@@ -1128,7 +1138,7 @@ def test_server_heartbeat(tmp_path, monkeypatch):
     monkeypatch.setattr(util, "HEARTBEAT_S", 0.01)
     spool = util.Spool(tmp_path)
     spool.create()
-    server = hot_ab.Server(spool, "raon-1-mini-dflash2", 900)
+    server = hot_ab.Server(spool, "raon-1-mini-df2", 900)
     first = spool.server()["heartbeat"]
     assert spool.alive()[0] and spool.server()["state"] == "starting"
     import time
@@ -1528,8 +1538,13 @@ def test_run_job_prefill_workload_reps(tmp_path, capsys):
     assert data["arms"]["pfast"]["status"] == "identical"
 
 
-def test_run_job_default_shape(tmp_path, capsys):
+def test_run_job_default_shape(tmp_path, capsys, monkeypatch):
     """Default flags: no new keys in the settings, results or round records."""
+    import os
+
+    for k in list(os.environ):
+        if k.startswith(("STRIX_", "VLLM_", "RAON_")):
+            monkeypatch.delenv(k, raising=False)
     code, data, out, _ = _run_fake(tmp_path, capsys, {"same": (1, 1)}, ["same"], rounds=2)
     assert code == 0
     assert list(data) == ["settings", "image", "arms", "rounds", "summary", "versions",
@@ -1540,8 +1555,9 @@ def test_run_job_default_shape(tmp_path, capsys):
         "recipe", "llm_kwargs", "recipe_env", "ignored_flags", "arms", "arm_params", "rounds",
         "depths", "batches", "decode_steps", "text_file", "recompile", "no_recapture",
         "allow_divergence", "seed", "check", "sequential"]
-    assert list(data["rounds"][0]) == ["round", "arm", "metrics", "invalid", "check", "swap_s",
-                                       "counters_before", "counters_after", "wall_s"]
+    round_keys = [k for k in data["rounds"][0] if k not in ("telemetry", "host_mem_after")]
+    assert round_keys == ["round", "arm", "metrics", "invalid", "check", "swap_s",
+                          "counters_before", "counters_after", "wall_s"]
     assert "screen" not in out
 
 
@@ -1602,7 +1618,7 @@ def test_primary_checked_without_sequential_options(tmp_path, capsys):
     # the one-shot run stops before the engine starts
     hot_ab = _hot_ab()
     with pytest.raises(SystemExit) as e:
-        hot_ab.main(["--recipe", "raon-1-mini-dflash2", "--out", str(tmp_path / "x.json"),
+        hot_ab.main(["--recipe", "raon-1-mini-df2", "--out", str(tmp_path / "x.json"),
                      "--workload", "prefill", "--primary", "decode_tok_s_b1_ctx2048"])
     assert "--primary decode_tok_s_b1_ctx2048: not a metric of this workload" in str(e.value.code)
     # and at run time, without a draft, accept_* is refused before any round
@@ -1766,7 +1782,7 @@ def test_one_shot_missing_hip_library_stops_before_the_engine(tmp_path):
     hot_ab = _hot_ab()
     _, copy = _hip_root(tmp_path)
     with pytest.raises(SystemExit) as e:
-        hot_ab.main(["--recipe", "raon-1-mini-dflash2", "--arm", "baseline", "--arm", f"m={copy}",
+        hot_ab.main(["--recipe", "raon-1-mini-df2", "--arm", "baseline", "--arm", f"m={copy}",
                      "--out", str(tmp_path / "x.json")])
     assert "hot_hip_build.py --op inkling_rel_attn_decode" in str(e.value.code)
 
@@ -2190,3 +2206,771 @@ def test_hip_op_is_recapture_only_on_compiled_model(monkeypatch, tmp_path):
     res = w.strix_swap(str(CAND / "hip_op.py"), recompile=False, params={"lib": "/tmp/x.so"})
     assert res["mode"] == "recapture" and res["recapture_only"] is True
     assert w.strix_restore()["mode"] == "recapture"
+
+
+# -- Phase 1B: cached-context workload, KV sizing, disjoint suffixes, reprime --
+
+
+def test_text_prompts_prefix_suffix_disjoint(tmp_path):
+    from text_prompts import TextPrompts
+
+    class _FakeTok:
+        def apply_chat_template(self, msgs, **_kw):
+            return "<PRE>" + msgs[0]["content"] + "<POST>"
+
+        def encode(self, text, add_special_tokens=False):
+            # Deterministic per-character token ids (100..255) for unit tests.
+            return [100 + (ord(c) % 150) for c in text]
+
+    corpus = tmp_path / "corpus.txt"
+    corpus.write_text("".join(f"word{i} " for i in range(400)), encoding="utf-8")
+    tp = TextPrompts(_FakeTok(), str(corpus), seed=7)
+    p512 = tp.prefix(512, 0)
+    p256 = p512[:256]
+    assert len(p512) == 512 and p512[:len(tp.pre)] == tp.pre
+    # No closing post tokens at the end of a primed prefix.
+    assert p512[-len(tp.post):] != tp.post
+    sfx = tp.disjoint_suffix(128, [p512[256:288]])
+    assert len(sfx) == 128 and sfx[-len(tp.post):] == tp.post
+    assert sfx[:32] != p512[256:288]
+    prompt = p256 + sfx
+    assert prompt[:256] == p256 and len(prompt) == 384
+
+
+def test_cached_context_metrics_validation_and_kv_sizing():
+    names = util.metric_names([4096, 8192], [1, 4], spec=True, workload="both", append_tokens=1024)
+    assert names[:4] == [
+        "append_prefill_s_4096+1024", "append_prefill_wall_s_4096+1024",
+        "decode_tok_s_b1_ctx4096+1024", "decode_ms_b1_ctx4096+1024",
+    ]
+    assert "accept_b4_ctx8192+1024" in names
+    assert util.metric_direction("append_prefill_s_4096+1024") == -1
+    assert util.metric_cell("append_prefill_s_4096+1024") == {
+        "kind": "prefill", "depth": 4096, "append_tokens": 1024,
+    }
+    assert util.metric_cell("decode_tok_s_b4_ctx8192+1024") == {
+        "kind": "decode", "depth": 8192, "batch": 4, "append_tokens": 1024,
+    }
+    assert util.default_primary([4096], [1], "prefill", 1024) == "append_prefill_s_4096+1024"
+
+    # Validation refusals.
+    with pytest.raises(ValueError, match="--shared-prefix"):
+        util.check_workload(util.Job(out="x.json", shared_prefix=True))
+    with pytest.raises(ValueError, match="--cached-decode"):
+        util.check_workload(util.Job(out="x.json", workload="prefill", cached_decode=True))
+
+    # Upfront KV capacity & prefix-caching flag enforcement in limit_errors.
+    j = util.Job(
+        out="x.json", depths=[65536, 131072], batches=[1, 4], decode_steps=128,
+        append_tokens=2048, check_depth=2048,
+    )
+    p = util.plan_job(j)
+    errs_off = util.limit_errors(j, p, {"prefix_caching": False, "max_model_len": 262144})
+    assert any("--prefix-caching" in e for e in errs_off)
+
+    # Unshared 4 slots * 131k = ~524k tokens -> rejected on 200k KV server with --shared-prefix hint.
+    limits_200k = {
+        "prefix_caching": True, "max_model_len": 262144, "max_num_seqs": 8,
+        "max_num_batched_tokens": 8192, "spec_tokens": 0, "draft": False,
+        "kv_cache_tokens": 200000, "kv_block_size": 16,
+    }
+    errs_cap = util.limit_errors(j, p, limits_200k)
+    assert any("KV tokens" in e and "--shared-prefix" in e for e in errs_cap)
+
+    # Shared prefix needs only 1 * 131k + active (~145k) -> fits in 200k KV!
+    j_shared = util.Job(
+        out="x.json", depths=[65536, 131072], batches=[1, 4], decode_steps=128,
+        append_tokens=2048, shared_prefix=True, check_depth=2048,
+    )
+    assert util.limit_errors(j_shared, util.plan_job(j_shared), limits_200k) == []
+    assert util.salted_owners_fit(j_shared, limits_200k, 1) is True
+    assert util.salted_owners_fit(j_shared, limits_200k, 2) is False
+    assert util.salted_owners_fit(j_shared, {**limits_200k, "kv_cache_tokens": 400000}, 2) is True
+
+
+def test_cached_check_degraded_comparative_rule():
+    ident = {"status": "identical", "requests": [{"max_dlogprob": 0.0}]}
+    ids_small = {"status": "ids_equal", "requests": [{"max_dlogprob": 0.002}]}
+    ids_big = {"status": "ids_equal", "requests": [{"max_dlogprob": 0.25}]}
+    div = {"status": "diverged", "requests": [{"max_dlogprob": 0.01, "diverge": 3}]}
+
+    assert util.cached_check_degraded(ident, ident)[0] is False
+    assert util.cached_check_degraded(ident, div)[0] is True
+    assert util.cached_check_degraded(ids_small, div)[0] is True
+    assert util.cached_check_degraded(ids_small, ids_big)[0] is True
+    # Arithmetic-changing arm diverging on BOTH cold and cached is NOT misflagged.
+    assert util.cached_check_degraded(div, div)[0] is False
+
+
+def test_reserved_reprime_param_and_hip_option(tmp_path):
+    noop = str(CAND / "noop.py")
+    util.check_params(noop, {"reprime": True}, "test")
+    with pytest.raises(ValueError, match="reprime="):
+        util.check_params(noop, {"reprime": "maybe"}, "test")
+
+    hip_src = tmp_path / "k.hip"
+    hip_src.write_text("// stub\n")
+    arm = util.parse_hip_arm(f"kv_edit={hip_src}:op=attn_decode,reprime=1")
+    assert arm.reprime is True
+
+    import hot_swap_ext as ext
+
+    called = {}
+    mod = type("M", (), {"PARAMS": {"x": 1}, "patch": staticmethod(lambda x=1: called.update(x=x) or (lambda: None))})
+    patch_params, reserved = ext._split_reserved_params(mod, Path("m.py"), {"x": 7, "reprime": True})
+    assert patch_params == {"x": 7} and reserved == {"reprime": True}
+    ext._call_patch(mod, Path("m.py"), patch_params)
+    assert called == {"x": 7}
+
+
+class _FakeCachedSession:
+    """In-memory prefix-caching engine simulating chained block hashes,
+    `cache_salt`, `skip_reading_prefix_cache`, and manager-level eviction."""
+
+    spec = None
+    per_step = 1
+    budget = 2048
+    max_len = 8192
+    max_num_seqs = 8
+    max_seqs = 8
+    check_bs = 2
+    build_s, t_start = 1.0, 0.0
+    prefix_caching = True
+    kv_block_size = 16
+    recipe = "fake"
+    kwargs = {}
+    env = {}
+    ignored = []
+
+    def __init__(self, kv_cache_tokens=50000, cached_diverge_arms=(), reprime_arms=()):
+        import random
+
+        self.kv_cache_tokens = kv_cache_tokens
+        self.cached_diverge_arms = set(cached_diverge_arms)
+        self.reprime_arms = set(reprime_arms)
+        self.arm = "baseline"
+        self.arm_params = None
+        self.clock = 0.0
+        self.rng = random.Random(11)
+        self.vinfo = {"image": "fake"}
+        self.refs = {}
+        self.llm = type("L", (), {"get_tokenizer": lambda s: [0] * 50000})()
+        # Two KV groups simulating a hybrid model: block_id -> hash_key.
+        self._groups = [{}, {}]
+        self._next_bid = 1
+        self.evict_calls = 0
+        self.reset_calls = 0
+        self.salts_seen: list[str | None] = []
+        self.cold_calls_with_skip = 0
+
+    def limits(self):
+        return {
+            "max_model_len": self.max_len,
+            "max_num_seqs": self.max_num_seqs,
+            "max_num_batched_tokens": self.budget,
+            "spec_tokens": 0,
+            "draft": False,
+            "check_batch": self.check_bs,
+            "prefix_caching": True,
+            "kv_cache_tokens": self.kv_cache_tokens,
+            "kv_block_size": self.kv_block_size,
+        }
+
+    def sp(self, n, skip_prefix_cache=False, **kw):
+        if skip_prefix_cache:
+            kw["skip_reading_prefix_cache"] = True
+        return {"n": n, **kw}
+
+    def _block_keys(self, tokens, salt):
+        bs = self.kv_block_size
+        keys = []
+        h = ("root", salt)
+        for i in range(0, len(tokens) - bs + 1, bs):
+            h = (h, tuple(tokens[i : i + bs]))
+            keys.append(h)
+        return keys
+
+    def gen(self, prompts, sps, cache_salt=None):
+        import types
+
+        sps = sps if isinstance(sps, list) else [sps] * len(prompts)
+        self.salts_seen.append(cache_salt)
+        outs = []
+        t_batch = self.clock
+        max_end = t_batch
+        for p, s in zip(prompts, sps):
+            n = s["n"]
+            skip = bool(s.get("skip_reading_prefix_cache"))
+            if skip:
+                self.cold_calls_with_skip += 1
+            keys = self._block_keys(p, cache_salt)
+            cached_blocks = 0
+            if not skip:
+                g0_vals = set(self._groups[0].values())
+                for k in keys:
+                    if k in g0_vals:
+                        cached_blocks += 1
+                    else:
+                        break
+            num_cached = cached_blocks * self.kv_block_size
+            # Cache all full prompt blocks (just like vLLM does on completion).
+            for g in self._groups:
+                existing = set(g.values())
+                for k in keys:
+                    if k not in existing:
+                        g[self._next_bid] = k
+                        self._next_bid += 1
+                        existing.add(k)
+            uncached = max(1, len(p) - num_cached)
+            pre = 1e-4 * uncached
+            step = 0.005
+            first = t_batch + pre
+            last = first + step * max(n - 1, 0)
+            max_end = max(max_end, last)
+            # Simulate a KV-affecting arm whose cached check diverges when
+            # reading baseline's cache without re-priming.
+            bad_cached = (not skip) and (self.arm in self.cached_diverge_arms) and (
+                not self._is_reprime()
+            )
+            shift = 1 if bad_cached else 0
+            lps = [{1 + shift: _LP(-0.1), 2 + shift: _LP(-2.0)} for _ in range(n)] if s.get("logprobs") else None
+            m = types.SimpleNamespace(
+                scheduled_ts=t_batch, first_token_ts=first,
+                last_token_ts=last, num_preemptions=0,
+            )
+            o = types.SimpleNamespace(
+                outputs=[types.SimpleNamespace(token_ids=[10 + shift + i for i in range(n)], logprobs=lps)],
+                metrics=m,
+                num_preemptions=0,
+                num_cached_tokens=num_cached,
+            )
+            outs.append(o)
+        self.clock = max_end + 0.001
+        return outs, 0.01
+
+    def _is_reprime(self):
+        return (self.arm in self.reprime_arms) or bool((self.arm_params or {}).get("reprime"))
+
+    def reset_prefix_cache(self):
+        self.reset_calls += 1
+        self._groups = [{}, {}]
+        return True
+
+    def snapshot_cached_blocks(self):
+        return [set(g.keys()) for g in self._groups]
+
+    def evict_unpinned_blocks(self, pinned):
+        if pinned is None:
+            return 0
+        n = 0
+        for g, pin in zip(self._groups, pinned):
+            for bid in list(g.keys()):
+                if bid not in pin:
+                    del g[bid]
+                    n += 1
+        if n:
+            self.evict_calls += 1
+        return n
+
+    def spec_counts(self):
+        return 0.0, 0.0
+
+    def state(self):
+        c = [] if self.arm == "baseline" else [{"name": self.arm, "total": 5, "capture": 2, "compiling": 0}]
+        return {"candidate": self.arm, "counters": c, "reach_optional": {},
+                "reprime_prefix_cache": self._is_reprime()}
+
+    def rpc(self, method, *a, **kw):
+        if method == "strix_restore":
+            self.arm = "baseline"
+            self.arm_params = None
+        else:
+            self.arm = Path(a[0]).stem
+            self.arm_params = kw.get("params")
+        return {
+            "mode": "recapture", "swap_s": 0.1, "release_s": 0.05, "capture_s": 0.05,
+            "graph_bytes": 1 << 20, "capture_calls": 1, "num_capture_descs": 1,
+            "graphs_of": self.arm, "gpu_mem_after": {"free": 80 << 30},
+            "reprime_prefix_cache": self._is_reprime(),
+        }
+
+
+def test_run_job_cached_context_two_depths_salted_and_reprime(tmp_path):
+    """Two-depth cached append + decode run verifies:
+    - nested depths (256, 512) + disjoint suffix (128) hit 256 and 512 without
+      suffix collision at depth 256;
+    - cold checks use skip_reading_prefix_cache without wiping primed prefixes;
+    - cold and cached baseline refs use distinct session.refs keys;
+    - an arm that degrades on the cached check without reprime=true is rejected;
+    - a reprime=true arm stays resident via cache_salt when capacity allows,
+      and falls back to reset + re-prime when capacity fits only 1 owner."""
+    import hot_ab
+
+    good = tmp_path / "good.py"
+    good.write_text("PARAMS = {}\n")
+    bad_kv = tmp_path / "bad_kv.py"
+    bad_kv.write_text("PARAMS = {}\n")
+    reprime_arm = tmp_path / "reprime_arm.py"
+    reprime_arm.write_text("PARAMS = {}\n")
+
+    # Case 1: salted residency fits (50k KV) -> reprime_arm primes once!
+    sess = _FakeCachedSession(
+        kv_cache_tokens=50000, cached_diverge_arms={"bad_kv"}, reprime_arms={"reprime_arm"}
+    )
+    job = util.Job(
+        out=str(tmp_path / "salted.json"),
+        arms=[
+            "baseline",
+            f"good={good}",
+            f"bad_kv={bad_kv}",
+            f"reprime_arm={reprime_arm}:reprime=true",
+        ],
+        rounds=2, depths=[256, 512], batches=[1, 2], decode_steps=8,
+        append_tokens=128, check_depth=128, check_prompts=1, check_tokens=8,
+    )
+    plan = util.plan_job(job)
+    settings = hot_ab.job_settings(sess, job, plan)
+    rc = hot_ab.run_job(sess, job, plan, settings)
+    assert rc == 1  # bad_kv was rejected
+    data = json.loads((tmp_path / "salted.json").read_text())
+    assert data["arms"]["bad_kv"]["status"] == "rejected"
+    assert "REPRIME_PREFIX_CACHE" in data["arms"]["bad_kv"]["error"]
+    assert data["arms"]["good"]["status"] == "identical"
+    assert data["arms"]["reprime_arm"]["status"] == "identical"
+    assert data["arms"]["reprime_arm"]["reprime_prefix_cache"] is True
+    # Separate ref keys for cold and cached checks.
+    ref_kinds = {k[0] for k in sess.refs}
+    assert ref_kinds == {"cold", "cached"}
+    # Cold checks used skip_reading_prefix_cache; suffix eviction ran.
+    assert sess.cold_calls_with_skip > 0 and sess.evict_calls > 0
+    # Salted mode: 2 owners primed ONCE each (0 resets!).
+    assert data["cached_context"]["use_salt"] is True
+    assert data["cached_context"]["reprime_events"] == 2
+    assert sess.reset_calls == 0
+    # Verify two-depth nested prefix hits: depth 256 hit exactly 256 (NOT > 256!),
+    # depth 512 hit exactly 512!
+    for r in data["rounds"]:
+        assert r["invalid"] == [], r["invalid"]
+        assert r["cached_tokens"]["append_prefill_s_256+128"] == [256]
+        assert r["cached_tokens"]["append_prefill_s_512+128"] == [512]
+        assert r["cached_tokens"]["decode_b2_ctx256+128"] == [256, 256]
+        assert r["cached_tokens"]["decode_b2_ctx512+128"] == [512, 512]
+
+    # Case 2: tight KV (fits 1 owner ~800 tokens, not 2 ~1456) -> reset + re-prime!
+    sess_tight = _FakeCachedSession(kv_cache_tokens=1200, reprime_arms={"reprime_arm"})
+    job2 = util.Job(
+        out=str(tmp_path / "reset.json"),
+        arms=["baseline", f"reprime_arm={reprime_arm}:reprime=true"],
+        rounds=2, depths=[256, 512], batches=[1], decode_steps=8,
+        append_tokens=128, check_depth=128, check_prompts=1, check_tokens=8,
+    )
+    plan2 = util.plan_job(job2)
+    rc2 = hot_ab.run_job(sess_tight, job2, plan2, hot_ab.job_settings(sess_tight, job2, plan2))
+    assert rc2 == 0
+    data2 = json.loads((tmp_path / "reset.json").read_text())
+    assert data2["cached_context"]["use_salt"] is False
+    assert sess_tight.reset_calls >= 2 and data2["cached_context"]["reprime_events"] >= 2
+
+
+# -- Phase 2: draft_step_ms, thermal/drift telemetry, per-arm host memory -----
+
+
+def test_draft_step_ms_metrics_and_direction():
+    names = util.metric_names([4096], [1, 4], spec=True, workload="both", append_tokens=1024)
+    assert "draft_step_ms_b1_ctx4096+1024" in names
+    assert "draft_step_ms_b4_ctx4096+1024" in names
+    assert "draft_step_ms_b1_ctx4096" not in util.metric_names([4096], [1], spec=False)
+    assert util.metric_direction("draft_step_ms_b1_ctx4096") == -1
+    assert util.metric_cell("draft_step_ms_b4_ctx8192+1024") == {
+        "kind": "decode", "depth": 8192, "batch": 4, "append_tokens": 1024,
+    }
+    # Primary validation allows draft_step_ms_* before draft is confirmed at runtime.
+    j = util.Job(out="x.json", depths=[4096], batches=[1], primary="draft_step_ms_b1_ctx4096")
+    util.plan_job(j)
+
+
+def test_sample_telemetry_and_baseline_drift(tmp_path):
+    # Synthetic hwmon tree
+    gpu = tmp_path / "hwmon0"
+    gpu.mkdir()
+    (gpu / "name").write_text("amdgpu\n")
+    (gpu / "temp1_input").write_text("64500\n")
+    (gpu / "freq1_input").write_text("2400000000\n")
+    (gpu / "power1_average").write_text("78500000\n")
+    cpu = tmp_path / "hwmon1"
+    cpu.mkdir()
+    (cpu / "name").write_text("k10temp\n")
+    (cpu / "temp1_input").write_text("71000\n")
+
+    snap = util.sample_telemetry(tmp_path)
+    assert snap == {
+        "gpu_temp_c": 64.5, "gpu_sclk_mhz": 2400.0,
+        "gpu_power_w": 78.5, "cpu_temp_c": 71.0,
+    }
+    assert util.sample_telemetry(tmp_path / "missing") == {}
+
+    # Baseline drift: decode_tok_s drops 4% (drifted), prefill_s stays flat (not drifted).
+    rounds = [
+        {"round": 0, "arm": "baseline", "metrics": {"decode_tok_s_b1_ctx2048": 100.0, "prefill_s_2048": 0.50},
+         "telemetry": {"before": {"gpu_temp_c": 60.0}, "after": {"gpu_temp_c": 65.0}}},
+        {"round": 1, "arm": "baseline", "metrics": {"decode_tok_s_b1_ctx2048": 100.0, "prefill_s_2048": 0.50},
+         "telemetry": {"before": {"gpu_temp_c": 65.0}, "after": {"gpu_temp_c": 70.0}}},
+        {"round": 2, "arm": "baseline", "metrics": {"decode_tok_s_b1_ctx2048": 96.0, "prefill_s_2048": 0.502},
+         "telemetry": {"before": {"gpu_temp_c": 70.0}, "after": {"gpu_temp_c": 74.0}}},
+        {"round": 3, "arm": "baseline", "metrics": {"decode_tok_s_b1_ctx2048": 95.5, "prefill_s_2048": 0.501},
+         "telemetry": {"before": {"gpu_temp_c": 74.0}, "after": {"gpu_temp_c": 76.0}}},
+    ]
+    drift = util.baseline_drift(rounds, threshold=0.02)
+    assert drift["drifted"] == ["decode_tok_s_b1_ctx2048"]
+    assert drift["metrics"]["decode_tok_s_b1_ctx2048"]["slowdown"] > 0.04
+    assert drift["metrics"]["prefill_s_2048"]["drifted"] is False
+    tsum = util.telemetry_summary(rounds)
+    assert tsum["gpu_temp_c"]["min"] == 60.0 and tsum["gpu_temp_c"]["max"] == 76.0
+
+
+def test_launcher_exports_strix_hot_min_free_gib():
+    text = (ROOT / "bench" / "model" / "hot_ab_run.sh").read_text(encoding="utf-8")
+    assert 'export STRIX_HOT_MIN_FREE_GIB="${min_free_gib}"' in text
+    assert "STRIX_MIN_FREE_GIB" not in text
+
+
+def test_host_mem_snapshot_and_memory_warning(tmp_path, monkeypatch, capsys):
+    import hot_ab
+
+    snap = util.host_mem_snapshot()
+    assert snap["rss_bytes"] > 0 and snap["host_avail_bytes"] > 0
+
+    sess = _FakeCachedSession(kv_cache_tokens=50000)
+    # Simulate spec decoding + low host MemAvailable triggering MEMORY WARNING.
+    sess.spec = True
+    sess.per_step = 4
+    draft_calls = [0]
+
+    def spec_counts():
+        draft_calls[0] += 1
+        return float(draft_calls[0] * 10), float(draft_calls[0] * 20)  # accept = 3.0
+
+    sess.spec_counts = spec_counts
+    orig_rpc = sess.rpc
+
+    def rpc_with_mem(method, *a, **kw):
+        res = orig_rpc(method, *a, **kw)
+        res["gpu_mem_before"] = {"free": 80 << 30, "rss_bytes": 10 << 30, "host_avail_bytes": 30 << 30}
+        res["gpu_mem_after"] = {"free": 80 << 30, "rss_bytes": 12 << 30, "hwm_bytes": 13 << 30,
+                                "host_avail_bytes": 22 << 30}  # < 20 + 5 GiB -> warning
+        return res
+
+    sess.rpc = rpc_with_mem
+    monkeypatch.setenv("STRIX_HOT_MIN_FREE_GIB", "20")
+    monkeypatch.setattr(util, "sample_telemetry", lambda: {"gpu_temp_c": 66.0, "cpu_temp_c": 70.0})
+    job = util.Job(
+        out=str(tmp_path / "p2.json"), arms=["baseline"], rounds=2, depths=[256],
+        batches=[1], decode_steps=8, append_tokens=64, check_depth=128,
+        check_prompts=1, check_tokens=8,
+    )
+    plan = util.plan_job(job)
+    rc = hot_ab.run_job(sess, job, plan, hot_ab.job_settings(sess, job, plan))
+    assert rc == 0
+    out_text = capsys.readouterr().out
+    assert "MEMORY WARNING" in out_text
+    assert "step_ms=" in out_text
+    data = json.loads((tmp_path / "p2.json").read_text())
+    r0 = data["rounds"][0]["metrics"]
+    assert pytest.approx(r0["draft_step_ms_b1_ctx256+64"]) == r0["decode_ms_b1_ctx256+64"] * r0["accept_b1_ctx256+64"]
+    assert data["summary"]["telemetry"]["gpu_temp_c"]["median"] == 66.0
+    assert data["arms"]["baseline"]["memory"]["min_host_avail_bytes"] <= 22 << 30
+
+
+def test_cached_check_depth_exceeds_block_size(tmp_path):
+    """When kv_block_size >= check_depth (e.g. Qwen4 align mode 2176), the
+    cached correctness check prefix must be strictly longer than block_size so
+    prefill (which leaves the last token uncached) caches at least one block."""
+    import hot_ab
+
+    sess = _FakeCachedSession(kv_cache_tokens=200000)
+    sess.kv_block_size = 2176
+    seen_prime_lens: list[int] = []
+    orig_gen = sess.gen
+
+    def track_gen(prompts, sps, cache_salt=None):
+        s0 = sps[0] if isinstance(sps, list) else sps
+        if s0.get("n") == 1 and not s0.get("skip_reading_prefix_cache"):
+            for p in prompts:
+                seen_prime_lens.append(len(p))
+        return orig_gen(prompts, sps, cache_salt=cache_salt)
+
+    sess.gen = track_gen
+    job = util.Job(
+        out=str(tmp_path / "align.json"), arms=["baseline"], rounds=1, depths=[4352],
+        batches=[1], decode_steps=4, append_tokens=64, check_depth=2048,
+        check_prompts=1, check_tokens=4,
+    )
+    plan = util.plan_job(job)
+    rc = hot_ab.run_job(sess, job, plan, hot_ab.job_settings(sess, job, plan))
+    assert rc == 0
+    assert any(n == 2177 for n in seen_prime_lens), f"expected 2177 in {seen_prime_lens}"
+
+
+def test_env_overrides_recorded_in_job_settings(monkeypatch):
+    import hot_ab
+
+    monkeypatch.setenv("STRIX_QSA_UNION_MAX_TOKENS", "131072")
+    monkeypatch.setenv("STRIX_HOT_MIN_FREE_GIB", "20")
+    # Stock image defaults are ignored when unchanged, but recorded if overridden.
+    monkeypatch.setenv("VLLM_TARGET_DEVICE", "rocm")
+    monkeypatch.setenv("VLLM_CACHE_ROOT", "/cache/vllm")
+    monkeypatch.setenv("VLLM_ENABLE_STARTUP_PLAN", "0")
+    sess = _FakeCachedSession(kv_cache_tokens=200000)
+    sess.env = {"MTP": "2"}
+    job = util.Job(out="x.json", arms=["baseline"], rounds=1, depths=[256], batches=[1])
+    plan = util.plan_job(job)
+    s = hot_ab.job_settings(sess, job, plan)
+    assert s["env_overrides"]["STRIX_QSA_UNION_MAX_TOKENS"] == "131072"
+    assert s["env_overrides"]["VLLM_ENABLE_STARTUP_PLAN"] == "0"
+    assert "STRIX_HOT_MIN_FREE_GIB" not in s["env_overrides"]
+    assert "VLLM_TARGET_DEVICE" not in s["env_overrides"]
+    assert "VLLM_CACHE_ROOT" not in s["env_overrides"]
+
+
+def test_append_mode_defaults_prefill_reps_to_3():
+    import hot_ab
+
+    ap = hot_ab.build_parser()
+    j_append = hot_ab.job_from_args(ap.parse_args(["--append-tokens", "2048"]))
+    assert j_append.prefill_reps == 3
+    j_explicit = hot_ab.job_from_args(ap.parse_args(["--append-tokens", "2048", "--prefill-reps", "1"]))
+    assert j_explicit.prefill_reps == 1
+    j_cold = hot_ab.job_from_args(ap.parse_args(["--depths", "2048"]))
+    assert j_cold.prefill_reps == 1
+    j_dec = hot_ab.job_from_args(ap.parse_args(["--append-tokens", "2048", "--workload", "decode"]))
+    assert j_dec.prefill_reps == 1
+
+
+def test_baseline_drift_reports_skipped_under_min_rounds(tmp_path, capsys):
+    import hot_ab
+
+    sess = _FakeCachedSession(kv_cache_tokens=200000)
+    sess.kv_block_size = 64
+    job = util.Job(
+        out=str(tmp_path / "drift3.json"), arms=["baseline"], rounds=3, depths=[300],
+        batches=[1], decode_steps=4, append_tokens=64, check_depth=128,
+        check_prompts=1, check_tokens=4,
+    )
+    plan = util.plan_job(job)
+    rc = hot_ab.run_job(sess, job, plan, hot_ab.job_settings(sess, job, plan))
+    assert rc == 0
+    out_text = capsys.readouterr().out
+    assert "baseline_drift: skipped" in out_text
+    assert "uncached=" in out_text
+    data = json.loads((tmp_path / "drift3.json").read_text())
+    bd = data["summary"]["baseline_drift"]
+    assert "skipped" in bd and bd["n_baseline"] == 3
+    # Depth 300 with block_size 64 caches 256 -> effective uncached = 364 - 256 = 108.
+    assert data["rounds"][0]["uncached_tokens"]["append_prefill_s_300+64"] == [108]
+
+
+def test_spool_reap_stale_marks_server_stopped_and_fails_orphans(tmp_path):
+    sp = util.Spool(tmp_path / "sp")
+    sp.create()
+    sp.write_server({"pid": 99, "host": "dead", "state": "running", "job": "j1", "heartbeat": 100.0})
+    (sp.job_dir("j1")).mkdir(parents=True)
+    sp.write_status("j1", "running")
+    assert sp.reap_stale(now=500.0, stale=60.0) is True
+    assert sp.server()["state"] == "stopped"
+    assert "stale heartbeat" in sp.server()["reason"]
+    assert sp.read_status("j1")["state"] == "failed"
+    assert sp.reap_stale(now=500.0, stale=60.0) is False
+
+
+def test_short_pass_uses_cached_single_prefill_under_prefill_workload(tmp_path):
+    """Under --workload prefill + cached mode, short_pass must not cold-prefill
+    batched decode prompts on every swap."""
+    import hot_ab
+
+    sess = _FakeCachedSession(kv_cache_tokens=200000)
+    cold_batch_calls: list[tuple[int, int]] = []
+    orig_gen = sess.gen
+
+    def spy_gen(prompts, sps, cache_salt=None):
+        s0 = sps[0] if isinstance(sps, list) else sps
+        if s0.get("skip_reading_prefix_cache") and len(prompts) > 1 and len(prompts[0]) > 256:
+            cold_batch_calls.append((len(prompts), len(prompts[0])))
+        return orig_gen(prompts, sps, cache_salt=cache_salt)
+
+    sess.gen = spy_gen
+    job = util.Job(
+        out=str(tmp_path / "sp.json"), arms=["baseline"], rounds=2, depths=[512],
+        batches=[1, 4], workload="prefill", append_tokens=64,
+        check_depth=128, check_prompts=1, check_tokens=4,
+    )
+    plan = util.plan_job(job)
+    rc = hot_ab.run_job(sess, job, plan, hot_ab.job_settings(sess, job, plan))
+    assert rc == 0
+    assert cold_batch_calls == []
+
+
+class _FakeLRUCachedSession(_FakeCachedSession):
+    """Models vLLM's BlockPool + FreeKVCacheBlockQueue LRU semantics:
+    - Fixed pool of `num_blocks` physical blocks in FIFO/LRU order.
+    - Allocation pops from the head (oldest freed block), evicting whatever
+      hash was stored there.
+    - Touching a cached block (or freeing a newly allocated block) appends it
+      to the tail (MRU).
+    - `evict_blocks` clears `block_hash` without moving the block back to the
+      head (exact behavior of vllm/v1/core/block_pool.py:evict_blocks).
+    Reproduces the Flash-Next 14,976/32,768 failure where check_batch during
+    ref/ref2/qualify laps the pool and overwrites the deeper primed prefix's
+    tail blocks while short_pass keeps touching the shallower prefix."""
+
+    def __init__(self, num_blocks: int = 52, block_size: int = 64):
+        super().__init__(kv_cache_tokens=num_blocks * block_size)
+        from collections import deque
+
+        self.kv_block_size = block_size
+        self.calls: list[dict] = []
+        self._num_blocks = num_blocks
+        self._queue: deque[int] = deque(range(num_blocks))
+        self._block_hash: dict[int, object | None] = {i: None for i in range(num_blocks)}
+        self._hash_to_bid: dict[object, int] = {}
+
+    def _evict_bid(self, bid: int) -> None:
+        h = self._block_hash[bid]
+        if h is not None:
+            if self._hash_to_bid.get(h) == bid:
+                del self._hash_to_bid[h]
+            self._block_hash[bid] = None
+
+    def _alloc_block(self, h: object | None) -> int:
+        bid = self._queue.popleft()
+        self._evict_bid(bid)
+        self._block_hash[bid] = h
+        if h is not None:
+            self._hash_to_bid[h] = bid
+        return bid
+
+    def _touch_bid(self, bid: int) -> None:
+        self._queue.remove(bid)
+        self._queue.append(bid)
+
+    def gen(self, prompts, sps, cache_salt=None):
+        import types
+
+        s0 = sps[0] if isinstance(sps, list) else sps
+        skip = bool(s0.get("skip_reading_prefix_cache"))
+        n = s0["n"]
+        bs = self.kv_block_size
+        self.calls.append({"prompts": [list(p) for p in prompts], "skip": skip,
+                           "salt": cache_salt, "n": n})
+        outs = []
+        used_bids: list[int] = []
+        max_end = self.clock
+        for p in prompts:
+            n_full = len(p) // bs
+            num_cached = 0
+            hit_bids: list[int] = []
+            if not skip:
+                for b in range(n_full):
+                    h = (cache_salt, tuple(p[: (b + 1) * bs]))
+                    bid = self._hash_to_bid.get(h)
+                    if bid is not None and self._block_hash[bid] == h:
+                        hit_bids.append(bid)
+                        num_cached = (b + 1) * bs
+                    else:
+                        break
+            for bid in hit_bids:
+                self._queue.remove(bid)
+                used_bids.append(bid)
+            # Allocate remaining full blocks + 1 partial/tail block (as vLLM does)
+            for b in range(num_cached // bs, n_full):
+                h = (cache_salt, tuple(p[: (b + 1) * bs]))
+                bid = self._alloc_block(h)
+                used_bids.append(bid)
+            if len(p) % bs != 0 or n > 0:
+                bid = self._alloc_block(None)
+                used_bids.append(bid)
+
+            arr = self.clock
+            ft = arr + 0.005
+            lt = ft + 0.001 * max(n - 1, 0)
+            max_end = max(max_end, lt)
+            lps = [{10 + i: types.SimpleNamespace(logprob=-0.1),
+                    11 + i: types.SimpleNamespace(logprob=-1.5)} for i in range(n)]
+            m = types.SimpleNamespace(
+                arrival_time=arr, scheduled_ts=arr, first_token_ts=ft, last_token_ts=lt,
+                num_preemptions=0,
+            )
+            outs.append(types.SimpleNamespace(
+                outputs=[types.SimpleNamespace(token_ids=[10 + i for i in range(n)], logprobs=lps)],
+                metrics=m, num_preemptions=0, num_cached_tokens=num_cached,
+            ))
+        # Free all used blocks to the MRU tail of free_block_queue
+        for bid in used_bids:
+            self._queue.append(bid)
+        self.clock = max_end + 0.001
+        return outs, 0.01
+
+    def reset_prefix_cache(self):
+        self.reset_calls += 1
+        for bid in range(self._num_blocks):
+            self._evict_bid(bid)
+        return True
+
+    def snapshot_cached_blocks(self):
+        return [{bid for bid, h in self._block_hash.items() if h is not None}]
+
+    def snapshot_cached_block_hashes(self):
+        return [{bid: h for bid, h in self._block_hash.items() if h is not None}]
+
+    def evict_unpinned_blocks(self, pinned):
+        if pinned is None:
+            return 0
+        pin = pinned[0]
+        n = 0
+        for bid, h in list(self._block_hash.items()):
+            if h is not None and bid not in pin:
+                # Matches vLLM BlockPool.evict_blocks: clears hash only,
+                # does NOT move block back to the head of free_block_queue.
+                self._evict_bid(bid)
+                n += 1
+        if n:
+            self.evict_calls += 1
+        return n
+
+
+def test_cached_context_recovers_from_lru_eviction_during_qualification(tmp_path):
+    """Replays the Flash-Next 14,976/32,768 failure sequence:
+    Two nested depths (256, 512) are primed before warmup, then ref/ref2 and 3
+    candidate qualifications each run check_batch (4 prompts) while short_pass
+    only touches the shallower prefix (256). On a pool that check_batch laps
+    over 5 qualifications, the deeper prefix's tail blocks (256..512) sit at
+    the LRU head and get overwritten. ensure_primed must detect the lost
+    primed hashes and re-prime before timed rounds so every round hits 512/512
+    with zero invalid cells."""
+    import hot_ab
+
+    cands = []
+    for name in ("a1", "a2", "a3"):
+        p = tmp_path / f"{name}.py"
+        p.write_text("PARAMS = {}\n")
+        cands.append(f"{name}={p}")
+
+    # 60 blocks * 64 = 3840 KV tokens (fits 1 salted owner easily: 512+128+128),
+    # while 5 x check(True) (5 reqs x 3 blocks = 15 blocks each -> 75 > 60)
+    # laps the FIFO/LRU free_block_queue and overwrites depth-512's tail blocks.
+    sess = _FakeLRUCachedSession(num_blocks=60, block_size=64)
+    job = util.Job(
+        out=str(tmp_path / "lru.json"),
+        arms=["baseline", *cands],
+        rounds=2, depths=[256, 512], batches=[1, 4], workload="prefill",
+        append_tokens=128, prefill_reps=2,
+        check_depth=128, check_prompts=1, check_tokens=4,
+    )
+    plan = util.plan_job(job)
+    rc = hot_ab.run_job(sess, job, plan, hot_ab.job_settings(sess, job, plan))
+    assert rc == 0
+    data = json.loads((tmp_path / "lru.json").read_text())
+    for r in data["rounds"]:
+        assert r["invalid"] == [], f"round {r['round']} arm {r['arm']} invalid: {r['invalid']}"
+        assert r["cached_tokens"]["append_prefill_s_256+128"] == [256, 256]
+        assert r["cached_tokens"]["append_prefill_s_512+128"] == [512, 512]
+    assert data["cached_context"]["reprime_events"] >= 2

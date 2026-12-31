@@ -1,0 +1,62 @@
+# Raon-1-mini-GSQ-W4A16 (asf0/Raon-1-mini-GSQ-W4A16, compressed-tensors
+# pack-quantized MoE v4 W4A16-g32 + W8A16-g128 dense backbone, 17.7 GiB packed
+# vs the native MXFP8 release's 30.45 GiB) + speculative decoding with the same
+# DFlash 2
+# block-diffusion draft (KRAFTON/Raon-1-mini-dflash2, mounted next to the
+# target under /models). SPEC_TOKENS sets the draft tokens per step (the
+# draft's block size minus one at most, 7).
+#
+# The draft reads the target's 4-stream mHC carrier (4 x 2560) after layers
+# 1, 6, 11, 16 and 21, embeds through the target's embedding and shares its
+# LM head (both stay bf16 in the GSQ checkpoint); it has its own five
+# sliding-window (2048) layers, whose KV cache comes out of the same budget.
+# The RDA layers keep one recurrent state per verified position (vLLM's
+# spec-decode state slots); ReplaySSM does not cover them, so leave
+# REPLAYSSM unset.
+#
+# The target loads through the fork's compressed-tensors path
+# (Raon1MiniCompressedTensorsConfig): dense/attention/shared-expert
+# projections run the standard CT WNA16 schemes (libstrix W4A16/W8A16
+# kernels), the routed experts run libstrix's raon_moe_w4_decode HIP kernel
+# with the SiTU-GLU softcaps (STRIX_DISABLE=raon1_moe_w4_hip keeps the
+# fork's Triton W4A16 grouped GEMM).
+#
+# Needs an image built from the strix-vllm raon1-mini branch or later.
+#
+# KV cache: int8_per_token_head, as raon-1-mini-df2.yaml (the draft's
+# sliding-window layers share the int8 page).
+# Reasoning effort: RAON_REASONING_EFFORT, as raon-1-mini-df2.yaml.
+#
+#   docker compose -f raon-1-mini-gsq-df2.yaml up -d
+#
+# Overrides go in .env (see .env.example) or the shell.
+services:
+  raon-1-mini-gsq-df2:
+    extends:
+      file: common.yaml
+      service: strix
+    environment:
+      MTP: ${MTP:-0}
+      HF_REPO: asf0/Raon-1-mini-GSQ-W4A16
+      RAON_REASONING_EFFORT: ${RAON_REASONING_EFFORT:-}
+      # The draft reads an int4 shortlist of the shared LM head (group 128,
+      # top 64 rescored from bf16: it proposes what the bf16 head would);
+      # 0 keeps the int8 copy.
+      STRIX_DRAFT_HEAD_W4: ${STRIX_DRAFT_HEAD_W4:-128}
+      # Int4 LM head with exact bf16 top-K rescore (reuses the draft's int4
+      # head copy with 0 extra VRAM; STRIX_LM_HEAD_W8=0 for bf16).
+      STRIX_LM_HEAD_W8: ${STRIX_LM_HEAD_W8:-w4rescore}
+    command:
+      - /models/Raon-1-mini-GSQ-W4A16
+      - '--speculative-config={"method": "dflash", "model": "/models/Raon-1-mini-dflash2", "num_speculative_tokens": ${SPEC_TOKENS:-3}}'
+      - --kv-cache-dtype=${KV_CACHE_DTYPE:-int8_per_token_head}
+      - --gpu-memory-utilization=${GPU_UTIL:-0.80}
+      - --max-model-len=${MAX_MODEL_LEN:-262144}
+      - --max-num-batched-tokens=${MAX_BATCHED_TOKENS:-8192}
+      - --max-num-seqs=${MAX_NUM_SEQS:-8}
+      # Tool calls and reasoning come back parsed, as chat clients expect.
+      - --enable-auto-tool-choice
+      - --tool-call-parser=qwen3_coder
+      - --reasoning-parser=qwen3
+      # Sampling defaults (Raon-1-mini generation_config.json); a request's own values win.
+      - '--override-generation-config={"temperature": 1.0, "top_p": 0.95, "top_k": 20, "presence_penalty": 1.5}'

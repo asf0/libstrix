@@ -527,3 +527,40 @@ def test_npu_classes_reach_the_cuda_guard_only_through_the_resolving_helpers():
             continue
         text = f.read_text()
         assert not re.search(r"synchronizeDevice\s*\(|->getStream\s*\(", text), f.name
+
+
+def test_multik_per_layer_shift_kick_guard_and_diag_active(monkeypatch):
+    """Multi-K layers get tighter per-layer auto shifts, reject mismatched input
+    widths in kick(), toggle diag_active() off once diag chains complete, and
+    report per-K diag buckets without small-K RMS polluting the primary K."""
+    monkeypatch.setenv("STRIX_NPU_DIAG", "2")
+    lg = logging.getLogger("vllm.strix_vllm.npu")
+    rec = Records()
+    lg.addHandler(rec)
+    try:
+        with cpp_fake_device(CppFake()):
+            w2048 = torch.ones((16, 2048), dtype=torch.bfloat16)
+            w512 = torch.ones((16, 512), dtype=torch.bfloat16)
+            rt = live.NpuRuntime.open(
+                32, [(0, live.GDN_IN, w2048), (1, live.GDN_IN, w512)], "p", banks=1, k=2048
+            )
+            assert rt.shift_of(0, live.GDN_IN) - rt.shift_of(1, live.GDN_IN) == 2
+            assert rt.diag_active() is True
+            with pytest.raises(ValueError, match="input width 2048, expected 512"):
+                rt.kick(1, live.GDN_IN, torch.ones((16, 2048), dtype=torch.bfloat16), 0)
+            y0 = torch.empty((16, 16), dtype=torch.bfloat16)
+            seq0 = rt.kick(0, live.GDN_IN, torch.ones((16, 2048), dtype=torch.bfloat16), 0)
+            rt.result_into(seq0, [(y0, 0, 16)], 0)
+            rt.retire(seq0, 0)
+            assert rt.diag_active() is True
+            y1 = torch.empty((16, 16), dtype=torch.bfloat16)
+            seq1 = rt.kick(1, live.GDN_IN, torch.ones((16, 512), dtype=torch.bfloat16), 0)
+            rt.result_into(seq1, [(y1, 0, 16)], 0)
+            rt.retire(seq1, 0)
+            assert rt.diag_active() is False
+            rt.close()
+    finally:
+        lg.removeHandler(rec)
+    msgs = [m for lvl, m in rec.got if lvl == logging.WARNING]
+    assert len(msgs) == 1
+    assert "gdn_in shift " in msgs[0] and "gdn_in(K=512) shift " in msgs[0]

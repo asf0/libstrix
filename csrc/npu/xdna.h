@@ -253,10 +253,12 @@ struct ArgRef {
   std::uint64_t offset = 0;
 };
 
-// A START_CU command written once into its own CMD BO.
+// A START_CU command written into its own CMD BO (either once or updated in place).
 class Command {
  public:
+  explicit Command(Device& dev);
   Command(Device& dev, const Bo& stream, std::span<const ArgRef> args);
+  void update(const Bo& stream, std::span<const ArgRef> args);
   const Bo& bo() const { return cmd_; }
   // Stream BO, then argument BOs: what a submission must hold.
   const std::vector<std::uint32_t>& handles() const { return handles_; }
@@ -267,10 +269,12 @@ class Command {
   std::vector<std::uint32_t> handles_;
 };
 
-// A CMD_CHAIN over prepared commands, in its own CMD BO.
+// A CMD_CHAIN over prepared commands, in its own CMD BO (either once or updated in place).
 class Chain {
  public:
+  explicit Chain(Device& dev);
   Chain(Device& dev, std::span<const Command* const> commands);
+  void update(std::span<const Command* const> commands);
   const Bo& bo() const { return cmd_; }
   const std::vector<std::uint32_t>& handles() const { return handles_; }
   std::size_t size() const { return count_; }

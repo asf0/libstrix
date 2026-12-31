@@ -59,10 +59,11 @@ _KEEP = []
 
 
 def ensure_rocm_op():
-    try:
-        import vllm._rocm_C  # noqa: F401
-    except Exception:  # noqa: BLE001
-        pass
+    for mod in ("vllm._C_stable_libtorch", "vllm._rocm_C"):
+        try:
+            __import__(mod)
+        except Exception:  # noqa: BLE001
+            pass
     if not hasattr(torch.ops._rocm_C, "wvSplitK_int4_g"):
         lib = torch.library.Library("_rocm_C", "FRAGMENT")
         lib.define(
@@ -173,7 +174,7 @@ def _choice(L, fn, args):
     table = {
         ("w8a16_stream_gemm",): ("w8a16_stream_gemm", first.get("cfg")),
         ("w8a16_skinny_gemm",): ("w8a16_skinny_gemm", 0),
-        ("F_linear",): ("dequant_linear", 0),
+        ("F_linear",): ("w8a16_dequant", 0),
         ("w8a8_wmma_gemm",): ("w8a8_wmma_gemm", 0),
         ("w4a16_skinny_gemm",): ("w4a16_skinny_gemm", first.get("cfg")),
         ("w4a16_stream_gemm",): ("w4a16_stream_gemm", first.get("cfg")),
@@ -249,7 +250,7 @@ DT_W8 = [(BF16, BF16), (FP16, FP16), (BF16, FP16), (BF16, F32), (FP16, BF16)]
 
 
 def test_w8_choice_parity(clean_env):
-    L = clean_env()
+    L = clean_env({"STRIX_ENABLE": "w8a16_w8a8"})
     n = compare(
         w8_cases(MS, [0, 32, 64, 128, 16, -1], [128, 192, 1024, 5120], [4096, 1000], DT_W8,
                  ["ok", "col", "bad"]),
@@ -285,20 +286,36 @@ W8_ENVS = [
 
 @pytest.mark.parametrize("env", W8_ENVS, ids=lambda e: ";".join(f"{k}={v!r}" for k, v in e.items()))
 def test_w8_choice_parity_env(clean_env, env):
-    L = clean_env(env)
+    if env.get("STRIX_DISABLE") == "all":
+        # STRIX_DISABLE=all also disables opt-in w8a16_w8a8 and w8a16_stream.
+        clean_env({**env, "STRIX_ENABLE": "w8a16_w8a8"})
+        w, s = mt((128, 4096), U8), mt((128, 32), BF16)
+        assert new_w8(mt((16, 4096), BF16), w, s, 128) == ("w8a16_dequant", 0)
+        assert new_w8(mt((6, 4096), BF16), w, s, 128) == ("w8a16_skinny_gemm", 0)
+        return
+    merged = dict(env)
+    en = merged.get("STRIX_ENABLE", "")
+    merged["STRIX_ENABLE"] = f"{en},w8a16_w8a8" if en else "w8a16_w8a8"
+    L = clean_env(merged)
     compare(
         w8_cases(MS_SHORT, [0, 32, 64, 128], [128, 5120], [4096], DT_W8, ["ok"]),
         legacy_w8, new_w8, L)
 
 
-def test_w8_stream_is_on_by_default(clean_env):
+def test_w8_stream_and_lossless_dequant_defaults(clean_env):
     L = clean_env()
     w, s = mt((4096, 5120), U8), mt((4096, 40), BF16)
-    assert new_w8(mt((8, 5120), BF16), w, s, 128) == ("w8a8_wmma_gemm", 0)
+    assert new_w8(mt((8, 5120), BF16), w, s, 128) == ("w8a16_skinny_gemm", 0)
     assert new_w8(mt((16, 5120), BF16), w, s, 128) == ("w8a16_stream_gemm", -1) == legacy_w8(L, mt((16, 5120), BF16), w, s, 128)
+    assert new_w8(mt((64, 5120), BF16), w, s, 128) == ("w8a16_stream_gemm", -1)
+    assert new_w8(mt((65, 5120), BF16), w, s, 128) == ("w8a16_dequant", 0)
+    L = clean_env({"STRIX_DISABLE": "w8a16_stream"})
+    assert new_w8(mt((16, 5120), BF16), w, s, 128) == ("w8a16_dequant", 0)
+    L = clean_env({"STRIX_ENABLE": "w8a16_w8a8"})
+    assert new_w8(mt((8, 5120), BF16), w, s, 128) == ("w8a8_wmma_gemm", 0)
     assert new_w8(mt((32, 5120), BF16), w, s, 128) == ("w8a16_stream_gemm", -1)
     assert new_w8(mt((33, 5120), BF16), w, s, 128) == ("w8a8_wmma_gemm", 0)
-    L = clean_env({"STRIX_DISABLE": "w8a16_stream"})
+    L = clean_env({"STRIX_ENABLE": "w8a16_w8a8", "STRIX_DISABLE": "w8a16_stream"})
     assert new_w8(mt((16, 5120), BF16), w, s, 128) == ("w8a8_wmma_gemm", 0) == legacy_w8(L, mt((16, 5120), BF16), w, s, 128)
 
 
@@ -372,7 +389,10 @@ def test_w4_skinny_cfg_parity():
 
 def test_w8a16_stream_ok_parity(clean_env):
     for env in [None, *W8_ENVS[:8], W8_ENVS[12]]:
-        L = clean_env(env)
+        merged = dict(env or {})
+        en = merged.get("STRIX_ENABLE", "")
+        merged["STRIX_ENABLE"] = f"{en},w8a16_w8a8" if en else "w8a16_w8a8"
+        L = clean_env(merged)
         for m, group, xd, sd in itertools.product(
             range(0, 70, 1), [0, 32, 128, 64], [BF16, FP16], [BF16, FP16]
         ):
@@ -492,9 +512,10 @@ def real_x(m, k, dtype, layout, g):
 W8_REAL_M = [0, 1, 4, 5, 6, 8, 9, 16, 33, 64, 65, 200]
 
 
-@pytest.mark.parametrize("env", [None, {"STRIX_DISABLE": "w8a16_stream"},
-                                 {"STRIX_W8A16_STREAM_MIN": "4"}],
-                         ids=["default", "no_stream", "stream_min4"])
+@pytest.mark.parametrize("env", [{"STRIX_ENABLE": "w8a16_w8a8"},
+                                 {"STRIX_ENABLE": "w8a16_w8a8", "STRIX_DISABLE": "w8a16_stream"},
+                                 {"STRIX_ENABLE": "w8a16_w8a8", "STRIX_W8A16_STREAM_MIN": "4"}],
+                         ids=["w8a8", "no_stream", "stream_min4"])
 @pytest.mark.parametrize("n,k", [(256, 1024), (192, 384)])
 def test_w8a16_apply_matches_legacy(clean_env, env, n, k):
     clean_env(env)
@@ -504,7 +525,7 @@ def test_w8a16_apply_matches_legacy(clean_env, env, n, k):
 
 
 def test_w8a16_apply_dtypes_and_errors(clean_env):
-    clean_env({"STRIX_ENABLE": "w8a16_stream"})
+    clean_env({"STRIX_ENABLE": "w8a16_stream,w8a16_w8a8"})
     for (xd, sd), m, group in itertools.product(DT_W8, [3, 12, 70], [0, 128, 32]):
         x, w_q, w_s, b = real_w8(m, 256, 1024, group, xd, sd)
         check("_apply_impl", "linear_w8a16", (x, w_q, w_s, b, 40, group))
@@ -584,13 +605,13 @@ def test_policy_overrides_reach_the_apply_ops(clean_env):
     assert OPS.linear_w4a16_choose(x, w_q, w_s, b, 40, 128) == ("w4a16_skinny_gemm", 1)
 
     # the W8 stream gate: 12 rows take the stream op with the built-in default
-    # environment, and an override at COMPOSITE forces the W8A8 op instead
+    # environment, and an override at COMPOSITE forces w8a16_dequant instead
     x, w_q, w_s, b = real_w8(12, 256, 1024, 128)
     assert OPS.linear_w8a16_choose(x, w_q, w_s, b, 40, 128) == ("w8a16_stream_gemm", -1)
     ov = Override("strix", COMPOSITE)
     ov.wrap("w8a16_stream_ok", lambda orig, m, g, xb, sb: False)
     try:
-        assert OPS.linear_w8a16_choose(x, w_q, w_s, b, 40, 128)[0] == "w8a8_wmma_gemm"
+        assert OPS.linear_w8a16_choose(x, w_q, w_s, b, 40, 128)[0] == "w8a16_dequant"
     finally:
         ov.undo()
     assert OPS.linear_w8a16_choose(x, w_q, w_s, b, 40, 128) == ("w8a16_stream_gemm", -1)

@@ -142,6 +142,224 @@ def expert_mxfp8(
     return out
 
 
+_W4_OP: list[bool] = []
+
+
+def _has_w4_op() -> bool:
+    if not _W4_OP:
+        try:
+            torch.ops.strix.raon_moe_w4_decode  # noqa: B018
+            _W4_OP.append(True)
+        except (AttributeError, RuntimeError):
+            _W4_OP.append(False)
+    return _W4_OP[0]
+
+
+def _w4_ok(w: torch.Tensor, s: torch.Tensor, n: int, k: int) -> bool:
+    """Packed int32 [E, N, K/8] + bf16 scales [E, N, K/32], contiguous."""
+    return (
+        w.dtype == torch.int32
+        and w.dim() == 3
+        and tuple(w.shape[1:]) == (n, k // 8)
+        and w.is_contiguous()
+        and w.data_ptr() % 16 == 0
+        and s.dtype == torch.bfloat16
+        and s.dim() == 3
+        and tuple(s.shape) == (w.shape[0], n, k // 32)
+        and s.is_contiguous()
+        and s.data_ptr() % 16 == 0
+    )
+
+
+def w4_experts_shape_ok(experts) -> bool:
+    """Pure geometry / dtype / alignment check for compressed-tensors W4A16-g32
+    Raon-1-mini experts (w13 [E, 2I, 320] int32 + bf16 scales, w2 [E, 2560, 136]).
+    Independent of decode/prefill feature switches so disabling one path never
+    disables another."""
+    if getattr(experts, "num_bits", 4) != 4 or getattr(experts, "group_size", 32) != 32:
+        return False
+    w13, w2 = experts.w13_weight, experts.w2_weight
+    if w13.dim() != 3 or w2.dim() != 3:
+        return False
+    inter = w2.shape[2] * 8
+    return (
+        float(experts.gate_cap) > 0
+        and float(experts.up_cap) > 0
+        and _w4_ok(w13, experts.w13_weight_scale, w13.shape[1], 2560)
+        and w13.shape[1] % 128 == 0
+        and _w4_ok(w2, experts.w2_weight_scale, 2560, 1088)
+        and w13.shape[1] == 2 * inter
+    )
+
+
+def w4_experts_ok(experts) -> bool:
+    """Whether `strix::raon_moe_w4_decode` takes these CT experts."""
+    from strix_vllm import disabled
+
+    if disabled("raon1_moe_w4_hip") or not _has_w4_op():
+        return False
+    return w4_experts_shape_ok(experts)
+
+
+def expert_w4(
+    act: torch.Tensor,
+    ids: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    a_top_k: int,
+    tb: int,
+    caps: tuple[float, float] | None = None,
+) -> torch.Tensor:
+    """`strix::raon_moe_w4_decode`: row `slot` of the result is act[slot //
+    a_top_k] times expert ids[slot]'s packed int4 `weight` [E, N, K / 8]
+    (int32; bf16 `weight_scale` [E, N, K / 32]): [T * topk, N] bf16, or with
+    `caps` the SiTU-GLU of the interleaved (gate, up) pairs, [T * topk, N / 2].
+    Slots whose id is -1 give zero rows."""
+    n = weight.shape[1]
+    situ = caps is not None
+    out = torch.empty(
+        (ids.numel(), n // 2 if situ else n), dtype=torch.bfloat16, device=act.device
+    )
+    gate_cap, up_cap = (float(caps[0]), float(caps[1])) if situ else (0.0, 0.0)
+    torch.ops.strix.raon_moe_w4_decode(
+        out,
+        act,
+        weight,
+        weight_scale,
+        ids,
+        a_top_k,
+        gate_cap,
+        up_cap,
+        tb,
+    )
+    return out
+
+
+_W8_CT_OP: list[bool] = []
+
+
+def _has_w8_ct_op() -> bool:
+    if not _W8_CT_OP:
+        try:
+            torch.ops.strix.raon_moe_w8_decode  # noqa: B018
+            _W8_CT_OP.append(True)
+        except (AttributeError, RuntimeError):
+            _W8_CT_OP.append(False)
+    return _W8_CT_OP[0]
+
+
+def _w8_ct_ok(w: torch.Tensor, s: torch.Tensor, n: int, k: int, group_size: int) -> bool:
+    """Packed uint8b128 int32 [E, N, K/4] + bf16 scales [E, N, K/group_size]."""
+    return (
+        group_size in (32, 64, 128)
+        and k % group_size == 0
+        and w.dtype == torch.int32
+        and w.dim() == 3
+        and tuple(w.shape[1:]) == (n, k // 4)
+        and w.is_contiguous()
+        and w.data_ptr() % 16 == 0
+        and s.dtype == torch.bfloat16
+        and s.dim() == 3
+        and tuple(s.shape) == (w.shape[0], n, k // group_size)
+        and s.is_contiguous()
+        and s.data_ptr() % 16 == 0
+    )
+
+
+def w8_ct_experts_shape_ok(experts) -> bool:
+    """Pure geometry / dtype / alignment check for compressed-tensors W8A16
+    (`uint8b128`, `group_size` in {32, 64}) Raon-1-mini experts."""
+    if getattr(experts, "num_bits", 4) != 8:
+        return False
+    group_size = getattr(experts, "group_size", None)
+    if group_size not in (32, 64, 128):
+        return False
+    w13, w2 = experts.w13_weight, experts.w2_weight
+    if w13.dim() != 3 or w2.dim() != 3:
+        return False
+    inter = w2.shape[2] * 4
+    return (
+        float(experts.gate_cap) > 0
+        and float(experts.up_cap) > 0
+        and _w8_ct_ok(w13, experts.w13_weight_scale, w13.shape[1], 2560, group_size)
+        and w13.shape[1] % 128 == 0
+        and _w8_ct_ok(w2, experts.w2_weight_scale, 2560, 1088, group_size)
+        and w13.shape[1] == 2 * inter
+    )
+
+
+def w8_ct_experts_ok(experts) -> bool:
+    """Whether `strix::raon_moe_w8_decode` takes these CT W8A16 experts."""
+    from strix_vllm import disabled
+
+    if disabled("raon1_moe_w8_hip") or not _has_w8_ct_op():
+        return False
+    return w8_ct_experts_shape_ok(experts)
+
+
+def expert_w8_ct(
+    act: torch.Tensor,
+    ids: torch.Tensor,
+    weight: torch.Tensor,
+    weight_scale: torch.Tensor,
+    a_top_k: int,
+    tb: int,
+    caps: tuple[float, float] | None = None,
+) -> torch.Tensor:
+    """`strix::raon_moe_w8_decode`: row `slot` of the result is act[slot //
+    a_top_k] times expert ids[slot]'s packed uint8b128 `weight` [E, N, K / 4]
+    (int32; bf16 `weight_scale` [E, N, K / group_size]): [T * topk, N] bf16,
+    or with `caps` the SiTU-GLU of interleaved pairs, [T * topk, N / 2]."""
+    n = weight.shape[1]
+    situ = caps is not None
+    out = torch.empty(
+        (ids.numel(), n // 2 if situ else n), dtype=torch.bfloat16, device=act.device
+    )
+    gate_cap, up_cap = (float(caps[0]), float(caps[1])) if situ else (0.0, 0.0)
+    torch.ops.strix.raon_moe_w8_decode(
+        out,
+        act,
+        weight,
+        weight_scale,
+        ids,
+        a_top_k,
+        gate_cap,
+        up_cap,
+        tb,
+    )
+    return out
+
+
+def situ_prefill_ok(gate_up: torch.Tensor) -> bool:
+    """Whether `strix::raon_situ_glu_interleaved` takes this gate_up [R, 2I]."""
+    return (
+        _has_op("raon_situ_glu_interleaved")
+        and gate_up.dtype == torch.bfloat16
+        and gate_up.dim() == 2
+        and gate_up.is_contiguous()
+        and gate_up.is_cuda
+        and gate_up.shape[1] > 0
+        and gate_up.shape[1] % 2 == 0
+        and gate_up.data_ptr() % 4 == 0
+    )
+
+
+def situ_prefill_hip(gate_up: torch.Tensor, gate_cap: float, up_cap: float) -> torch.Tensor:
+    """`strix::raon_situ_glu_interleaved`: the SiTU-GLU of the interleaved
+    (gate, up) column pairs of `gate_up` [R, 2I] bf16 -> [R, I] bf16, bit for
+    bit the fork's eager fp32 `situ_glu_interleaved` (CT prefill path)."""
+    out = torch.empty(
+        (gate_up.shape[0], gate_up.shape[1] // 2),
+        dtype=torch.bfloat16,
+        device=gate_up.device,
+    )
+    if out.numel():
+        torch.ops.strix.raon_situ_glu_interleaved(
+            out, gate_up, float(gate_cap), float(up_cap)
+        )
+    return out
+
+
 def rda_ok(t: torch.Tensor) -> bool:
     return t.dim() == 2 and t.stride(-1) == 1 and t.dtype == torch.bfloat16
 
@@ -153,6 +371,10 @@ _DEFAULT_ON = frozenset(
         "raon1_rda_hip",
         "raon1_moe_sweep",
         "raon1_shared_stream",
+        "raon1_moe_w4_hip",
+        "raon1_moe_w8_hip",
+        "raon1_ct_prefill_hip",
+        "raon1_ct_prefill_wmma",
     }
 )
 _OPT_IN: dict[str, bool] = {}

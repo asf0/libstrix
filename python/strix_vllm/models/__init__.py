@@ -89,6 +89,8 @@ def build_arch_gates() -> dict[str, tuple[str, ...]]:
       table's token range per shape, capped by STRIX_MOE_W4_DECODE_MAX_TOKENS)
       on moe_decode (exact (q - 8) weights, fp32 dot2 sums): another summation
       order than moe_gemm_w4a16's, so measured models only (strix_vllm/moe.py).
+    - ``moe_gemm_relu2``: Cascade's non-gated ReLU² BF16 routed experts, with
+      full-width grouped WMMA prefill and direct BF16 decode (strix_vllm/moe_bf16.py).
     """
     gates: dict[str, list[str]] = {}
     for plugin in all_plugins():

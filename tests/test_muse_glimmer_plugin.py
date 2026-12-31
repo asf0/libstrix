@@ -54,3 +54,35 @@ def test_fused_qk_norm_parity():
     rel_k = float((ek.float() - gk.float()).norm() / ek.float().norm().clamp_min(1e-6))
     assert rel_q < 5e-3
     assert rel_k < 1e-3
+
+
+def test_npu_compressed_tensors_w4_w8_and_fp8_reject():
+    import torch
+    from test_qwen4_npu_quant import _make_ct_w4, _make_ct_w8
+
+    dev = "cuda" if torch.cuda.is_available() else "cpu"
+
+    mod_w4, ref_w4 = _make_ct_w4(64, 256, 32, dev)
+    assert mg_npu._linear_kind(mod_w4, 64, 256) == "ct_w4g32"
+    assert torch.equal(mg_npu._extract_bf16_rows(mod_w4, "ct_w4g32", 32), ref_w4[:32])
+    assert torch.equal(
+        mg_npu._dequant_quant_rows("ct_w4g32", mod_w4.weight_packed[32:], mod_w4.weight_scale[32:]),
+        ref_w4[32:],
+    )
+
+    mod_w8, ref_w8 = _make_ct_w8(64, 1024, 128, dev, pad_stride=True)
+    assert mg_npu._linear_kind(mod_w8, 64, 1024) == "ct_w8g128"
+    assert torch.equal(mg_npu._extract_bf16_rows(mod_w8, "ct_w8g128", 32), ref_w8[:32])
+    assert torch.equal(
+        mg_npu._dequant_quant_rows("ct_w8g128", mod_w8.weight_packed[32:], mod_w8.weight_scale[32:]),
+        ref_w8[32:],
+    )
+
+    # Muse-Glimmer 1.0 FP8 and asymmetric W4 must still be skipped (None).
+    mod_fp8 = torch.nn.Module()
+    mod_fp8.weight = torch.nn.Parameter(torch.zeros((64, 256), dtype=torch.float8_e4m3fn, device=dev), requires_grad=False)
+    mod_fp8.weight_scale_inv = torch.nn.Parameter(torch.ones((1, 2), dtype=torch.float32, device=dev), requires_grad=False)
+    assert mg_npu._linear_kind(mod_fp8, 64, 256) is None
+
+    mod_zp, _ = _make_ct_w4(64, 256, 32, dev, with_zp=True)
+    assert mg_npu._linear_kind(mod_zp, 64, 256) is None

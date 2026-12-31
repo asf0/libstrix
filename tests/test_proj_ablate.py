@@ -97,18 +97,24 @@ def _bits_equal(a, b):
 
 
 def test_registry_row():
-    rows = [
-        k
+    rows = {
+        k["name"]: k
         for k in strix.kernels()
-        if k["name"] == "proj_ablate_bf16" or k["op"] == "abliteration"
-    ]
-    assert len(rows) == 1
-    assert rows[0]["name"] == "proj_ablate_bf16"
-    assert rows[0]["op"] == "abliteration"
+        if k["name"] in ("proj_ablate_bf16", "proj_ablate_multi_bf16")
+        or k["op"] == "abliteration"
+    }
+    assert set(rows) == {"proj_ablate_bf16", "proj_ablate_multi_bf16"}
+    assert rows["proj_ablate_bf16"]["op"] == "abliteration"
+    assert rows["proj_ablate_multi_bf16"]["op"] == "abliteration"
     assert (
         strix.select("abliteration", dtype=BF16, r_dtype=torch.float32)
         == "proj_ablate_bf16"
     )
+    for k in (1, 2, 3, 4):
+        assert (
+            strix.select("abliteration", dtype=BF16, r_dtype=torch.float32, K=k)
+            == "proj_ablate_multi_bf16"
+        )
     assert (
         strix.select("abliteration", dtype=torch.float16, r_dtype=torch.float32)
         is None
@@ -444,3 +450,85 @@ def test_torch_compile_fullgraph_dynamic():
             _assert_close(got, want)
     finally:
         torch._dynamo.reset()
+
+
+def _orthonormal_basis(k: int, d: int, seed: int) -> torch.Tensor:
+    g = torch.Generator(device="cpu").manual_seed(seed)
+    raw = torch.randn((k, d), generator=g, dtype=torch.float32)
+    q, _ = torch.linalg.qr(raw.T, mode="reduced")
+    return q.T.contiguous().to("cuda")
+
+
+def _reference_multi(
+    x: torch.Tensor,
+    r_basis: torch.Tensor,
+    alphas: torch.Tensor,
+    norm_preserving: bool,
+    positive_only: bool,
+) -> torch.Tensor:
+    xf = x.float()
+    rf = r_basis.float()
+    af = alphas.float()
+    dots = xf @ rf.T
+    if positive_only:
+        dots = dots.clamp(min=0.0)
+    y = xf - (dots * af) @ rf
+    if norm_preserving:
+        nb = (xf * xf).sum(dim=-1, keepdim=True)
+        factor = 2.0 * af - af * af
+        delta_sq = (dots * dots * factor).sum(dim=-1, keepdim=True)
+        na = nb - delta_sq
+        valid = (nb > 0.0) & torch.isfinite(nb) & torch.isfinite(na) & (na > 0.0) & (na >= 1e-6 * nb)
+        scale = torch.where(valid, torch.sqrt(nb / na.clamp_min(1e-12)), torch.ones_like(nb))
+        y = y * scale
+    return y.to(BF16)
+
+
+@gpu
+@pytest.mark.parametrize("k", [1, 2, 3, 4])
+@pytest.mark.parametrize("d", [37, 2048])
+@pytest.mark.parametrize("norm_preserving", [True, False])
+@pytest.mark.parametrize("positive_only", [True, False])
+def test_proj_ablate_multi_parity(k, d, norm_preserving, positive_only):
+    g = torch.Generator(device="cpu").manual_seed(900 + k * 31 + d)
+    x = torch.randn((17, d), generator=g, dtype=BF16).to("cuda")
+    r_basis = _orthonormal_basis(k, d, seed=1000 + k * 17 + d)
+    alphas = torch.tensor([1.35, 0.85, 0.45, 0.20][:k], dtype=torch.float32, device="cuda")
+    got = OPS.proj_ablate_multi_bf16(x, r_basis, alphas, norm_preserving, positive_only)
+    want = _reference_multi(x, r_basis, alphas, norm_preserving, positive_only)
+    _assert_close(got, want)
+
+
+def test_proj_ablate_multi_meta_shape():
+    with FakeTensorMode():
+        x = torch.empty((13, 2048), dtype=BF16, device="meta")
+        r_basis = torch.empty((3, 2048), dtype=torch.float32, device="meta")
+        alphas = torch.empty((3,), dtype=torch.float32, device="meta")
+        out = OPS.proj_ablate_multi_bf16(x, r_basis, alphas, True, False)
+        assert out.shape == x.shape
+        assert out.dtype == BF16
+        assert out.is_contiguous()
+
+
+@gpu
+@pytest.mark.parametrize("d", [32, 33])
+def test_proj_ablate_multi_cuda_graph_capture_and_replay(d):
+    k = 3
+    g = torch.Generator(device="cpu").manual_seed(1200 + d)
+    x = torch.randn((8, d), generator=g, dtype=BF16).to("cuda")
+    r_basis = _orthonormal_basis(k, d, seed=1300 + d)
+    alphas = torch.tensor([1.15, 0.75, 0.40], dtype=torch.float32, device="cuda")
+    OPS.proj_ablate_multi_bf16(x, r_basis, alphas, True, True)
+    torch.cuda.synchronize()
+    graph = torch.cuda.CUDAGraph()
+    with torch.cuda.graph(graph):
+        captured = OPS.proj_ablate_multi_bf16(x, r_basis, alphas, True, True)
+
+    for seed in (1400 + d, 1410 + d):
+        g2 = torch.Generator(device="cpu").manual_seed(seed)
+        x.copy_(torch.randn((8, d), generator=g2, dtype=BF16).to("cuda"))
+        r_basis.copy_(_orthonormal_basis(k, d, seed=seed + 1))
+        graph.replay()
+        torch.cuda.synchronize()
+        want = _reference_multi(x, r_basis, alphas, True, True)
+        _assert_close(captured, want)

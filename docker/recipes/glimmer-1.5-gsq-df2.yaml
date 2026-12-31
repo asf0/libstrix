@@ -1,0 +1,33 @@
+# Muse-Glimmer-1.5-30B GSQ-W4A16 (asf0/Muse-Glimmer-1.5-30B-GSQ-W4A16:
+# standalone universal compressed-tensors pack-quantized W4A16-g32 + W8A16-g128,
+# 23.4 GiB packed) + DFlash2 (FP8 draft, meta-models/Muse-Glimmer-1.5-30B-assistant)
+# + XDNA2 NPU prefill (auto-enabled at GPU_UTIL=0.80). Video stays enabled.
+#
+#   docker compose -f glimmer-1.5-gsq-df2.yaml up -d
+#
+# Overrides go in .env (see .env.example) or the shell.
+services:
+  glimmer-1.5-gsq-df2:
+    extends:
+      file: common.yaml
+      service: strix
+    environment:
+      MTP: ${MTP:-0}
+      STRIX_LM_HEAD_W8: ${STRIX_LM_HEAD_W8:-w4rescore}
+      STRIX_LM_HEAD_W4_MAX_ROWS: ${STRIX_LM_HEAD_W4_MAX_ROWS:-64}
+      STRIX_DRAFT_HEAD_W4: ${STRIX_DRAFT_HEAD_W4:-128}
+      HF_REPO: asf0/Muse-Glimmer-1.5-30B-GSQ-W4A16
+    command:
+      - /models/Muse-Glimmer-1.5-30B-GSQ-W4A16
+      - '--speculative-config={"method": "dflash", "model": "/models/Muse-Glimmer-1.5-30B-assistant", "num_speculative_tokens": ${SPEC_TOKENS:-7}, "quantization": "fp8_per_channel", "enable_adaptive_verification": true}'
+      - --mm-encoder-attn-backend=TRITON_ATTN
+      - --attention-backend=TRITON_ATTN
+      - --kv-cache-dtype=${KV_CACHE_DTYPE:-int8_per_token_head}
+      - --gpu-memory-utilization=${GPU_UTIL:-0.80}
+      - --max-model-len=${MAX_MODEL_LEN:-131072}
+      - --max-num-batched-tokens=${MAX_BATCHED_TOKENS:-8192}
+      - --max-num-seqs=${MAX_NUM_SEQS:-8}
+      - --reasoning-parser=muse_glimmer
+      - --tool-call-parser=muse_glimmer
+      - --enable-auto-tool-choice
+      - '--override-generation-config={"temperature": 1.0, "top_p": 0.95, "top_k": 64}'

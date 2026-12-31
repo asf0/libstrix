@@ -65,10 +65,35 @@ struct ProgramProvider {
   // The shift the caller wants in programs this provider builds; a provider
   // of saved programs keeps the shift each program was built with.
   virtual void request_shift(Shape /*shape*/, std::uint32_t /*shift*/) {}
-  // The GEMM K dimension the caller wants (multiple of 128 in 1536..3200,
+  // The GEMM K dimension the caller wants (multiple of 128 in 512..3200,
   // default 2560). BuiltinProvider builds programs for it; DirProvider
   // validates loaded programs against it.
   virtual void request_k(std::uint32_t /*k*/) {}
+  // True when programs for different shapes, shifts, and row counts share one
+  // identical PDI (so they reuse one hardware context without hitting the
+  // kMaxRowVariants hardware-context cap).
+  virtual bool shared_pdi() const { return false; }
+  // Lean transaction stream for arbitrary (rows, pitch, shift, k) (k=0 uses the
+  // requested K). BuiltinProvider builds it directly via gemm::build_lean_stream
+  // (<20 us); default falls back to load(Shape::GdnIn, rows).stream(0).
+  virtual std::vector<std::uint8_t> lean_stream(std::uint32_t rows, std::uint32_t pitch,
+                                                std::uint32_t shift, std::uint32_t k = 0,
+                                                bool include_k_state = true) {
+    (void)pitch;
+    (void)shift;
+    (void)k;
+    (void)include_k_state;
+    return load(Shape::GdnIn, rows).stream(0);
+  }
+  // Full recovery transaction stream for arbitrary (rows, pitch, shift, k).
+  // Default falls back to load(Shape::GdnIn, rows).recovery_stream(0).
+  virtual std::vector<std::uint8_t> full_stream(std::uint32_t rows, std::uint32_t pitch,
+                                                std::uint32_t shift, std::uint32_t k = 0) {
+    (void)pitch;
+    (void)shift;
+    (void)k;
+    return load(Shape::GdnIn, rows).recovery_stream(0);
+  }
 };
 
 // Everything of a Program except the PDI and the streams.

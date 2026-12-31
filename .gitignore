@@ -1,21 +1,30 @@
 build/
 build-dispatch/
+dist/
 python/strix/_C.buildid
 *.so
 __pycache__/
 .pytest_cache/
+.ruff_cache/
 *.egg-info/
+.venv/
+uv.lock
+/cache/
 profiles/
 .rocprofv3/
 /.claude/
+/.py2cpp/
 
 # docker/recipes: local settings (HF_TOKEN) and the default cache/model dirs
 docker/recipes/.env
 docker/recipes/cache/
 docker/recipes/models/
 
-# Local working notes, not published
+# Local working notes & scratch prototypes, not published
 CLAUDE.local.md
 NOTES.md
+notes.md
 docs/handoff.md
+docs/kernel-audit.md
 bench/suite/
+bench/model/proto_*.py

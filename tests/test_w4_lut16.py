@@ -148,9 +148,10 @@ def run_w4_lut16(act, x, w, s, ids, tw, a_top_k):
 
 
 @pytest.mark.parametrize("tokens", [1, 4, 24])
-def test_w13_lut16_decode(tokens):
-    e, top_k, h, i, group = Q4["e"], Q4["top_k"], Q4["h"], Q4["i"], Q4["group"]
-    w, s, deq = w4_lut16_experts(e, 2 * i, h, group, seed=tokens)
+@pytest.mark.parametrize("h,i", [(2048, 512), (2560, 640)])
+def test_w13_lut16_decode(tokens, h, i):
+    e, top_k, group = Q4["e"], Q4["top_k"], Q4["group"]
+    w, s, deq = w4_lut16_experts(e, 2 * i, h, group, seed=tokens + h)
     ids = routes(tokens, e, top_k, seed=tokens)
     x = randn((tokens, h), seed=100 + tokens)
     out = run_w4_lut16("silu", x, w, s, ids, None, top_k)
@@ -161,9 +162,10 @@ def test_w13_lut16_decode(tokens):
 
 @pytest.mark.parametrize("tokens", [1, 4, 24])
 @pytest.mark.parametrize("weighted", [True, False])
-def test_w2_lut16_decode(tokens, weighted):
-    e, top_k, h, i, group = Q4["e"], Q4["top_k"], Q4["h"], Q4["i"], Q4["group"]
-    w, s, deq = w4_lut16_experts(e, h, i, group, seed=200 + tokens)
+@pytest.mark.parametrize("h,i", [(2048, 512), (2560, 640)])
+def test_w2_lut16_decode(tokens, weighted, h, i):
+    e, top_k, group = Q4["e"], Q4["top_k"], Q4["group"]
+    w, s, deq = w4_lut16_experts(e, h, i, group, seed=200 + tokens + h)
     ids = routes(tokens, e, top_k, seed=200 + tokens)
     c = randn((tokens * top_k, i), seed=300 + tokens)
     tw = (torch.rand(tokens * top_k, device="cuda", generator=gen(tokens))

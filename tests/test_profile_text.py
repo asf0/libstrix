@@ -119,11 +119,11 @@ def test_recipe_spec(path):
 
 
 def test_recipe_spec_extra_keys():
-    assert recipe_spec.speculative_config("qwen3.6-35b-a3b-fp8-dflash2") == {
+    assert recipe_spec.speculative_config("qwen3.6-35b-fp8-df2") == {
         "method": "dflash",
         "model": "/models/Qwen3.6-35B-A3B-DFlash2",
         "num_speculative_tokens": 7,
         "quantization": "fp8_per_channel",
     }
-    flash = recipe_spec.speculative_config("qwen3.8-flash-next-dflash2.yaml")
+    flash = recipe_spec.speculative_config("flashnext-gsq-df2.yaml")
     assert flash["attention_backend"] == "TRITON_ATTN"

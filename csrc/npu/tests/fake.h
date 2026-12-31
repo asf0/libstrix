@@ -341,23 +341,30 @@ class FakeSys final : public Sys {
         for (auto& x : submissions)
           if (ctxs[x.ctx].syncobj == syncobj && x.seq == point) s = &x;
         if (!s) return err(EINVAL);
-        // In order: a chain completes after the ones submitted before it.
-        bool first = true;
+        // In order: a chain completes after the ones submitted before it on
+        // other contexts. On the same syncobj, waiting for timeline point
+        // `point` completes all submissions up to `point` in order.
+        bool blocked_by_other = false;
         for (auto& x : submissions)
-          if (&x != s && !x.done && &x < s) first = false;
+          if (&x < s && !x.done && ctxs[x.ctx].syncobj != syncobj) blocked_by_other = true;
         if (s->done) return 0;
-        if (!hold && first) {
-          s->done = true;
-          std::uint32_t header = 0;
-          std::uint8_t* host = bos[s->cmd].host;
-          std::memcpy(&header, host, 4);
-          const std::uint32_t state =
-              error_at.count(static_cast<std::size_t>(s - submissions.data())) ? ert::kStateError : end_state.load();
-          header = (header & ~0xFu) | state;
-          std::memcpy(host, &header, 4);
-          if (state != ert::kStateCompleted) {
-            const std::uint32_t index = 2;
-            std::memcpy(host + 12, &index, 4);
+        if (!hold && !blocked_by_other) {
+          for (auto& x : submissions) {
+            if (&x > s) break;
+            if (x.done || ctxs[x.ctx].syncobj != syncobj) continue;
+            x.done = true;
+            std::uint32_t header = 0;
+            std::uint8_t* host = bos[x.cmd].host;
+            std::memcpy(&header, host, 4);
+            const std::uint32_t state =
+                error_at.count(static_cast<std::size_t>(&x - submissions.data())) ? ert::kStateError
+                                                                                   : end_state.load();
+            header = (header & ~0xFu) | state;
+            std::memcpy(host, &header, 4);
+            if (state != ert::kStateCompleted) {
+              const std::uint32_t index = 2;
+              std::memcpy(host + 12, &index, 4);
+            }
           }
           return 0;
         }

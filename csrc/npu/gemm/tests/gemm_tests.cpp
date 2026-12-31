@@ -77,7 +77,7 @@ static void test_shape() {
   CHECK(shape(16).steps() == 40 && shape(16384).steps() == 3450);
   CHECK_THROWS(shape(8).check());
   CHECK_THROWS(shape(24).check());
-  CHECK_THROWS(shape(256, 1472).check());  // K below 24 chunks
+  CHECK_THROWS(shape(256, 384).check());   // K below 8 chunks
   CHECK_THROWS(shape(256, 3328).check());  // two column tiles of B do not fit a mem tile
   CHECK_THROWS(shape(256, 2560, 32).check());
   Shape p = shape(256);
@@ -86,14 +86,13 @@ static void test_shape() {
   p.pitch = 1201;
   CHECK_THROWS(p.check());
   for (uint32_t r : kRowSizes) shape(r).check();
-  shape(256, 1536).check();
-  shape(256, 3200).check();
+  for (uint32_t k : {512u, 640u, 768u, 896u, 1024u, 1536u, 3200u}) shape(256, k).check();
 }
 
 // Every (row group pair, K chunk) is worked on in exactly one step by one slot, within the command.
 static void test_schedule() {
   for (uint32_t rows : {16u, 192u, 208u, 2048u, 8192u})
-    for (uint32_t k : {1536u, 2560u, 3200u}) {
+    for (uint32_t k : {512u, 640u, 768u, 1024u, 1536u, 2560u, 3200u}) {
       Shape s = shape(rows, k);
       std::vector<int> seen(uint64_t(s.groups()) * s.kc(), 0);
       int64_t outside = 0;
@@ -234,7 +233,7 @@ static void test_array_limits() {
       CHECK(values);
       for (const auto& [t, ids] : bds) {
         TileKind kind = aie::tile_kind(t);
-        if (kind == TileKind::Core) CHECK(ids.size() == (tile_role(t) == Role::Store ? 6u : 5u) && *ids.rbegin() < 16);
+        if (kind == TileKind::Core) CHECK(ids.size() == (tile_role(t) == Role::Store ? 6u : 4u + CHAIN_OUT_RING) && *ids.rbegin() < 16);
         if (kind == TileKind::Mem) CHECK(ids.size() <= 22 && *ids.rbegin() < 48);
       }
       for (const auto& [t, ids] : locks) {
@@ -352,6 +351,16 @@ static void test_design(const Elfs& elfs) {
     CHECK(p.args[0].bytes == s.a_bytes() && p.args[1].bytes == s.b_bytes() && p.args[2].bytes == s.c_bytes());
   }
   CHECK(build_program(shape(2048), elfs).pdi == make_design(make_array(shape(2048)), elfs).build().pdi);
+  // Variable-rows and variable-shift share one identical PDI (single hardware context).
+  {
+    const aie::Program p16 = build_program(shape(16, 2560, 2), elfs);
+    const aie::Program p208 = build_program(shape(208, 2560, 7), elfs);
+    Shape s4096 = shape(4096, 2560, 9);
+    s4096.pitch = 16800;
+    const aie::Program p4096 = build_program(s4096, elfs);
+    CHECK(p16.pdi == p208.pdi && p208.pdi == p4096.pdi);
+    CHECK(p16.txn_lean != p208.txn_lean && p208.txn_lean != p4096.txn_lean);
+  }
   // The 4-column slice: 14 workers with the cascade set, nothing outside columns 0..3, clean listings.
   {
     Shape sl = shape(256, 2560, 6);
@@ -376,6 +385,35 @@ static void test_design(const Elfs& elfs) {
   aie::ListStats st;
   CHECK(aie::list_pdi(pb.pdi, &text, &st, &err) && st.complete() && pb.pdi.size() == pr.pdi.size() && pb.pdi != pr.pdi);
   CHECK(aie::list_txn(pb.txn_lean, &text, &st, &err) && st.complete() && pb.args[2].bytes == bm.c_bytes());
+}
+
+// build_lean_stream matches build_program(...).txn_lean byte-for-byte across shapes.
+static void test_build_lean_stream(const Elfs& elfs) {
+  CHECK_THROWS(build_lean_stream(shape(8)));
+  for (uint32_t cols : {4u, 8u}) {
+    for (bool c_row_major : {true, false}) {
+      std::vector<uint8_t> ref_pdi;
+      for (uint32_t rows : {16u, 64u, 192u, 208u, 256u, 2048u}) {
+        for (uint32_t k : {512u, 640u, 768u, 1024u, 1536u, 2048u, 2560u, 2816u, 3200u}) {
+          for (uint32_t shift : {0u, 7u, 9u}) {
+            for (uint32_t pitch : {1200u, 2400u, 16800u}) {
+              Shape s = shape(rows, k, shift);
+              s.cols = cols;
+              s.pitch = pitch;
+              s.c_row_major = c_row_major;
+              const std::vector<uint8_t> fast = build_lean_stream(s);
+              const aie::Program full = build_program(s, elfs);
+              CHECK(fast == full.txn_lean);
+              if (ref_pdi.empty())
+                ref_pdi = full.pdi;
+              else
+                CHECK(full.pdi == ref_pdi);
+            }
+          }
+        }
+      }
+    }
+  }
 }
 
 // ---------------------------------------------------------------- the model
@@ -413,6 +451,12 @@ static void test_model_exact() {
       {208, 2560, 0, 1260, 256, true},   // shift 0: sums beyond int16 saturate; a wider pitch
       {64, 3200, 0, 1200, 8, true},      // shift 0, small values: the int16 equals the int32 sum
       {192, 1536, 7, 1200, 256, false},  // block-major C
+      {16, 512, 3, 1200, 256, true},     // Stage 3C: K=512 (3 slots/phase, 1 live group)
+      {192, 512, 4, 1200, 256, true},    // Stage 3C: K=512 (12 groups, multi-pass)
+      {208, 512, 4, 1200, 256, true},    // Stage 3C: K=512 (13 groups, partial tail phase)
+      {192, 640, 4, 1200, 256, true},    // Stage 3C: K=640 (mixed 2/3 slots/phase)
+      {208, 768, 4, 1200, 256, true},    // Stage 3C: K=768 (2 slots/phase, partial tail)
+      {208, 1024, 5, 1200, 256, true},   // Stage 3C: K=1024 (mixed 1/2 slots/phase)
   };
   for (const Case& cs : cases) {
     Shape s = shape(cs.rows, cs.k, cs.shift);
@@ -651,7 +695,10 @@ int main() {
     } catch (const aie::Error&) {
     }
   }
-  if (have_elfs) tests.push_back({"design", [&] { test_design(elfs); }});
+  if (have_elfs) {
+    tests.push_back({"design", [&] { test_design(elfs); }});
+    tests.push_back({"build_lean_stream", [&] { test_build_lean_stream(elfs); }});
+  }
   for (const T& t : tests) {
     int before = g_failed;
     try {

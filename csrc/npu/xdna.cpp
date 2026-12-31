@@ -497,22 +497,33 @@ bool HwCtx::wait(std::uint64_t seq, std::uint64_t timeout_ns) {
 
 // ---- Command / Chain ---------------------------------------------------------
 
-Command::Command(Device& dev, const Bo& stream, std::span<const ArgRef> args) {
+Command::Command(Device& dev) : cmd_(dev.cmd_bo()) {}
+
+Command::Command(Device& dev, const Bo& stream, std::span<const ArgRef> args) : Command(dev) {
+  update(stream, args);
+}
+
+void Command::update(const Bo& stream, std::span<const ArgRef> args) {
+  if (!cmd_) fail("command BO is not allocated");
   if (args.size() > kMaxCommandArgs) fail("START_CU takes at most five buffer arguments");
+  if (!stream) fail("command stream BO is empty");
+  if (stream.size() > 0xFFFFFFFFull) fail("transaction stream above 4 GiB");
   std::array<std::uint64_t, kMaxCommandArgs> addrs{};
-  handles_.push_back(stream.handle());
+  std::vector<std::uint32_t> handles;
+  handles.reserve(1 + args.size());
+  handles.push_back(stream.handle());
   for (std::size_t i = 0; i < args.size(); ++i) {
+    if (!args[i].bo || !*args[i].bo) fail("command argument BO is empty");
     const Bo& bo = *args[i].bo;
     if (args[i].offset > bo.size()) fail("command argument offset outside its BO");
     addrs[i] = bo.dev_addr() + args[i].offset;
-    handles_.push_back(bo.handle());
+    handles.push_back(bo.handle());
   }
-  if (stream.size() > 0xFFFFFFFFull) fail("transaction stream above 4 GiB");
-  cmd_ = dev.cmd_bo();
   const StartCuWords w =
       encode_start_cu(stream.xdna_addr(), static_cast<std::uint32_t>(stream.size()),
                       std::span<const std::uint64_t>(addrs.data(), args.size()));
   write_words(cmd_, w);
+  handles_ = std::move(handles);
 }
 
 StartCuWords Command::words() const {
@@ -521,16 +532,28 @@ StartCuWords Command::words() const {
   return w;
 }
 
-Chain::Chain(Device& dev, std::span<const Command* const> commands) : count_(commands.size()) {
+Chain::Chain(Device& dev) : cmd_(dev.cmd_bo()) {}
+
+Chain::Chain(Device& dev, std::span<const Command* const> commands) : Chain(dev) {
+  update(commands);
+}
+
+void Chain::update(std::span<const Command* const> commands) {
+  if (!cmd_) fail("chain BO is not allocated");
+  if (commands.empty() || commands.size() > kMaxChainCommands)
+    fail("a command chain takes 1.." + std::to_string(kMaxChainCommands) + " commands, got " +
+         std::to_string(commands.size()));
   std::vector<std::uint32_t> cmd_handles, all;
+  cmd_handles.reserve(commands.size());
   for (const Command* c : commands) {
+    if (!c || !c->bo()) fail("null or empty command in chain");
     cmd_handles.push_back(c->bo().handle());
     all.insert(all.end(), c->handles().begin(), c->handles().end());
   }
   const std::vector<std::uint32_t> w = encode_chain(cmd_handles);
-  handles_ = unique_handles(all);
-  cmd_ = dev.cmd_bo();
   write_words(cmd_, w);
+  handles_ = unique_handles(all);
+  count_ = commands.size();
 }
 
 std::uint32_t Chain::state() const {

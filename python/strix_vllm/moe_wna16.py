@@ -19,7 +19,7 @@ import os
 import strix  # loads _C.so: torch.ops.strix.moe_wna16_* and strix._C
 import torch
 
-from strix_vllm import disabled, model_gate, strix_expert_flags
+from strix_vllm import disabled, model_gate, npu_moe, strix_expert_flags
 
 
 def _can_atomic_out(x, w1, w2, s1, s2, cache2, output, bm, bn) -> bool:
@@ -249,6 +249,162 @@ def _make_wna16_experts_cls():
                 )
                 return
             cache3 = _resize_cache(workspace2, (slots, k))
+            moe_ctx = npu_moe.active()
+            if (
+                moe_ctx is not None
+                and route in (_W4A8, strix._C.MOE_WNA16_W4A16)
+                and activation in _FUSED
+            ):
+                act_kind = 1 if activation == MoEActivation.GELU_TANH else 0
+                weights_f32 = (
+                    None
+                    if apply_router_weight_on_input
+                    else topk_weights.reshape(-1).to(torch.float32)
+                )
+                had128 = self._strix_hadamard128
+                lut16 = self._strix_lut16
+                x_h128 = None
+                cache2_npu = cache2
+                if had128:
+                    x_h128 = torch.empty_like(hidden_states)
+                    torch.ops.strix.hadamard128(hidden_states, x_h128)
+                    # Keep NPU scatter buffer disjoint from GPU's in-place
+                    # hadamard128(cache2, cache2) by slicing the unused second
+                    # half of workspace13 (which is sized >= slots * n).
+                    c2_elems = slots * (n // 2)
+                    flat_w13 = workspace13.reshape(-1)
+                    if flat_w13.numel() >= 2 * c2_elems:
+                        cache2_npu = flat_w13[c2_elems : 2 * c2_elems].view(slots, n // 2)
+                    else:
+                        cache2_npu = torch.empty_like(cache2)
+
+                def _run_gpu(s_ids, e_ids, n_p):
+                    if had128:
+                        op = (
+                            torch.ops.strix.moe_gemm_w4a16_lut16
+                            if lut16
+                            else torch.ops.strix.moe_gemm_w4a16
+                        )
+                        op(
+                            cache2,
+                            x_h128,
+                            w1,
+                            s1,
+                            s_ids,
+                            e_ids,
+                            n_p,
+                            None,
+                            top_k,
+                            bm,
+                            bn,
+                            True,
+                            activation.value,
+                            gsize,
+                        )
+                        torch.ops.strix.hadamard128(cache2, cache2)
+                        op(
+                            cache3,
+                            cache2,
+                            w2,
+                            s2,
+                            s_ids,
+                            e_ids,
+                            n_p,
+                            weights_f32,
+                            1,
+                            bm,
+                            bn,
+                            False,
+                            "silu",
+                            gsize,
+                        )
+                        return
+                    torch.ops.strix.moe_wna16_run(
+                        cache2,
+                        cache3,
+                        hidden_states,
+                        w1,
+                        w2,
+                        s1,
+                        s2,
+                        s_ids,
+                        e_ids,
+                        n_p,
+                        topk_weights,
+                        topk_ids,
+                        route,
+                        bm,
+                        bn,
+                        gsize,
+                        activation.value,
+                        apply_router_weight_on_input,
+                        False,
+                        False,
+                        lut16,
+                    )
+
+                def _run_w2(s_ids, e_ids, n_p):
+                    if route == _W4A8:
+                        qa2, sa2 = _moe._act_quant_i8(cache2_npu)
+                        torch.ops.strix.moe_gemm_w4a8(
+                            cache3,
+                            qa2,
+                            sa2,
+                            w2,
+                            s2,
+                            s_ids,
+                            e_ids,
+                            n_p,
+                            weights_f32,
+                            1,
+                            bm,
+                            bn,
+                            False,
+                            "silu",
+                        )
+                    else:
+                        if had128:
+                            torch.ops.strix.hadamard128(cache2_npu, cache2_npu)
+                        op = (
+                            torch.ops.strix.moe_gemm_w4a16_lut16
+                            if lut16
+                            else torch.ops.strix.moe_gemm_w4a16
+                        )
+                        op(
+                            cache3,
+                            cache2_npu,
+                            w2,
+                            s2,
+                            s_ids,
+                            e_ids,
+                            n_p,
+                            weights_f32,
+                            1,
+                            bm,
+                            bn,
+                            False,
+                            "silu",
+                            gsize,
+                        )
+
+                if npu_moe.run_split(
+                    moe_ctx,
+                    hidden_states,
+                    topk_ids,
+                    sorted_ids,
+                    expert_ids,
+                    num_post,
+                    bm,
+                    act_kind,
+                    cache2_npu,
+                    _run_gpu,
+                    _run_w2,
+                    x_h128=x_h128,
+                ):
+                    self.moe_sum(
+                        cache3.view(num_tokens, top_k, k), output, topk_ids, expert_map
+                    )
+                    return
             torch.ops.strix.moe_wna16_run(
                 cache2,
                 cache3,

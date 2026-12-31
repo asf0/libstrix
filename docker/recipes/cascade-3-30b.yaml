@@ -1,0 +1,44 @@
+# Nemotron-Labs-Cascade-3-30B-A3B BF16 (NemotronH hybrid Mamba2 / MoE / attention).
+# The checkpoint's nano_v3 reasoning parser is loaded from the mounted model.
+# The pinned strix-vllm fork has no --mamba-cache-mode flag; this baseline keeps
+# the default cache mode and does not enable prefix caching. The model card's
+# FlashInfer MoE backend is CUDA-specific, so use Triton here; libstrix's
+# architecture-gated native BF16 ReLU2 experts replace its hot Triton path.
+#
+#   docker compose -f cascade-3-30b.yaml up -d
+#
+# Overrides go in .env (see .env.example) or the shell. MAX_MODEL_LEN can be
+# raised toward the checkpoint's 1,048,576-token limit after memory validation.
+services:
+  cascade-3-30b:
+    extends:
+      file: common.yaml
+      service: strix
+    environment:
+      MTP: ${MTP:-0}
+      # Int4 LM head with exact bf16 top-K rescore (STRIX_LM_HEAD_W8=0 for bf16).
+      STRIX_LM_HEAD_W8: ${STRIX_LM_HEAD_W8:-w4rescore}
+      HF_REPO: nvidia/Nemotron-Labs-Cascade-3-30B-A3B
+    command:
+      - /models/Nemotron-Labs-Cascade-3-30B-A3B
+      # The checkpoint also has dtype=float32 metadata; its tensors are BF16.
+      - --dtype=bfloat16
+      - --trust-remote-code
+      - --attention-backend=TRITON_ATTN
+      - --moe-backend=triton
+      - --no-enable-prefix-caching
+      - --kv-cache-dtype=${KV_CACHE_DTYPE:-int8_per_token_head}
+      - --mamba-ssm-cache-dtype=float32
+      - --gpu-memory-utilization=${GPU_UTIL:-0.80}
+      - --max-model-len=${MAX_MODEL_LEN:-131072}
+      - --max-num-batched-tokens=${MAX_BATCHED_TOKENS:-8192}
+      - --max-num-seqs=${MAX_NUM_SEQS:-8}
+      # Tool calls and reasoning come back parsed, as chat clients expect.
+      - --enable-auto-tool-choice
+      - --tool-call-parser=qwen3_coder
+      - --reasoning-parser=nano_v3
+      - --reasoning-parser-plugin=${PARSER_PATH:-/models/Nemotron-Labs-Cascade-3-30B-A3B/scripts/nano_v3_reasoning_parser.py}
+      - '--default-chat-template-kwargs={"enable_thinking":true,"truncate_history_thinking":false}'
+      # Sampling defaults (Cascade-3 model card); a request's own values win.
+      - --generation-config=vllm
+      - '--override-generation-config={"temperature":1.0,"top_p":0.95,"top_k":-1}'

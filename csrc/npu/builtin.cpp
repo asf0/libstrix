@@ -59,6 +59,7 @@ class BuiltinProvider final : public ProgramProvider {
   }
 
   std::uint32_t padded_rows(Shape, std::uint32_t rows) override { return npu::padded_rows(rows); }
+  bool shared_pdi() const override { return true; }
 
   void request_shift(Shape shape, std::uint32_t shift) override {
     if (shift > 31) fail("shift " + std::to_string(shift) + " outside 0..31");
@@ -67,7 +68,7 @@ class BuiltinProvider final : public ProgramProvider {
   }
 
   void request_k(std::uint32_t k) override {
-    if (!valid_chain_k(k)) fail("k " + std::to_string(k) + " must be a multiple of 128 in 1536..3200");
+    if (!valid_chain_k(k)) fail("k " + std::to_string(k) + " must be a multiple of 128 in 512..3200");
     std::lock_guard lock(mu_);
     k_ = k;
   }
@@ -88,6 +89,49 @@ class BuiltinProvider final : public ProgramProvider {
     }
     validate_program(p, shape, rows, s.k);
     return p;
+  }
+
+  std::vector<std::uint8_t> lean_stream(std::uint32_t rows, std::uint32_t pitch,
+                                        std::uint32_t shift, std::uint32_t k = 0,
+                                        bool include_k_state = true) override {
+    gemm::Shape s;
+    s.rows = rows;
+    s.pitch = pitch;
+    s.shift = shift;
+    if (k != 0) {
+      if (!valid_chain_k(k)) fail("k " + std::to_string(k) + " must be a multiple of 128 in 512..3200");
+      s.k = k;
+    } else {
+      std::lock_guard lock(mu_);
+      s.k = k_;
+    }
+    try {
+      return gemm::build_lean_stream(s, include_k_state);
+    } catch (const aie::Error& e) {
+      fail(std::string("built-in lean stream rows=") + std::to_string(rows) + " k=" +
+           std::to_string(s.k) + " pitch=" + std::to_string(pitch) + ": " + e.what());
+    }
+  }
+
+  std::vector<std::uint8_t> full_stream(std::uint32_t rows, std::uint32_t pitch,
+                                        std::uint32_t shift, std::uint32_t k = 0) override {
+    gemm::Shape s;
+    s.rows = rows;
+    s.pitch = pitch;
+    s.shift = shift;
+    if (k != 0) {
+      if (!valid_chain_k(k)) fail("k " + std::to_string(k) + " must be a multiple of 128 in 512..3200");
+      s.k = k;
+    } else {
+      std::lock_guard lock(mu_);
+      s.k = k_;
+    }
+    try {
+      return gemm::build_program(s, elfs_).txn_full;
+    } catch (const aie::Error& e) {
+      fail(std::string("built-in full stream rows=") + std::to_string(rows) + " k=" +
+           std::to_string(s.k) + " pitch=" + std::to_string(pitch) + ": " + e.what());
+    }
   }
 
  private:

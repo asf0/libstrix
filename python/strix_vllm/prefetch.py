@@ -27,11 +27,21 @@ POLL_S = 0.5
 
 
 def weight_files(d: str) -> list[str]:
-    try:
-        with open(os.path.join(d, "model.safetensors.index.json")) as f:
-            files = [os.path.join(d, n) for n in set(json.load(f)["weight_map"].values())]
-    except (OSError, ValueError, KeyError):
+    files: list[str] = []
+    for idx_name in ("model.safetensors.index.json", "consolidated.safetensors.index.json"):
+        idx_path = os.path.join(d, idx_name)
+        if os.path.isfile(idx_path):
+            try:
+                with open(idx_path) as f:
+                    files = [os.path.join(d, n) for n in set(json.load(f)["weight_map"].values())]
+                break
+            except (OSError, ValueError, KeyError):
+                pass
+    if not files:
         files = glob.glob(os.path.join(d, "*.safetensors"))
+    baked_ov = os.path.join(d, "strix_overlay.safetensors")
+    if os.path.isfile(baked_ov) and baked_ov not in files:
+        files.append(baked_ov)
     key = lambda p: [int(s) if s.isdigit() else s for s in re.split(r"(\d+)", os.path.basename(p))]
     return sorted((f for f in files if os.path.isfile(f)), key=key)
 

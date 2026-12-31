@@ -27,6 +27,7 @@ LINEAR = "linear"  # one dense 2-D weight (projections, MLP, LM head)
 MOE = "moe"  # one MoE block type: all its expert weights together
 ATTN = "attn"  # one attention layer type (softmax attention over a KV cache)
 GDN = "gdn"  # Qwen gated-delta-net mixer (linear_attn.*)
+MAMBA = "mamba"  # NemotronH Mamba2 mixer (mixer.*)
 QSA = "qsa"  # Qwen4Exp sparse attention + indexer
 INKLING = "inkling"  # Inkling 2 relative attention, loop controllers, KV conv
 KDA = "kda"  # Kimi delta attention (per-channel decay; Raon's RDA adds a write gate)
@@ -36,7 +37,7 @@ CONV = "conv"  # a short convolution outside the families above (LFM2.5)
 NORM = "norm"
 EMBED = "embed"
 UNCLASSIFIED = "unclassified"  # no pattern matched: what is new in a model
-FAMILY_ORDER = (LINEAR, MOE, ATTN, MLA, GDN, KDA, QSA, INKLING, MHC, CONV, NORM, EMBED, UNCLASSIFIED)
+FAMILY_ORDER = (LINEAR, MOE, ATTN, MLA, GDN, MAMBA, KDA, QSA, INKLING, MHC, CONV, NORM, EMBED, UNCLASSIFIED)
 
 # Layer.fmt
 BF16 = "bf16"
@@ -97,11 +98,14 @@ class Layer:
     #           zero_point, architectures
     #   moe     experts, hidden, intermediate, top_k, layout ("stacked" |
     #           "per_expert"), fused_w13 (gate and up stored as one tensor),
+    #           gated (false only for non-gated up/down experts; default true),
     #           activation (from config, None if not stated), group_size, bias
     #   attn    head_dim, num_heads, num_kv_heads, gqa, window (tokens, None =
     #           full), sinks (bool), qk_norm (bool), layers (how many use it),
     #           causal (False on draft blocks), hybrid_gdn (model has GDN layers)
     #   gdn     hidden, head_dim, head_v_dim, num_k_heads, num_v_heads, conv_width
+    #   mamba   hidden, intermediate, num_heads, head_dim, num_groups, state_size,
+    #           conv_width, conv_channels, in_proj, out_proj, skip, dt_bias
     #   kda     hidden, num_heads, head_dim, head_v_dim, conv_width, decay_rank,
     #           gate_lower_bound (None = softplus gate), full_rank_gate,
     #           write_gate (Raon RDA's rda_w_proj value scale)

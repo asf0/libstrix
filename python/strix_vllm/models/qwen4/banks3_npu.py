@@ -68,7 +68,7 @@ from typing import ClassVar
 import torch
 import torch.nn.functional as F
 
-from strix_vllm import npu
+from strix_vllm import npu, npu_moe
 from strix_vllm.models.qwen4 import npu as q4
 from strix_vllm.models.qwen4 import unsplit_npu as u4
 from strix_vllm.models.qwen4.abliteration import combine_pending, project_post_layer
@@ -77,6 +77,7 @@ _MIN_TOKENS = int(os.environ.get("STRIX_NPU_MIN_TOKENS") or "2048")
 _BANKS3_MIN_TOKENS = int(os.environ.get("STRIX_NPU_BANKS3_MIN_TOKENS") or "4096")
 _IN_PROJ_ON = os.environ.get("STRIX_NPU_IN_PROJ", "1") not in ("", "0")
 _SHARED_ON = os.environ.get("STRIX_NPU_SHARED", "1") not in ("", "0")
+_SHARED_DOWN_ON = os.environ.get("STRIX_NPU_SHARED_DOWN", "1") not in ("", "0")
 _OUT_PROJ_ON = os.environ.get("STRIX_NPU_OUT_PROJ", "1") not in ("", "0")
 _INDEXER = os.environ.get("STRIX_NPU_INDEXER", "1") not in ("", "0")
 _KEEPALIVE_MS = int(os.environ.get("STRIX_NPU_KEEPALIVE_MS") or "2000")
@@ -89,6 +90,9 @@ _IN_ID = 0
 _SHARED_ID = 1000
 _OUT0_ID = 2000
 _OUT1_ID = 3000
+_OUT2_ID = 4000
+_SHARED_DOWN_ID = u4._SHARED_DOWN_ID
+_OUT_IDS = (_OUT0_ID, _OUT1_ID, _OUT2_ID)
 
 # NpuRuntime supports rows_max + at most kMaxRowVariants (4) smaller variants = 5 total.
 # Defaults cover 2k (1024), 4k (2048), 8k (4096), ~8.9k served TTFT (4608), and 16k (8192).
@@ -100,6 +104,14 @@ def _logger():
     from vllm.logger import init_logger
 
     return init_logger("vllm.strix_vllm.models.qwen4.banks3_npu")
+
+
+def hadamard_mode(raw: str | None = None, *, default_mode: int = 2) -> int:
+    """Parse ``STRIX_NPU_QWEN4_HADAMARD`` (`2`=rht2_bf16, `1`=hadamard128, `0`=off).
+
+    Defaults to `1` (`hadamard128`) on checkpoints carrying baked `_strix_hadamard128`
+    dense weights and `2` (`rht2_bf16`) otherwise."""
+    return npu.parse_hadamard_mode("STRIX_NPU_QWEN4_HADAMARD", raw, default=default_mode)
 
 
 def _resolve_sizes() -> tuple[int, ...]:
@@ -165,8 +177,15 @@ def _first_bank_layer(model) -> int:
 class _State:
     rt = None
     group_in = None     # 1-chunk NpuGroup for fused 2-dest in_proj epilogue
-    group_out2 = None   # 2-chunk NpuGroup (banks 0 & 2) for fused 2-half out_proj epilogue
+    group_out2 = None   # 2-chunk (banks 0,2) or 3-chunk (banks 0,2,3) NpuGroup for fused out_proj epilogue
     k = 2048
+    n_banks = 3
+    out_banks: ClassVar[tuple[int, ...]] = (0, 2)
+    out_pad_buf: torch.Tensor | None = None
+    out_pad_rem = 0
+    hadamard = 0
+    shared_h128 = False
+    rot_buf: torch.Tensor | None = None
     failed = False
     first_bank_layer = 2
     sizes: ClassVar[tuple[int, ...]] = ()
@@ -174,7 +193,17 @@ class _State:
     wake_x: torch.Tensor | None = None
     in_layers: ClassVar[dict[int, tuple]] = {}      # idx -> tuple of linears
     shared_layers: ClassVar[dict[int, tuple]] = {}  # idx -> (sh_mod, n_out, is_bf16)
-    out_layers: ClassVar[dict[int, tuple]] = {}     # idx -> (linear_mod, n_halves, is_bf16)
+    shared_down_layers: ClassVar[dict[int, tuple[int, int]]] = {}  # idx -> (dn_out, dn_k)
+    out_layers: ClassVar[dict[int, tuple]] = {}     # idx -> (linear_mod, n_chunks, is_bf16)
+    shared_down_bank = -1
+    shared_down_banks_unsplit: ClassVar[tuple[int, ...]] = ()
+    side_stream: torch.cuda.Stream | None = None
+    shared_rot_buf: torch.Tensor | None = None
+    shared_down_rot_buf: torch.Tensor | None = None
+    moe_bank = -1
+    moe_e_npu = 0
+    moe_is_h128 = False
+    moe_max_frac = 0.0
 
 
 def _runtime(model):
@@ -199,6 +228,7 @@ def _runtime(model):
 
         in_plan: list[tuple[int, tuple]] = []
         sh_plan: list[tuple[int, object]] = []
+        sh_down_plan: list[tuple[int, object, int, int]] = []
         out_plan: list[tuple[int, object, int]] = []
         for idx, layer in enumerate(model.layers):
             if _IN_PROJ_ON:
@@ -209,6 +239,10 @@ def _runtime(model):
                 sh = u4._shared_mod(layer, rt_k, pitch)
                 if sh is not None:
                     sh_plan.append((idx, sh))
+                    if _SHARED_DOWN_ON:
+                        dp_sp = u4._shared_down_spec(sh, pitch)
+                        if dp_sp is not None:
+                            sh_down_plan.append((idx, sh, dp_sp[0], dp_sp[1]))
             if _OUT_PROJ_ON:
                 got = u4._out_proj_mod(layer, rt_k, pitch)
                 if got is not None:
@@ -217,7 +251,19 @@ def _runtime(model):
         if not in_plan and not sh_plan and not out_plan:
             raise RuntimeError(f"no supported K={rt_k} projections for banks3 NPU offload")
 
-        site_l1 = {"in_proj": 0.0, "shared": 0.0, "out_proj": 0.0}
+        has_baked_h128 = (
+            any(getattr(m, "_strix_hadamard128", False) for _, mods in in_plan for m in mods)
+            or any(getattr(sh.gate_up_proj, "_strix_hadamard128", False) for _, sh in sh_plan)
+            or any(getattr(sh.down_proj, "_strix_hadamard128", False) for _, sh, _, _ in sh_down_plan)
+            or any(getattr(mod, "_strix_hadamard128", False) for _, mod, _ in out_plan)
+        )
+        had_mode = npu.resolve_hadamard(
+            hadamard_mode(default_mode=1 if has_baked_h128 else 2), rt_k
+        )
+        keep_h128 = had_mode == 1
+        post_rot = had_mode if had_mode != 1 else 0
+        shared_h128 = has_baked_h128 and keep_h128
+        site_l1 = {"in_proj": 0.0, "shared": 0.0, "shared_down": 0.0, "out_proj": 0.0}
         first_lid: int | None = None
 
         def entries():
@@ -225,51 +271,156 @@ def _runtime(model):
             # Stream one weight at a time so the startup profile run's peak GPU
             # memory does not hold copies of all layers simultaneously.
             for idx, mods in in_plan:
-                w = u4._pack_mods_weight(mods)
+                w = npu.rotate_weight(
+                    u4._pack_mods_weight(mods, keep_h128=keep_h128), post_rot
+                )
                 site_l1["in_proj"] = max(site_l1["in_proj"], u4._weight_max_l1(w))
                 lid = _IN_ID + idx
                 if first_lid is None:
                     first_lid = lid
                 yield lid, npu.GDN_IN, w
             for idx, sh in sh_plan:
-                w = u4._pack_mods_weight((sh.gate_up_proj,))
+                w = npu.rotate_weight(
+                    u4._pack_mods_weight((sh.gate_up_proj,), keep_h128=keep_h128), post_rot
+                )
                 site_l1["shared"] = max(site_l1["shared"], u4._weight_max_l1(w))
                 lid = _SHARED_ID + idx
                 if first_lid is None:
                     first_lid = lid
                 yield lid, npu.GDN_IN, w
+            for idx, sh, _dn_out, _dn_k in sh_down_plan:
+                w = npu.rotate_weight(
+                    u4._pack_mods_weight((sh.down_proj,), keep_h128=keep_h128), post_rot
+                )
+                site_l1["shared_down"] = max(site_l1["shared_down"], u4._weight_max_l1(w))
+                lid = _SHARED_DOWN_ID + idx
+                if first_lid is None:
+                    first_lid = lid
+                yield lid, npu.GDN_IN, w
             for idx, mod, n_halves in out_plan:
                 for h in range(n_halves):
-                    w = u4._half_weight(mod, h, rt_k)
+                    w = npu.rotate_weight(
+                        u4._half_weight(mod, h, rt_k, keep_h128=keep_h128), post_rot
+                    )
                     site_l1["out_proj"] = max(site_l1["out_proj"], u4._weight_max_l1(w))
-                    lid = (_OUT0_ID if h == 0 else _OUT1_ID) + idx
+                    lid = _OUT_IDS[h] + idx
                     if first_lid is None:
                         first_lid = lid
                     yield lid, npu.GDN_IN, w
 
+        max_out_chunks = max((nh for _, _, nh in out_plan), default=0)
+        n_banks = 4 if max_out_chunks >= 3 else 3
+        out_banks: tuple[int, ...] = (0, 2, 3) if n_banks == 4 else (0, 2)
+        # Disjoint bank for async `shared_down` so `rt.prepare_bank` never
+        # blocks the host CPU thread awaiting `shared_gate_up` before routed
+        # MoE launches on GPU.
+        shared_down_bank = -1
+        shared_down_banks_unsplit: tuple[int, ...] = ()
+        if sh_down_plan:
+            shared_down_bank = n_banks
+            n_banks += 1
+            shared_down_banks_unsplit = (2, shared_down_bank)
+
+        # Optional Stage 3B grouped-MoE w13 offload (`STRIX_ENABLE=npu_moe`).
+        moe_plan: list[tuple[int, object]] = []
+        moe_e_npu = 0
+        moe_bank = -1
+        moe_is_h128 = False
+        moe_max_frac = 0.0
+        moe_entries = None
+        moe_arenas = None
+        if npu_moe.enabled():
+            for idx, layer in enumerate(model.layers):
+                mlp = getattr(layer, "mlp", None)
+                ex = npu_moe.find_routed_experts(getattr(mlp, "experts", None))
+                if ex is None:
+                    continue
+                w13 = getattr(ex, "w13_weight", None)
+                if w13 is None:
+                    w13 = getattr(ex, "w13_weight_packed", None)
+                if w13 is None or w13.ndim != 3:
+                    continue
+                k_in = (
+                    int(w13.shape[2]) * 2
+                    if w13.dtype == torch.uint8
+                    else int(w13.shape[2]) * 8
+                    if w13.dtype == torch.int32
+                    else int(w13.shape[2])
+                )
+                if k_in == rt_k:
+                    moe_plan.append((idx, ex))
+            if moe_plan:
+                w0 = getattr(moe_plan[0][1], "w13_weight", None)
+                if w0 is None:
+                    w0 = moe_plan[0][1].w13_weight_packed
+                total_e = int(w0.shape[0])
+                moe_e_npu = npu_moe.num_experts(total_e, min(total_e, 64))
+                if moe_e_npu > 0:
+                    moe_is_h128 = npu_moe._find_experts_flags(moe_plan[0][1])[0]
+                    moe_max_frac = npu_moe.max_row_frac(0.28)
+                    moe_bank = n_banks
+                    n_banks += 1
+                    moe_arenas = (96 << 20, 64 << 20)
+
+                    def _moe_entries():
+                        for idx, ex in moe_plan:
+                            for e in range(moe_e_npu):
+                                yield idx, e, npu_moe.extract_expert_w13(
+                                    ex, e, rt_k, had_mode
+                                )
+
+                    moe_entries = _moe_entries()
+
         rt = npu.NpuRuntime.open(
-            rows_max, entries(), npu.pci(), banks=3, keepalive_ms=_KEEPALIVE_MS, k=rt_k,
+            rows_max,
+            entries(),
+            npu.pci(),
+            banks=n_banks,
+            keepalive_ms=_KEEPALIVE_MS,
+            k=rt_k,
+            moe_experts=moe_entries,
+            moe_arenas=moe_arenas,
         )
         group_in = torch.classes.strix.NpuGroup(
             [rt.c_rt], [0], [1], [0], [0], "vllm.strix_vllm.models.qwen4.banks3_npu", False, _DEBUG,
         )
         group_in.set_fused(npu.fused_epilogue(), False)
 
-        # 2-half out_proj runs half 0 on bank 0 and half 1 on bank 2 (bank_of(c, 0) = boff[c]).
+        # Multi-chunk out_proj runs chunks on out_banks (0 & 2 for 2-chunk, 0, 2 & 3 for 3-chunk).
         group_out2 = None
-        if any(nh == 2 for _, _, nh in out_plan):
+        if max_out_chunks >= 2:
+            nc = max_out_chunks
             group_out2 = torch.classes.strix.NpuGroup(
-                [rt.c_rt, rt.c_rt], [_OUT0_ID, _OUT1_ID], [3, 3], [0, 2], [0, rt_k],
-                "vllm.strix_vllm.models.qwen4.banks3_npu", False, _DEBUG,
+                [rt.c_rt] * nc,
+                list(_OUT_IDS[:nc]),
+                [n_banks] * nc,
+                list(out_banks[:nc]),
+                [c * rt_k for c in range(nc)],
+                "vllm.strix_vllm.models.qwen4.banks3_npu",
+                False,
+                _DEBUG,
             )
             group_out2.set_fused(npu.fused_epilogue(), False)
 
-        # Warm every program size on all 3 banks once so all hardware contexts
+        # Warm every program size on all n_banks once so all hardware contexts
         # exist before the first request (~180 ms each on first build).
         assert first_lid is not None
-        group_in.warm_rows_shape_bank(list(sizes), [npu.GDN_IN], [first_lid], 3)
+        group_in.warm_rows_shape_bank(list(sizes), [npu.GDN_IN], [first_lid], n_banks)
         npu.reserve_for_kv_sizing(rt.pinned_bytes)
         u4._ensure_moe_output_alias()
+
+        # Pre-allocate one reusable zero-padded [rows_max, rt_k] scratch buffer
+        # only when an out_proj has a non-native partial final K-chunk.
+        rems = {
+            spec[1] % rt_k
+            for _, mod, _ in out_plan
+            for spec in (q4._linear_spec(mod),)
+            if spec is not None and spec[1] % rt_k != 0 and not npu.valid_k(spec[1] % rt_k)
+        }
+        out_pad_buf = (
+            torch.zeros((rows_max, rt.k), dtype=torch.bfloat16, device="cuda") if rems else None
+        )
+        out_pad_rem = next(iter(rems)) if len(rems) == 1 else 0
 
         # Prefer a 1-panel shared layer for the wake kick during PLE layers 0..1
         # so pre-selecting `prog` costs ~0.5 ms hidden behind PLE.
@@ -280,45 +431,113 @@ def _runtime(model):
         _State.group_in = group_in
         _State.group_out2 = group_out2
         _State.k = rt.k
+        _State.n_banks = n_banks
+        _State.out_banks = out_banks
+        _State.out_pad_buf = out_pad_buf
+        _State.out_pad_rem = out_pad_rem
+        _State.hadamard = had_mode
+        _State.shared_h128 = shared_h128
+        _State.rot_buf = (
+            torch.empty((rows_max, rt.k), dtype=torch.bfloat16, device="cuda")
+            if had_mode > 0
+            else None
+        )
+        _State.shared_down_bank = shared_down_bank
+        _State.shared_down_banks_unsplit = shared_down_banks_unsplit
+        if sh_down_plan:
+            max_dn_k = max(dn_k for _, _, _, dn_k in sh_down_plan)
+            _State.side_stream = torch.cuda.Stream(priority=-1)
+            _State.shared_rot_buf = (
+                torch.empty((rows_max, rt.k), dtype=torch.bfloat16, device="cuda")
+                if had_mode > 0
+                else None
+            )
+            _State.shared_down_rot_buf = (
+                torch.empty((rows_max, max_dn_k), dtype=torch.bfloat16, device="cuda")
+                if had_mode >= 2
+                else None
+            )
+        else:
+            _State.side_stream = None
+            _State.shared_rot_buf = None
+            _State.shared_down_rot_buf = None
         _State.first_bank_layer = first_bank
         _State.sizes = sizes
         _State.wake_lid = wake_lid
         _State.wake_x = wake_x
         _State.in_layers = {idx: mods for idx, mods in in_plan}
         _State.shared_layers = {
-            idx: (sh, int(sh.gate_up_proj.weight.shape[0]), sh.gate_up_proj.weight.dtype == torch.bfloat16)
+            idx: (sh, q4._linear_n_out(sh.gate_up_proj), q4._is_bf16_linear(sh.gate_up_proj))
             for idx, sh in sh_plan
         }
+        _State.shared_down_layers = {
+            idx: (dn_out, dn_k) for idx, _sh, dn_out, dn_k in sh_down_plan
+        }
         _State.out_layers = {
-            idx: (mod, nh, mod.weight.dtype == torch.bfloat16)
+            idx: (mod, nh, q4._is_bf16_linear(mod))
             for idx, mod, nh in out_plan
         }
+        _State.moe_bank = moe_bank
+        _State.moe_e_npu = moe_e_npu
+        _State.moe_is_h128 = moe_is_h128
+        _State.moe_max_frac = moe_max_frac
 
         sh_str = []
         for name, l1 in site_l1.items():
             if l1 > 0:
                 sh_str.append(f"{name}={npu.shift_for(127.0 * l1)}")
-        actual_shift = rt.shift.get(npu.GDN_IN, -1)
+        lshifts = sorted({rt.shift_of(lid, npu.GDN_IN) for lid, sh in rt.live if sh == npu.GDN_IN})
+        actual_shift = (
+            f"{lshifts[0]}..{lshifts[-1]}"
+            if len(lshifts) > 1
+            else str(lshifts[0] if lshifts else rt.shift.get(npu.GDN_IN, -1))
+        )
         keepalive = _KEEPALIVE_MS > 0 and rt.counters() != {}
+        moe_msg = (
+            f", moe_w13={len(moe_plan)}x{moe_e_npu} (bank {moe_bank}, max_frac={moe_max_frac:.2f})"
+            if moe_e_npu > 0
+            else ""
+        )
+        sd_msg = (
+            f", {len(_State.shared_down_layers)} shared_down (K={sh_down_plan[0][3]}, bank {shared_down_bank})"
+            if sh_down_plan
+            else ""
+        )
         log.info(
-            "libstrix: npu prefill on (banks3, K=%d, 3 banks, 2-bank from layer %d & %d tokens): "
-            "%d in_proj, %d shared, %d out_proj, indexer=%s, sizes %s, from %d tokens, "
-            "shift gdn_in=%d (%s), %.2f GiB pinned, keep-alive %s",
-            rt.k, first_bank, _BANKS3_MIN_TOKENS, len(_State.in_layers), len(_State.shared_layers),
-            len(_State.out_layers), "on" if _INDEXER else "off", ",".join(map(str, sizes)),
-            _MIN_TOKENS, actual_shift, ", ".join(sh_str) or "none", rt.pinned_bytes / 2**30,
+            "libstrix: npu prefill on (banks3, K=%d, %d banks, 2-bank from layer %d & %d tokens): "
+            "%d in_proj, %d shared%s, %d out_proj%s, indexer=%s, sizes %s, from %d tokens, "
+            "shift gdn_in=%s (%s), hadamard=%d%s, %.2f GiB pinned, keep-alive %s",
+            rt.k, n_banks, first_bank, _BANKS3_MIN_TOKENS, len(_State.in_layers), len(_State.shared_layers),
+            sd_msg, len(_State.out_layers), moe_msg, "on" if _INDEXER else "off", ",".join(map(str, sizes)),
+            _MIN_TOKENS, actual_shift, ", ".join(sh_str) or "none", had_mode,
+            " (shared H128)" if shared_h128 else "", rt.pinned_bytes / 2**30,
             f"{_KEEPALIVE_MS} ms" if keepalive else "off",
         )
     except Exception as e:  # noqa: BLE001
         _State.failed = True
-        _State.rt = _State.group_in = _State.group_out2 = None
+        _State.rt = _State.group_in = _State.group_out2 = _State.out_pad_buf = _State.rot_buf = None
+        _State.out_pad_rem = 0
+        _State.shared_h128 = False
         log.warning("libstrix: npu prefill off (banks3): %s", e)
         npu.close_quietly(rt)
     return _State.rt
 
 
-def _kick_tracked(live_banks: dict[int, int], lid: int, x: torch.Tensor, bank: int, prog: int) -> int:
-    seq = _State.rt.kick(lid, npu.GDN_IN, x, bank, prog)
+def _kick_tracked(
+    live_banks: dict[int, int],
+    lid: int,
+    x: torch.Tensor,
+    bank: int,
+    prog: int,
+    *,
+    rotate: bool = True,
+) -> int:
+    x_in = (
+        npu.rotate_bf16(x, _State.hadamard, out=_State.rot_buf)
+        if rotate and _State.hadamard
+        else x
+    )
+    seq = _State.rt.kick(lid, npu.GDN_IN, x_in, bank, prog)
     live_banks[bank] = seq
     return seq
 
@@ -377,7 +596,7 @@ def _assemble_in_proj(
     m = x.shape[0]
     waited = False
     try:
-        outs = [torch.empty((m, mod.weight.shape[0]), dtype=x.dtype, device=x.device) for mod in mods]
+        outs = [torch.empty((m, q4._linear_n_out(mod)), dtype=x.dtype, device=x.device) for mod in mods]
         if k_b < m:
             x_tail = x[k_b:]
             for out, mod in zip(outs, mods):
@@ -481,12 +700,14 @@ def _kick_out_proj(
     live_banks: dict[int, int],
     stats_sites: list | None,
 ) -> tuple[torch.Tensor | None, tuple | None]:
-    """Kicks out_proj / o_proj onto Bank 0 (1-half) or Banks 0 & 2 (2-half).
+    """Kicks out_proj / o_proj onto Bank 0 (1-chunk), Banks 0 & 2 (2-chunk),
+    or Banks 0, 2 & 3 (3-chunk).
 
     Returns `(None, pending)` on NPU kick, or `(attn_out, None)` on GPU fallback."""
     rt = _State.rt
-    orig_mod, n_halves, is_bf16 = out_info
-    k_need = n_halves * rt.k
+    orig_mod, n_chunks, is_bf16 = out_info
+    spec = q4._linear_spec(orig_mod)
+    k_need = spec[1] if spec is not None else n_chunks * rt.k
     if (
         not isinstance(core_out, torch.Tensor)
         or core_out.dim() != 2
@@ -501,15 +722,14 @@ def _kick_out_proj(
         core_out = core_out.contiguous()
     m = core_out.shape[0]
     k_b = min(m, prog)
-    if n_halves == 1:
-        seq0 = _kick_tracked(live_banks, _OUT0_ID + idx, core_out[:k_b], 0, prog)
-        seqs_and_banks = ((seq0, 0),)
-    else:
-        seq0 = _kick_tracked(live_banks, _OUT0_ID + idx, core_out[:k_b, :rt.k], 0, prog)
-        seq1 = _kick_tracked(live_banks, _OUT1_ID + idx, core_out[:k_b, rt.k:], 2, prog)
-        seqs_and_banks = ((seq0, 0), (seq1, 2))
+    seqs_and_banks: list[tuple[int, int]] = []
+    for c in range(n_chunks):
+        bank = _State.out_banks[c]
+        xc = u4._chunk_x(core_out, k_b, c, rt.k, _State.out_pad_buf, _State.out_pad_rem)
+        seq = _kick_tracked(live_banks, _OUT_IDS[c] + idx, xc, bank, prog)
+        seqs_and_banks.append((seq, bank))
     ev0 = u4._record_event() if stats_sites is not None else None
-    return None, (seqs_and_banks, core_out, orig_mod, is_bf16, k_b, ev0)
+    return None, (tuple(seqs_and_banks), core_out, orig_mod, is_bf16, k_b, ev0)
 
 
 def _assemble_out_proj(
@@ -519,29 +739,34 @@ def _assemble_out_proj(
     stats_sites: list | None,
     live_banks: dict[int, int],
 ) -> torch.Tensor:
-    """Waits + runs epilogue for out_proj / o_proj and retires Bank 0 (& Bank 2)."""
+    """Waits + runs epilogue for out_proj / o_proj and retires its NPU banks."""
     rt = _State.rt
     seqs_and_banks, core_out, orig_mod, is_bf16, k_b, ev0 = pending
     m = core_out.shape[0]
-    n_out = int(orig_mod.weight.shape[0])
+    n_out = q4._linear_n_out(orig_mod)
 
-    # Fast fused 2-half C++ path: waits banks 0 & 2, folds both K halves in
-    # FP32 registers in a single epilogue launch, and retires both banks.
-    # Safe for W8A8 whenever k_b == m (no GPU tail mm_out on uint8 weight).
+    # Fast fused multi-chunk C++ path: waits all chunk banks, folds all K chunks
+    # in FP32 registers in a single epilogue launch, and retires all banks.
     if (
-        len(seqs_and_banks) == 2
+        len(seqs_and_banks) >= 2
         and stats_sites is None
         and _State.group_out2 is not None
+        and _State.group_out2.size() == len(seqs_and_banks)
         and _State.group_out2.fused()
-        and (is_bf16 or k_b == m)
     ):
-        seq0, seq1 = seqs_and_banks[0][0], seqs_and_banks[1][0]
-        # On success assemble_q35 retires both banks; on exception keep them in
-        # live_banks so _abort_live_banks cleans up if the error happened before
-        # assemble_q35's C++ catch block (already-retired banks are ignored).
-        out = _State.group_out2.assemble_q35([orig_mod.weight], core_out, k_b, [seq0, seq1], 0)[0]
-        live_banks.pop(0, None)
-        live_banks.pop(2, None)
+        seqs = [seq for seq, _ in seqs_and_banks]
+        # On success assemble_q35* retires all chunk banks; on exception keep
+        # them in live_banks so _abort_live_banks cleans up if the error happened
+        # before assemble_q35's C++ catch block (already-retired banks are ignored).
+        if is_bf16:
+            out = _State.group_out2.assemble_q35([orig_mod.weight], core_out, k_b, seqs, 0)[0]
+        else:
+            out = torch.empty((m, n_out), dtype=core_out.dtype, device=core_out.device)
+            if k_b < m:
+                u4._run_linear_tail(orig_mod, core_out[k_b:], out[k_b:])
+            out = _State.group_out2.assemble_q35_into(k_b, seqs, 0, [out])[0]
+        for _seq, bank in seqs_and_banks:
+            live_banks.pop(bank, None)
         return out
 
     waited_banks: set[int] = set()
@@ -610,8 +835,7 @@ def _finish_shared_one_bank(
     if stats_sites is not None:
         stats_sites.append(("shared", idx, sub_bank, m, k_b, ev0, ev1, ev2, ev3))
 
-    out = u4._shared_act(sh, gate_up)
-    out, _ = sh.down_proj(out)
+    out = u4._run_shared_act_down(sh, gate_up)
     if apply_gate and sh.expert_gate is not None:
         out = F.sigmoid(sh.expert_gate(x)[0]) * out
     return out
@@ -713,6 +937,85 @@ class _NpuSharedExpertsPinned(torch.nn.Module):
         self._active = False
 
 
+def _enter_moe_npu(idx: int):
+    if _State.moe_e_npu > 0 and _State.moe_bank >= 0 and idx in _State.rt.moe_pitch:
+        return npu_moe.set_active(
+            npu_moe.ActiveMoe(
+                rt=_State.rt,
+                group_id=idx,
+                bank=_State.moe_bank,
+                side_stream=None,
+                hadamard=_State.hadamard,
+                is_h128=_State.moe_is_h128,
+                e_npu=_State.moe_e_npu,
+                min_tokens=npu_moe.min_tokens(),
+                max_row_frac=_State.moe_max_frac,
+            )
+        )
+    return None
+
+
+def _launch_async_shared_chain_pinned(
+    idx: int,
+    sh,
+    n_out: int,
+    dn_out: int,
+    x: torch.Tensor,
+    npu_bank: int,
+    prog: int,
+) -> tuple[torch.Tensor, torch.cuda.Event] | None:
+    """Enqueue 100% of `shared_gate_up (npu_bank) -> silu_mul -> shared_down
+    (shared_down_bank, native K)` on high-priority `side_stream` before routed
+    MoE runs on `cur`, so BOTH projections finish hidden behind MoE without
+    blocking the CPU thread in `prepare_bank`."""
+    side = _State.side_stream
+    dn_bank = _State.shared_down_bank
+    m = int(x.shape[0])
+    if side is None or dn_bank < 0 or _State.moe_e_npu > 0 or m <= 0 or m > prog:
+        return None
+    rt = _State.rt
+    cur = torch.cuda.current_stream()
+    ev_start = torch.cuda.Event()
+    ev_done = torch.cuda.Event()
+    ev_start.record(cur)
+    x.record_stream(side)
+    shared_down = torch.empty((m, dn_out), dtype=x.dtype, device=x.device)
+    shared_down.record_stream(side)
+    with torch.cuda.stream(side):
+        side.wait_event(ev_start)
+        x_gu = (
+            npu.rotate_bf16(x, _State.hadamard, out=_State.shared_rot_buf)
+            if _State.hadamard
+            else x
+        )
+        seq_gu = rt.kick(_SHARED_ID + idx, npu.GDN_IN, x_gu, npu_bank, prog)
+        waited_gu = False
+        try:
+            gate_up = torch.empty((m, n_out), dtype=x.dtype, device=x.device)
+            rt.result_into(seq_gu, [(gate_up, 0, n_out)], npu_bank, accumulate=False, wait=True)
+            waited_gu = True
+        except BaseException:
+            u4._abort_bank(rt, seq_gu, npu_bank, waited=waited_gu)
+            raise
+        rt.retire(seq_gu, npu_bank)
+        act = u4._shared_act_for_npu(sh, gate_up, _State.hadamard, _State.shared_down_rot_buf)
+        if act is None:
+            shared_down.copy_(u4._run_shared_act_down(sh, gate_up))
+            ev_done.record(side)
+            return shared_down, ev_done
+        seq_dn = rt.kick(_SHARED_DOWN_ID + idx, npu.GDN_IN, act, dn_bank, prog)
+        waited_dn = False
+        try:
+            rt.result_into(seq_dn, [(shared_down, 0, dn_out)], dn_bank, accumulate=False, wait=True)
+            waited_dn = True
+        except BaseException:
+            u4._abort_bank(rt, seq_dn, dn_bank, waited=waited_dn)
+            raise
+        rt.retire(seq_dn, dn_bank)
+        ev_done.record(side)
+    return shared_down, ev_done
+
+
 def _run_mlp_pinned(
     layer,
     idx: int,
@@ -723,12 +1026,19 @@ def _run_mlp_pinned(
     stats_sites: list | None,
     live_banks: dict[int, int],
 ) -> torch.Tensor:
-    """Runs layer.mlp with shared_expert.gate_up_proj pinned to `npu_bank`."""
+    """Runs layer.mlp with shared_expert.gate_up_proj [+ down_proj] pinned to `npu_bank`."""
     sh_info = _State.shared_layers.get(idx)
     if sh_info is None or prog <= 0 or b_in.shape[0] == 0 or not u4._rows_ok(b_in, _State.k):
+        if prog > 0 and _State.moe_e_npu > 0 and u4._rows_ok(b_in, _State.k):
+            prev = _enter_moe_npu(idx)
+            try:
+                return layer.mlp(b_in)
+            finally:
+                npu_moe.set_active(prev)
         return layer.mlp(b_in)
 
     sh, n_out, _is_bf16 = sh_info
+    dn_info = _State.shared_down_layers.get(idx)
     mlp = layer.mlp
     experts = getattr(mlp, "experts", None)
     orig_se = getattr(experts, "_shared_experts", None)
@@ -737,12 +1047,37 @@ def _run_mlp_pinned(
         if u4._can_detach_shared_epilogue(experts, sh):
             orig_shape = b_in.shape
             x = b_in.view(-1, orig_shape[-1])
+            chained = (
+                _launch_async_shared_chain_pinned(idx, sh, n_out, dn_info[0], x, npu_bank, prog)
+                if dn_info is not None
+                else None
+            )
+            if chained is not None:
+                shared_down, ev_done = chained
+                ev0 = u4._record_event() if stats_sites is not None else None
+                orig_entry = experts._forward_entry
+                experts._shared_experts = None
+                experts._forward_entry = torch.ops.vllm.moe_forward
+                try:
+                    routed = experts(hidden_states=x, router_logits=x)
+                finally:
+                    experts._shared_experts = orig_se
+                    experts._forward_entry = orig_entry
+                    ev1 = u4._record_event() if stats_sites is not None else None
+                    torch.cuda.current_stream().wait_event(ev_done)
+                ev2 = u4._record_event() if stats_sites is not None else None
+                u4._apply_shared_epilogue(routed, shared_down, sh, x)
+                ev3 = u4._record_event() if stats_sites is not None else None
+                if stats_sites is not None:
+                    stats_sites.append(("shared_chain", idx, sub_bank, x.shape[0], x.shape[0], ev0, ev1, ev2, ev3))
+                return routed.view(orig_shape)
             k_b = min(x.shape[0], prog)
             seq = _kick_tracked(live_banks, _SHARED_ID + idx, x[:k_b], npu_bank, prog)
             ev0 = u4._record_event() if stats_sites is not None else None
             orig_entry = experts._forward_entry
             experts._shared_experts = None
             experts._forward_entry = torch.ops.vllm.moe_forward
+            prev_moe = _enter_moe_npu(idx)
             try:
                 routed = experts(hidden_states=x, router_logits=x)
             except BaseException:
@@ -750,6 +1085,7 @@ def _run_mlp_pinned(
                 u4._abort_bank(_State.rt, seq, npu_bank, waited=False)
                 raise
             finally:
+                npu_moe.set_active(prev_moe)
                 experts._shared_experts = orig_se
                 experts._forward_entry = orig_entry
             shared_down = _finish_shared_one_bank(
@@ -763,9 +1099,11 @@ def _run_mlp_pinned(
             orig_se, idx, sub_bank, sh, n_out, npu_bank, prog, stats_sites, live_banks,
         )
         experts._shared_experts = proxy
+        prev_moe = _enter_moe_npu(idx)
         try:
             return mlp(b_in)
         finally:
+            npu_moe.set_active(prev_moe)
             experts._shared_experts = orig_se
             proxy.abort()
 
@@ -774,15 +1112,37 @@ def _run_mlp_pinned(
         x = b_in.view(-1, orig_shape[-1])
         if x.shape[0] == 0:
             return mlp(b_in)
+        chained = (
+            _launch_async_shared_chain_pinned(idx, sh, n_out, dn_info[0], x, npu_bank, prog)
+            if dn_info is not None
+            else None
+        )
+        if chained is not None:
+            shared_down, ev_done = chained
+            ev0 = u4._record_event() if stats_sites is not None else None
+            try:
+                routed = experts(hidden_states=x, router_logits=x)
+            finally:
+                ev1 = u4._record_event() if stats_sites is not None else None
+                torch.cuda.current_stream().wait_event(ev_done)
+            ev2 = u4._record_event() if stats_sites is not None else None
+            u4._apply_shared_epilogue(routed, shared_down, sh, x)
+            ev3 = u4._record_event() if stats_sites is not None else None
+            if stats_sites is not None:
+                stats_sites.append(("shared_chain", idx, sub_bank, x.shape[0], x.shape[0], ev0, ev1, ev2, ev3))
+            return routed.view(orig_shape)
         k_b = min(x.shape[0], prog)
         seq = _kick_tracked(live_banks, _SHARED_ID + idx, x[:k_b], npu_bank, prog)
         ev0 = u4._record_event() if stats_sites is not None else None
+        prev_moe = _enter_moe_npu(idx)
         try:
             routed = experts(hidden_states=x, router_logits=x)
         except BaseException:
             live_banks.pop(npu_bank, None)
             u4._abort_bank(_State.rt, seq, npu_bank, waited=False)
             raise
+        finally:
+            npu_moe.set_active(prev_moe)
         shared_down = _finish_shared_one_bank(
             idx, sub_bank, sh, n_out, x, seq, npu_bank, k_b, ev0, stats_sites, live_banks,
             apply_gate=False,
@@ -794,7 +1154,7 @@ def _run_mlp_pinned(
 
 
 def _unsplit_ctx() -> u4.UnsplitCtx:
-    """Unsplit execution context backed by banks3's single 3-bank runtime."""
+    """Unsplit execution context backed by banks3's single runtime."""
     return u4.UnsplitCtx(
         rt=_State.rt,
         group_in=_State.group_in,
@@ -803,8 +1163,21 @@ def _unsplit_ctx() -> u4.UnsplitCtx:
         in_layers=_State.in_layers,
         shared_layers=_State.shared_layers,
         out_layers=_State.out_layers,
-        out_banks=(0, 2),
+        out_banks=_State.out_banks,
         max_shared_banks=2,
+        out_pad_buf=_State.out_pad_buf,
+        out_pad_rem=_State.out_pad_rem,
+        hadamard=_State.hadamard,
+        rot_buf=_State.rot_buf,
+        moe_bank=_State.moe_bank,
+        moe_e_npu=_State.moe_e_npu,
+        moe_is_h128=_State.moe_is_h128,
+        moe_max_frac=_State.moe_max_frac,
+        shared_down_layers=_State.shared_down_layers,
+        shared_down_banks=_State.shared_down_banks_unsplit,
+        side_stream=_State.side_stream,
+        shared_rot_buf=_State.shared_rot_buf,
+        shared_down_rot_buf=_State.shared_down_rot_buf,
     )
 
 
@@ -813,7 +1186,10 @@ def _on_chain_error(e: RuntimeError) -> None:
     # this step's GDN state has already moved, so nobody reuses it.
     npu.close_quietly(_State.rt)
     _State.failed = True
-    _State.rt = _State.group_in = _State.group_out2 = None
+    _State.rt = _State.group_in = _State.group_out2 = _State.out_pad_buf = _State.rot_buf = None
+    _State.shared_rot_buf = _State.shared_down_rot_buf = _State.side_stream = None
+    _State.shared_down_bank = -1
+    _State.out_pad_rem = 0
     _logger().error("libstrix: npu prefill off (banks3) after a failed NPU chain: %s", e)
 
 
@@ -891,7 +1267,7 @@ def forward(
             if stats_sites is not None:
                 rt.take_stats()  # reset relay counters before layer 0
         elif prog > 0 and _State.wake_lid is not None and _State.wake_x is not None:
-            wake_seq = _kick_tracked(live_banks, _State.wake_lid, _State.wake_x, 0, prog)
+            wake_seq = _kick_tracked(live_banks, _State.wake_lid, _State.wake_x, 0, prog, rotate=False)
 
         if inputs_embeds is None:
             if input_ids is None:
@@ -1030,15 +1406,15 @@ def forward(
             else:
                 attn_out1, out_pend1 = res1, None
 
-            # -- Step 3: Bank 0 HC (hides out_proj_1) + assemble out_proj_1 + shared_0 [Bank 1] + MoE_0 + premix(idx+1, 0) [Bank 0] --
+            # -- Step 3: Bank 0 HC + shared_0 [Bank 1] + MoE_0 (hides out_proj_1 & shared_0 100%) + assemble out_proj_1 + premix(idx+1, 0) [Bank 0] --
             with nullcontext() if ctx[0] is None else override_forward_context(ctx[0]):
                 hs[0], b_in0, inj[0] = layer.mlp_hyper_connection.combine_and_mix(hs[0], attn_out0, inj[0])
-                if out_pend1 is not None:
-                    attn_out1 = _assemble_out_proj(idx, 1, out_pend1, stats_sites, live_banks)
                 bo[0] = _run_mlp_pinned(layer, idx, 0, b_in0, 1, prog, stats_sites, live_banks)
                 hs[0], bo[0], inj[0] = project_post_layer(
                     layer, hs[0], bo[0], inj[0]
                 )
+            if out_pend1 is not None:
+                attn_out1 = _assemble_out_proj(idx, 1, out_pend1, stats_sites, live_banks)
             if stack is not None:
                 e = stack[rows[0]].unsqueeze(-2).expand(-1, cfg.hc_count, cfg.hidden_size).flatten(-2)
                 hs[0] = combine_pending(layer, hs[0], bo[0], inj[0]) + e
@@ -1153,6 +1529,8 @@ def _write_stats(
         "host_ctx_ms": round(host_ctx_ms, 2),
         "wake": wake_stats,
         "gdn_in": {"chains": st[i], "busy_ms": round(st[i + 1] / 1e6, 2), "k2d_ms": round(st[i + 2] / 1e6, 2)},
+        "hadamard": _State.hadamard,
+        "shared_h128": _State.shared_h128,
         "counters": rt.counters(),
         "sites": sites,
     }
@@ -1203,36 +1581,19 @@ def maybe_forward(
     can_banks3_len = n >= _BANKS3_MIN_TOKENS and n >= 2 * npu.ROW_GRANULARITY and input_ids is not None
 
     if profile:
-        if can_banks3_len:
-            return forward(
-                inner,
-                input_ids,
-                positions,
-                query_start_loc,
-                ngram_context,
-                inputs_embeds,
-                None,
-                profile=True,
-            )
-        if not _GPU_ONLY and u4.pick_step_rows(n, _State.sizes, u4._ROW_SPLIT)[0] == 0:
-            return orig(
-                inner,
-                input_ids,
-                positions,
-                intermediate_tensors,
-                inputs_embeds,
-                query_start_loc,
-                ngram_context,
-                deepstack_input_embeds,
-            )
-        return forward_unsplit(
+        # Always execute `orig` during vLLM's startup profile_run after
+        # `_runtime(inner)` has opened the NPU and reserved its pinned memory
+        # via `npu.reserve_for_kv_sizing`, so vLLM sizes and locks FusedMoE
+        # workspaces for the full unsplit batch size.
+        return orig(
             inner,
             input_ids,
             positions,
+            intermediate_tensors,
+            inputs_embeds,
             query_start_loc,
             ngram_context,
-            inputs_embeds,
-            None,
+            deepstack_input_embeds,
         )
 
     use_banks3 = (

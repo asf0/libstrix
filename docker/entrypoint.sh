@@ -82,7 +82,11 @@ if [ -n "${MTP:-}" ] && [ "$MTP" != 0 ]; then
   if [ -n "${MTP_VOCAB:-}" ] && [ "$MTP_VOCAB" != 0 ]; then
     draft_vocab=", \"mtp_draft_vocab_size\": $MTP_VOCAB"
   fi
-  spec=(--speculative-config "{\"method\": \"mtp\", \"num_speculative_tokens\": $MTP$draft_vocab}")
+  mtp_schedule=
+  if [ -n "${MTP_SCHEDULE:-}" ]; then
+    mtp_schedule=", \"num_speculative_tokens_per_batch_size\": $MTP_SCHEDULE"
+  fi
+  spec=(--speculative-config "{\"method\": \"mtp\", \"num_speculative_tokens\": $MTP$draft_vocab$mtp_schedule}")
   speculates=1
 fi
 for arg in "$@"; do

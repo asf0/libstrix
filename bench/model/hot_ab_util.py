@@ -62,6 +62,7 @@ FLAGS = {
     "--config-format": ("config_format", str),
     "--safetensors-load-strategy": ("safetensors_load_strategy", str),
     "--engram-config": ("engram_config", json.loads),
+    "--hf-overrides": ("hf_overrides", json.loads),
     "--trust-remote-code": ("trust_remote_code", _switch),
     "--language-model-only": ("language_model_only", _switch),
     "--use-replayssm": ("use_replayssm", _switch),
@@ -345,7 +346,10 @@ def paired_stats(a: list[float], b: list[float], seed: int = 0,
 DIRECTIONS = (
     ("decode_tok_s_", 1),
     ("accept_", 1),
+    ("draft_step_ms_", -1),
     ("decode_ms_", -1),
+    ("append_prefill_wall_s_", -1),
+    ("append_prefill_s_", -1),
     ("prefill_wall_s_", -1),
     ("prefill_s_", -1),
 )
@@ -362,43 +366,68 @@ def metric_direction(name: str) -> int:
 
 # hot_ab.py --workload: what each round times.
 WORKLOADS = ("both", "prefill", "decode")
-_DECODE_CELL = re.compile(r"^(?:decode_tok_s|decode_ms|accept)_b(\d+)_ctx(\d+)$")
+_DECODE_CELL = re.compile(
+    r"^(?:decode_tok_s|decode_ms|draft_step_ms|accept)_b(\d+)_ctx(\d+)(?:\+(\d+))?$"
+)
 _PREFILL_CELL = re.compile(r"^(?:prefill_s|prefill_wall_s)_(\d+)$")
+_APPEND_PREFILL_CELL = re.compile(r"^(?:append_prefill_s|append_prefill_wall_s)_(\d+)\+(\d+)$")
 
 
 def metric_names(depths: list[int], batches: list[int], spec: bool,
-                 workload: str = "both") -> list[str]:
+                 workload: str = "both", append_tokens: int = 0) -> list[str]:
     """Metrics hot_ab.py's workload produces, in its order."""
     out = []
     for d in depths:
         if workload != "decode":
-            out += [f"prefill_s_{d}", f"prefill_wall_s_{d}"]
+            if append_tokens > 0:
+                out += [f"append_prefill_s_{d}+{append_tokens}",
+                        f"append_prefill_wall_s_{d}+{append_tokens}"]
+            else:
+                out += [f"prefill_s_{d}", f"prefill_wall_s_{d}"]
         if workload == "prefill":
             continue
+        ctx = f"{d}+{append_tokens}" if append_tokens > 0 else str(d)
         for bs in batches:
-            key = f"b{bs}_ctx{d}"
-            out += [f"decode_tok_s_{key}", f"decode_ms_{key}"] + ([f"accept_{key}"] if spec else [])
+            key = f"b{bs}_ctx{ctx}"
+            out += [f"decode_tok_s_{key}", f"decode_ms_{key}"] + (
+                [f"accept_{key}", f"draft_step_ms_{key}"] if spec else []
+            )
     return out
 
 
-def default_primary(depths: list[int], batches: list[int], workload: str = "both") -> str:
-    """The first decode_tok_s_* metric of the workload; prefill_s_<first
+def default_primary(depths: list[int], batches: list[int], workload: str = "both",
+                    append_tokens: int = 0) -> str:
+    """The first decode_tok_s_* metric of the workload; (append_)prefill_s_<first
     depth> when it times prefill only."""
     if workload == "prefill":
-        return f"prefill_s_{depths[0]}"
-    return next(m for m in metric_names(depths, batches, False) if m.startswith("decode_tok_s_"))
+        return (f"append_prefill_s_{depths[0]}+{append_tokens}"
+                if append_tokens > 0 else f"prefill_s_{depths[0]}")
+    return next(
+        m for m in metric_names(depths, batches, False, workload, append_tokens)
+        if m.startswith("decode_tok_s_")
+    )
 
 
 def metric_cell(name: str) -> dict:
     """The workload cell a metric is measured in: {"kind": "decode",
-    "depth", "batch"} or {"kind": "prefill", "depth"}; ValueError otherwise."""
+    "depth", "batch"} or {"kind": "prefill", "depth"} (plus "append_tokens"
+    when > 0); ValueError otherwise."""
     m = _DECODE_CELL.match(name)
     if m:
-        return {"kind": "decode", "depth": int(m.group(2)), "batch": int(m.group(1))}
+        out = {"kind": "decode", "depth": int(m.group(2)), "batch": int(m.group(1))}
+        if m.group(3):
+            out["append_tokens"] = int(m.group(3))
+        return out
+    m = _APPEND_PREFILL_CELL.match(name)
+    if m:
+        return {"kind": "prefill", "depth": int(m.group(1)), "append_tokens": int(m.group(2))}
     m = _PREFILL_CELL.match(name)
     if m:
         return {"kind": "prefill", "depth": int(m.group(1))}
-    raise ValueError(f"metric {name!r}: not a prefill_s_<depth> or *_b<batch>_ctx<depth> metric")
+    raise ValueError(
+        f"metric {name!r}: not a prefill_s_<depth>, append_prefill_s_<depth>+<append>, "
+        "or *_b<batch>_ctx<depth>[+<append>] metric"
+    )
 
 
 def look_alpha(alpha: float, rounds: int, min_rounds: int) -> float:
@@ -533,13 +562,21 @@ def candidate_params(path: str) -> dict | None:
     return out
 
 
+RESERVED_ARM_PARAMS = frozenset(("reprime",))
+
+
 def check_params(path: str, params: dict, what: str) -> None:
     """ValueError when `params` names a parameter the candidate does not
-    accept (as far as candidate_params can tell)."""
+    accept (as far as candidate_params can tell), allowing harness-reserved
+    parameters (`reprime`)."""
+    if "reprime" in params:
+        v = params["reprime"]
+        if v is not None and not isinstance(v, bool) and v not in (0, 1):
+            raise ValueError(f"{what}: reprime={v!r} must be true/false")
     accepted = candidate_params(path)
     if accepted is None:
         return
-    unknown = sorted(set(params) - set(accepted))
+    unknown = sorted(set(params) - set(accepted) - RESERVED_ARM_PARAMS)
     if unknown:
         raise ValueError(f"{what}: {Path(path).name} takes no parameter {', '.join(unknown)} "
                          f"(accepts {sorted(accepted) or 'none'})")
@@ -843,8 +880,16 @@ class Job:
     # --workload both|prefill|decode, --prefill-reps R (median per round).
     workload: str = "both"
     prefill_reps: int = 1
+    # Cached-context workload: --append-tokens N, --cached-decode, --shared-prefix.
+    append_tokens: int = 0
+    cached_decode: bool = False
+    shared_prefix: bool = False
     # Set by resolve_hip_arms: arm name -> the .hip build behind its library.
     hip: dict = dataclasses.field(default_factory=dict)
+
+    @property
+    def uses_prefix_cache(self) -> bool:
+        return self.append_tokens > 0 or self.cached_decode
 
     def to_dict(self) -> dict:
         return dataclasses.asdict(self)
@@ -903,7 +948,9 @@ _JOB_KINDS = {
     "resolution": "float", "allow_divergence": "bool", "no_recapture": "strs",
     "recompile": "bool", "check_depth": "pos", "check_prompts": "pos", "check_tokens": "pos",
     "seed": "int", "text_file": "optstr", "screen": "nonneg", "screen_steps": "optpos",
-    "screen_keep": "optpos", "workload": "workload", "prefill_reps": "pos", "hip": "dict",
+    "screen_keep": "optpos", "workload": "workload", "prefill_reps": "pos",
+    "append_tokens": "nonneg", "cached_decode": "bool", "shared_prefix": "bool",
+    "hip": "dict",
 }
 _KIND_TEXT = {
     "int": "an integer", "pos": "an integer >= 1", "float": "a number", "bool": "true/false",
@@ -959,7 +1006,9 @@ def plan_job(job: Job) -> dict:
     check_workload(job)
     sequential = screen = None
     seq = job.eliminate or job.stop_when_decided
-    primary = job.primary or default_primary(job.depths, job.batches, job.workload)
+    primary = job.primary or default_primary(
+        job.depths, job.batches, job.workload, job.append_tokens
+    )
     # A given --primary is checked even when nothing sequential uses it.
     if seq or job.screen or job.primary is not None:
         try:
@@ -998,8 +1047,8 @@ def plan_job(job: Job) -> dict:
 
 
 def check_workload(job: Job) -> None:
-    """ValueError for --workload / --prefill-reps combinations that make no
-    sense."""
+    """ValueError for --workload / --prefill-reps / cached-context combinations
+    that make no sense."""
     if job.workload == "decode" and job.prefill_reps > 1:
         raise ValueError(f"--prefill-reps {job.prefill_reps}: --workload decode times no prefill")
     if job.workload == "prefill":
@@ -1008,19 +1057,25 @@ def check_workload(job: Job) -> None:
         if given:
             raise ValueError(f"{', '.join(given)}: --workload prefill runs no timed decode "
                              "(leave them at their defaults)")
+        if job.cached_decode and job.append_tokens == 0:
+            raise ValueError("--cached-decode: --workload prefill runs no timed decode "
+                             "(use --append-tokens N to time cached append prefill)")
+    if job.shared_prefix and not job.uses_prefix_cache:
+        raise ValueError("--shared-prefix goes with --cached-decode or --append-tokens N")
 
 
 def check_primary(primary: str, job: Job) -> None:
     """ValueError when `primary` is not measured by the job's workload
     (accept_* is allowed: whether there is a draft is known at run time)."""
-    names = metric_names(job.depths, job.batches, False, job.workload)
+    names = metric_names(job.depths, job.batches, False, job.workload, job.append_tokens)
     try:
         cell = metric_cell(primary)
     except ValueError:
         cell = None
     ok = cell is not None and (primary in names or (
-        primary.startswith("accept_") and job.workload != "prefill"
-        and cell["depth"] in job.depths and cell["batch"] in job.batches))
+        primary.startswith(("accept_", "draft_step_ms_")) and job.workload != "prefill"
+        and cell["depth"] in job.depths and cell["batch"] in job.batches
+        and cell.get("append_tokens", 0) == job.append_tokens))
     if not ok:
         raise ValueError(f"--primary {primary}: not a metric of this workload "
                          f"({', '.join(names)})")
@@ -1085,7 +1140,7 @@ def screen_drop(decision: dict, alive: list[str], keep: int | None,
 
 # -- .hip files as arms ------------------------------------------------------
 
-HIP_OPTIONS = ("op", "D", "extra", "eager")
+HIP_OPTIONS = ("op", "D", "extra", "eager", "reprime")
 HIP_OUT = "profiles/hot-ab/hip"  # side libraries, under the checkout
 HIP_CANDIDATE = "bench/model/hot_candidates/hip_op.py"
 HIP_CANDIDATE_EAGER = "bench/model/hot_candidates/hip_op_eager.py"
@@ -1098,7 +1153,7 @@ def is_hip(path: str) -> bool:
 @dataclasses.dataclass
 class HipArm:
     """One arm given as a .hip file: `NAME=file.hip[:op=..,D=A=1;B=2,
-    extra=x.hip;y.hip,eager=1]`."""
+    extra=x.hip;y.hip,eager=1,reprime=1]`."""
 
     name: str
     src: str
@@ -1106,6 +1161,7 @@ class HipArm:
     defines: list = dataclasses.field(default_factory=list)
     extra: list = dataclasses.field(default_factory=list)
     eager: bool = False
+    reprime: bool = False
 
 
 def _hip_options(pairs: list[tuple[str, str]], what: str, root=None) -> dict:
@@ -1129,11 +1185,11 @@ def _hip_options(pairs: list[tuple[str, str]], what: str, root=None) -> dict:
                     raise ValueError(f"{what}: extra={val}: no file {p}")
                 extras.append(str(p))
             out["extra"] = extras
-        elif key == "eager":
+        elif key in ("eager", "reprime"):
             v = parse_value(val)
             if not isinstance(v, bool) and v not in (0, 1):
-                raise ValueError(f"{what}: eager={val}: give true/false")
-            out["eager"] = bool(v)
+                raise ValueError(f"{what}: {key}={val}: give true/false")
+            out[key] = bool(v)
         else:
             if not val:
                 raise ValueError(f"{what}: op= is empty")
@@ -1201,6 +1257,7 @@ def resolve_hip_arms(job: Job, root, mode: str, out=None, lib_root=None, build=N
     (default <root>/profiles/hot-ab/hip), which must lie inside the
     checkout `root`; `lib=` names it as the engine sees the checkout,
     `lib_root` (default root). Sweep arms come after the --arm arms."""
+    import hip_notes
     import hot_hip_build as hb
 
     found = hip_arms(job, root=root)
@@ -1215,16 +1272,26 @@ def resolve_hip_arms(job: Job, root, mode: str, out=None, lib_root=None, build=N
     csrc = root / "csrc"
     arms, extra_arms, missing = list(job.arms), [], []
     records = dict(job.hip)
+    built_entries: list[tuple[HipArm, hb.Spec, Path, list[dict] | None]] = []
     for idx, a in found:
         try:
             op = a.op or hb.infer_op(Path(a.src), csrc)
             spec = hb.plan(op, a.src, a.extra, a.defines, csrc)
         except (ValueError, FileNotFoundError) as e:
             raise ValueError(f"arm {a.name}: {e}") from None
+        kernels = None
         if mode == "build":
             t0 = time.perf_counter()
             res = build(spec, out)
             lib = Path(res["lib"])
+            kernels = res.get("kernels")
+            if kernels is None:
+                try:
+                    meta = json.loads(lib.with_suffix(".so.json").read_text())
+                    if isinstance(meta.get("kernels"), list):
+                        kernels = meta["kernels"]
+                except (FileNotFoundError, json.JSONDecodeError, OSError):
+                    pass
             log(f"HOTAB hip arm={a.name} op={op} tag={spec.tag} "
                 + (f"built in {time.perf_counter() - t0:.1f} s (precompiled headers: "
                    f"{res.get('pch')})" if res.get("built") else "built before, reused")
@@ -1234,69 +1301,394 @@ def resolve_hip_arms(job: Job, root, mode: str, out=None, lib_root=None, build=N
             if lib is None:
                 missing.append((a, spec))
                 continue
+            try:
+                meta = json.loads(lib.with_suffix(".so.json").read_text())
+                if isinstance(meta.get("kernels"), list):
+                    kernels = meta["kernels"]
+            except (FileNotFoundError, json.JSONDecodeError, OSError):
+                pass
             log(f"HOTAB hip arm={a.name} op={op} tag={spec.tag} built before: {lib}")
         rel = repo_relative(str(lib), root)
         if Path(rel).is_absolute():
             raise ValueError(f"arm {a.name}: the library {lib} lies outside the checkout "
                              f"{root}, which the engine sees")
         cand = root / (HIP_CANDIDATE_EAGER if a.eager else HIP_CANDIDATE)
-        new = f"{a.name}={cand}:lib={repo_path(rel, lib_root or root)}"
+        reprime_sfx = ",reprime=true" if a.reprime else ""
+        new = f"{a.name}={cand}:lib={repo_path(rel, lib_root or root)}{reprime_sfx}"
         if idx is None:
             extra_arms.append(new)
         else:
             arms[idx] = new
         records[a.name] = {"src": a.src, "op": op, "defines": list(a.defines),
-                           "extra": list(a.extra), "eager": a.eager, "tag": spec.tag,
-                           "lib": rel}
+                           "extra": list(a.extra), "eager": a.eager,
+                           **({"reprime": True} if a.reprime else {}),
+                           "tag": spec.tag, "lib": rel}
+        built_entries.append((a, spec, lib, kernels))
     if missing:
         cmds = "\n".join(f"  {s.command(root)}" for _, s in missing)
         raise ValueError(
             f"no side library built yet for arm {', '.join(a.name for a, _ in missing)} "
             f"(the image has no HIP compiler); on the host, in the checkout:\n{cmds}\n"
             "or queue the run with hot_ab.py --submit, which builds them")
+
+    # Per-kernel raw AMDHSA diff against the unedited reference (preferring an
+    # unedited arm in the same job, else a cached unedited side lib, else _C.so
+    # on the host).
+    unedited_arms: dict[str, tuple[str, list[dict]]] = {}
+    for a, spec, _, kernels in built_entries:
+        if kernels is not None and hb.is_unedited_spec(spec, csrc):
+            unedited_arms.setdefault(spec.op, (a.name, kernels))
+    llvm_bin = None
+    if mode == "build":
+        try:
+            llvm_bin = Path(hb.toolchain()[0]).parent
+        except hb.ToolchainError:
+            llvm_bin = None
+    for a, spec, _, kernels in built_entries:
+        if kernels is None:
+            continue
+        arm_refs = {
+            op: pair for op, pair in unedited_arms.items() if pair[0] != a.name
+        }
+        base_k, ref_label, scoped = hb.reference_kernels(
+            spec,
+            out,
+            root=root,
+            llvm_bin=llvm_bin,
+            arm_refs=arm_refs,
+            allow_c_so=(mode == "build"),
+        )
+        diff = hip_notes.diff_kernels(base_k, kernels, scope_to_arm=scoped)
+        records[a.name]["resources"] = {
+            "reference": ref_label,
+            "kernels": kernels,
+            "diff": diff,
+        }
+        for line in hip_notes.format_diff_lines(diff, reference=ref_label):
+            log(f"HOTAB hip_res arm={a.name} {line}")
     return dataclasses.replace(
         job, arms=arms + extra_arms,
         sweeps=[s for s in job.sweeps if not is_hip(s.partition(":")[0])], hip=records)
 
 
+# Minimum uncached tail length for --cached-decode (with --append-tokens 0):
+# large enough to hold a chat template suffix (`post`) plus at least one block.
+CACHED_DECODE_MIN_TAIL = 64
+# Uncached suffix length for the short cached-prefix correctness check.
+CACHED_CHECK_SUFFIX = 64
+
+
+def _align_up(n: int, block: int) -> int:
+    return ((n + block - 1) // block) * block if block > 0 else n
+
+
+def cached_decode_tail(block_size: int = 16) -> int:
+    """Uncached tail length for `--cached-decode` when `--append-tokens 0`."""
+    return _align_up(CACHED_DECODE_MIN_TAIL, max(block_size, 1))
+
+
+def cached_kv_tokens_needed(
+    job: Job,
+    budget: int | None,
+    per_step: int,
+    block_size: int = 16,
+    owners: int = 1,
+) -> dict:
+    """Conservative simultaneous KV-token requirement for a cached-context job:
+    `owners` resident primed prefix sets (each sharing `max_slots` streams
+    across depths + one cached-check prefix) plus the largest active cell's
+    uncached suffix and decode generation tokens."""
+    bs_align = max(int(block_size or 16), 1)
+    max_d = max(job.depths)
+    n_slots = 1 if (job.shared_prefix or job.workload == "prefill") else max(job.batches)
+    # Shorter depths reuse the blocks of `stream[slot][:max_d]`; reserve one
+    # boundary block per extra depth for hybrid/Mamba checkpoint alignment.
+    extra_depth_blocks = max(0, len(job.depths) - 1) * bs_align
+    primed_per_slot = _align_up(max_d, bs_align) + extra_depth_blocks
+    check_primed = _align_up(max(job.check_depth, bs_align), bs_align)
+    primed_per_owner = n_slots * primed_per_slot + check_primed
+
+    uncached = job.append_tokens if job.append_tokens > 0 else cached_decode_tail(bs_align)
+    if job.workload == "prefill":
+        active_extra = _align_up(uncached + 1, bs_align)
+    else:
+        active_extra = 0
+        for bs in job.batches:
+            if bs == 1 or budget is None:
+                h = 1 + job.decode_steps
+            else:
+                h = hold_tokens([uncached] * bs, job.decode_steps, budget, per_step)
+            active_extra = max(active_extra, bs * _align_up(uncached + h, bs_align))
+    # Also ensure the cached check itself fits.
+    check_extra = _align_up(CACHED_CHECK_SUFFIX + job.check_tokens, bs_align)
+    active_extra = max(active_extra, check_extra)
+    total = owners * primed_per_owner + active_extra
+    return {
+        "n_slots": n_slots,
+        "primed_per_owner": primed_per_owner,
+        "active_extra": active_extra,
+        "owners": owners,
+        "total": total,
+    }
+
+
+def salted_owners_fit(job: Job, limits: dict, owners: int, headroom: float = 0.90) -> bool:
+    """Whether `owners` distinct salted prefix sets fit simultaneously in the
+    engine's KV cache (leaving `1 - headroom` slack against LRU eviction)."""
+    if owners <= 1:
+        return True
+    kv_cap = limits.get("kv_cache_tokens")
+    if kv_cap is None:
+        return False
+    block_size = limits.get("kv_block_size") or 16
+    budget = limits.get("max_num_batched_tokens")
+    per_step = 1 + (limits.get("spec_tokens") or 0)
+    try:
+        req = cached_kv_tokens_needed(job, budget, per_step, block_size=block_size, owners=owners)
+    except ValueError:
+        return False
+    return req["total"] <= int(kv_cap * headroom)
+
+
+_CHECK_RANK = {"identical": 0, "ids_equal": 1, "diverged": 2}
+
+
+def cached_check_degraded(cold: dict, cached: dict) -> tuple[bool, str]:
+    """Compare an arm's cached-prefix check verdict against its own cold check.
+
+    Returns `(degraded, detail)`. Flags only when the cached verdict is worse
+    than the cold verdict (e.g. cold identical/ids_equal but cached diverged,
+    or ids_equal with a much larger logprob drift), so arithmetic-changing arms
+    that already diverge cold under `--allow-divergence` are not misflagged.
+    """
+    rc = _CHECK_RANK.get(cold.get("status", "diverged"), 2)
+    rk = _CHECK_RANK.get(cached.get("status", "diverged"), 2)
+    cold_dlp = max((r.get("max_dlogprob", 0.0) for r in cold.get("requests", ())), default=0.0)
+    cached_dlp = max((r.get("max_dlogprob", 0.0) for r in cached.get("requests", ())), default=0.0)
+    if rk > rc:
+        return True, f"cold={cold.get('status')} vs cached={cached.get('status')}"
+    if rc == 1 and rk == 1 and cached_dlp > max(0.05, 5.0 * cold_dlp):
+        return True, (f"cold ids_equal (max |dlp| {cold_dlp:.3g}) vs "
+                      f"cached ids_equal (max |dlp| {cached_dlp:.3g})")
+    return False, ""
+
+
+# -- Phase 2: thermal telemetry, baseline drift, and host memory --------------
+
+
+def _read_int(path: Path) -> int | None:
+    try:
+        return int(path.read_text().strip())
+    except (OSError, ValueError):
+        return None
+
+
+def sample_telemetry(hwmon_root: str | Path = "/sys/class/hwmon") -> dict[str, float]:
+    """Sample AMD GPU (`amdgpu`: temp, sclk, power) and CPU (`k10temp`: temp)
+    hwmon sensors. Returns `{}` when sysfs hwmon is unavailable."""
+    root = Path(hwmon_root)
+    if not root.is_dir():
+        return {}
+    out: dict[str, float] = {}
+    for d in sorted(root.glob("hwmon*")):
+        try:
+            name = (d / "name").read_text().strip()
+        except OSError:
+            continue
+        if name == "amdgpu" and "gpu_temp_c" not in out:
+            t = _read_int(d / "temp1_input")
+            if t is not None:
+                out["gpu_temp_c"] = round(t / 1000.0, 1)
+            f = _read_int(d / "freq1_input")
+            if f is not None:
+                out["gpu_sclk_mhz"] = round(f / 1e6, 1)
+            p = _read_int(d / "power1_average")
+            if p is None:
+                p = _read_int(d / "power1_input")
+            if p is not None:
+                out["gpu_power_w"] = round(p / 1e6, 2)
+        elif name == "k10temp" and "cpu_temp_c" not in out:
+            t = _read_int(d / "temp1_input")
+            if t is not None:
+                out["cpu_temp_c"] = round(t / 1000.0, 1)
+    return out
+
+
+def telemetry_summary(rounds: list[dict]) -> dict[str, dict[str, float]]:
+    """Aggregate min/median/max across round telemetry snapshots."""
+    buckets: dict[str, list[float]] = {}
+    for r in rounds:
+        tel = r.get("telemetry") or {}
+        for phase in ("before", "after"):
+            snap = tel.get(phase) or {}
+            for k, v in snap.items():
+                if _finite(v):
+                    buckets.setdefault(k, []).append(float(v))
+    return {
+        k: {
+            "min": min(vs),
+            "median": round(statistics.median(vs), 2),
+            "max": max(vs),
+            "n": len(vs),
+        }
+        for k, vs in sorted(buckets.items())
+        if vs
+    }
+
+
+def baseline_drift(
+    rounds: list[dict],
+    baseline: str = "baseline",
+    threshold: float = 0.02,
+    min_rounds: int = 4,
+) -> dict:
+    """Detect within-job baseline slowdown (early half median vs late half
+    median). `slowdown > 0` means the baseline got slower over time."""
+    n_baseline = sum(1 for r in rounds if r.get("arm") == baseline)
+    by_metric: dict[str, list[tuple[int, float]]] = {}
+    for r in rounds:
+        if r.get("arm") != baseline:
+            continue
+        rnd = r.get("round", 0)
+        for m, v in (r.get("metrics") or {}).items():
+            if _finite(v):
+                by_metric.setdefault(m, []).append((rnd, float(v)))
+    metrics: dict[str, dict] = {}
+    drifted: list[str] = []
+    for m, pairs in by_metric.items():
+        if len(pairs) < min_rounds:
+            continue
+        try:
+            direction = metric_direction(m)
+        except ValueError:
+            continue
+        vals = [v for _, v in sorted(pairs)]
+        mid = len(vals) // 2
+        early = statistics.median(vals[:mid])
+        late = statistics.median(vals[mid:])
+        if not early:
+            continue
+        rel = (late - early) / early
+        slowdown = -direction * rel
+        flag = slowdown > threshold
+        metrics[m] = {
+            "n": len(vals),
+            "early_median": early,
+            "late_median": late,
+            "rel_change": rel,
+            "slowdown": slowdown,
+            "drifted": flag,
+        }
+        if flag:
+            drifted.append(m)
+    out = {
+        "threshold": threshold,
+        "min_rounds": min_rounds,
+        "n_baseline": n_baseline,
+        "drifted": drifted,
+        "metrics": metrics,
+    }
+    if not metrics and n_baseline > 0:
+        out["skipped"] = f"need >= {min_rounds} baseline rounds (got {n_baseline})"
+    return out
+
+
+def host_mem_snapshot() -> dict[str, int]:
+    """Process VmRSS/VmHWM and host MemAvailable in bytes (best effort)."""
+    out: dict[str, int] = {}
+    try:
+        for line in Path("/proc/self/status").read_text().splitlines():
+            if line.startswith("VmRSS:"):
+                out["rss_bytes"] = int(line.split()[1]) * 1024
+            elif line.startswith("VmHWM:"):
+                out["hwm_bytes"] = int(line.split()[1]) * 1024
+    except OSError:
+        pass
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemAvailable:"):
+                out["host_avail_bytes"] = int(line.split()[1]) * 1024
+                break
+    except OSError:
+        pass
+    return out
+
+
 def limit_errors(job: Job, plan: dict, limits: dict) -> list[str]:
     """What in `job` exceeds a server's engine `limits` (hot_ab.py
     Session.limits: max_model_len, max_num_seqs, max_num_batched_tokens,
-    spec_tokens, draft); empty when it fits. Missing limits are not checked."""
+    spec_tokens, draft, prefix_caching, kv_cache_tokens, kv_block_size);
+    empty when it fits. Missing limits are not checked."""
     errs = []
     max_len = limits.get("max_model_len")
     seqs = limits.get("max_num_seqs")
     decode = job.workload != "prefill"
+    cached = job.uses_prefix_cache
+    if cached and limits.get("prefix_caching") is False:
+        errs.append("job uses cached context (--append-tokens / --cached-decode), "
+                    "but the engine was started without --prefix-caching")
     if seqs is not None and decode and max(job.batches) > seqs:
         errs.append(f"batch {max(job.batches)} > the server's max_num_seqs {seqs}")
+    block_size = limits.get("kv_block_size") or 16
+    budget = limits.get("max_num_batched_tokens")
+    per_step = 1 + (limits.get("spec_tokens") or 0)
     if max_len is not None:
         d = max(job.depths)
-        if decode and d + 1 + job.decode_steps > max_len:
-            errs.append(f"depth {d} + 1 + {job.decode_steps} decode steps > the server's "
-                        f"max_model_len {max_len}")
-        elif not decode and d + 1 > max_len:
-            errs.append(f"depth {d} + 1 > the server's max_model_len {max_len}")
-        if job.check_depth + job.check_tokens > max_len:
-            errs.append(f"check depth {job.check_depth} + {job.check_tokens} tokens > the "
+        prompt_len = d + job.append_tokens
+        plabel = f"depth {d} + {job.append_tokens} append" if job.append_tokens else f"depth {d}"
+        if decode and prompt_len + 1 + job.decode_steps > max_len:
+            errs.append(f"{plabel} + 1 + {job.decode_steps} decode steps > the "
                         f"server's max_model_len {max_len}")
-        budget = limits.get("max_num_batched_tokens")
+        elif not decode and prompt_len + 1 > max_len:
+            errs.append(f"{plabel} + 1 > the server's max_model_len {max_len}")
+        check_len = job.check_depth + (CACHED_CHECK_SUFFIX if cached else 0)
+        clabel = (f"check depth {job.check_depth} + {CACHED_CHECK_SUFFIX} suffix"
+                  if cached else f"check depth {job.check_depth}")
+        if check_len + job.check_tokens > max_len:
+            errs.append(f"{clabel} + {job.check_tokens} tokens > the "
+                        f"server's max_model_len {max_len}")
         if budget is not None and decode:
-            per_step = 1 + (limits.get("spec_tokens") or 0)
+            uncached = (
+                job.append_tokens if job.append_tokens > 0
+                else cached_decode_tail(block_size) if cached
+                else None
+            )
             for bs in job.batches:
-                for d in job.depths:
+                for depth in job.depths:
                     if bs == 1:
                         continue
+                    plen = depth + job.append_tokens
+                    prefill_lens = [depth] * bs if uncached is None else [uncached] * bs
                     try:
-                        need = d + hold_tokens([d] * bs, job.decode_steps, budget, per_step)
+                        need = plen + hold_tokens(prefill_lens, job.decode_steps, budget, per_step)
                     except ValueError as e:
-                        errs.append(f"batch {bs} at {d}: {e}")
+                        errs.append(f"batch {bs} at {depth}: {e}")
                         continue
                     if need > max_len:
-                        errs.append(f"batch {bs} at {d}: {need} tokens > the server's "
+                        errs.append(f"batch {bs} at {depth}: {need} tokens > the server's "
                                     f"max_model_len {max_len}")
+    if cached and limits.get("kv_cache_tokens") is not None:
+        kv_cap = int(limits["kv_cache_tokens"])
+        try:
+            req = cached_kv_tokens_needed(job, budget, per_step, block_size=block_size, owners=1)
+        except ValueError:
+            req = None
+        if req is not None and req["total"] > kv_cap:
+            hint = (
+                " (try --shared-prefix, smaller --depths/--batches, or higher --gpu-util)"
+                if not job.shared_prefix and decode and max(job.batches) > 1
+                else " (try smaller --depths/--batches or higher --gpu-util)"
+            )
+            errs.append(
+                f"cached workload needs ~{req['total']} KV tokens "
+                f"({req['primed_per_owner']} primed across {req['n_slots']} slot(s) + "
+                f"{req['active_extra']} active) > server KV capacity {kv_cap}{hint}"
+            )
     primary = (plan.get("sequential") or plan.get("screen") or {}).get("primary") or job.primary
     if primary and limits.get("draft") is not None:
-        names = metric_names(job.depths, job.batches, bool(limits["draft"]), job.workload)
+        names = metric_names(
+            job.depths, job.batches, bool(limits["draft"]), job.workload, job.append_tokens
+        )
         if primary not in names:
             errs.append(f"--primary {primary}: not a metric of this workload "
                         f"({', '.join(names)})")
@@ -1428,6 +1820,24 @@ class Spool:
                            f"(pid {info.get('pid')} on {info.get('host')} died); start one "
                            f"with hot_ab.py --serve {self.root}")
         return True, ""
+
+    def reap_stale(self, now: float | None = None, stale: float = STALE_S) -> bool:
+        """If server.json is still active past `stale`, mark the server stopped
+        and fail any orphaned `running` jobs so dead spools do not stay marked
+        running."""
+        info = self.server()
+        if info is None or info.get("state") == "stopped":
+            return False
+        t = time.time() if now is None else now
+        age = t - float(info.get("heartbeat", 0))
+        if age <= stale:
+            return False
+        reason = f"server died (stale heartbeat: {age:.0f} s)"
+        info = dict(info, state="stopped", job=None, stopped=t, reason=reason)
+        self.write_server(info)
+        for jid in self.orphaned():
+            self.write_status(jid, "failed", 1, reason)
+        return True
 
 
 def _session_medians(data: dict) -> dict[str, float]:

@@ -48,7 +48,7 @@ def test_fast_runs_exactly_the_roster(monkeypatch):
 
 
 def test_fast_with_explicit_targets_is_an_error(monkeypatch):
-    monkeypatch.setattr(sys, "argv", ["smoke.py", "--fast", "raon-1-mini-dflash2.yaml"])
+    monkeypatch.setattr(sys, "argv", ["smoke.py", "--fast", "raon-1-mini-df2.yaml"])
     with pytest.raises(SystemExit) as excinfo:
         smoke.main()
     assert excinfo.value.code == 2  # argparse usage error, before any recipe runs

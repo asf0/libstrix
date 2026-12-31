@@ -436,7 +436,7 @@ STRIX_NPU_API int strix_npu_counters(const void* rt, std::uint64_t* out, std::si
 // ---- Variable K (e.g. K = 2048) & pre-quantized int8 weight loading -----------
 
 // Starts a weight set for programs of up to `rows_max` rows (1..=65536) and
-// input width `k` (multiple of 128 in 1536..3200, e.g. 2048 or 2560).
+// input width `k` (multiple of 128 in 512..3200, e.g. 2048 or 2560).
 STRIX_NPU_API void* strix_npu_builder_new_k(std::size_t rows_max, std::size_t k) {
   Builder* b = nullptr;
   guarded([&] { b = new Builder(rows_max, k); });
@@ -456,6 +456,34 @@ STRIX_NPU_API int strix_npu_builder_add_layer_i8(void* b, std::size_t layer, int
   });
 }
 
+STRIX_NPU_API int strix_npu_builder_add_layer_k(void* b, std::size_t layer, int shape,
+                                                const std::uint16_t* weight, std::size_t n_live,
+                                                std::size_t k) {
+  return guarded([&] {
+    if (!b) fail("null builder");
+    if (!weight) fail("null weight");
+    static_cast<Builder*>(b)->add_layer_k(layer, shape_of(shape), weight, n_live, k);
+  });
+}
+
+STRIX_NPU_API int strix_npu_builder_add_layer_i8_k(void* b, std::size_t layer, int shape,
+                                                   const std::int8_t* codes, const float* scales,
+                                                   std::size_t n_live, std::size_t k) {
+  return guarded([&] {
+    if (!b) fail("null builder");
+    if (!codes || !scales) fail("null weight codes or scales");
+    static_cast<Builder*>(b)->add_layer_i8_k(layer, shape_of(shape), codes, scales, n_live, k);
+  });
+}
+
+// Resolved int32->int16 right-shift for resident layer (`layer`, `shape`), or
+// -1 on error.
+STRIX_NPU_API int strix_npu_layer_shift(const void* rt, std::size_t layer, int shape) {
+  int out = -1;
+  guarded([&] { out = static_cast<int>(runtime_of(rt).layer_shift(layer, shape_of(shape))); });
+  return out;
+}
+
 // Geometry of a chain program for `shape` at `rows` rows, `shift` and input width `k`.
 STRIX_NPU_API int strix_npu_geometry_k(int kind, int shape, std::size_t rows, std::uint32_t shift,
                                        std::uint32_t k, struct strix_npu_program_info* out) {
@@ -464,7 +492,7 @@ STRIX_NPU_API int strix_npu_geometry_k(int kind, int shape, std::size_t rows, st
     if (rows == 0 || rows > 65536 || rows % kChainRows)
       fail("rows " + std::to_string(rows) + " is not a positive multiple of 16");
     if (shift > 31) fail("shift " + std::to_string(shift) + " is not in 0..31");
-    if (!valid_chain_k(k)) fail("k " + std::to_string(k) + " must be a multiple of 128 in 1536..3200");
+    if (!valid_chain_k(k)) fail("k " + std::to_string(k) + " must be a multiple of 128 in 512..3200");
     Program p = program_geometry(shape_of(shape), static_cast<std::uint32_t>(rows), shift, k);
     p.streams_lean = true;
     fill_info(p, out);

@@ -20,6 +20,10 @@ static_assert(kBChunkBytes == CHAIN_B_BYTES && kAStepBytes == CHAIN_A_STEP_BYTES
 namespace {
 constexpr unsigned kCols = aie::kCols;
 constexpr uint32_t kMemBytes = aie::reg::kMemDataBytes;
+// Fixed mem-tile B layout for all K = 512..3200 (kc <= 50):
+// 2 * 50 * 5120 + 4 * 1280 = 517,120 B <= 524,288 B, so the PDI is 100%
+// independent of K (zero context switches across mixed-K chains).
+constexpr uint32_t kMaxMemKc = 50;
 
 // Mem tile locks (own ids). B: the fill releases kLockFill(t) once per K
 // chunk, channel 0 of column tile t takes it and hands kLockNext(t) to
@@ -78,7 +82,7 @@ void Shape::check() const {
   if (rows == 0 || rows % (kGroupRows * kBands)) throw Error("gemm: rows must be a positive multiple of 16");
   // Four columns at least: the four A streams leave from the shims of columns 0..3.
   if (cols < 4 || cols > kCols) throw Error("gemm: cols must be 4..8");
-  if (k % (2 * kChunkK) || kc() < CHAIN_KC_MIN || kc() > CHAIN_KC_MAX) throw Error("gemm: K must be a multiple of 128, 1536..7936");
+  if (k % (2 * kChunkK) || kc() < CHAIN_KC_MIN || kc() > CHAIN_KC_MAX) throw Error("gemm: K must be a multiple of 128, 512..7936");
   if (2ull * k * kTn + 4 * kOutBytes > kMemBytes) throw Error("gemm: two column tiles of B do not fit a mem tile (K <= 3200)");
   if (kc() > 64) throw Error("gemm: a buffer descriptor iterates over at most 64 K chunks");
   if (shift > 31) throw Error("gemm: shift must be 0..31");
@@ -178,15 +182,19 @@ Array make_array(const Shape& s) {
   const unsigned cols = s.cols;
   const uint32_t kc = s.kc(), steps = s.steps();
   a.mem_b[0] = 0;
-  a.mem_b[1] = kc * kBChunkBytes;
-  for (unsigned i = 0; i < 4; i++) a.mem_out[i] = 2 * kc * kBChunkBytes + i * kOutBytes;
+  a.mem_b[1] = kMaxMemKc * kBChunkBytes;
+  for (unsigned i = 0; i < 4; i++) a.mem_out[i] = 2 * kMaxMemKc * kBChunkBytes + i * kOutBytes;
 
   std::vector<uint32_t> params(CHAIN_PARAM_WORDS, 0);
   params[CHAIN_PARAM_STEPS] = steps, params[CHAIN_PARAM_SHIFT] = s.shift, params[CHAIN_PARAM_KC] = kc;
-  for (unsigned p = 0; p < CHAIN_KC_MAX; p++) params[CHAIN_TAB_INIT + p] = uint32_t(-1);
+  params[CHAIN_PARAM_GROUPS] = s.groups();
   for (unsigned j = 0; j < kSlots; j++) {
-    params[CHAIN_TAB_CONV + slot_offset(j, kc)] = CHAIN_DM_BASE + CHAIN_C_OFFSET + j * CHAIN_SLOT_BYTES;
-    params[CHAIN_TAB_INIT + slot_offset(j, kc)] = j;
+    const unsigned p = slot_offset(j, kc);
+    params[CHAIN_TAB_INIT + p] |= (1u << j);
+    if (params[CHAIN_TAB_CONV + p] == 0)
+      params[CHAIN_TAB_CONV + p] = (CHAIN_DM_BASE + CHAIN_C_OFFSET + j * CHAIN_SLOT_BYTES) | 1u;
+    else
+      params[CHAIN_TAB_CONV + p] += 1u;
   }
 
   auto in = [](Tile t, unsigned ch) { return Channel{t, Dir::S2MM, uint8_t(ch)}; };
@@ -228,17 +236,20 @@ Array make_array(const Shape& s) {
         a.locks.push_back({t, unsigned(CHAIN_LOCK_B_FULL(ch)), 0});
         a.starts.push_back({in(t, ch), 2 * ch, 1, false});
       }
-      // The staging area is 10 blocks of 8x8 int16 (block nb at 128 * nb); read it row by row: word
-      // 4 * nb + q of row i at 32 * nb + 4 * i + q.
-      Bd o;
-      o.addr = CHAIN_OUT_OFFSET, o.len_words = kOutBytes / 4;
-      if (s.c_row_major) o.dim[0] = {1, 4}, o.dim[1] = {32, kTn / 8}, o.dim[2] = {4, 0};
-      acquire(o, CHAIN_LOCK_OUT_READY);
-      release(o, CHAIN_LOCK_OUT_DONE);
-      chain(o, 4);
-      a.bds.push_back({t, 4, o});
+      // 3-buffer staging ring in window 3 (0xe000, 0xe800, 0xf000): each buffer
+      // holds 10 blocks of 8x8 int16 (block nb at 128 * nb); read it row by row:
+      // word 4 * nb + q of row i at 32 * nb + 4 * i + q.
+      for (unsigned r = 0; r < CHAIN_OUT_RING; r++) {
+        Bd o;
+        o.addr = CHAIN_OUT_OFFSET + r * CHAIN_OUT_STRIDE, o.len_words = kOutBytes / 4;
+        if (s.c_row_major) o.dim[0] = {1, 4}, o.dim[1] = {32, kTn / 8}, o.dim[2] = {4, 0};
+        acquire(o, CHAIN_LOCK_OUT_READY);
+        release(o, CHAIN_LOCK_OUT_DONE);
+        chain(o, 4 + (r + 1) % CHAIN_OUT_RING);
+        a.bds.push_back({t, 4 + r, o});
+      }
       a.locks.push_back({t, CHAIN_LOCK_OUT_READY, 0});
-      a.locks.push_back({t, CHAIN_LOCK_OUT_DONE, 1});
+      a.locks.push_back({t, CHAIN_LOCK_OUT_DONE, CHAIN_LOCK_OUT_DONE_INIT});
       a.starts.push_back({out(t, 0), 4, 1, false});
     }
 
@@ -248,13 +259,14 @@ Array make_array(const Shape& s) {
     Tile mem{uint8_t(col), 1}, shim{uint8_t(col), 0};
     const unsigned first = col ? 0 : 1;  // column 0 has only the bottom rows' column tile
     // Fill: per K chunk the top tile's image, then the bottom tile's.
+    // Written per command so a single PDI serves any K in 512..3200.
     for (unsigned t = first; t < 2; t++) {
       Bd b;
       b.addr = aie::kMemOwnAddr + a.mem_b[t], b.len_words = kBChunkBytes / 4;
       b.iter_step = kBChunkBytes / 4, b.iter_wrap = kc;
       release(b, aie::kMemOwnLock + lock_fill(t));
       if (t == 0) chain(b, 21);
-      a.bds.push_back({mem, 20 + t, b});
+      a.bds.push_back({mem, 20 + t, b, true});
       a.locks.push_back({mem, lock_fill(t), 0});
       a.locks.push_back({mem, lock_next(t), 0});
     }
@@ -266,6 +278,7 @@ Array make_array(const Shape& s) {
     a.transfers.push_back({out(shim, 0), 0, 1, fill, false});
     // Replay: channel 2 * t + c sends channel c's half of column tile t, once guarded chunk by chunk behind
     // the fill, then whole passes, then the chunks of the last partial pass.
+    // All replay BDs depend on kc / rest and are written per command so the PDI is invariant across K.
     for (unsigned t = first; t < 2; t++)
       for (unsigned c = 0; c < 2; c++) {
         unsigned ch = 2 * t + c, bd = (c ? 24 : 0) + 3 * t;
@@ -273,14 +286,12 @@ Array make_array(const Shape& s) {
         guarded.iter_step = kBChunkBytes / 4, guarded.iter_wrap = kc;
         acquire(guarded, aie::kMemOwnLock + (c ? lock_next(t) : lock_fill(t)));
         if (c == 0) release(guarded, aie::kMemOwnLock + lock_next(t));
-        a.bds.push_back({mem, bd, guarded});
+        a.bds.push_back({mem, bd, guarded, true});
         a.starts.push_back({out(mem, ch), bd, kc, true});
-        if (passes) {
-          a.bds.push_back({mem, bd + 1, half(aie::kMemOwnAddr + a.mem_b[t], c, kc * kBChunkBytes)});
-          a.starts.push_back({out(mem, ch), bd + 1, passes, true});
-        }
+        a.bds.push_back({mem, bd + 1, half(aie::kMemOwnAddr + a.mem_b[t], c, kc * kBChunkBytes), true});
+        if (passes) a.starts.push_back({out(mem, ch), bd + 1, passes, true});
         if (rest) {
-          a.bds.push_back({mem, bd + 2, half(aie::kMemOwnAddr + a.mem_b[t], c, rest * kBChunkBytes)});
+          a.bds.push_back({mem, bd + 2, half(aie::kMemOwnAddr + a.mem_b[t], c, rest * kBChunkBytes), true});
           a.starts.push_back({out(mem, ch), bd + 2, 1, true});
         }
         Net net{out(mem, ch), {}};
@@ -371,6 +382,8 @@ Array dump_command(const Array& a, std::span<const Tile> tiles) {
   Array d = a;
   d.args = {a.args.at(0), a.args.at(1), {"D", aie::ArgKind::Out, uint64_t(tiles.size()) * kDumpBytes}};
   std::erase_if(d.starts, [](const Start& s) { return s.per_command; });
+  std::erase_if(d.bds, [](const BdDef& b) { return b.per_command; });
+  for (CoreDef& c : d.cores) c.write_run_params = false;
   d.transfers.clear();
   for (size_t i = 0; i < tiles.size(); i++) {
     d.starts.push_back({Channel{tiles[i], Dir::MM2S, 1}, 14, 1, true});
@@ -406,11 +419,27 @@ aie::Design make_design(const Array& a, const Elfs& elfs) {
   for (const aie::ArgSpec& arg : a.args) d.arg(arg.name, arg.kind, arg.bytes);
   for (const CoreDef& c : a.cores) {
     d.place_elf(c.tile, elfs.of(c.role));
-    d.write_data(c.tile, CHAIN_PARAM_OFFSET, c.params);
+    // Keep the PDI 100% independent of per-command rows, K, and shift by placing
+    // zero placeholders in PDI data memory and writing [steps, shift, kc, groups,
+    // TAB_CONV[0..kc-1]] and TAB_INIT[0..kc-1] per command.
+    std::vector<uint32_t> pdi_params(c.params.size(), 0);
+    d.write_data(c.tile, CHAIN_PARAM_OFFSET, pdi_params);
+    if (c.write_run_params && c.params.size() >= CHAIN_PARAM_WORDS) {
+      const uint32_t kc = c.params[CHAIN_PARAM_KC];
+      d.run_write_data(c.tile, CHAIN_PARAM_OFFSET,
+                       std::span<const uint32_t>(c.params.data(), 4 + kc));
+      d.run_write_data(c.tile, CHAIN_PARAM_OFFSET + 4 * CHAIN_TAB_INIT,
+                       std::span<const uint32_t>(c.params.data() + CHAIN_TAB_INIT, kc));
+    }
     d.cascade(c.tile, true, true);  // from the west, to the east
   }
   for (const LockInit& l : a.locks) d.lock(l.tile, l.id, l.value);
-  for (const BdDef& b : a.bds) d.bd(b.tile, b.id, b.bd);
+  for (const BdDef& b : a.bds) {
+    if (b.per_command)
+      d.run_bd(b.tile, b.id, b.bd);
+    else
+      d.bd(b.tile, b.id, b.bd);
+  }
   for (const Start& s : a.starts) {
     if (s.per_command)
       d.run_start(s.channel.tile, s.channel.dir, s.channel.ch, s.bd, s.repeat);
@@ -433,5 +462,162 @@ aie::Design make_design(const Array& a, const Elfs& elfs) {
 }
 
 aie::Program build_program(const Shape& s, const Elfs& elfs) { return make_design(make_array(s), elfs).build(); }
+
+std::vector<uint8_t> build_lean_stream(const Shape& s, bool include_k_state) {
+  s.check();
+  const unsigned cols = s.cols;
+  const uint32_t kc = s.kc(), steps = s.steps();
+  const uint32_t passes = (steps - kc) / kc, rest = (steps - kc) % kc;
+  const uint32_t mem_b[2] = {0, kMaxMemKc * kBChunkBytes};
+
+  std::vector<uint32_t> hdr_conv(include_k_state ? (4 + kc) : 4, 0);
+  std::vector<uint32_t> tab_init;
+  hdr_conv[CHAIN_PARAM_STEPS] = steps;
+  hdr_conv[CHAIN_PARAM_SHIFT] = s.shift;
+  hdr_conv[CHAIN_PARAM_KC] = kc;
+  hdr_conv[CHAIN_PARAM_GROUPS] = s.groups();
+  if (include_k_state) {
+    tab_init.assign(kc, 0);
+    for (unsigned j = 0; j < kSlots; j++) {
+      const unsigned p = slot_offset(j, kc);
+      tab_init[p] |= (1u << j);
+      if (hdr_conv[CHAIN_TAB_CONV + p] == 0)
+        hdr_conv[CHAIN_TAB_CONV + p] = (CHAIN_DM_BASE + CHAIN_C_OFFSET + j * CHAIN_SLOT_BYTES) | 1u;
+      else
+        hdr_conv[CHAIN_TAB_CONV + p] += 1u;
+    }
+  }
+
+  aie::TxnWriter out;
+
+  // 1. run_data_: sorted by Tile (col, row). Every worker tile gets either the
+  //    4-word header (when K did not change) or [header, TAB_CONV] + TAB_INIT.
+  for (unsigned col = 0; col < cols; col++) {
+    for (unsigned row = aie::kFirstCoreRow; row < aie::kRows; row++) {
+      const Tile t{uint8_t(col), uint8_t(row)};
+      if (tile_role(t, cols) == Role::Store) continue;
+      out.block_write(aie::tile_addr(t, CHAIN_PARAM_OFFSET), hdr_conv);
+      if (include_k_state) out.block_write(aie::tile_addr(t, CHAIN_PARAM_OFFSET + 4 * CHAIN_TAB_INIT), tab_init);
+    }
+  }
+
+  // 2. run_bds_: sorted by Tile (col, row), then BD id ascending.
+  // When `include_k_state` is false, guarded / bd+1 / fill 20..21 are already
+  // resident for this K, so only `bd+2` (rows-dependent `rest`) needs writing.
+  auto emit_mem_bd = [&](Tile mem, unsigned bd_id, const Bd& desc) {
+    out.block_write(aie::tile_addr(mem, aie::bd_offset(aie::TileKind::Mem, bd_id)),
+                    aie::encode_bd(aie::TileKind::Mem, desc));
+  };
+  if (include_k_state || rest) {
+    for (unsigned col = 0; col < cols; col++) {
+      const Tile mem{uint8_t(col), 1};
+      const unsigned first = col ? 0 : 1;
+      for (unsigned t = first; t < 2; t++) {
+        const unsigned bd = 3 * t;
+        if (include_k_state) {
+          Bd guarded = half(aie::kMemOwnAddr + mem_b[t], 0, kBChunkBytes);
+          guarded.iter_step = kBChunkBytes / 4, guarded.iter_wrap = kc;
+          acquire(guarded, aie::kMemOwnLock + lock_fill(t));
+          release(guarded, aie::kMemOwnLock + lock_next(t));
+          emit_mem_bd(mem, bd, guarded);
+          emit_mem_bd(mem, bd + 1, half(aie::kMemOwnAddr + mem_b[t], 0, kc * kBChunkBytes));
+        }
+        if (rest) emit_mem_bd(mem, bd + 2, half(aie::kMemOwnAddr + mem_b[t], 0, rest * kBChunkBytes));
+      }
+      if (include_k_state) {
+        for (unsigned t = first; t < 2; t++) {
+          Bd fill_bd;
+          fill_bd.addr = aie::kMemOwnAddr + mem_b[t], fill_bd.len_words = kBChunkBytes / 4;
+          fill_bd.iter_step = kBChunkBytes / 4, fill_bd.iter_wrap = kc;
+          release(fill_bd, aie::kMemOwnLock + lock_fill(t));
+          if (t == 0) chain(fill_bd, 21);
+          emit_mem_bd(mem, 20 + t, fill_bd);
+        }
+      }
+      for (unsigned t = first; t < 2; t++) {
+        const unsigned bd = 24 + 3 * t;
+        if (include_k_state) {
+          Bd guarded = half(aie::kMemOwnAddr + mem_b[t], 1, kBChunkBytes);
+          guarded.iter_step = kBChunkBytes / 4, guarded.iter_wrap = kc;
+          acquire(guarded, aie::kMemOwnLock + lock_next(t));
+          emit_mem_bd(mem, bd, guarded);
+          emit_mem_bd(mem, bd + 1, half(aie::kMemOwnAddr + mem_b[t], 1, kc * kBChunkBytes));
+        }
+        if (rest) emit_mem_bd(mem, bd + 2, half(aie::kMemOwnAddr + mem_b[t], 1, rest * kBChunkBytes));
+      }
+    }
+  }
+
+  // 3. run_starts_: in make_array order (per col: fill S2MM 4, then replay MM2S t outer, c inner).
+  for (unsigned col = 0; col < cols; col++) {
+    const Tile mem{uint8_t(col), 1};
+    const unsigned first = col ? 0 : 1;
+    out.write(aie::tile_addr(mem, aie::dma_queue_offset(aie::TileKind::Mem, Dir::S2MM, 4)),
+              aie::dma_queue_word(aie::TileKind::Mem, 20 + first, kc, false));
+    for (unsigned t = first; t < 2; t++) {
+      for (unsigned c = 0; c < 2; c++) {
+        const unsigned ch = 2 * t + c;
+        const unsigned bd = (c ? 24 : 0) + 3 * t;
+        const uint32_t q_addr = aie::tile_addr(mem, aie::dma_queue_offset(aie::TileKind::Mem, Dir::MM2S, ch));
+        out.write(q_addr, aie::dma_queue_word(aie::TileKind::Mem, bd, kc, false));
+        if (passes) out.write(q_addr, aie::dma_queue_word(aie::TileKind::Mem, bd + 1, passes, false));
+        if (rest) out.write(q_addr, aie::dma_queue_word(aie::TileKind::Mem, bd + 2, 1, false));
+      }
+    }
+  }
+
+  // 4. transfers_: S2MM (C output) before MM2S (B fills, then A streams), in make_array order.
+  constexpr unsigned kTokenControllerId = 15;
+  auto emit_transfer = [&](Tile shim, Dir dir, unsigned ch, unsigned bd_id, Bd desc, unsigned arg, bool wait) {
+    const uint32_t ctrl = aie::tile_addr(shim, aie::dma_ctrl_offset(aie::TileKind::Shim, dir, ch));
+    if (wait) out.mask_write(ctrl, kTokenControllerId << 8, 0x1Fu << 8);
+    const uint64_t addr_off = desc.addr;
+    desc.addr = 0;
+    const uint32_t bd = aie::tile_addr(shim, aie::bd_offset(aie::TileKind::Shim, bd_id));
+    out.block_write(bd, aie::encode_bd(aie::TileKind::Shim, desc));
+    out.ddr_patch(bd + 4, arg, addr_off);
+    out.write(ctrl + 4, aie::dma_queue_word(aie::TileKind::Shim, bd_id, 1, wait));
+  };
+
+  const uint32_t pitch_words = s.pitch / 2;
+  for (unsigned col = 0; col < cols; col++) {
+    const Tile shim{uint8_t(col), 0};
+    const unsigned first = col ? 0 : 1;
+    for (unsigned t = first; t < 2; t++) {
+      Bd c;
+      const uint32_t ct = col ? 2 * col - 1 + t : 0;
+      c.len_words = s.rows * (kTn / 2);
+      if (s.c_row_major) {
+        c.addr = uint64_t(ct) * kTn * 2;
+        c.dim[0] = {1, kTn / 2}, c.dim[1] = {pitch_words, 16}, c.dim[2] = {16 * pitch_words, 0};
+      } else {
+        c.addr = uint64_t(ct) * s.groups() * (kBands * kOutBytes);
+      }
+      emit_transfer(shim, Dir::S2MM, t, 2 + t, c, 2, true);
+    }
+  }
+  for (unsigned col = 0; col < cols; col++) {
+    const Tile shim{uint8_t(col), 0};
+    const unsigned first = col ? 0 : 1;
+    Bd fill;
+    fill.addr = uint64_t(col ? 2 * col - 1 : 0) * kc * kBChunkBytes;
+    fill.len_words = (2 - first) * kc * (kBChunkBytes / 4);
+    emit_transfer(shim, Dir::MM2S, 0, 0, fill, 1, false);
+  }
+  for (unsigned band = 0; band < kBands; band++) {
+    for (unsigned ch = 0; ch < 2; ch++) {
+      const Tile shim{uint8_t(2 * band + ch), 0};
+      Bd b;
+      b.addr = uint64_t(2 * band + ch) * steps * (kAStepBytes / 2);
+      b.len_words = steps * (kAStepBytes / 8);
+      emit_transfer(shim, Dir::MM2S, 1, 1, b, 0, false);
+    }
+  }
+
+  // 5. merge_sync waits: sorted by (dir, channel, col) and merged across contiguous columns.
+  out.sync(Tile{1, 0}, Dir::S2MM, 0, cols - 1, 1);
+  out.sync(Tile{0, 0}, Dir::S2MM, 1, cols, 1);
+  return out.bytes();
+}
 
 }  // namespace strix::npu::gemm

@@ -78,6 +78,7 @@ printf 'start %s MemAvailable %d GiB\n' "$(date '+%Y-%m-%dT%H:%M:%S%z')" \
   $(( $(avail_kb) / 1048576 )) >> "$log_file"
 export VLLM_ENABLE_V1_MULTIPROCESSING=0
 export STRIX_HOT_IMAGE="${STRIX_HOT_IMAGE:-${IMAGE:-strix-vllm:test}}"
+export STRIX_HOT_MIN_FREE_GIB="${min_free_gib}"
 # run.sh execs docker: $! is the docker client.
 "$repo/bench/container/run.sh" "$@" >> "$log_file" 2>&1 &
 pid=$!

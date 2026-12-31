@@ -1,0 +1,36 @@
+# Qwen4-35B-A3B Strix-Mix + Hadamard-128 (37L LUT16-g16 + H128 + 3L RCO INT8 +
+# H128 routed experts, 160 W8+H128 baked dense overlay, KL-QAD polished norms,
+# FP8 PLE n-gram table, baked Depth-5 MTP; 47.8 GiB standalone).
+#
+#   docker compose -f qwen4-35b-strix-mix.yaml up -d
+#
+# Overrides go in .env (see .env.example) or the shell.
+services:
+  qwen4-35b-strix-mix:
+    extends:
+      file: common.yaml
+      service: strix
+    environment:
+      MTP: ${MTP:-3}
+      MTP_SCHEDULE: ${MTP_SCHEDULE:-[[1,4,3],[5,8,2]]}
+      # Per-channel int8 MoE layers (L22, L23, L26) run W8A16 decode without
+      # dynamic activation quantization.
+      STRIX_MOE_INT8_W8A16: ${STRIX_MOE_INT8_W8A16:-1}
+      # Int4 LM head with exact bf16 top-K rescore (STRIX_LM_HEAD_W8=0 for bf16).
+      STRIX_LM_HEAD_W8: ${STRIX_LM_HEAD_W8:-w4rescore}
+      # Depth-5 distilled MTP is baked directly into the checkpoint's mtp.* tensors.
+      STRIX_QWEN4_MTP_OVERLAY: ${STRIX_QWEN4_MTP_OVERLAY:-}
+    command:
+      - /models/Qwen4-35B-A3B-Strix-Mix-H128
+      - --trust-remote-code
+      - --mm-encoder-attn-backend=TRITON_ATTN
+      - '--engram-config={"disk_offload": false, "cpu_offload": false}'
+      - --kv-cache-dtype=${KV_CACHE_DTYPE:-fp8}
+      - --gpu-memory-utilization=${GPU_UTIL:-0.80}
+      - --max-model-len=${MAX_MODEL_LEN:-131072}
+      - --max-num-batched-tokens=${MAX_BATCHED_TOKENS:-16384}
+      - --max-num-seqs=${MAX_NUM_SEQS:-8}
+      - --enable-auto-tool-choice
+      - --tool-call-parser=qwen4
+      - --reasoning-parser=qwen4
+      - '--override-generation-config={"temperature": 1.0, "top_p": 0.95, "top_k": 20}'

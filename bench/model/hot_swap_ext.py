@@ -487,6 +487,31 @@ def _reach_optional(mod) -> dict[str, str]:
                     f"with non-empty reasons, got {v!r}")
 
 
+# Reserved arm parameters handled by the harness (stripped before mod.patch
+# unless the candidate explicitly lists them in PARAMS).
+RESERVED_PARAMS = ("reprime",)
+
+
+def _split_reserved_params(mod, p: Path, params: dict | None) -> tuple[dict | None, dict]:
+    """Separate harness-reserved arm params (`reprime`) from candidate params."""
+    if not params:
+        return params, {}
+    declared = getattr(mod, "PARAMS", None)
+    reserved: dict = {}
+    rest: dict = {}
+    for k, v in params.items():
+        if k in RESERVED_PARAMS and (declared is None or k not in declared):
+            if k == "reprime":
+                if not isinstance(v, bool) and v not in (0, 1):
+                    raise TypeError(
+                        f"strix_swap: {p.name}: reprime={v!r} must be true/false (or 0/1)"
+                    )
+                reserved[k] = bool(v)
+        else:
+            rest[k] = v
+    return (rest or None), reserved
+
+
 def _call_patch(mod, p: Path, params: dict | None):
     """`mod.patch(**params)`, after checking that params are JSON scalars
     the candidate accepts."""
@@ -543,6 +568,27 @@ def _purge_helpers(dirs) -> list[str]:
     return sorted(names - keep)
 
 
+def _host_mem() -> dict:
+    """Process VmRSS/VmHWM and host MemAvailable in bytes (best effort)."""
+    out: dict[str, int] = {}
+    try:
+        for line in Path("/proc/self/status").read_text().splitlines():
+            if line.startswith("VmRSS:"):
+                out["rss_bytes"] = int(line.split()[1]) * 1024
+            elif line.startswith("VmHWM:"):
+                out["hwm_bytes"] = int(line.split()[1]) * 1024
+    except OSError:
+        pass
+    try:
+        for line in Path("/proc/meminfo").read_text().splitlines():
+            if line.startswith("MemAvailable:"):
+                out["host_avail_bytes"] = int(line.split()[1]) * 1024
+                break
+    except OSError:
+        pass
+    return out
+
+
 def _gpu_mem() -> dict:
     free, total = torch.cuda.mem_get_info()
     return {
@@ -550,6 +596,7 @@ def _gpu_mem() -> dict:
         "total": int(total),
         "reserved": int(torch.cuda.memory_reserved()),
         "allocated": int(torch.cuda.memory_allocated()),
+        **_host_mem(),
     }
 
 
@@ -878,6 +925,7 @@ class StrixHotSwap:
         st["candidate"], st["path"], st["params"] = "baseline", None, None
         st["eager_only"] = False
         st["recapture_only"] = False
+        st["reprime_prefix_cache"] = False
         st["reach_optional"] = {}
         patched, st["patched"] = st.get("patched") or [], []
         try:
@@ -916,9 +964,10 @@ class StrixHotSwap:
         if check is not None:
             check(mod)
         optional = _reach_optional(mod)
+        patch_params, reserved = _split_reserved_params(mod, p, params)
         _COUNTERS.clear()
         before = _attr_snapshot(st["dirs"])
-        undo = _call_patch(mod, p, params)
+        undo = _call_patch(mod, p, patch_params)
         if not callable(undo):
             raise RuntimeError(f"strix_swap: {p}: patch() must return an undo function")
         patched = _patched_attrs(before, _attr_snapshot(st["dirs"]))
@@ -935,6 +984,10 @@ class StrixHotSwap:
         st["undo"], st["candidate"], st["path"] = undo, p.stem, str(p)
         st["eager_only"] = bool(getattr(mod, "EAGER_ONLY", False))
         st["recapture_only"] = bool(getattr(mod, "RECAPTURE_ONLY", False))
+        st["reprime_prefix_cache"] = (
+            bool(getattr(mod, "REPRIME_PREFIX_CACHE", False))
+            or bool(reserved.get("reprime", False))
+        )
         st["params"] = dict(params) if params else None
         st["reach_optional"] = optional
         st["patched"] = patched
@@ -1078,6 +1131,7 @@ class StrixHotSwap:
             "traced_calls": sum(c.compiling for c in _COUNTERS),
             "eager_only": bool(st.get("eager_only")),
             "recapture_only": bool(st.get("recapture_only")),
+            "reprime_prefix_cache": bool(st.get("reprime_prefix_cache")),
             "num_capture_descs": info["num_capture_descs"],
             "counters": _counters(),
             **self._strix_guard_state(),
@@ -1223,6 +1277,7 @@ class StrixHotSwap:
             "compiled_of": st["compiled_of"],
             "eager_only": bool(st.get("eager_only")),
             "recapture_only": bool(st.get("recapture_only")),
+            "reprime_prefix_cache": bool(st.get("reprime_prefix_cache")),
             "num_reqs": self.model_runner.req_states.num_reqs,
             "counters": _counters(),
             **self._strix_guard_state(),

@@ -120,7 +120,7 @@ struct SNet {
 };
 
 // ---- worker event tables ----
-enum Blk : uint8_t { kE, kF, kB, kS, kK, kBlocks };
+enum Blk : uint8_t { kE, kF, kB, kS, kKPre, kKSlot, kKPost, kBlocks };
 struct Ev {
   uint8_t kind, arg;
 };
@@ -148,13 +148,15 @@ BlockTab make_block(unsigned cycles, const chain_event* ev, unsigned n) {
   return b;
 }
 
-#define CHAIN_VARIANT(V)                                                                         \
-  Variant v;                                                                                     \
-  v.blk[kE] = make_block(CHAIN_##V##_E_CYCLES, CHAIN_##V##_E, CHAIN_##V##_E_EVENTS);             \
-  v.blk[kF] = make_block(CHAIN_##V##_F_CYCLES, CHAIN_##V##_F, CHAIN_##V##_F_EVENTS);             \
-  v.blk[kB] = make_block(CHAIN_##V##_B_CYCLES, CHAIN_##V##_B, CHAIN_##V##_B_EVENTS);             \
-  v.blk[kS] = make_block(CHAIN_##V##_S_CYCLES, CHAIN_##V##_S, CHAIN_##V##_S_EVENTS);             \
-  v.blk[kK] = make_block(CHAIN_##V##_K_CYCLES, CHAIN_##V##_K, CHAIN_##V##_K_EVENTS);             \
+#define CHAIN_VARIANT(V)                                                                             \
+  Variant v;                                                                                         \
+  v.blk[kE] = make_block(CHAIN_##V##_E_CYCLES, CHAIN_##V##_E, CHAIN_##V##_E_EVENTS);                 \
+  v.blk[kF] = make_block(CHAIN_##V##_F_CYCLES, CHAIN_##V##_F, CHAIN_##V##_F_EVENTS);                 \
+  v.blk[kB] = make_block(CHAIN_##V##_B_CYCLES, CHAIN_##V##_B, CHAIN_##V##_B_EVENTS);                 \
+  v.blk[kS] = make_block(CHAIN_##V##_S_CYCLES, CHAIN_##V##_S, CHAIN_##V##_S_EVENTS);                 \
+  v.blk[kKPre] = make_block(CHAIN_##V##_K_PRE_CYCLES, CHAIN_##V##_K_PRE, CHAIN_##V##_K_PRE_EVENTS);  \
+  v.blk[kKSlot] = make_block(CHAIN_##V##_K_SLOT_CYCLES, CHAIN_##V##_K_SLOT, CHAIN_##V##_K_SLOT_EVENTS); \
+  v.blk[kKPost] = make_block(CHAIN_##V##_K_POST_CYCLES, CHAIN_##V##_K_POST, CHAIN_##V##_K_POST_EVENTS); \
   return v;
 Variant variant_headw() { CHAIN_VARIANT(HEADW) }
 Variant variant_headn() { CHAIN_VARIANT(HEADN) }
@@ -171,13 +173,16 @@ struct Core {
   Cascade* in = nullptr;       // members, tail: the west neighbour's output
   Cascade out;                 // all but the tail
   Chan* out_dma = nullptr;     // MM2S 0
-  uint32_t steps = 0, shift = 0, kc = 0;
-  std::vector<int> conv_slot, init_slot;  // per table position p
+  uint32_t steps = 0, shift = 0, kc = 0, groups = 0, rem_groups = 0;
+  std::vector<int> conv_slot, conv_cnt;  // per table position p
+  std::vector<uint32_t> init_mask;       // 12-bit slot-start mask per p
   Blk blk = kE;
   unsigned idx = 0;
   uint64_t g = 0;               // global step of block B, or the old step of a seam
   uint32_t n = 0, n_next = 0;   // step within the command
   int conv = -1;
+  uint32_t conv_rem = 0;
+  uint32_t out_idx = 0;
   bool cmd_done = false;        // all steps of the command done (waiting for the next)
   bool started = false;
   // data
@@ -291,12 +296,16 @@ struct ArrayModel::Impl {
         default: throw aie::Error("model: core without a worker role");
       }
       if (c.atile && !c.atile->store) throw aie::Error("model: head " + tname(d.tile) + " has no A store beside it");
-      c.steps = d.params.at(CHAIN_PARAM_STEPS), c.shift = d.params.at(CHAIN_PARAM_SHIFT), c.kc = d.params.at(CHAIN_PARAM_KC);
-      c.conv_slot.assign(c.kc, -1), c.init_slot.assign(c.kc, -1);
+      c.steps = d.params.at(CHAIN_PARAM_STEPS), c.shift = d.params.at(CHAIN_PARAM_SHIFT),
+      c.kc = d.params.at(CHAIN_PARAM_KC), c.groups = d.params.at(CHAIN_PARAM_GROUPS);
+      c.conv_slot.assign(c.kc, -1), c.conv_cnt.assign(c.kc, 0), c.init_mask.assign(c.kc, 0);
       for (unsigned q = 0; q < c.kc; q++) {
-        uint32_t addr = d.params.at(CHAIN_TAB_CONV + q);
-        if (addr) c.conv_slot[q] = int((addr - kCBase) / CHAIN_SLOT_BYTES);
-        c.init_slot[q] = int32_t(d.params.at(CHAIN_TAB_INIT + q));
+        uint32_t raw = d.params.at(CHAIN_TAB_CONV + q);
+        if (raw) {
+          c.conv_cnt[q] = int(raw & 3u);
+          c.conv_slot[q] = int(((raw & ~3u) - kCBase) / CHAIN_SLOT_BYTES);
+        }
+        c.init_mask[q] = d.params.at(CHAIN_TAB_INIT + q);
       }
       if (c.role != Role::Tail) c.out.init(std::max(1u, p.cascade_depth));
       c.acc.assign(CHAIN_SLOTS * 8 * CHAIN_TN, 0);
@@ -577,11 +586,11 @@ struct ArrayModel::Impl {
     if (!c.bsnap_taken[par]) error(tname(c.t) + ": step without B loads");
     c.bsnap_taken[par] = false;  // the next step of this parity takes a new snapshot
     if (!p.compute) return;
-    const int init = c.init_slot[c.arith_n[par] % c.kc];
+    const uint32_t init = c.init_mask[c.arith_n[par] % c.kc];
     const uint8_t* bb = c.bsnap[par];
     for (unsigned j = 0; j < CHAIN_SLOTS; j++) {
       int32_t* acc = &c.acc[j * 8 * CHAIN_TN];
-      if (int(j) == init) std::fill(acc, acc + 8 * CHAIN_TN, 0);
+      if ((init >> j) & 1u) std::fill(acc, acc + 8 * CHAIN_TN, 0);
       for (unsigned kb = 0; kb < 8; kb++) {
         const int8_t* av = reinterpret_cast<const int8_t*>(c.a[par][8 * j + kb]);  // a[8 i + k]
         for (unsigned nb = 0; nb < CHAIN_TN / 8; nb++) {
@@ -600,24 +609,29 @@ struct ArrayModel::Impl {
   }
 
   void convert(Core& c) {
-    if (c.out_dma->state == Chan::Run) error(tname(c.t) + ": conversion overwrites the staging area while it is sent");
-    if (!p.compute) return;
-    const int32_t* acc = &c.acc[c.conv * 8 * CHAIN_TN];
-    uint8_t* out = &c.tile->mem[CHAIN_OUT_OFFSET];
-    for (unsigned nb = 0; nb < CHAIN_TN / 8; nb++)
-      for (unsigned i = 0; i < 8; i++)
-        for (unsigned jj = 0; jj < 8; jj++) {
-          int64_t v = (int64_t(acc[i * CHAIN_TN + 8 * nb + jj]) + ((int64_t(1) << c.shift) >> 1)) >> c.shift;
-          int16_t s = int16_t(std::clamp<int64_t>(v, -32768, 32767));
-          std::memcpy(out + 128 * nb + 16 * i + 2 * jj, &s, 2);
-        }
+    const uint32_t out_off = CHAIN_OUT_OFFSET + c.out_idx * CHAIN_OUT_STRIDE;
+    if (c.out_dma->state == Chan::Run && c.out_dma->base == out_off)
+      error(tname(c.t) + ": conversion overwrites the staging area while it is sent");
+    if (p.compute) {
+      const int32_t* acc = &c.acc[c.conv * 8 * CHAIN_TN];
+      uint8_t* out = &c.tile->mem[out_off];
+      for (unsigned nb = 0; nb < CHAIN_TN / 8; nb++)
+        for (unsigned i = 0; i < 8; i++)
+          for (unsigned jj = 0; jj < 8; jj++) {
+            int64_t v = (int64_t(acc[i * CHAIN_TN + 8 * nb + jj]) + ((int64_t(1) << c.shift) >> 1)) >> c.shift;
+            int16_t s = int16_t(std::clamp<int64_t>(v, -32768, 32767));
+            std::memcpy(out + 128 * nb + 16 * i + 2 * jj, &s, 2);
+          }
+    }
+    c.conv++;
+    c.out_idx = (c.out_idx + 1) % CHAIN_OUT_RING;
   }
 
   void core_cycle(Core& c) {
     const BlockTab& tab = c.v->blk[c.blk];
     const std::vector<Ev>& evs = tab.at[c.idx];
     const uint8_t bl = tab.bload[c.idx];
-    const bool seam = c.blk == kS || c.blk == kK || c.blk == kF;
+    const bool seam = c.blk == kS || c.blk == kKPre || c.blk == kKSlot || c.blk == kKPost || c.blk == kF;
     const uint64_t g_new = c.blk == kF ? 0 : seam ? c.g + 1 : c.g;  // step of AREAD / PUSH / ACQ / BLOAD
     const uint64_t g_old = c.g;                                       // step of REL_B / BLOAD_OLD / STEP_END
     Cause cause = kCauses;
@@ -733,9 +747,9 @@ struct ArrayModel::Impl {
     // Cycle accounting.
     // A seam block starts with the old step's last VMAC cycles; the rest is the lock window and the next
     // step's loads (other) or, in K, the conversion.
-    if (c.blk == kB || ((c.blk == kS || c.blk == kK) && c.idx < CHAIN_SEAM_OLD_CYCLES))
+    if (c.blk == kB || ((c.blk == kS || c.blk == kKPre) && c.idx < CHAIN_SEAM_OLD_CYCLES))
       c.st.mac++;
-    else if (c.blk == kK && c.idx < tab.cycles - (c.v->blk[kS].cycles - CHAIN_SEAM_OLD_CYCLES))
+    else if (c.blk == kKSlot || (c.blk == kKPre && c.idx >= CHAIN_SEAM_OLD_CYCLES))
       c.st.conv++;
     else
       c.st.other++;
@@ -745,18 +759,32 @@ struct ArrayModel::Impl {
     switch (c.blk) {
       case kE: c.blk = kF; break;
       case kF:
-        c.blk = kB, c.g = 0, c.n = 0;
+        c.blk = kB, c.g = 0, c.n = 0, c.rem_groups = c.groups;
         if (&c == probe) step_start.push_back(now + 1);
         break;
       case kB: {
+        if (c.n == 0) c.rem_groups = c.groups;
         uint32_t n1 = c.n + 1;
-        c.conv = (n1 >= c.kc && c.conv_slot[n1 % c.kc] >= 0) ? c.conv_slot[n1 % c.kc] : -1;
+        uint32_t p1 = n1 % c.kc;
+        uint32_t cnt = (n1 >= c.kc && c.conv_slot[p1] >= 0) ? std::min<uint32_t>(c.conv_cnt[p1], c.rem_groups) : 0;
+        c.conv = cnt ? c.conv_slot[p1] : -1;
+        c.conv_rem = cnt;
+        c.rem_groups -= cnt;
         c.n_next = n1 == c.steps ? 0 : n1;
-        c.blk = c.conv >= 0 ? kK : kS;
+        c.blk = cnt ? kKPre : kS;
         c.st.steps++;
         if (c.n_next == 0) c.cmd_done = true;
         break;
       }
+      case kKPre:
+        c.blk = kKSlot;
+        break;
+      case kKSlot:
+        if (--c.conv_rem > 0)
+          c.blk = kKSlot;
+        else
+          c.blk = kKPost;
+        break;
       default:
         c.g++, c.n = c.n_next, c.blk = kB;
         if (&c == probe) step_start.push_back(now + 1);

@@ -185,6 +185,9 @@ Tensor w5_dequant(const Tensor& w, const Tensor&) {
 Tensor w4a16_dequant(const Tensor& w, const Tensor&, int64_t) {
   return meta::new_empty(w, {w.sym_size(0), w.sym_size(1) * 2}, at::kBFloat16);
 }
+Tensor w8a16_dequant(const Tensor& w, const Tensor& scales, int64_t) {
+  return meta::new_empty(w, {w.sym_size(0), w.sym_size(1)}, scales.scalar_type());
+}
 
 // ---- MXFP4 MoE (mxfp4_moe_gemm.hip / mxfp4_moe_gemv.hip) --------------------
 
@@ -228,6 +231,10 @@ Tensor gdn_gated_rmsnorm_g64_bf16(const Tensor& x, const Tensor&, const Tensor&,
                                   double, int64_t, bool) {
   return meta::new_empty(x, x.sym_sizes());
 }
+Tensor mamba_gated_rmsnorm_bf16(const Tensor& x, const Tensor&, const Tensor&,
+                                int64_t, double) {
+  return meta::new_empty(x, x.sym_sizes());
+}
 Tensor moe_topk_sum_bf16(const Tensor& down, int64_t tokens, int64_t) {
   return meta::new_empty(down, {SymInt(tokens), down.sym_size(-1)});
 }
@@ -268,6 +275,10 @@ Tensor proj_ablate_bf16(const Tensor& x, const Tensor&, double, bool, bool) {
   // dimensions symbolic.
   return meta::new_empty(x, {x.sym_size(0), x.sym_size(1)});
 }
+Tensor proj_ablate_multi_bf16(const Tensor& x, const Tensor&, const Tensor&,
+                              bool, bool) {
+  return meta::new_empty(x, {x.sym_size(0), x.sym_size(1)});
+}
 // The GDP gate pair: fp32 [tokens, HV] and fp32 [tokens, HV, H].
 std::tuple<Tensor, Tensor> gdp_gates(const Tensor& gate_logits, const Tensor&,
                                      const Tensor&, int64_t num_v_heads,
@@ -277,6 +288,27 @@ std::tuple<Tensor, Tensor> gdp_gates(const Tensor& gate_logits, const Tensor&,
           meta::new_empty(gate_logits,
                           {tokens, SymInt(num_v_heads), SymInt(num_householder)},
                           at::kFloat)};
+}
+std::tuple<Tensor, Tensor> mamba_chunk_cumsum(
+    const Tensor& dt, const Tensor&, const std::optional<Tensor>&,
+    const Tensor& cu_chunk_seqlens, int64_t chunk_size, bool, double, double) {
+  const SymInt chunks = cu_chunk_seqlens.sym_size(0) - 1;
+  return {meta::new_empty(dt, {dt.sym_size(1), chunks, SymInt(chunk_size)}, at::kFloat),
+          meta::new_empty(dt, {dt.sym_size(1), chunks, SymInt(chunk_size)}, at::kFloat)};
+}
+Tensor mamba_bmm(const Tensor& c_input, const Tensor&, const Tensor& cu_chunk_seqlens,
+                 int64_t chunk_size) {
+  return meta::new_empty(
+      c_input,
+      {cu_chunk_seqlens.sym_size(0) - 1, c_input.sym_size(1), SymInt(chunk_size),
+       SymInt(chunk_size)},
+      at::kFloat);
+}
+Tensor mamba_state_passing(const Tensor& states, const Tensor&, const Tensor&,
+                           const std::optional<Tensor>&,
+                           const std::optional<Tensor>&,
+                           const std::optional<Tensor>&) {
+  return meta::new_empty(states, states.sym_sizes(), at::kFloat);
 }
 Tensor lm_head_rescore_select_hip(const Tensor& logits, int64_t k) {
   const SymInt kk = logits.sym_size(1).min(SymInt(std::max<int64_t>(k, 0)));
@@ -289,6 +321,22 @@ Tensor bf16_gemv_f32(const Tensor& x, const Tensor& w) {
 Tensor wmma_bf16_tile(const Tensor& a, const Tensor&) {
   return at::empty({16, 16}, a.options().dtype(at::kFloat));
 }
+// Grouped-MoE NPU helpers (csrc/npu_gpu/npu_moe_ops.hip).
+std::tuple<Tensor, Tensor, Tensor> npu_moe_bucket(const Tensor& topk_ids, int64_t e_npu) {
+  const SymInt slots = topk_ids.sym_size(0) * topk_ids.sym_size(1);
+  return {meta::new_empty(topk_ids, {SymInt(e_npu)}, at::kInt),
+          meta::new_empty(topk_ids, {SymInt(e_npu)}, at::kInt),
+          meta::new_empty(topk_ids, {slots}, at::kInt)};
+}
+Tensor npu_moe_pack_a_ptr(const Tensor&, const Tensor&, int64_t, const Tensor&,
+                          const Tensor&, int64_t, int64_t, Tensor& a_scales) {
+  return a_scales;
+}
+Tensor npu_moe_epilogue_act_ptr(int64_t, int64_t, int64_t, int64_t, const Tensor&,
+                                const Tensor&, const Tensor&, const Tensor&, int64_t,
+                                Tensor& cache2, int64_t) {
+  return cache2;
+}
 // No tensor argument, so the dispatcher never reaches a Meta kernel for it
 // (torch_ops.cpp registers it as a catch-all); listed with the others so every
 // strix op has one. Keep in step with the constant there.
@@ -298,15 +346,19 @@ int64_t raon_moe_ktile() { return 1; }
 
 TORCH_LIBRARY_IMPL(strix, Meta, m) {
   const auto kNoop = [] { return torch::CppFunction::makeFromBoxedFunction<&noop>(); };
-  // Void ops (97).
+  // Void ops (105).
   m.impl("attn_decode_bf16", kNoop());
   m.impl("attn_prefill32_bf16", kNoop());
   m.impl("attn_prefill_bf16", kNoop());
   m.impl("attn_rows_q8", kNoop());
   m.impl("causal_conv1d_update_bf16", kNoop());
+  m.impl("mamba_selective_scan_update", kNoop());
+  m.impl("mamba_chunk_state", kNoop());
+  m.impl("mamba_chunk_scan", kNoop());
   m.impl("flint_qk_norm_rope_bf16", kNoop());
   m.impl("flint_rms_norm_bf16", kNoop());
   m.impl("flint_silu_and_mul_bf16", kNoop());
+  m.impl("gelu_tanh_and_mul_bf16", kNoop());
   m.impl("fp8_mqa_logits", kNoop());
   m.impl("fp8_paged_mqa_logits", kNoop());
   m.impl("sparse_mqa_fp8", kNoop());
@@ -392,6 +444,9 @@ TORCH_LIBRARY_IMPL(strix, Meta, m) {
   m.impl("qsa_rows_attn_bf16", kNoop());
   m.impl("qsa_union_attn_bf16", kNoop());
   m.impl("raon_moe_mxfp8_decode", kNoop());
+  m.impl("raon_moe_w4_decode", kNoop());
+  m.impl("raon_moe_w8_decode", kNoop());
+  m.impl("raon_situ_glu_interleaved", kNoop());
   m.impl("raon_moe_mxfp8_wmma", kNoop());
   m.impl("raon_moe_sweep", kNoop());
   m.impl("raon_route_bf16", kNoop());
@@ -400,6 +455,10 @@ TORCH_LIBRARY_IMPL(strix, Meta, m) {
   m.impl("raon_rda_value_scale", kNoop());
   m.impl("raon_rda_scale_v", kNoop());
   m.impl("short_conv_bf16", kNoop());
+  m.impl("suffix_cascade_propose", kNoop());
+  m.impl("suffix_corpus_ingest", kNoop());
+  m.impl("suffix_observe", kNoop());
+  m.impl("suffix_cascade_sync_logits", kNoop());
 
   // Tensor-returning ops (28) and raon_moe_ktile.
   m.impl("mxfp4_wmma_gemm", &mxfp4_wmma_gemm);
@@ -429,6 +488,7 @@ TORCH_LIBRARY_IMPL(strix, Meta, m) {
   m.impl("fq4_w4a8_wmma_gemm", &fq4_w4a8_wmma_gemm);
   m.impl("fq4_dequant", &fq4_dequant);
   m.impl("w4a16_dequant", &w4a16_dequant);
+  m.impl("w8a16_dequant", &w8a16_dequant);
   m.impl("w8a16_stream_gemm", &w8a16_stream_gemm);
   m.impl("w8a16_skinny_gemm", &w8a16_skinny_gemm);
   m.impl("w8a8_wmma_gemm", &w8a8_wmma_gemm);
@@ -442,6 +502,8 @@ TORCH_LIBRARY_IMPL(strix, Meta, m) {
   m.impl("fp8_dequant", &fp8_dequant);
   m.impl("gdn_gated_rmsnorm_h128_bf16", &gdn_gated_rmsnorm_h128_bf16);
   m.impl("gdn_gated_rmsnorm_g64_bf16", &gdn_gated_rmsnorm_g64_bf16);
+  m.impl("mamba_gated_rmsnorm_bf16", &mamba_gated_rmsnorm_bf16);
+  m.impl("rht2_bf16", kNoop());
   m.impl("moe_topk_sum_bf16", &moe_topk_sum_bf16);
   m.impl("moe_topk_sum_rmsnorm_bf16", &moe_topk_sum_rmsnorm_bf16);
   m.impl("wide_residual_read_norm_bf16", &wide_residual_read_norm_bf16);
@@ -452,10 +514,17 @@ TORCH_LIBRARY_IMPL(strix, Meta, m) {
          &wide_residual_write_read2_norm_bf16);
   m.impl("clamped_relu2_bf16", &clamped_relu2_bf16);
   m.impl("proj_ablate_bf16", &proj_ablate_bf16);
+  m.impl("proj_ablate_multi_bf16", &proj_ablate_multi_bf16);
   m.impl("lm_head_rescore_select_hip", &lm_head_rescore_select_hip);
   m.impl("bf16_gemv_f32", &bf16_gemv_f32);
   m.impl("mistral5_sigmoid_routing", kNoop());
   m.impl("gdp_gates", &gdp_gates);
+  m.impl("mamba_chunk_cumsum", &mamba_chunk_cumsum);
+  m.impl("mamba_bmm", &mamba_bmm);
+  m.impl("mamba_state_passing", &mamba_state_passing);
+  m.impl("npu_moe_bucket", &npu_moe_bucket);
+  m.impl("npu_moe_pack_a_ptr", &npu_moe_pack_a_ptr);
+  m.impl("npu_moe_epilogue_act_ptr", &npu_moe_epilogue_act_ptr);
   m.impl("_wmma_bf16_tile", &wmma_bf16_tile);
   m.impl("raon_moe_ktile", &raon_moe_ktile);
 }

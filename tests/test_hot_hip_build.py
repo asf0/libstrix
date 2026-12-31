@@ -630,3 +630,171 @@ def test_prune_pch_keeps_the_recent(tmp_path):
     assert sorted(p.name for p in gone) == ["mid", "old"]
     assert sorted(p.name for p in tmp_path.iterdir() if p.is_dir()) == ["cur", "new"]
     assert not (tmp_path / "old.lock").exists() and (tmp_path / "cur.lock").exists()
+
+
+# -- hip_notes & per-kernel resource diff report -------------------------------
+
+
+SAMPLE_NOTES = """\
+amdhsa.kernels:
+  - .args:
+      - .offset: 0
+    .group_segment_fixed_size: 16384
+    .max_flat_workgroup_size: 256
+    .name:           _ZN5strix12_GLOBAL__N_111foo_kernelILb1EEEvPfPKf
+    .private_segment_fixed_size: 0
+    .sgpr_count:     48
+    .sgpr_spill_count: 0
+    .vgpr_count:     78
+    .vgpr_spill_count: 0
+    .wavefront_size: 32
+  - .group_segment_fixed_size: 0
+    .max_flat_workgroup_size: 128
+    .name:           _ZN5strix12_GLOBAL__N_111foo_kernelILb0EEEvPfPKf
+    .private_segment_fixed_size: 16
+    .sgpr_count:     40
+    .sgpr_spill_count: 2
+    .vgpr_count:     96
+    .vgpr_spill_count: 4
+    .wavefront_size: 32
+amdhsa.version:
+  - 1
+  - 2
+"""
+
+
+def test_hip_notes_parse_diff_and_format():
+    import hip_notes
+
+    parsed = hip_notes.parse_notes(SAMPLE_NOTES)
+    assert len(parsed) == 2
+    assert parsed[0]["vgpr_count"] == 78 and parsed[0]["group_segment_fixed_size"] == 16384
+    assert parsed[0]["wavefront_size"] == 32 and parsed[0]["max_flat_workgroup_size"] == 256
+    assert parsed[1]["vgpr_spill_count"] == 4 and parsed[1]["private_segment_fixed_size"] == 16
+    assert hip_notes.short_kernel_name(
+        "_ZN5strix12_GLOBAL__N_111foo_kernelILb1EEEvPfPKf",
+        "void strix::(anonymous namespace)::foo_kernel<true>(float*, float const*)",
+    ) == "foo_kernel<true>"
+
+    # Simulate _C.so having an unrelated kernel + one matching kernel + one changed kernel.
+    unrelated = {**parsed[0], "name": "_ZN5strix9unrelatedEv"}
+    edited_0 = {**parsed[0], "vgpr_count": 72}
+    added_k = {**parsed[0], "name": "_ZN5strix10new_kernelEv", "short_name": "new_kernel"}
+    diff_scoped = hip_notes.diff_kernels(
+        [unrelated, parsed[0], parsed[1]], [edited_0, parsed[1], added_k], scope_to_arm=True
+    )
+    assert diff_scoped["has_reference"] is True
+    assert diff_scoped["unchanged_count"] == 1
+    assert len(diff_scoped["changed"]) == 1
+    assert diff_scoped["changed"][0]["delta"] == {"vgpr_count": -6}
+    assert len(diff_scoped["added"]) == 1
+    assert diff_scoped["removed"] == []  # unrelated _C.so kernel is NOT listed as removed
+
+    # Same-op unedited side-lib comparison reports removed kernels too.
+    diff_full = hip_notes.diff_kernels(
+        [parsed[0], parsed[1]], [edited_0], scope_to_arm=False
+    )
+    assert len(diff_full["removed"]) == 1
+    assert diff_full["removed"][0]["name"] == parsed[1]["name"]
+
+    lines = hip_notes.format_diff_lines(diff_scoped, reference="python/strix/_C.so")
+    text = "\n".join(lines)
+    assert "ref=python/strix/_C.so" in lines[0]
+    assert "vgpr=78->72(-6)" in text
+    assert "occupancy" not in text.lower() and "blocks/wgp" not in text.lower()
+
+
+def test_hip_notes_backfill_and_reference_priority(tmp_path, monkeypatch):
+    import hip_notes
+    import hot_ab_util as util
+
+    src = hb.find_source(DECODE)
+    unedited = tmp_path / "unedited.hip"
+    unedited.write_text(src.read_text())
+    edited = tmp_path / "edited.hip"
+    edited.write_text(src.read_text() + "\n// edited\n")
+
+    k_base = [{
+        "name": "_ZN5strix6kernelEv", "short_name": "kernel",
+        "vgpr_count": 80, "sgpr_count": 40, "vgpr_spill_count": 0,
+        "sgpr_spill_count": 0, "private_segment_fixed_size": 0,
+        "group_segment_fixed_size": 0, "wavefront_size": 32, "max_flat_workgroup_size": 256,
+    }]
+    k_arm = [{**k_base[0], "vgpr_count": 72}]
+
+    # Pre-create an older .so.json without "kernels" and verify ensure_kernels backfills it.
+    old_lib = tmp_path / "old.so"
+    old_lib.write_bytes(b"")
+    old_lib.with_suffix(".so.json").write_text(json.dumps({"namespace": "strix_hot_1", "op": DECODE}))
+    monkeypatch.setattr(hb, "extract_kernels", lambda lib, arch, llvm_bin=None: k_base)
+    got = hb.ensure_kernels(old_lib, "gfx1151")
+    assert got == k_base
+    assert json.loads(old_lib.with_suffix(".so.json").read_text())["kernels"] == k_base
+
+    # reference_kernels prefers arm_refs over _C.so.
+    spec = hb.plan(DECODE, edited)
+    ref_k, ref_label, scoped = hb.reference_kernels(
+        spec, tmp_path, root=ROOT, arm_refs={DECODE: ("base_hip", k_base)}, allow_c_so=False
+    )
+    assert ref_k == k_base and "arm:base_hip" in ref_label and scoped is False
+
+    # resolve_hip_arms attaches per-kernel diff and logs HOTAB hip_res.
+    out_dir = tmp_path / "hip"
+    out_dir.mkdir()
+    logs: list[str] = []
+
+    def fake_build(s, o):
+        lib = s.library(o)
+        lib.write_bytes(b"")
+        ks = k_base if s.src.resolve() == src.resolve() else k_arm
+        lib.with_suffix(".so.json").write_text(json.dumps({
+            "namespace": s.namespace, "op": s.op, "kernels": ks,
+        }))
+        return {"lib": lib, "built": True, "pch": "off", "kernels": ks}
+
+    # Put the edited copy inside ROOT-relative tmpdir mock by passing fake root with csrc symlink.
+    fake_root = tmp_path / "repo"
+    fake_root.mkdir()
+    (fake_root / "csrc").symlink_to(ROOT / "csrc")
+    (fake_root / "profiles/hot-ab/hip").mkdir(parents=True)
+    job = util.Job(
+        out="x.json",
+        arms=["baseline", f"base_hip={src}", f"fast={edited}:op={DECODE}"],
+    )
+    monkeypatch.setattr(hb, "toolchain", lambda: (_ for _ in ()).throw(hb.ToolchainError("none")))
+    resolved = util.resolve_hip_arms(
+        job, fake_root, "build", out=fake_root / "profiles/hot-ab/hip",
+        build=fake_build, log=logs.append,
+    )
+    res = resolved.hip["fast"]["resources"]
+    assert "arm:base_hip" in res["reference"]
+    assert res["diff"]["changed"][0]["delta"] == {"vgpr_count": -8}
+    assert any("HOTAB hip_res arm=fast" in line and "vgpr=80->72(-8)" in line for line in logs)
+    assert hip_notes.format_diff_lines(res["diff"], res["reference"])
+
+
+def test_unedited_side_lib_matches_c_so_notes(tmp_path):
+    """Host-only: an unedited op compiled as a side library produces the same
+    raw AMDHSA notes as the matching kernels in python/strix/_C.so."""
+    import hip_notes
+
+    c_so = ROOT / "python" / "strix" / "_C.so"
+    if not c_so.is_file():
+        pytest.skip("python/strix/_C.so not present")
+    try:
+        clang, _ = hb.toolchain()
+    except hb.ToolchainError as e:
+        pytest.skip(str(e))
+    llvm_bin = Path(clang).parent
+    op = "gdn_gated_rmsnorm_g64_bf16"
+    spec = hb.plan(op)
+    res = hb.build(spec, out=tmp_path / "hip", pch=True, pch_dir=ROOT / "profiles/hot-ab/hip/.pch",
+                   log=lambda s: None)
+    side_k = res["kernels"]
+    assert side_k, f"expected kernels in side library for {op}"
+    c_k = hb._cached_so_kernels(c_so, spec.arch, llvm_bin=llvm_bin)
+    assert c_k, "expected kernels in python/strix/_C.so"
+    diff = hip_notes.diff_kernels(c_k, side_k, scope_to_arm=True)
+    assert diff["added"] == [], f"side kernels missing from _C.so: {diff['added']}"
+    assert diff["changed"] == [], f"unedited side lib notes differed from _C.so: {diff['changed']}"
+    assert diff["unchanged_count"] == len(side_k)

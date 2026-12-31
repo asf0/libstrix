@@ -1,0 +1,48 @@
+# Qwen3.8-Flash-Next GSQ-W4A16 (asf0/Qwen3.8-Flash-Next-GSQ-W4A16: compressed-tensors
+# pack-quantized W4A16-g32 routed experts + 100% W8A16-g128 dense text backbone +
+# 47.7 GiB FP8 PLE n-gram table streamed from disk in 16k chunks) + DFlash 2 draft
+# (incoai/Qwen3.8-Flash-Next-DFlash2, mounted next to the target under /models).
+# SPEC_TOKENS sets the draft tokens per step: 4 is fastest, for one request and
+# for several (at most 7).
+#
+#   docker compose -f flashnext-gsq-df2.yaml up -d
+#
+# Overrides go in .env (see .env.example) or the shell.
+services:
+  flashnext-gsq-df2:
+    extends:
+      file: common.yaml
+      service: strix
+    environment:
+      MTP: ${MTP:-0}
+      HF_REPO: asf0/Qwen3.8-Flash-Next-GSQ-W4A16
+      # Int4 LM head with exact bf16 top-K rescore, shared with the draft
+      # shortlist (328 MB vs 646 MB int8; STRIX_LM_HEAD_W8=0 for bf16).
+      STRIX_LM_HEAD_W8: ${STRIX_LM_HEAD_W8:-w4rescore}
+      STRIX_DRAFT_HEAD_W4: ${STRIX_DRAFT_HEAD_W4:-128}
+      # XDNA2 NPU prefill (banks3: 48L in_proj, shared, out_proj, indexer)
+      # turns on automatically at GPU_UTIL=0.80; KV cache is pinned below,
+      # leaving room for its 4.47 GiB of panels.
+    command:
+      - /models/Qwen3.8-Flash-Next-GSQ-W4A16
+      # The draft on TRITON_ATTN: ROCM_ATTN takes only layer-major KV layouts, the
+      # target's QSA indexer only block-major ones, and startup fails with "No KV
+      # cache layout satisfies every supported set".
+      - '--speculative-config={"method": "dflash", "model": "/models/Qwen3.8-Flash-Next-DFlash2", "num_speculative_tokens": ${SPEC_TOKENS:-4}, "attention_backend": "TRITON_ATTN", "quantization": "fp8_per_channel"}'
+      - '--hf-overrides={"aux_hidden_state": "hc_mean"}'
+      - --mm-encoder-attn-backend=TRITON_ATTN
+      - '--engram-config={"disk_offload": true}'
+      - --kv-cache-dtype=${KV_CACHE_DTYPE:-fp8}
+      - --gpu-memory-utilization=${GPU_UTIL:-0.80}
+      # 8.6 GiB of KV: 530,529 tokens, two requests at 262k. Host MemAvailable
+      # stays ~20 GiB with the NPU on, inside the memory guard.
+      - --kv-cache-memory-bytes=${KV_CACHE_BYTES:-9234179686}
+      - --max-model-len=${MAX_MODEL_LEN:-262144}
+      - --max-num-batched-tokens=${MAX_BATCHED_TOKENS:-16384}
+      - --max-num-seqs=${MAX_NUM_SEQS:-8}
+      # Tool calls and reasoning come back parsed, as chat clients expect.
+      - --enable-auto-tool-choice
+      - --tool-call-parser=qwen3_coder
+      - --reasoning-parser=qwen3
+      # Sampling defaults (Qwen3.8 model card, thinking mode); a request's own values win.
+      - '--override-generation-config={"temperature": 1.0, "top_p": 0.95, "top_k": 20}'

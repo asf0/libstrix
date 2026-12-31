@@ -364,6 +364,55 @@ __global__ __launch_bounds__(kThreads) void fused_sigmoid_gate_mul_scalar_kernel
   }
 }
 
+constexpr float kInvSqrt128 = 0.08838834764831845f;
+
+// Fused sigmoid-gate multiply + 128-point Walsh-Hadamard transform in registers
+// (1 wave32 per 128-element chunk, 4 bf16 per lane, zero LDS).
+__global__ __launch_bounds__(8 * kWave) void fused_sigmoid_gate_mul_h128_kernel(
+    uint16_t* __restrict__ out, const uint16_t* __restrict__ x,
+    const uint16_t* __restrict__ gate, int64_t chunks) {
+  const int tid = threadIdx.x;
+  const int lane = tid % kWave;
+  const int wave = tid / kWave;
+  const int64_t cid = int64_t(blockIdx.x) * 8 + wave;
+  if (cid >= chunks) return;
+
+  const int64_t off = cid * kWave + lane;
+  const uint2 xw = reinterpret_cast<const uint2*>(x)[off];
+  const uint2 gw = reinterpret_cast<const uint2*>(gate)[off];
+  float v0 = __fmul_rn(bf16_lo(xw.x), triton_sigmoid(bf16_lo(gw.x)));
+  float v1 = __fmul_rn(bf16_hi(xw.x), triton_sigmoid(bf16_hi(gw.x)));
+  float v2 = __fmul_rn(bf16_lo(xw.y), triton_sigmoid(bf16_lo(gw.y)));
+  float v3 = __fmul_rn(bf16_hi(xw.y), triton_sigmoid(bf16_hi(gw.y)));
+
+  {
+    const float a0 = v0 + v1, a1 = v0 - v1;
+    const float a2 = v2 + v3, a3 = v2 - v3;
+    v0 = a0 + a2;
+    v2 = a0 - a2;
+    v1 = a1 + a3;
+    v3 = a1 - a3;
+  }
+#pragma unroll
+  for (int mask = 1; mask <= 16; mask <<= 1) {
+    const bool hi = (lane & mask) != 0;
+    const float p0 = xor_shuffle_f32(v0, mask);
+    const float p1 = xor_shuffle_f32(v1, mask);
+    const float p2 = xor_shuffle_f32(v2, mask);
+    const float p3 = xor_shuffle_f32(v3, mask);
+    v0 = hi ? (p0 - v0) : (v0 + p0);
+    v1 = hi ? (p1 - v1) : (v1 + p1);
+    v2 = hi ? (p2 - v2) : (v2 + p2);
+    v3 = hi ? (p3 - v3) : (v3 + p3);
+  }
+  v0 *= kInvSqrt128;
+  v1 *= kInvSqrt128;
+  v2 *= kInvSqrt128;
+  v3 *= kInvSqrt128;
+  reinterpret_cast<uint2*>(out)[off] =
+      make_uint2(pack_bf16x2(v0, v1), pack_bf16x2(v2, v3));
+}
+
 }  // namespace
 
 void fused_qk_rmsnorm_rope_gate_bf16(torch::Tensor& q_out, torch::Tensor& k_out,
@@ -469,7 +518,7 @@ void fused_qk_rmsnorm_rope_gate_bf16(torch::Tensor& q_out, torch::Tensor& k_out,
 }
 
 void fused_sigmoid_gate_mul_bf16(torch::Tensor& out, const torch::Tensor& x,
-                                 const torch::Tensor& gate) {
+                                 const torch::Tensor& gate, bool hadamard128) {
   TORCH_CHECK(x.is_cuda() && gate.is_cuda() && out.is_cuda() && x.device() == gate.device() &&
                   x.device() == out.device(),
               "fused_sigmoid_gate_mul_bf16: out, x, gate must be CUDA tensors on the same device");
@@ -489,6 +538,22 @@ void fused_sigmoid_gate_mul_bf16(torch::Tensor& out, const torch::Tensor& x,
   auto* op = reinterpret_cast<uint16_t*>(out.data_ptr());
   const auto* xp = reinterpret_cast<const uint16_t*>(x.data_ptr());
   const auto* gp = reinterpret_cast<const uint16_t*>(gate.data_ptr());
+
+  if (hadamard128) {
+    TORCH_CHECK(x.dim() >= 1 && x.size(-1) % 128 == 0,
+                "fused_sigmoid_gate_mul_bf16: hadamard128 requires last dim % 128 == 0");
+    TORCH_CHECK((reinterpret_cast<uintptr_t>(op) % 8 == 0) &&
+                    (reinterpret_cast<uintptr_t>(xp) % 8 == 0) &&
+                    (reinterpret_cast<uintptr_t>(gp) % 8 == 0),
+                "fused_sigmoid_gate_mul_bf16: hadamard128 requires 8-byte alignment");
+    const int64_t chunks = numel / 128;
+    const int64_t blocks = (chunks + 7) / 8;
+    TORCH_CHECK(blocks < (int64_t(1) << 31),
+                "fused_sigmoid_gate_mul_bf16: grid exceeds 2^31 - 1 blocks");
+    fused_sigmoid_gate_mul_h128_kernel<<<static_cast<uint32_t>(blocks), 8 * kWave, 0, stream>>>(
+        op, xp, gp, chunks);
+    return;
+  }
 
   const bool aligned16 = (reinterpret_cast<uintptr_t>(op) % 16 == 0) &&
                          (reinterpret_cast<uintptr_t>(xp) % 16 == 0) &&

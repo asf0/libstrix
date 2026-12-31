@@ -15,6 +15,7 @@ and lm_head untouched and keeping DFlash2 assistant speculation compatible).
 from __future__ import annotations
 
 import argparse
+import contextlib
 import gc
 import hashlib
 import json
@@ -68,7 +69,7 @@ class ShardedSafetensorsIndex:
     def _open(self, fname: str):
         h = self._handles.get(fname)
         if h is None:
-            if len(self._handles) >= 12:
+            if len(self._handles) >= 2:
                 self._handles.clear()
             h = safe_open(str(self.model_dir / fname), framework="pt", device="cpu")
             self._handles[fname] = h
@@ -113,6 +114,37 @@ def pack_u5_bits(q_u5: torch.Tensor) -> torch.Tensor:
     return torch.cat([lo, hi], dim=-1).reshape(N, (K // 8) * 5).contiguous()
 
 
+_W5_SHIFTS_CACHE: dict[torch.device, torch.Tensor] = {}
+_H128_F32_CACHE: dict[torch.device, torch.Tensor] = {}
+_INV_SQRT128 = 1.0 / math.sqrt(128.0)
+
+
+def _get_h128_f32(device: torch.device) -> torch.Tensor:
+    h = _H128_F32_CACHE.get(device)
+    if h is None:
+        h = torch.tensor([[1.0]], dtype=torch.float32)
+        for _ in range(7):
+            h = torch.cat([torch.cat([h, h], dim=1), torch.cat([h, -h], dim=1)], dim=0)
+        h = (h * _INV_SQRT128).to(device=device).contiguous()
+        _H128_F32_CACHE[device] = h
+    return h
+
+
+def hadamard128_pt(x: torch.Tensor) -> torch.Tensor:
+    """128-point orthogonal Sylvester Walsh-Hadamard transform along last dim.
+
+    Exact match to `torch.ops.strix.hadamard128` (`csrc/moe/hadamard128.hip`,
+    FP32 accumulation -> original dtype, cos=1.0): normalized by `1 / sqrt(128)`,
+    symmetric and self-inverse (`H^T = H`, `H^2 = I`).
+    """
+    orig_shape = x.shape
+    D = orig_shape[-1]
+    assert D % 128 == 0, f"hadamard128 requires last dim % 128 == 0, got {D}"
+    h = _get_h128_f32(x.device)
+    y = x.float().reshape(-1, 128) @ h
+    return y.to(x.dtype).reshape(orig_shape)
+
+
 def unpack_u5_bits(packed: torch.Tensor) -> torch.Tensor:
     N, B = packed.shape
     assert B % 5 == 0
@@ -120,12 +152,13 @@ def unpack_u5_bits(packed: torch.Tensor) -> torch.Tensor:
     blk = packed.view(N, G, 5)
     lo = blk[..., :4]
     hi = blk[..., 4]
-    u = torch.empty((N, G, 8), dtype=torch.uint8, device=packed.device)
-    u[..., 0::2] = lo & 0x0F
-    u[..., 1::2] = (lo >> 4) & 0x0F
-    for j in range(8):
-        u[..., j] |= ((hi >> j) & 1) << 4
-    return u.reshape(N, G * 8).contiguous()
+    shifts = _W5_SHIFTS_CACHE.get(packed.device)
+    if shifts is None:
+        shifts = torch.arange(8, dtype=torch.uint8, device=packed.device)
+        _W5_SHIFTS_CACHE[packed.device] = shifts
+    u_lo = torch.stack((lo & 0x0F, (lo >> 4) & 0x0F), dim=-1).reshape(N, G, 8)
+    u_hi = ((hi.unsqueeze(-1) >> shifts) & 1) << 4
+    return (u_lo | u_hi).reshape(N, G * 8).contiguous()
 
 
 def quantize_rtn_lut16_g32(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -319,9 +352,12 @@ def muse_layer_forward(
 class GSQLinear(nn.Module):
     """Block-wise GSQ linear for `lut16` or `w5` with STE + multiplicative scale param."""
 
-    def __init__(self, w_bf16: torch.Tensor, mode: str) -> None:
+    def __init__(self, w_bf16: torch.Tensor, mode: str, hadamard128: bool = False) -> None:
         super().__init__()
         self.mode = mode
+        self.hadamard128 = hadamard128
+        if hadamard128:
+            w_bf16 = hadamard128_pt(w_bf16.float()).to(torch.bfloat16).contiguous()
         N, K = w_bf16.shape
         self.N, self.K = N, K
         self.register_buffer("w_orig", w_bf16.detach().clone())
@@ -368,6 +404,8 @@ class GSQLinear(nn.Module):
         return (q_ste * s_ste.unsqueeze(-1)).view(self.N, self.K).to(torch.bfloat16)
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.hadamard128:
+            x = hadamard128_pt(x)
         return F.linear(x, self._quant_ste())
 
     @torch.no_grad()
@@ -461,6 +499,7 @@ def run_stage1_gsq(
     batch_size: int,
     gsq_steps: int,
     gsq_lr: float,
+    hadamard128: bool = False,
 ) -> list[dict]:
     from transformers import AutoTokenizer
 
@@ -564,7 +603,7 @@ def run_stage1_gsq(
             continue
 
         t0 = time.time()
-        mods = {k: GSQLinear(lw[k], mode=mode) for k in LINEAR_KEYS}
+        mods = {k: GSQLinear(lw[k], mode=mode, hadamard128=hadamard128) for k in LINEAR_KEYS}
 
         # Measure RTN block MSE
         def _eval_block_mse(use_rtn: bool = False) -> float:
@@ -578,7 +617,10 @@ def run_stage1_gsq(
                     if use_rtn:
                         dq_fn = dequant_lut16_g32 if mode == "lut16" else dequant_w5_g32
                         w_map = {k: dq_fn(mods[k].rtn_q, mods[k].rtn_s) for k in LINEAR_KEYS}
-                        fns = {k: (lambda x, w=w_map[k]: F.linear(x, w)) for k in LINEAR_KEYS}
+                        if hadamard128:
+                            fns = {k: (lambda x, w=w_map[k]: F.linear(hadamard128_pt(x), w)) for k in LINEAR_KEYS}
+                        else:
+                            fns = {k: (lambda x, w=w_map[k]: F.linear(x, w)) for k in LINEAR_KEYS}
                     else:
                         fns = {k: mods[k] for k in LINEAR_KEYS}
                     ob = muse_layer_forward(
@@ -654,7 +696,8 @@ def run_stage1_gsq(
                     lq, ls = mods[k].export_quant()
                 else:
                     lq, ls = mods[k].rtn_q, mods[k].rtn_s
-                w8q, w8s = quantize_rtn_w8_g32(lw[k])
+                w_for_w8 = hadamard128_pt(lw[k].float()).to(torch.bfloat16) if hadamard128 else lw[k]
+                w8q, w8s = quantize_rtn_w8_g32(w_for_w8)
                 low_pairs[k] = (lq, ls)
                 w8_pairs[k] = (w8q, w8s)
                 save_tensors[f"{k}.low_q"] = lq.cpu()
@@ -662,17 +705,22 @@ def run_stage1_gsq(
                 save_tensors[f"{k}.w8_q"] = w8q.cpu()
                 save_tensors[f"{k}.w8_s"] = w8s.cpu()
 
-            # Measure each linear's isolated block MSE gain when upgraded from low-bit -> W8
-            # (evaluated on 8 sequences for speed)
+            # Measure each linear's isolated variance-normalized block MSE gain when
+            # upgraded from low-bit -> W8 (evaluated on 8 sequences for speed).
             hb_s = hidden_cpu[: min(8, N)].to(dev)
             tb_s = target_out_cpu[: min(8, N)].to(dev)
+            tb_var = float(tb_s.float().var().clamp_min(1e-8).item())
             for k in LINEAR_KEYS:
                 w_low = dq_low(*low_pairs[k])
                 w_w8 = dequant_w8_g32(*w8_pairs[k])
 
                 def _run_one(k_sub: str, w_sub: torch.Tensor) -> float:
                     fns = {
-                        kk: (lambda x, w=(w_sub if kk == k_sub else lw[kk]): F.linear(x, w))
+                        kk: (
+                            (lambda x, w=w_sub: F.linear(hadamard128_pt(x) if hadamard128 else x, w))
+                            if kk == k_sub
+                            else (lambda x, w=lw[kk]: F.linear(x, w))
+                        )
                         for kk in LINEAR_KEYS
                     }
                     ob = muse_layer_forward(
@@ -705,7 +753,9 @@ def run_stage1_gsq(
                         "shape": [n_out, k_in],
                         "err_low": err_low,
                         "err_w8": err_w8,
+                        "tb_var": tb_var,
                         "gain": max(0.0, err_low - err_w8),
+                        "rel_gain": max(0.0, (err_low - err_w8) / tb_var),
                         "extra_bytes": w8_bytes - low_bytes,
                         "low_bytes": low_bytes,
                         "w8_bytes": w8_bytes,
@@ -737,14 +787,19 @@ def run_stage1_gsq(
 
 
 def select_rco_allocation(sens_records: list[dict], w8_budget_frac: float) -> set[str]:
-    """Greedy gain-per-byte knapsack selecting top `w8_budget_frac` of total extra bytes for W8."""
+    """Greedy variance-normalized gain-per-byte knapsack selecting top `w8_budget_frac` of extra bytes for W8."""
     total_extra = sum(r["extra_bytes"] for r in sens_records)
     budget = int(total_extra * w8_budget_frac)
-    ranked = sorted(sens_records, key=lambda r: r["gain"] / max(1, r["extra_bytes"]), reverse=True)
+    ranked = sorted(
+        sens_records,
+        key=lambda r: r.get("rel_gain", r["gain"]) / max(1, r["extra_bytes"]),
+        reverse=True,
+    )
     chosen: set[str] = set()
     used = 0
     for r in ranked:
-        if used + r["extra_bytes"] <= budget and r["gain"] > 0:
+        g = r.get("rel_gain", r["gain"])
+        if used + r["extra_bytes"] <= budget and g > 0:
             chosen.add(r["vllm_prefix"])
             used += r["extra_bytes"]
     return chosen
@@ -753,9 +808,10 @@ def select_rco_allocation(sens_records: list[dict], w8_budget_frac: float) -> se
 class FrozenScaleLinear(nn.Module):
     """Frozen quantized codes (`lut16g32`, `w5g32`, `w8g32`) with trainable multiplicative scales."""
 
-    def __init__(self, fmt: str, w_q: torch.Tensor, s_bf16: torch.Tensor) -> None:
+    def __init__(self, fmt: str, w_q: torch.Tensor, s_bf16: torch.Tensor, hadamard128: bool = False) -> None:
         super().__init__()
         self.fmt = fmt
+        self.hadamard128 = hadamard128
         self.register_buffer("w_q", w_q)
         self.register_buffer("s_init", s_bf16.to(torch.bfloat16))
         self.s_delta = nn.Parameter(torch.zeros(s_bf16.shape, dtype=torch.float32, device=w_q.device))
@@ -780,6 +836,8 @@ class FrozenScaleLinear(nn.Module):
         )
 
     def forward(self, x: torch.Tensor) -> torch.Tensor:
+        if self.hadamard128:
+            x = hadamard128_pt(x)
         return F.linear(x, self._dequant())
 
     @torch.no_grad()
@@ -803,21 +861,43 @@ class QuantizedMuseLayer(nn.Module):
         self.post_ffn_norm = nn.Parameter(norms["post_feedforward_layernorm"].float())
 
     def forward(self, h: torch.Tensor, positions: torch.Tensor) -> torch.Tensor:
-        return muse_layer_forward(
-            h,
-            positions,
-            self.cfg,
-            self.layer_idx,
-            self.qkv_proj,
-            self.output_gate_proj,
-            self.o_proj,
-            self.gate_up_proj,
-            self.down_proj,
-            self.in_norm.to(torch.bfloat16),
-            self.post_attn_norm.to(torch.bfloat16),
-            self.pre_ffn_norm.to(torch.bfloat16),
-            self.post_ffn_norm.to(torch.bfloat16),
-        )
+        dev_ctx = torch.cuda.device(h.device) if h.device.type == "cuda" else contextlib.nullcontext()
+        with dev_ctx:
+            return muse_layer_forward(
+                h,
+                positions,
+                self.cfg,
+                self.layer_idx,
+                self.qkv_proj,
+                self.output_gate_proj,
+                self.o_proj,
+                self.gate_up_proj,
+                self.down_proj,
+                self.in_norm.to(torch.bfloat16),
+                self.post_attn_norm.to(torch.bfloat16),
+                self.pre_ffn_norm.to(torch.bfloat16),
+                self.post_ffn_norm.to(torch.bfloat16),
+            )
+
+
+def _clip_grad_norm_multi_device(params: list[nn.Parameter], max_norm: float) -> None:
+    by_dev: dict[torch.device, list[torch.Tensor]] = {}
+    for p in params:
+        if p.grad is not None:
+            by_dev.setdefault(p.grad.device, []).append(p.grad)
+    if not by_dev:
+        return
+    total_sq = 0.0
+    for dev, grads in by_dev.items():
+        with torch.cuda.device(dev):
+            norms = torch._foreach_norm(grads)
+            total_sq += float(torch.stack(norms).square().sum().item())
+    total_norm = math.sqrt(total_sq)
+    if total_norm > max_norm and total_norm > 0.0:
+        coef = max_norm / (total_norm + 1e-6)
+        for dev, grads in by_dev.items():
+            with torch.cuda.device(dev):
+                torch._foreach_mul_(grads, coef)
 
 
 def run_kl_qad_and_export(
@@ -833,6 +913,9 @@ def run_kl_qad_and_export(
     kl_lr: float,
     seq_len: int,
     teacher_cache: Path | None = None,
+    stage3_multi_gpu: str = "auto",
+    kl_batch_size: int = 4,
+    hadamard128: bool = False,
 ) -> None:
     from torch.utils.checkpoint import checkpoint
     from transformers import AutoTokenizer
@@ -876,7 +959,10 @@ def run_kl_qad_and_export(
                 out_tensors[f"{vp}.weight"] = w_q.contiguous()
                 out_tensors[f"{vp}.weight_scale"] = w_s.to(torch.bfloat16).contiguous()
                 k_in = int(w_s.shape[1]) * 32
-                manifest[vp] = {"format": fmt, "group_size": 32, "shape": [int(w_q.shape[0]), k_in]}
+                entry = {"format": fmt, "group_size": 32, "shape": [int(w_q.shape[0]), k_in]}
+                if hadamard128:
+                    entry["hadamard128"] = True
+                manifest[vp] = entry
 
             for nk, attr in [
                 ("input_layernorm", "in_norm"),
@@ -910,6 +996,7 @@ def run_kl_qad_and_export(
                 "model_family": "muse_glimmer",
                 "base_model": str(model_dir.name),
                 "mode": mode,
+                "hadamard128": "1" if hadamard128 else "0",
                 "manifest": json.dumps(manifest),
             },
         )
@@ -996,21 +1083,37 @@ def run_kl_qad_and_export(
         torch.save({"seqs": seqs, "top_ids": top_ids, "top_lp": top_lp}, teacher_pt)
         _log(f"cached teacher logits in {time.time() - t0:.0f}s")
 
-    # Load full 52-layer quantized student on GPU (~18 GiB VRAM!)
-    _log(f"loading 52-layer quantized student ({low_fmt}+w8g32) on GPU for Scale+Norm KL-QAD...")
+    # Load full 52-layer quantized student (1-GPU or balanced 2-GPU pipeline split)
+    n_gpus = torch.cuda.device_count()
+    use_multi = (stage3_multi_gpu == "on") or (stage3_multi_gpu == "auto" and n_gpus >= 2)
+    if use_multi and n_gpus < 2:
+        use_multi = False
+    dev0 = torch.device("cuda:0")
+    dev1 = torch.device("cuda:1") if use_multi else dev0
+    split_idx = (n_layers // 2) if use_multi else n_layers
+
+    split_desc = f"2-GPU (L0..{split_idx-1}->cuda:0, L{split_idx}..{n_layers-1}+head->cuda:1)" if use_multi else "1-GPU (cuda:0)"
+    _log(f"loading 52-layer quantized student ({low_fmt}+w8g32) for Scale+Norm KL-QAD ({split_desc}, B={kl_batch_size})...")
     layers = nn.ModuleList()
+    layer_devs: list[torch.device] = []
     for l in range(n_layers):
+        ldev = dev0 if l < split_idx else dev1
+        layer_devs.append(ldev)
         bt = load_file(str(work_dir / f"block_{l:02d}.safetensors"), device="cpu")
         lp = f"model.language_model.layers.{l}"
         lins = {}
         for k in LINEAR_KEYS:
             vp = f"model.layers.{l}.{k}"
             if vp in w8_chosen:
-                lins[k] = FrozenScaleLinear("w8g32", bt[f"{k}.w8_q"].to(dev), bt[f"{k}.w8_s"].to(dev))
+                lins[k] = FrozenScaleLinear(
+                    "w8g32", bt[f"{k}.w8_q"].to(ldev), bt[f"{k}.w8_s"].to(ldev), hadamard128=hadamard128
+                )
             else:
-                lins[k] = FrozenScaleLinear(low_fmt, bt[f"{k}.low_q"].to(dev), bt[f"{k}.low_s"].to(dev))
+                lins[k] = FrozenScaleLinear(
+                    low_fmt, bt[f"{k}.low_q"].to(ldev), bt[f"{k}.low_s"].to(ldev), hadamard128=hadamard128
+                )
         norms = {
-            nk: idx.get_bf16(f"{lp}.{nk}.weight", dev)
+            nk: idx.get_bf16(f"{lp}.{nk}.weight", ldev)
             for nk in (
                 "input_layernorm",
                 "post_attention_layernorm",
@@ -1021,42 +1124,74 @@ def run_kl_qad_and_export(
         layers.append(QuantizedMuseLayer(l, cfg, lins, norms))
 
     embed_w_cpu = idx.get_bf16("model.language_model.embed_tokens.weight", "cpu")
-    lm_head_w = idx.get_bf16("lm_head.weight", dev)
-    final_norm_p = nn.Parameter(idx.get_bf16("model.language_model.norm.weight", dev).float())
-    positions = torch.arange(seq_len, device=dev, dtype=torch.long)
+    lm_head_w = idx.get_bf16("lm_head.weight", dev1)
+    final_norm_p = nn.Parameter(idx.get_bf16("model.language_model.norm.weight", dev1).float())
+    pos0 = torch.arange(seq_len, device=dev0, dtype=torch.long)
+    pos1 = torch.arange(seq_len, device=dev1, dtype=torch.long)
 
     trainable = list(layers.parameters()) + [final_norm_p]
+    if use_multi:
+        vstr = f"cuda:0={torch.cuda.memory_allocated(dev0)/1024**3:.1f} GiB, cuda:1={torch.cuda.memory_allocated(dev1)/1024**3:.1f} GiB"
+    else:
+        vstr = f"cuda:0={torch.cuda.memory_allocated(dev0)/1024**3:.1f} GiB"
     _log(
-        f"student loaded: {torch.cuda.memory_allocated() / 1024**3:.1f} GiB VRAM, "
+        f"student loaded: {vstr}, "
         f"{sum(p.numel() for p in trainable) / 1e6:.2f}M trainable scale+norm params"
     )
 
+    def _kl_chunk(h_c: torch.Tensor, ids_c: torch.Tensor, p_log_c: torch.Tensor) -> torch.Tensor:
+        logits = F.linear(h_c, lm_head_w).float() * out_mult
+        logits = softcap * torch.tanh(logits / softcap)
+        lse = torch.logsumexp(logits, dim=-1, keepdim=True)
+        q_log = logits.gather(-1, ids_c) - lse
+        p_top = p_log_c.exp()
+        p_sum = p_top.sum(dim=-1).clamp(max=1.0)
+        p_tail = (1.0 - p_sum).clamp(min=1e-7)
+        q_top_p = q_log.exp().sum(dim=-1).clamp(max=1.0 - 1e-7)
+        log_q_tail = torch.log((1.0 - q_top_p).clamp(min=1e-7))
+        kl_top = (p_top * (p_log_c - q_log)).sum(dim=-1)
+        kl_tail = torch.where(p_tail > 1e-6, p_tail * (p_tail.log() - log_q_tail), torch.zeros_like(p_tail))
+        return (kl_top + kl_tail).mean()
+
     def _student_kl(seq_batch_cpu: torch.Tensor, ids_batch: torch.Tensor, lp_batch: torch.Tensor, grad: bool):
-        emb = F.embedding(seq_batch_cpu[:, :seq_len].long(), embed_w_cpu).to(dev, non_blocking=True)
+        emb = F.embedding(seq_batch_cpu[:, :seq_len].long(), embed_w_cpu).to(dev0, non_blocking=True)
         h = rms_norm_weightless(emb, eps)
-        for layer in layers:
+        for layer, ldev in zip(layers, layer_devs):
+            if h.device != ldev:
+                h = h.to(ldev)
+            pos_d = pos0 if ldev == dev0 else pos1
             if grad:
-                h = checkpoint(layer, h, positions, use_reentrant=False)
+                h = checkpoint(layer, h, pos_d, use_reentrant=False)
             else:
-                h = layer(h, positions)
+                h = layer(h, pos_d)
+        if h.device != dev1:
+            h = h.to(dev1)
         h = rms_norm_weighted(h, final_norm_p.to(torch.bfloat16), eps)
-        # Chunk lm_head along sequence (512 tok) so logits peak stays <0.5 GiB on 40 GB GPUs.
         kl_sum = None
         top1_sum = 0.0
         n_chunks = 0
-        chunk_sz = 512
+        chunk_sz = 256
         for t0 in range(0, seq_len, chunk_sz):
             t1 = min(seq_len, t0 + chunk_sz)
-            logits = F.linear(h[:, t0:t1], lm_head_w).float() * out_mult
-            logits = softcap * torch.tanh(logits / softcap)
-            lse = torch.logsumexp(logits, dim=-1, keepdim=True)
             ids_c = ids_batch[:, t0:t1].long()
-            q_log = logits.gather(-1, ids_c) - lse
-            p_log = lp_batch[:, t0:t1].float()
-            p = torch.softmax(p_log, dim=-1)
-            kl_c = (p * (p_log - q_log)).sum(dim=-1).mean()
+            p_log_c = lp_batch[:, t0:t1].float()
+            if grad:
+                kl_c = checkpoint(_kl_chunk, h[:, t0:t1], ids_c, p_log_c, use_reentrant=False)
+            else:
+                logits = F.linear(h[:, t0:t1], lm_head_w).float() * out_mult
+                logits = softcap * torch.tanh(logits / softcap)
+                lse = torch.logsumexp(logits, dim=-1, keepdim=True)
+                q_log = logits.gather(-1, ids_c) - lse
+                p_top = p_log_c.exp()
+                p_sum = p_top.sum(dim=-1).clamp(max=1.0)
+                p_tail = (1.0 - p_sum).clamp(min=1e-7)
+                q_top_p = q_log.exp().sum(dim=-1).clamp(max=1.0 - 1e-7)
+                log_q_tail = torch.log((1.0 - q_top_p).clamp(min=1e-7))
+                kl_top = (p_top * (p_log_c - q_log)).sum(dim=-1)
+                kl_tail = torch.where(p_tail > 1e-6, p_tail * (p_tail.log() - log_q_tail), torch.zeros_like(p_tail))
+                kl_c = (kl_top + kl_tail).mean()
+                top1_sum += (logits.argmax(dim=-1) == ids_c[..., 0]).float().mean().item()
             kl_sum = kl_c if kl_sum is None else (kl_sum + kl_c)
-            top1_sum += (logits.argmax(dim=-1) == ids_c[..., 0]).float().mean().item()
             n_chunks += 1
         return kl_sum / n_chunks, top1_sum / n_chunks
 
@@ -1064,49 +1199,144 @@ def run_kl_qad_and_export(
     def _eval_val() -> tuple[float, float]:
         kls, t1s = [], []
         for i in range(kl_n_seqs, n_total):
-            kl, t1 = _student_kl(seqs[i : i + 1], top_ids[i : i + 1].to(dev), top_lp[i : i + 1].to(dev), grad=False)
+            kl, t1 = _student_kl(seqs[i : i + 1], top_ids[i : i + 1].to(dev1), top_lp[i : i + 1].to(dev1), grad=False)
             kls.append(kl.item())
             t1s.append(t1)
         return sum(kls) / len(kls), sum(t1s) / len(t1s)
 
     best_kl, pre_t1 = _eval_val()
-    _log(f"pre-KL-QAD val: top64_kl={best_kl:.5f}, top1={pre_t1*100:.2f}%")
+    _log(f"pre-KL-QAD val: top64_tail_kl={best_kl:.5f}, top1={pre_t1*100:.2f}%")
     best_snap = {i: p.detach().cpu().clone() for i, p in enumerate(trainable)}
 
-    opt = torch.optim.AdamW(trainable, lr=kl_lr, weight_decay=0.0, foreach=False)
+    opt = torch.optim.AdamW(trainable, lr=kl_lr, weight_decay=0.0, foreach=True)
     sched = torch.optim.lr_scheduler.CosineAnnealingLR(opt, T_max=kl_steps, eta_min=kl_lr * 0.1)
-    grad_accum = 8
+    grad_accum = max(1, 8 // max(1, kl_batch_size))
+    use_1f1b = use_multi and grad_accum > 1
 
-    for step in range(1, kl_steps + 1):
-        opt.zero_grad(set_to_none=True)
-        tr_kl = 0.0
-        for _ in range(grad_accum):
-            si = int(torch.randint(0, kl_n_seqs, (1,)).item())
-            kl, _ = _student_kl(
-                seqs[si : si + 1],
-                top_ids[si : si + 1].to(dev),
-                top_lp[si : si + 1].to(dev),
-                grad=True,
-            )
-            (kl / grad_accum).backward()
-            tr_kl += kl.item() / grad_accum
-        torch.nn.utils.clip_grad_norm_(trainable, 1.0, foreach=False)
-        opt.step()
-        sched.step()
+    def _run_stage0(seq_batch_cpu: torch.Tensor) -> torch.Tensor:
+        with torch.cuda.device(dev0):
+            with torch.no_grad():
+                emb = F.embedding(seq_batch_cpu[:, :seq_len].long(), embed_w_cpu).to(dev0, non_blocking=True)
+                h = rms_norm_weightless(emb, eps)
+            h.requires_grad_(True)
+            for layer in layers[:split_idx]:
+                h = checkpoint(layer, h, pos0, use_reentrant=False)
+            return h
 
-        if step % 20 == 0 or step == kl_steps:
-            val_kl, val_t1 = _eval_val()
-            mark = ""
-            if val_kl < best_kl:
-                best_kl = val_kl
-                best_snap = {i: p.detach().cpu().clone() for i, p in enumerate(trainable)}
-                mark = " *BEST*"
-            _log(f"KL-QAD step {step}/{kl_steps}: train_kl={tr_kl:.5f}, val_kl={val_kl:.5f}, val_top1={val_t1*100:.2f}%{mark}")
+    def _run_stage1_fwd_bwd(
+        h1_in: torch.Tensor, ids_batch_cpu: torch.Tensor, lp_batch_cpu: torch.Tensor
+    ) -> tuple[float, torch.Tensor]:
+        with torch.cuda.device(dev1):
+            ids_b = ids_batch_cpu.to(dev1)
+            lp_b = lp_batch_cpu.to(dev1)
+            h = h1_in
+            for layer in layers[split_idx:]:
+                h = checkpoint(layer, h, pos1, use_reentrant=False)
+            h = rms_norm_weighted(h, final_norm_p.to(torch.bfloat16), eps)
+            kl_sum = None
+            n_chunks = 0
+            chunk_sz = 256
+            for t0 in range(0, seq_len, chunk_sz):
+                t1 = min(seq_len, t0 + chunk_sz)
+                kl_c = checkpoint(
+                    _kl_chunk,
+                    h[:, t0:t1],
+                    ids_b[:, t0:t1].long(),
+                    lp_b[:, t0:t1].float(),
+                    use_reentrant=False,
+                )
+                kl_sum = kl_c if kl_sum is None else (kl_sum + kl_c)
+                n_chunks += 1
+            loss = (kl_sum / n_chunks) / grad_accum
+            loss.backward()
+            return float(loss.item()), h1_in.grad.detach().to(dev0)
+
+    def _run_stage0_wave(
+        p_h0: torch.Tensor | None,
+        p_g0: torch.Tensor | None,
+        next_seqs: torch.Tensor | None,
+    ) -> torch.Tensor | None:
+        with torch.cuda.device(dev0):
+            if p_h0 is not None:
+                p_h0.backward(p_g0)
+                del p_h0, p_g0
+            if next_seqs is not None:
+                return _run_stage0(next_seqs)
+            return None
+
+    from concurrent.futures import ThreadPoolExecutor
+
+    pool = ThreadPoolExecutor(max_workers=2) if use_1f1b else None
+    t_kl0 = time.time()
+    try:
+        for step in range(1, kl_steps + 1):
+            opt.zero_grad(set_to_none=True)
+            tr_kl = 0.0
+            if use_1f1b:
+                assert pool is not None
+                mb_batches = []
+                for _ in range(grad_accum):
+                    idxs = torch.randint(0, kl_n_seqs, (kl_batch_size,))
+                    mb_batches.append((seqs[idxs], top_ids[idxs], top_lp[idxs]))
+
+                h0_curr = _run_stage0(mb_batches[0][0])
+                h1_curr = h0_curr.detach().to(dev1).requires_grad_(True)
+                prev_h0: torch.Tensor | None = None
+                prev_g0: torch.Tensor | None = None
+
+                for m in range(grad_accum):
+                    fut1 = pool.submit(_run_stage1_fwd_bwd, h1_curr, mb_batches[m][1], mb_batches[m][2])
+                    next_seqs = mb_batches[m + 1][0] if m + 1 < grad_accum else None
+                    fut0 = pool.submit(_run_stage0_wave, prev_h0, prev_g0, next_seqs)
+                    prev_h0 = None
+                    prev_g0 = None
+
+                    kl_m, g0_curr = fut1.result()
+                    h0_next = fut0.result()
+                    tr_kl += kl_m
+
+                    prev_h0 = h0_curr
+                    prev_g0 = g0_curr
+                    h0_curr = h0_next
+                    h1_curr = h0_curr.detach().to(dev1).requires_grad_(True) if h0_curr is not None else None
+
+                if prev_h0 is not None:
+                    with torch.cuda.device(dev0):
+                        prev_h0.backward(prev_g0)
+                    prev_h0 = None
+                    prev_g0 = None
+            else:
+                for _ in range(grad_accum):
+                    idxs = torch.randint(0, kl_n_seqs, (kl_batch_size,))
+                    kl, _ = _student_kl(
+                        seqs[idxs],
+                        top_ids[idxs].to(dev1),
+                        top_lp[idxs].to(dev1),
+                        grad=True,
+                    )
+                    (kl / grad_accum).backward()
+                    tr_kl += kl.item() / grad_accum
+            _clip_grad_norm_multi_device(trainable, 1.0)
+            opt.step()
+            sched.step()
+
+            if step % 20 == 0 or step == kl_steps:
+                val_kl, val_t1 = _eval_val()
+                mark = ""
+                if val_kl < best_kl:
+                    best_kl = val_kl
+                    best_snap = {i: p.detach().cpu().clone() for i, p in enumerate(trainable)}
+                    mark = " *BEST*"
+                sps = (time.time() - t_kl0) / step
+                _log(f"KL-QAD step {step}/{kl_steps} ({sps:.1f}s/step): train_kl={tr_kl:.5f}, val_kl={val_kl:.5f}, val_top1={val_t1*100:.2f}%{mark}")
+    finally:
+        if pool is not None:
+            pool.shutdown(wait=True)
 
     # Restore best checkpoint before export
     with torch.no_grad():
         for i, p in enumerate(trainable):
-            p.copy_(best_snap[i].to(dev))
+            p.copy_(best_snap[i].to(p.device))
 
     _export(layers, final_norm_p)
     idx.close()
@@ -1126,9 +1356,16 @@ def main() -> None:
     p.add_argument("--w8-budget-frac", type=float, default=0.15)
     p.add_argument("--skip-kl", action="store_true")
     p.add_argument("--kl-n-seqs", type=int, default=256)
-    p.add_argument("--kl-steps", type=int, default=120)
+    p.add_argument("--kl-steps", type=int, default=160)
     p.add_argument("--kl-lr", type=float, default=1e-4)
+    p.add_argument("--kl-batch-size", type=int, default=4)
+    p.add_argument("--stage3-multi-gpu", choices=("auto", "on", "off"), default="auto")
     p.add_argument("--teacher-cache", default=None, help="Shared teacher top-64 cache .pt path")
+    p.add_argument(
+        "--hadamard128",
+        action="store_true",
+        help="Apply 128-point orthogonal Walsh-Hadamard rotation to weights/inputs (matches torch.ops.strix.hadamard128)",
+    )
     args = p.parse_args()
 
     model_dir = Path(args.model)
@@ -1137,7 +1374,10 @@ def main() -> None:
     cfg = json.loads((model_dir / "config.json").read_text())["text_config"]
 
     props = torch.cuda.get_device_properties(0)
-    _log(f"GPU: {props.name} ({props.total_memory / 1024**3:.1f} GiB), 52 layers, mode={args.mode}")
+    _log(
+        f"GPU: {props.name} ({props.total_memory / 1024**3:.1f} GiB), 52 layers, "
+        f"mode={args.mode}, hadamard128={args.hadamard128}"
+    )
 
     sens = run_stage1_gsq(
         model_dir=model_dir,
@@ -1149,6 +1389,7 @@ def main() -> None:
         batch_size=args.batch_size,
         gsq_steps=args.gsq_steps,
         gsq_lr=args.gsq_lr,
+        hadamard128=args.hadamard128,
     )
     w8_chosen = select_rco_allocation(sens, args.w8_budget_frac)
     _log(f"RCO allocation (budget={args.w8_budget_frac}): {len(w8_chosen)} w8g32, {len(sens) - len(w8_chosen)} {args.mode}")
@@ -1166,6 +1407,9 @@ def main() -> None:
         kl_lr=args.kl_lr,
         seq_len=args.seq_len,
         teacher_cache=Path(args.teacher_cache) if args.teacher_cache else None,
+        stage3_multi_gpu=args.stage3_multi_gpu,
+        kl_batch_size=args.kl_batch_size,
+        hadamard128=args.hadamard128,
     )
 
 

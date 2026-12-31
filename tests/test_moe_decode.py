@@ -401,7 +401,7 @@ def test_rejects_what_it_cannot_take():
     x = torch.zeros(1, 512, device="cuda", dtype=torch.bfloat16)
     out = torch.empty(2, 128, device="cuda", dtype=torch.bfloat16)
     with pytest.raises(RuntimeError, match="mode must be"):
-        torch.ops.strix.moe_decode(out, x, w, s, ids, None, 2, "bf16", "silu")
+        torch.ops.strix.moe_decode(out, x, w, s, ids, None, 2, "not-a-mode", "silu")
     with pytest.raises(RuntimeError, match="needs w_scale"):
         torch.ops.strix.moe_decode(out, x, w, None, ids, None, 2, "fp8_raw", "silu")
     ids17 = routes(17, 4, 2)

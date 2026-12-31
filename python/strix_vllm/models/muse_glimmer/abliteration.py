@@ -159,9 +159,18 @@ def register() -> None:
     if spec is None or not spec.active_alphas:
         return
 
-    try:
-        from vllm.model_executor.models import muse_glimmer as mg_mod
-    except ImportError:
+    mg_mod = None
+    for _mod in (
+        "vllm.models.muse_glimmer.common.model",
+        "vllm.model_executor.models.muse_glimmer",
+    ):
+        try:
+            mg_mod = __import__(_mod, fromlist=["MuseGlimmerModel"])
+            if hasattr(mg_mod, "MuseGlimmerModel"):
+                break
+        except ImportError:
+            continue
+    if mg_mod is None:
         return
 
     patched = False

@@ -971,38 +971,40 @@ void launch_gemm_sized(const signed char* A, const unsigned char* B,
                        const int k_split, const int t16, const int B_row_stride,
                        const int sw_nstride, const int sw_gstride,
                        hipStream_t st, const int cfg) {
-  if (cfg >= 0) {
-    switch (cfg) {
-      case 0: STRIX_W8A8_TILE(8, 1, 8, 0); return;  // production, M > 32
-      case 1: STRIX_W8A8_TILE(4, 2, 4, 0); return;  // BM 64, BN 128, 48 KB LDS
-      case 2: STRIX_W8A8_TILE(4, 1, 8, 0); return;  // BM 64, BN 128 (g32 shape)
-      case 3: STRIX_W8A8_TILE(2, 2, 4, 0); return;  // BM 32, BN 128
-      case 4: STRIX_W8A8_TILE(2, 1, 8, 0); return;  // production, M <= 32
-      case 5: STRIX_W8A8_TILE(8, 1, 8, 8); return;  // + 8 x n grouped raster
-      case 6: STRIX_W8A8_TILE(8, 1, 8, 4); return;  // + 4 x n grouped raster
-      case 7: STRIX_W8A8_TILE(4, 2, 4, 8); return;  // smaller tile, swizzled
-      // Decode tiles: 16 accumulator VGPRs instead of 128, so far more CTAs
-      // fit per WGP and the weight stream has more loads in flight (batch
-      // 16..64 runs at 153 GB/s of the 213 GB/s peak).
-      case 8: STRIX_W8A8_TILE(1, 1, 8, 0); return;   // BM 16, BN 128, 36 KB
-      case 9: STRIX_W8A8_TILE(1, 1, 4, 0); return;   // BM 16, BN 64, 20 KB
-      case 10: STRIX_W8A8_TILE(2, 1, 4, 0); return;  // BM 32, BN 64, 24 KB
-      // One m-block for a batch of 33..64: two m-blocks read the whole weight
-      // matrix twice, which is what halves the rate at those batches.
-      case 11: STRIX_W8A8_TILE(4, 1, 8, 0); return;  // BM 64, BN 128, 48 KB
-      // The same decode tiles with the rotated K start (STAGGER): 12 and 15
-      // are the production shape at M 33..64 with and without the grouped
-      // raster (identical at decode, where there is one m-block).
-      case 12: STRIX_W8A8_TILE_S(4, 1, 8, 0); return;  // BM 64, K staggered
-      case 13: STRIX_W8A8_TILE_S(2, 1, 8, 0); return;  // BM 32, K staggered
-      case 14: STRIX_W8A8_TILE_S(1, 1, 8, 0); return;  // BM 16, K staggered
-      case 15: STRIX_W8A8_TILE_S(4, 1, 8, 8); return;  // BM 64, swizzled + staggered
-      case 16: STRIX_W8A8_TILE_S(8, 1, 8, 8); return;  // prefill tile, staggered
-      // The prefill tile as a 2 x 4 / 4 x 2 wave grid (same 128 x 128 block,
-      // same accumulators): 6 fragment loads per 8 WMMAs instead of 9.
-      case 17: STRIX_W8A8_TILE_G(4, 2, 8, 8, 2); return;
-      case 18: STRIX_W8A8_TILE_G(2, 4, 8, 8, 4); return;
-      default: break;
+  if constexpr (!W4) {
+    if (cfg >= 0) {
+      switch (cfg) {
+        case 0: STRIX_W8A8_TILE(8, 1, 8, 0); return;  // production, M > 32
+        case 1: STRIX_W8A8_TILE(4, 2, 4, 0); return;  // BM 64, BN 128, 48 KB LDS
+        case 2: STRIX_W8A8_TILE(4, 1, 8, 0); return;  // BM 64, BN 128 (g32 shape)
+        case 3: STRIX_W8A8_TILE(2, 2, 4, 0); return;  // BM 32, BN 128
+        case 4: STRIX_W8A8_TILE(2, 1, 8, 0); return;  // production, M <= 32
+        case 5: STRIX_W8A8_TILE(8, 1, 8, 8); return;  // + 8 x n grouped raster
+        case 6: STRIX_W8A8_TILE(8, 1, 8, 4); return;  // + 4 x n grouped raster
+        case 7: STRIX_W8A8_TILE(4, 2, 4, 8); return;  // smaller tile, swizzled
+        // Decode tiles: 16 accumulator VGPRs instead of 128, so far more CTAs
+        // fit per WGP and the weight stream has more loads in flight (batch
+        // 16..64 runs at 153 GB/s of the 213 GB/s peak).
+        case 8: STRIX_W8A8_TILE(1, 1, 8, 0); return;   // BM 16, BN 128, 36 KB
+        case 9: STRIX_W8A8_TILE(1, 1, 4, 0); return;   // BM 16, BN 64, 20 KB
+        case 10: STRIX_W8A8_TILE(2, 1, 4, 0); return;  // BM 32, BN 64, 24 KB
+        // One m-block for a batch of 33..64: two m-blocks read the whole weight
+        // matrix twice, which is what halves the rate at those batches.
+        case 11: STRIX_W8A8_TILE(4, 1, 8, 0); return;  // BM 64, BN 128, 48 KB
+        // The same decode tiles with the rotated K start (STAGGER): 12 and 15
+        // are the production shape at M 33..64 with and without the grouped
+        // raster (identical at decode, where there is one m-block).
+        case 12: STRIX_W8A8_TILE_S(4, 1, 8, 0); return;  // BM 64, K staggered
+        case 13: STRIX_W8A8_TILE_S(2, 1, 8, 0); return;  // BM 32, K staggered
+        case 14: STRIX_W8A8_TILE_S(1, 1, 8, 0); return;  // BM 16, K staggered
+        case 15: STRIX_W8A8_TILE_S(4, 1, 8, 8); return;  // BM 64, swizzled + staggered
+        case 16: STRIX_W8A8_TILE_S(8, 1, 8, 8); return;  // prefill tile, staggered
+        // The prefill tile as a 2 x 4 / 4 x 2 wave grid (same 128 x 128 block,
+        // same accumulators): 6 fragment loads per 8 WMMAs instead of 9.
+        case 17: STRIX_W8A8_TILE_G(4, 2, 8, 8, 2); return;
+        case 18: STRIX_W8A8_TILE_G(2, 4, 8, 8, 4); return;
+        default: break;
+      }
     }
   }
   // No STAGGER: the caller's 128 B row pad already breaks the pitch aliasing

@@ -1,0 +1,31 @@
+# Agent-Venus-35BA3B GSQ-W4A16 (Universal stock-vLLM v4.5: compressed-tensors
+# pack-quantized W4A16-g32 routed experts with intra-actorder + CD-3 + SwiGLU
+# w-balance, 100% W8A16-g128 dense text backbone, 3L W8-MoE, FP8 PLE n-gram
+# table, native MTP-1 preserved; 43.4 GiB).
+#
+#   docker compose -f agent-venus-35b-gsq.yaml up -d
+#
+# Overrides go in .env (see .env.example) or the shell.
+services:
+  agent-venus-35b-gsq:
+    extends:
+      file: common.yaml
+      service: strix
+    environment:
+      MTP: ${MTP:-1}
+      STRIX_LM_HEAD_W8: ${STRIX_LM_HEAD_W8:-w4rescore}
+      STRIX_QWEN4_MTP_OVERLAY: ${STRIX_QWEN4_MTP_OVERLAY:-}
+    command:
+      - /models/Agent-Venus-35BA3B-GSQ-W4A16
+      - --trust-remote-code
+      - --mm-encoder-attn-backend=TRITON_ATTN
+      - '--engram-config={"disk_offload": false, "cpu_offload": false}'
+      - --kv-cache-dtype=${KV_CACHE_DTYPE:-fp8}
+      - --gpu-memory-utilization=${GPU_UTIL:-0.80}
+      - --max-model-len=${MAX_MODEL_LEN:-131072}
+      - --max-num-batched-tokens=${MAX_BATCHED_TOKENS:-16384}
+      - --max-num-seqs=${MAX_NUM_SEQS:-8}
+      - --enable-auto-tool-choice
+      - --tool-call-parser=qwen4
+      - --reasoning-parser=qwen4
+      - '--override-generation-config={"temperature": 1.0, "top_p": 0.95, "top_k": 20}'

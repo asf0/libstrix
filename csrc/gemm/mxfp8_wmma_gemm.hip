@@ -466,8 +466,8 @@ torch::Tensor mxfp8_wmma_gemm(const torch::Tensor& x, const torch::Tensor& w,
   return mxfp8_gemm_impl(x, w, scales, bias, -1);
 }
 
-// Bench-only: the same GEMM on one of the fixed tile configs in
-// bench/kernels/mxfp8_gemm.py instead of the tile-by-batch choice.
+// Test/bench-only: the same GEMM on an explicit tile config (cfg) instead of
+// the default tile-by-batch choice (tested in tests/test_mxfp8_gemm.py).
 torch::Tensor mxfp8_wmma_gemm_cfg(const torch::Tensor& x, const torch::Tensor& w,
                                   const torch::Tensor& scales,
                                   const std::optional<torch::Tensor>& bias,

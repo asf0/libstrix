@@ -10,33 +10,37 @@
 #define CHAIN_SEAM_OLD_CYCLES 20       /* a seam block starts with the step's last cycles (VMACs) */
 #define CHAIN_SLOT_CYCLES 80
 /* headw */
-#define CHAIN_PROGRAM_BYTES_HEADW 6448
+#define CHAIN_PROGRAM_BYTES_HEADW 6560
 #define CHAIN_STEP_PERIOD_HEADW 1003    /* first VMAC to first VMAC, no conversion */
 #define CHAIN_SEAM_CYCLES_HEADW 63
-#define CHAIN_CONV_CYCLES_HEADW 68       /* added to a step boundary by a finished row group */
-#define CHAIN_CONV_ACQUIRE_HEADW -84      /* OUT_DONE, relative to the next step's first VMAC minus the conversion */
-#define CHAIN_CONV_RELEASE_HEADW -20     /* OUT_READY */
+#define CHAIN_CONV_CYCLES_HEADW 74       /* added to a step boundary by a finished row group */
+#define CHAIN_CONV_SLOT_CYCLES_HEADW 63  /* added by each extra slot in the same seam */
+#define CHAIN_CONV_ACQUIRE_HEADW -79      /* OUT_DONE, relative to the next step's first VMAC minus the conversion */
+#define CHAIN_CONV_RELEASE_HEADW -23     /* OUT_READY */
 /* headn */
-#define CHAIN_PROGRAM_BYTES_HEADN 6384
+#define CHAIN_PROGRAM_BYTES_HEADN 6496
 #define CHAIN_STEP_PERIOD_HEADN 1003    /* first VMAC to first VMAC, no conversion */
 #define CHAIN_SEAM_CYCLES_HEADN 63
-#define CHAIN_CONV_CYCLES_HEADN 68       /* added to a step boundary by a finished row group */
-#define CHAIN_CONV_ACQUIRE_HEADN -80      /* OUT_DONE, relative to the next step's first VMAC minus the conversion */
-#define CHAIN_CONV_RELEASE_HEADN -16     /* OUT_READY */
+#define CHAIN_CONV_CYCLES_HEADN 74       /* added to a step boundary by a finished row group */
+#define CHAIN_CONV_SLOT_CYCLES_HEADN 63  /* added by each extra slot in the same seam */
+#define CHAIN_CONV_ACQUIRE_HEADN -75      /* OUT_DONE, relative to the next step's first VMAC minus the conversion */
+#define CHAIN_CONV_RELEASE_HEADN -19     /* OUT_READY */
 /* member */
-#define CHAIN_PROGRAM_BYTES_MEMBER 5856
+#define CHAIN_PROGRAM_BYTES_MEMBER 5968
 #define CHAIN_STEP_PERIOD_MEMBER 991    /* first VMAC to first VMAC, no conversion */
 #define CHAIN_SEAM_CYCLES_MEMBER 51
-#define CHAIN_CONV_CYCLES_MEMBER 68       /* added to a step boundary by a finished row group */
-#define CHAIN_CONV_ACQUIRE_MEMBER -76      /* OUT_DONE, relative to the next step's first VMAC minus the conversion */
-#define CHAIN_CONV_RELEASE_MEMBER -12     /* OUT_READY */
+#define CHAIN_CONV_CYCLES_MEMBER 74       /* added to a step boundary by a finished row group */
+#define CHAIN_CONV_SLOT_CYCLES_MEMBER 63  /* added by each extra slot in the same seam */
+#define CHAIN_CONV_ACQUIRE_MEMBER -71      /* OUT_DONE, relative to the next step's first VMAC minus the conversion */
+#define CHAIN_CONV_RELEASE_MEMBER -15     /* OUT_READY */
 /* tail */
-#define CHAIN_PROGRAM_BYTES_TAIL 5856
+#define CHAIN_PROGRAM_BYTES_TAIL 5968
 #define CHAIN_STEP_PERIOD_TAIL 991    /* first VMAC to first VMAC, no conversion */
 #define CHAIN_SEAM_CYCLES_TAIL 51
-#define CHAIN_CONV_CYCLES_TAIL 68       /* added to a step boundary by a finished row group */
-#define CHAIN_CONV_ACQUIRE_TAIL -76      /* OUT_DONE, relative to the next step's first VMAC minus the conversion */
-#define CHAIN_CONV_RELEASE_TAIL -12     /* OUT_READY */
+#define CHAIN_CONV_CYCLES_TAIL 74       /* added to a step boundary by a finished row group */
+#define CHAIN_CONV_SLOT_CYCLES_TAIL 63  /* added by each extra slot in the same seam */
+#define CHAIN_CONV_ACQUIRE_TAIL -71      /* OUT_DONE, relative to the next step's first VMAC minus the conversion */
+#define CHAIN_CONV_RELEASE_TAIL -15     /* OUT_READY */
 /* all variants */
 #define CHAIN_B_LAST_LOAD 952
 #define CHAIN_FIRST_LOCK 959            /* in the old step's cycles: the step boundary's lock window */

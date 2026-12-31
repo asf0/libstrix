@@ -88,6 +88,52 @@ def w4_k() -> int:
         return DEFAULT_W4_K
 
 
+def draft_head_vocab() -> int:
+    """Target prefix size from STRIX_DRAFT_HEAD_VOCAB (0: off)."""
+    v = os.environ.get("STRIX_DRAFT_HEAD_VOCAB", "").strip().lower()
+    if v in ("", "0", "off", "none", "false"):
+        return 0
+    try:
+        n = int(v)
+    except ValueError:
+        return 0
+    return n if n > 0 else 0
+
+
+_DRAFT_HEAD_QUANT_MODES = frozenset({"w4", "w4rescore", "w8", "w2", "w2rescore", "bf16"})
+_DEFAULT_DRAFT_RESCORE_K = 32
+
+
+def draft_head_quant() -> tuple[str | None, int]:
+    """Parse STRIX_DRAFT_HEAD_QUANT (`w4`, `w4rescore[:K]`, `w8`, `w2`,
+    `w2rescore[:K]`, `bf16`). Returns `(mode, rescore_k)`."""
+    raw = os.environ.get("STRIX_DRAFT_HEAD_QUANT", "").strip().lower()
+    if raw in ("", "0", "off", "none", "false"):
+        return None, _DEFAULT_DRAFT_RESCORE_K
+    k = _DEFAULT_DRAFT_RESCORE_K
+    if ":" in raw:
+        mode, k_str = raw.split(":", 1)
+        try:
+            k = max(1, int(k_str))
+        except ValueError:
+            k = _DEFAULT_DRAFT_RESCORE_K
+    else:
+        mode = raw
+    if mode not in _DRAFT_HEAD_QUANT_MODES:
+        return None, k
+    return mode, k
+
+
+def draft_moe_quant() -> str | None:
+    """Parse STRIX_DRAFT_MOE_QUANT (`w4` or `w8`, else None)."""
+    raw = os.environ.get("STRIX_DRAFT_MOE_QUANT", "").strip().lower()
+    if raw in ("w4", "w8"):
+        return raw
+    if raw in ("1", "on", "true"):
+        return "w4"
+    return None
+
+
 def _target_head(target_model):
     inner = (
         target_model.get_language_model()
@@ -599,8 +645,485 @@ def _register_gemma4_mtp() -> None:
     Gemma4Speculator.load_draft_model = wrapped
 
 
+# --- MTP draft head (reduced vocab / independent quant) & draft MoE quant ----
+
+
+@torch.no_grad()
+def pack_moe_w4(
+    w: torch.Tensor, group: int = 32, chunk_experts: int = 32
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Pack 3D bf16/fp16 MoE weight `[E, N, K]` into `moe_wna16` little-endian
+    uint8 nibbles `[E, N, K // 2]` (q + 8, q in [-7, 7]) + scales `[E, N, K // group]`."""
+    e, n, k = w.shape
+    if k % group or k % 64 or n % 64:
+        raise ValueError(f"MoE W4 requires N%64==0, K%64==0, K%{group}==0 (got {tuple(w.shape)})")
+    out_q = torch.empty((e, n, k // 2), dtype=torch.uint8, device=w.device)
+    out_s = torch.empty((e, n, k // group), dtype=w.dtype, device=w.device)
+    for e0 in range(0, e, chunk_experts):
+        e1 = min(e, e0 + chunk_experts)
+        wf = w[e0:e1].float().view(e1 - e0, n, k // group, group)
+        s = (wf.abs().amax(-1) / 7.0).to(w.dtype)
+        s = torch.where(s == 0, torch.ones_like(s), s)
+        q = (
+            torch.round(wf / s.float().unsqueeze(-1))
+            .clamp_(-7, 7)
+            .add_(8)
+            .to(torch.uint8)
+            .view(e1 - e0, n, k // 2, 2)
+        )
+        out_q[e0:e1].copy_(q[..., 0] | (q[..., 1] << 4))
+        out_s[e0:e1].copy_(s)
+    return out_q, out_s
+
+
+@torch.no_grad()
+def pack_moe_w8(
+    w: torch.Tensor, chunk_experts: int = 32
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Quantize 3D bf16/fp16 MoE weight `[E, N, K]` into per-channel signed
+    int8 `[E, N, K]` + fp32 scales `[E, N, 1]` for `moe_int8_*` (w8a16)."""
+    e, n, k = w.shape
+    if k % 64 or n % 64:
+        raise ValueError(f"MoE W8 requires N%64==0, K%64==0 (got {tuple(w.shape)})")
+    out_q = torch.empty((e, n, k), dtype=torch.int8, device=w.device)
+    out_s = torch.empty((e, n, 1), dtype=torch.float32, device=w.device)
+    for e0 in range(0, e, chunk_experts):
+        e1 = min(e, e0 + chunk_experts)
+        wf = w[e0:e1].float()
+        s = (wf.abs().amax(-1, keepdim=True) / 127.0).clamp_min_(1e-12)
+        q = torch.round(wf / s).clamp_(-127, 127).to(torch.int8)
+        out_q[e0:e1].copy_(q)
+        out_s[e0:e1].copy_(s)
+    return out_q, out_s
+
+
+def _build_draft_token_ids(
+    prefix_size: int, vocab_size: int, model_config=None
+) -> tuple[int, list[int] | None]:
+    """Return `(n_valid, token_ids_or_None)`. `None` means a contiguous prefix
+    `0..n_valid-1` requiring no scatter/index gather."""
+    if prefix_size <= 0 or prefix_size >= vocab_size:
+        return vocab_size, None
+    if (
+        model_config is not None
+        and getattr(model_config, "tokenizer_mode", None) == "mistral"
+        and prefix_size >= 1000
+    ):
+        # Mistral Tekken places all special tokens in 0..999 and bytes in 1000..1255.
+        return prefix_size, None
+    extra_ids: list[int] = []
+    if model_config is not None:
+        try:
+            from vllm.tokenizers import get_tokenizer
+
+            tok = get_tokenizer(
+                model_config.tokenizer,
+                trust_remote_code=getattr(model_config, "trust_remote_code", False),
+                revision=getattr(model_config, "tokenizer_revision", None),
+            )
+            extra_ids = [
+                *getattr(tok, "all_special_ids", ()),
+                *getattr(tok, "get_added_vocab", lambda: {})().values(),
+            ]
+        except Exception:
+            extra_ids = []
+    extras = sorted({i for i in extra_ids if prefix_size <= i < vocab_size})
+    if not extras:
+        return prefix_size, None
+    ids = list(range(prefix_size)) + extras
+    return len(ids), ids
+
+
+def _pad_rows_64(w: torch.Tensor) -> torch.Tensor:
+    rem = w.size(0) % 64
+    if rem == 0:
+        return w
+    pad = torch.zeros((64 - rem, w.size(1)), dtype=w.dtype, device=w.device)
+    return torch.cat((w, pad), dim=0)
+
+
+def _greedy_argmax(logits: torch.Tensor) -> torch.Tensor:
+    try:
+        from vllm.v1.worker.gpu.sample.greedy_argmax import greedy_argmax
+
+        return greedy_argmax(logits)
+    except ImportError:
+        return logits.masked_fill(logits.isnan(), float("-inf")).argmax(dim=-1)
+
+
+@torch.no_grad()
+def install_mtp_draft_head(
+    speculator,
+    model: torch.nn.Module,
+    target_model: torch.nn.Module | None = None,
+    *,
+    prefix_size: int | None = None,
+    quant_mode: str | None = None,
+    rescore_k: int | None = None,
+    token_ids_override: list[int] | None = None,
+):
+    """Install a quantized and/or reduced-vocabulary LM head on an MTP/Eagle
+    draft model (`get_top_tokens` + `compute_logits`), leaving the target head
+    untouched. Returns an undo function, or None when inactive/skipped."""
+    log = _log()
+    spec_cfg = getattr(speculator, "speculative_config", None) if speculator else None
+    vllm_cfg = getattr(speculator, "vllm_config", None) if speculator else None
+    model_cfg = getattr(vllm_cfg, "model_config", None) if vllm_cfg else None
+
+    if prefix_size is None:
+        prefix_size = draft_head_vocab()
+        if (
+            prefix_size == 0
+            and spec_cfg is not None
+            and getattr(spec_cfg, "mtp_draft_vocab_size", None) is not None
+            and getattr(model, "draft_token_ids", None) is None
+        ):
+            # Work around Qwen4ExpMTP.__init__ reading target model_config
+            # instead of speculative_config.mtp_draft_vocab_size.
+            prefix_size = int(spec_cfg.mtp_draft_vocab_size)
+    if quant_mode is None:
+        quant_mode, env_k = draft_head_quant()
+        if rescore_k is None:
+            rescore_k = env_k
+    if rescore_k is None:
+        rescore_k = _DEFAULT_DRAFT_RESCORE_K
+    if prefix_size > 0 and quant_mode is None:
+        quant_mode = "w4"
+    if prefix_size == 0 and quant_mode is None:
+        return None
+
+    head = getattr(model, "lm_head", None)
+    lp = getattr(model, "logits_processor", None)
+    w = getattr(head, "weight", None)
+    if (
+        head is None
+        or w is None
+        or w.dtype not in (torch.bfloat16, torch.float16)
+        or w.dim() != 2
+        or not w.is_cuda
+        or getattr(head, "tp_size", 1) != 1
+        or getattr(head, "bias", None) is not None
+    ):
+        log.info("libstrix: MTP draft head override skipped (head not plain bf16/fp16)")
+        return None
+
+    full_vocab = int(getattr(lp, "org_vocab_size", w.size(0)))
+    full_vocab = min(full_vocab, w.size(0))
+    k_dim = w.size(1)
+    if quant_mode in ("w4", "w4rescore", "w8") and k_dim % 128 != 0:
+        log.info("libstrix: MTP draft head %s skipped (K=%d not divisible by 128)", quant_mode, k_dim)
+        return None
+    if quant_mode in ("w2", "w2rescore") and k_dim % 64 != 0:
+        log.info("libstrix: MTP draft head %s skipped (K=%d not divisible by 64)", quant_mode, k_dim)
+        return None
+
+    if token_ids_override is not None:
+        token_ids = list(token_ids_override)
+        n_valid = len(token_ids)
+    else:
+        n_valid, token_ids = _build_draft_token_ids(prefix_size, full_vocab, model_cfg)
+    n_pad = ((n_valid + 63) // 64) * 64
+
+    draft_token_ids: torch.Tensor | None = None
+    if token_ids is not None:
+        draft_token_ids = torch.tensor(token_ids, dtype=torch.int64, device=w.device)
+
+    st = getattr(head, "_strix_lm_w8", None)
+    reused = False
+    added_bytes = 0
+    keep_state: tuple = ()
+
+    def _subset_bf16() -> torch.Tensor:
+        if draft_token_ids is None:
+            return w[:n_valid]
+        return w.index_select(0, draft_token_ids).contiguous()
+
+    if quant_mode in ("w4", "w4rescore"):
+        if (
+            draft_token_ids is None
+            and st is not None
+            and len(st) > 6
+            and st[6] == "w4"
+            and st[3] == 128
+            and n_pad <= st[0].size(0)
+        ):
+            packed, scales = st[0][:n_pad], st[1][:n_pad]
+            reused = True
+        else:
+            w_sub = _subset_bf16()
+            packed, scales = pack_w4(_pad_rows_64(w_sub), 128)
+            added_bytes = packed.numel() + scales.numel() * scales.element_size()
+        if quant_mode == "w4rescore":
+            w_ref = _subset_bf16()
+            if draft_token_ids is not None:
+                added_bytes += w_ref.numel() * w_ref.element_size()
+            keep_state = (packed, scales, w_ref)
+
+            def _logits_2d(x_2d: torch.Tensor) -> torch.Tensor:
+                out, _ = torch.ops.strix.lm_head_w4_rescore_top(
+                    x_2d, packed, scales, w_ref, None, 128, rescore_k, False, None
+                )
+                return out
+        else:
+            keep_state = (packed, scales)
+
+            def _logits_2d(x_2d: torch.Tensor) -> torch.Tensor:
+                return torch.ops.strix.lm_head_w4(
+                    x_2d, packed, scales, None, 128, n_valid
+                )
+    elif quant_mode in ("w2", "w2rescore"):
+        if (
+            draft_token_ids is None
+            and st is not None
+            and len(st) > 6
+            and st[6] == "w2"
+            and st[3] == 64
+            and n_pad <= st[0].size(0)
+        ):
+            packed, sm = st[0][:n_pad], st[1][:n_pad]
+            reused = True
+        else:
+            w_sub = _subset_bf16()
+            packed, sm = pack_w2(_pad_rows_64(w_sub), 64)
+            added_bytes = packed.numel() + sm.numel() * sm.element_size()
+        if quant_mode == "w2rescore":
+            w_ref = _subset_bf16()
+            if draft_token_ids is not None:
+                added_bytes += w_ref.numel() * w_ref.element_size()
+            keep_state = (packed, sm, w_ref)
+
+            def _logits_2d(x_2d: torch.Tensor) -> torch.Tensor:
+                out, _ = torch.ops.strix.lm_head_w2_rescore_top(
+                    x_2d, packed, sm, w_ref, None, 64, rescore_k, False, None
+                )
+                return out
+        else:
+            keep_state = (packed, sm)
+
+            def _logits_2d(x_2d: torch.Tensor) -> torch.Tensor:
+                return torch.ops.strix.lm_head_w2(
+                    x_2d, packed, sm, None, 64, n_valid
+                )
+    elif quant_mode == "w8":
+        from vllm.utils.platform_utils import num_compute_units
+
+        cu = num_compute_units()
+        w_sub = _subset_bf16()
+        w_q, w_s, w_s32 = torch.ops.strix.lm_head_w8_quantize(w_sub, 128)
+        added_bytes = (
+            w_q.numel()
+            + w_s.numel() * w_s.element_size()
+            + w_s32.numel() * w_s32.element_size()
+        )
+        keep_state = (w_q, w_s, w_s32)
+
+        def _logits_2d(x_2d: torch.Tensor) -> torch.Tensor:
+            return torch.ops.strix.lm_head_w8(
+                x_2d, w_q, w_s, w_s32, None, cu, 128
+            )
+    else:  # bf16
+        w_ref = _subset_bf16()
+        if draft_token_ids is not None:
+            added_bytes = w_ref.numel() * w_ref.element_size()
+        keep_state = (w_ref,)
+
+        def _logits_2d(x_2d: torch.Tensor) -> torch.Tensor:
+            return torch.nn.functional.linear(x_2d, w_ref)
+
+    scale = float(getattr(lp, "scale", 1.0)) if lp is not None else 1.0
+    soft_cap = getattr(lp, "soft_cap", None) if lp is not None else None
+    in_dtype = w.dtype
+
+    def get_top_tokens(hidden_states: torch.Tensor, *args, **kwargs) -> torch.Tensor:
+        x_2d = hidden_states.reshape(-1, hidden_states.shape[-1])
+        if x_2d.dtype != in_dtype:
+            x_2d = x_2d.to(in_dtype)
+        logits = _logits_2d(x_2d)
+        if logits.size(-1) > n_valid:
+            logits = logits[..., :n_valid]
+        if scale < 0.0:
+            logits = logits * scale
+        ids = _greedy_argmax(logits)
+        if draft_token_ids is not None:
+            return draft_token_ids[ids]
+        return ids
+
+    def compute_logits(hidden_states: torch.Tensor, *args, **kwargs) -> torch.Tensor:
+        x_2d = hidden_states.reshape(-1, hidden_states.shape[-1])
+        if x_2d.dtype != in_dtype:
+            x_2d = x_2d.to(in_dtype)
+        logits = _logits_2d(x_2d)
+        if logits.size(-1) > n_valid:
+            logits = logits[..., :n_valid]
+        if soft_cap is not None:
+            logits = torch.tanh(logits / soft_cap) * soft_cap
+        if scale != 1.0:
+            logits = logits * scale
+        if n_valid < full_vocab:
+            full = logits.new_full((logits.size(0), full_vocab), -float("inf"))
+            if draft_token_ids is None:
+                full[:, :n_valid].copy_(logits)
+            else:
+                full.scatter_(1, draft_token_ids.unsqueeze(0).expand_as(logits), logits)
+            logits = full
+        return logits.reshape(*hidden_states.shape[:-1], logits.size(-1))
+
+    had_top = "get_top_tokens" in vars(model)
+    orig_top = getattr(model, "get_top_tokens", None)
+    had_logits = "compute_logits" in vars(model)
+    orig_logits = getattr(model, "compute_logits", None)
+    model.get_top_tokens = get_top_tokens
+    model.compute_logits = compute_logits
+    model._strix_mtp_draft_head = (quant_mode, n_valid, draft_token_ids, keep_state)
+
+    prev_local_argmax = None
+    if (
+        speculator is not None
+        and getattr(spec_cfg, "use_local_argmax_reduction", None) is None
+        and not getattr(speculator, "use_draft_logits", False)
+        and not getattr(speculator, "use_acceptance_estimator", False)
+    ):
+        prev_local_argmax = getattr(speculator, "use_local_argmax_reduction", None)
+        speculator.use_local_argmax_reduction = True
+
+    extra_lbl = f", top-{rescore_k} rescore" if quant_mode.endswith("rescore") else ""
+    reuse_lbl = ", reused target copy" if reused else f", +{added_bytes / 2**20:.0f} MiB"
+    vocab_lbl = (
+        f"{n_valid}/{full_vocab} vocab ({'prefix' if draft_token_ids is None else 'prefix+special'})"
+        if n_valid < full_vocab
+        else f"full {full_vocab} vocab"
+    )
+    log.info(
+        "libstrix: MTP draft LM head %s (%s%s%s, local_argmax=%s)",
+        quant_mode,
+        vocab_lbl,
+        extra_lbl,
+        reuse_lbl,
+        bool(getattr(speculator, "use_local_argmax_reduction", True)),
+    )
+
+    def undo():
+        if had_top:
+            model.get_top_tokens = orig_top
+        else:
+            vars(model).pop("get_top_tokens", None)
+        if had_logits:
+            model.compute_logits = orig_logits
+        else:
+            vars(model).pop("compute_logits", None)
+        vars(model).pop("_strix_mtp_draft_head", None)
+        if speculator is not None and prev_local_argmax is not None:
+            speculator.use_local_argmax_reduction = prev_local_argmax
+
+    return undo
+
+
+@torch.no_grad()
+def quantize_draft_moe(model: torch.nn.Module, mode: str | None = None) -> int:
+    """Online W4A16/W8A16 quantization for unquantized BF16 MoE layers inside
+    an MTP draft model (e.g., Qwen4ExpMTP's 1.61 GB `mtp.layers.0` experts).
+    Returns number of MoE layers converted."""
+    import gc
+
+    if disabled("draft_moe_quant"):
+        return 0
+    if mode is None:
+        mode = draft_moe_quant()
+    if mode not in ("w4", "w8"):
+        return 0
+    log = _log()
+    converted = 0
+    freed_total = 0
+    for name, mod in model.named_modules():
+        w1 = getattr(mod, "w13_weight", None)
+        w2 = getattr(mod, "w2_weight", None)
+        qm = getattr(mod, "quant_method", None)
+        mk = getattr(qm, "moe_kernel", None) if qm is not None else None
+        fe = getattr(mk, "fused_experts", None) if mk is not None else None
+        if (
+            not isinstance(w1, torch.nn.Parameter)
+            or not isinstance(w2, torch.nn.Parameter)
+            or w1.dim() != 3
+            or w2.dim() != 3
+            or w1.dtype != torch.bfloat16
+            or w2.dtype != torch.bfloat16
+            or not w1.is_cuda
+            or fe is None
+            or not hasattr(fe, "_apply_draft_quant")
+            or getattr(fe, "w1_bias", None) is not None
+            or getattr(fe, "w2_bias", None) is not None
+        ):
+            continue
+        e, n, k = w1.shape
+        if n % 64 != 0 or k % 64 != 0 or (n // 2) % 64 != 0:
+            continue
+        bf16_bytes = (w1.numel() + w2.numel()) * w1.element_size()
+        if mode == "w4":
+            group = 32
+            w1_q, s1 = pack_moe_w4(w1.data, group=group)
+            w2_q, s2 = pack_moe_w4(w2.data, group=group)
+            # Verify plan selects our HIP decode route on 1 token before swapping.
+            dummy_x = torch.empty((1, k), dtype=torch.bfloat16, device=w1.device)
+            dummy_ids = torch.zeros((1, 1), dtype=torch.int32, device=w1.device)
+            route, _, _, why = torch.ops.strix.moe_wna16_plan(
+                dummy_x, w1_q, w2_q, s1, s2, dummy_ids, group, "silu",
+                False, True, True, False, False,
+            )
+            import strix
+
+            if route not in (strix._C.MOE_WNA16_W4_DECODE, strix._C.MOE_WNA16_W4A16):
+                log.warning("libstrix: draft MoE w4 skipped on %s (%s)", name, why)
+                continue
+            dq = ("w4", s1, s2, group)
+            new_bytes = (
+                w1_q.numel()
+                + w2_q.numel()
+                + (s1.numel() + s2.numel()) * s1.element_size()
+            )
+        else:
+            w1_q, s1 = pack_moe_w8(w1.data)
+            w2_q, s2 = pack_moe_w8(w2.data)
+            dummy_x = torch.empty((1, k), dtype=torch.bfloat16, device=w1.device)
+            dummy_ids = torch.zeros((1, 1), dtype=torch.int32, device=w1.device)
+            route, _, _, why = torch.ops.strix.moe_int8_plan(
+                dummy_x, None, None, w1_q, w2_q, s1, s2, dummy_ids,
+                True, True, "", False, True,
+            )
+            import strix
+
+            if route == strix._C.MOE_INT8_ROUTE_TRITON:
+                log.warning("libstrix: draft MoE w8 skipped on %s (%s)", name, why)
+                continue
+            dq = ("w8", s1, s2, 0)
+            new_bytes = (
+                w1_q.numel()
+                + w2_q.numel()
+                + (s1.numel() + s2.numel()) * s1.element_size()
+            )
+        del w1, w2
+        del mod._parameters["w13_weight"]
+        del mod._parameters["w2_weight"]
+        mod.register_parameter("w13_weight", torch.nn.Parameter(w1_q, requires_grad=False))
+        mod.register_parameter("w2_weight", torch.nn.Parameter(w2_q, requires_grad=False))
+        fe._strix_draft_quant = dq
+        converted += 1
+        freed_total += max(0, bf16_bytes - new_bytes)
+    if converted:
+        gc.collect()
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+        log.info(
+            "libstrix: draft MoE %s quantized %d layer(s) (%.0f MiB freed)",
+            mode,
+            converted,
+            freed_total / 2**20,
+        )
+    return converted
+
+
 def _wrap_skip_rescore_load(cls) -> None:
-    """Wrap `cls.load_draft_model` to skip bf16 rescoring on shared heads."""
+    """Wrap `cls.load_draft_model` to apply draft-head overrides and draft MoE
+    quantization on shared-head Eagle/MTP drafters."""
     load = getattr(cls, "load_draft_model", None)
     if load is None or getattr(load, "strix_wrapped", False):
         return
@@ -609,31 +1132,34 @@ def _wrap_skip_rescore_load(cls) -> None:
         before = _w8_keys()
         model = _load(self, target_model, target_attn_layer_names)
         drop_orphan_w8(model, before)
-        if (
-            "draft_head_skip_rescore" in _env_names("STRIX_ENABLE")
-            and not disabled("draft_head")
-            and not disabled("draft_head_skip_rescore")
-        ):
-            head = getattr(model, "lm_head", None)
-            lp = getattr(model, "logits_processor", None)
-            st = getattr(head, "_strix_lm_w8", None)
-            inner = (
-                target_model.get_language_model()
-                if hasattr(target_model, "get_language_model")
-                else target_model
-            )
-            target_lps = (
-                getattr(target_model, "logits_processor", None),
-                getattr(inner, "logits_processor", None),
-            )
+        if not disabled("draft_head"):
+            quantize_draft_moe(model)
+            installed = install_mtp_draft_head(self, model, target_model)
             if (
-                lp is not None
-                and all(lp is not t for t in target_lps)
-                and st is not None
-                and ((len(st) > 6 and st[6] == "w4") or st[5] > 0)
+                installed is None
+                and "draft_head_skip_rescore" in _env_names("STRIX_ENABLE")
+                and not disabled("draft_head_skip_rescore")
             ):
-                lp._strix_skip_rescore = True
-                _log().info("libstrix: draft LM head skips bf16 rescore (target verifies)")
+                head = getattr(model, "lm_head", None)
+                lp = getattr(model, "logits_processor", None)
+                st = getattr(head, "_strix_lm_w8", None)
+                inner = (
+                    target_model.get_language_model()
+                    if hasattr(target_model, "get_language_model")
+                    else target_model
+                )
+                target_lps = (
+                    getattr(target_model, "logits_processor", None),
+                    getattr(inner, "logits_processor", None),
+                )
+                if (
+                    lp is not None
+                    and all(lp is not t for t in target_lps)
+                    and st is not None
+                    and ((len(st) > 6 and st[6] == "w4") or st[5] > 0)
+                ):
+                    lp._strix_skip_rescore = True
+                    _log().info("libstrix: draft LM head skips bf16 rescore (target verifies)")
         return model
 
     wrapped.strix_wrapped = True

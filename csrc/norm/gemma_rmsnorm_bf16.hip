@@ -41,7 +41,48 @@ __device__ __forceinline__ uint4 pack8(const float (&v)[8]) {
                     pack_bf16x2(v[6], v[7]));
 }
 
-template <int kWarps, int kReps, bool kResidual>
+constexpr float kInvSqrt128 = 0.08838834764831845f;
+
+// 128-point Walsh-Hadamard transform over 16 consecutive lanes holding 8
+// elements each (16 * 8 = 128 elements; stays strictly inside half-waves
+// 0..15 and 16..31).
+__device__ __forceinline__ void h128_halfwave_8(float (&o)[8], int lane) {
+  // Stage 0 (stride 1): pairs (0,1), (2,3), (4,5), (6,7).
+  {
+    const float a0 = o[0] + o[1], a1 = o[0] - o[1];
+    const float a2 = o[2] + o[3], a3 = o[2] - o[3];
+    const float a4 = o[4] + o[5], a5 = o[4] - o[5];
+    const float a6 = o[6] + o[7], a7 = o[6] - o[7];
+    // Stage 1 (stride 2): pairs (0,2), (1,3), (4,6), (5,7).
+    const float b0 = a0 + a2, b2 = a0 - a2;
+    const float b1 = a1 + a3, b3 = a1 - a3;
+    const float b4 = a4 + a6, b6 = a4 - a6;
+    const float b5 = a5 + a7, b7 = a5 - a7;
+    // Stage 2 (stride 4): pairs (0,4), (1,5), (2,6), (3,7).
+    o[0] = b0 + b4;
+    o[4] = b0 - b4;
+    o[1] = b1 + b5;
+    o[5] = b1 - b5;
+    o[2] = b2 + b6;
+    o[6] = b2 - b6;
+    o[3] = b3 + b7;
+    o[7] = b3 - b7;
+  }
+  // Stages 3..6 (strides 8, 16, 32, 64) across the 16-lane half-wave.
+#pragma unroll
+  for (int mask = 1; mask <= 8; mask <<= 1) {
+    const bool hi = (lane & mask) != 0;
+#pragma unroll
+    for (int i = 0; i < 8; ++i) {
+      const float p = xor_shuffle_f32(o[i], mask);
+      o[i] = hi ? (p - o[i]) : (o[i] + p);
+    }
+  }
+#pragma unroll
+  for (int i = 0; i < 8; ++i) o[i] *= kInvSqrt128;
+}
+
+template <int kWarps, int kReps, bool kResidual, bool kHad128>
 __global__ __launch_bounds__(kWarps* kWave) void gemma_rmsnorm_kernel(
     const uint16_t* __restrict__ x, int64_t x_row, const uint16_t* __restrict__ res,
     int64_t res_row, const uint16_t* __restrict__ w, uint16_t* __restrict__ out,
@@ -111,24 +152,25 @@ __global__ __launch_bounds__(kWarps* kWave) void gemma_rmsnorm_kernel(
 #pragma unroll
     for (int i = 0; i < 8; ++i)
       o[i] = __fmul_rn(__fmul_rn(s[8 * j + i], rstd), __fadd_rn(wv[i], 1.0f));
+    if constexpr (kHad128) h128_halfwave_8(o, lane);
     *reinterpret_cast<uint4*>(out + int64_t(row) * n + col) = pack8(o);
   }
 }
 
-template <bool kResidual>
+template <bool kResidual, bool kHad128>
 void launch(int64_t rows, int n, const uint16_t* x, int64_t x_row, const uint16_t* res,
             int64_t res_row, const uint16_t* w, uint16_t* out, uint16_t* res_out, float eps,
             hipStream_t stream) {
   // Triton's num_warps for next_pow2(n), and the repeats of its 8-column
   // thread layout.
   if (n <= 2048)
-    gemma_rmsnorm_kernel<8, 1, kResidual>
+    gemma_rmsnorm_kernel<8, 1, kResidual, kHad128>
         <<<rows, 8 * kWave, 0, stream>>>(x, x_row, res, res_row, w, out, res_out, n, eps);
   else if (n <= 4096)
-    gemma_rmsnorm_kernel<16, 1, kResidual>
+    gemma_rmsnorm_kernel<16, 1, kResidual, kHad128>
         <<<rows, 16 * kWave, 0, stream>>>(x, x_row, res, res_row, w, out, res_out, n, eps);
   else
-    gemma_rmsnorm_kernel<16, 2, kResidual>
+    gemma_rmsnorm_kernel<16, 2, kResidual, kHad128>
         <<<rows, 16 * kWave, 0, stream>>>(x, x_row, res, res_row, w, out, res_out, n, eps);
 }
 
@@ -144,11 +186,15 @@ void check_rows(const torch::Tensor& t, int64_t rows, int64_t n, const char* wha
 
 void gemma_rmsnorm_bf16(torch::Tensor& out, const torch::Tensor& x, const torch::Tensor& weight,
                         double eps, const std::optional<torch::Tensor>& residual,
-                        const std::optional<torch::Tensor>& residual_out) {
+                        const std::optional<torch::Tensor>& residual_out, bool hadamard128) {
   TORCH_CHECK(x.dim() == 2, "gemma_rmsnorm_bf16: x must be [rows, n]");
   const int64_t rows = x.size(0), n = x.size(1);
   TORCH_CHECK(n > 1024 && n <= 8192 && n % 8 == 0,
               "gemma_rmsnorm_bf16: n must be a multiple of 8 in 1032..8192");
+  if (hadamard128) {
+    TORCH_CHECK(n % 128 == 0,
+                "gemma_rmsnorm_bf16: hadamard128 requires n % 128 == 0, got ", n);
+  }
   check_rows(x, rows, n, "x");
   check_rows(out, rows, n, "out");
   TORCH_CHECK(out.is_contiguous(), "gemma_rmsnorm_bf16: out must be contiguous");
@@ -168,12 +214,21 @@ void gemma_rmsnorm_bf16(torch::Tensor& out, const torch::Tensor& x, const torch:
     check_rows(*residual_out, rows, n, "residual_out");
     TORCH_CHECK(residual_out->is_contiguous(),
                 "gemma_rmsnorm_bf16: residual_out must be contiguous");
-    launch<true>(rows, n, xp, x.stride(0), reinterpret_cast<const uint16_t*>(residual->data_ptr()),
-                 residual->stride(0), wp, op, reinterpret_cast<uint16_t*>(residual_out->data_ptr()),
-                 static_cast<float>(eps), stream);
+    const auto* rp = reinterpret_cast<const uint16_t*>(residual->data_ptr());
+    auto* rop = reinterpret_cast<uint16_t*>(residual_out->data_ptr());
+    if (hadamard128)
+      launch<true, true>(rows, n, xp, x.stride(0), rp, residual->stride(0), wp, op, rop,
+                         static_cast<float>(eps), stream);
+    else
+      launch<true, false>(rows, n, xp, x.stride(0), rp, residual->stride(0), wp, op, rop,
+                          static_cast<float>(eps), stream);
   } else {
-    launch<false>(rows, n, xp, x.stride(0), nullptr, 0, wp, op, nullptr, static_cast<float>(eps),
-                  stream);
+    if (hadamard128)
+      launch<false, true>(rows, n, xp, x.stride(0), nullptr, 0, wp, op, nullptr,
+                          static_cast<float>(eps), stream);
+    else
+      launch<false, false>(rows, n, xp, x.stride(0), nullptr, 0, wp, op, nullptr,
+                           static_cast<float>(eps), stream);
   }
 }
 

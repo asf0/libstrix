@@ -263,7 +263,7 @@ COPY CMakeLists.txt build.sh /src/libstrix/
 COPY csrc /src/libstrix/csrc
 COPY --from=aie /stage/npu-kernels /src/npu-kernels
 RUN --mount=type=cache,target=/root/.cache/ccache,id=strix-ccache \
-    cd /src/libstrix && MAX_JOBS=$MAX_JOBS STRIX_NPU_CHAIN_ELF_DIR=/src/npu-kernels ./build.sh \
+    cd /src/libstrix && MAX_JOBS=$MAX_JOBS STRIX_W8S_LEGACY=0 STRIX_NPU_CHAIN_ELF_DIR=/src/npu-kernels ./build.sh \
     && test -s build/strix_npu_chain_elfs.cpp \
     && install -D build/npu/libstrix_npu.so /stage/strix-lib/libstrix_npu.so
 COPY pyproject.toml LICENSE NOTICE /src/libstrix/

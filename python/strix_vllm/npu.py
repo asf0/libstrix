@@ -36,14 +36,14 @@ GDN_IN, QSA_IN = 0, 1
 SHAPES = (GDN_IN, QSA_IN)
 SHAPE_NAMES = {GDN_IN: "gdn_in", QSA_IN: "qsa_in"}
 K = 2560
-K_MIN = 1536
+K_MIN = 512
 K_MAX = 3200
 K_STEP = 128
 ROW_GRANULARITY = 16
 
 
 def valid_k(k: int) -> bool:
-    """Whether `k` is a native chain GEMM input width (multiple of 128 in 1536..3200)."""
+    """Whether `k` is a native chain GEMM input width (multiple of 128 in 512..3200)."""
     return K_MIN <= k <= K_MAX and k % K_STEP == 0
 
 _log = logging.getLogger("vllm.strix_vllm.npu")
@@ -174,7 +174,9 @@ def releases_kv_reserve(fn):
         try:
             return fn(*args, **kwargs)
         finally:
-            _kv_reserve = None
+            if _kv_reserve is not None:
+                _kv_reserve = None
+                torch.cuda.empty_cache()
 
     return run
 
@@ -197,21 +199,35 @@ class NpuRuntime:
         self.live = {k: c_rt.live(*k) for k in keys}  # (layer, shape) -> live output columns
         self.panels = {k: c_rt.panels(*k) for k in keys}
         self.shift = {s: c_rt.shift(s) for s in shapes}
+        self.layer_shift = (
+            {k: c_rt.layer_shift(*k) for k in keys}
+            if hasattr(c_rt, "layer_shift")
+            else {k: self.shift[k[1]] for k in keys}
+        )
         self.a = [tuple(c_rt.a_arena(b)) for b in range(self.banks)]  # (device address, bytes)
         self.c = [{s: tuple(c_rt.c_arena(b, s)) for s in shapes} for b in range(self.banks)]
         self.a_scale = [c_rt.a_scale(b) for b in range(self.banks)]
         self.b_scale = {k: c_rt.b_scale(*k) for k in keys}
+        self.moe_groups = list(c_rt.moe_groups()) if hasattr(c_rt, "moe_groups") else []
+        self.moe_shift = c_rt.moe_shift() if self.moe_groups else 0
+        self.moe_pitch = {g: c_rt.moe_pitch(g) for g in self.moe_groups}
+        self.moe_panels = {g: c_rt.moe_panels(g) for g in self.moe_groups}
+        self.moe_experts = {g: c_rt.moe_experts(g) for g in self.moe_groups}
+        self.moe_b_scale = {g: c_rt.moe_b_scale(g) for g in self.moe_groups}
 
     @classmethod
     def open(cls, rows_max: int, layers, pci: str, banks: int = 1, keepalive_ms: int = 0,
-             k: int = K) -> NpuRuntime:
+             k: int = K, moe_experts=None, moe_arenas: tuple[int, int] | None = None,
+             moe_shift: int | None = None) -> NpuRuntime:
         """layers: iterable of (layer_index, shape, weight) streamed into the
         builder one weight at a time. `weight` is either a bf16 tensor
         [n_live, k] or a (codes, scales) pair of pre-quantized int8 (or
         excess-128 uint8) [n_live, k] codes and fp32 [n_live] per-channel
-        scales (zero-loss W8A8 loading). `k` is the native GEMM input width
-        (default 2560; e.g. 2048 for Qwen4-35B-A3B). keepalive_ms > 0 keeps
-        the NPU out of runtime suspend while the runtime is open."""
+        scales (zero-loss W8A8 loading). `moe_experts`: optional iterable of
+        (group_id, expert_idx, weight) for grouped-MoE single-context execution.
+        `k` is the native GEMM input width (default 2560; e.g. 2048 for
+        Qwen4-35B-A3B). keepalive_ms > 0 keeps the NPU out of runtime suspend
+        while the runtime is open."""
         b = (torch.classes.strix.NpuBuilder(rows_max) if k == K
              else torch.classes.strix.NpuBuilder.with_k(rows_max, k))
         try:
@@ -226,6 +242,17 @@ class NpuRuntime:
                         b.add_layer(idx, shape, (c.float() * scales.float().reshape(-1, 1)).to(torch.bfloat16))
                 else:
                     b.add_layer(idx, shape, w)
+            if moe_experts is not None:
+                for gid, eidx, w in moe_experts:
+                    if isinstance(w, tuple):
+                        codes, scales = w
+                        b.add_moe_expert_i8(gid, eidx, codes, scales)
+                    else:
+                        b.add_moe_expert(gid, eidx, w)
+            if moe_arenas is not None:
+                b.set_moe_arenas(int(moe_arenas[0]), int(moe_arenas[1]))
+            if moe_shift is not None:
+                b.set_moe_shift(int(moe_shift))
         except BaseException:
             b.free()
             raise
@@ -237,8 +264,28 @@ class NpuRuntime:
     def pitch(self, shape: int) -> int:
         return self.c_rt.pitch(shape)
 
+    def shift_of(self, layer: int, shape: int) -> int:
+        return self.layer_shift.get((layer, shape), self.shift[shape])
+
+    def diag_active(self) -> bool:
+        return bool(self.c_rt.diag_active()) if hasattr(self.c_rt, "diag_active") else False
+
     def kick(self, layer: int, shape: int, x: torch.Tensor, bank: int = 0, rows: int | None = None) -> int:
         return self.c_rt.kick(layer, shape, x, bank, rows)
+
+    def kick_grouped(self, group_id: int, bank: int, x: torch.Tensor, slot_ids: torch.Tensor,
+                     top_k: int, expert_meta_pack: torch.Tensor, group_map: torch.Tensor,
+                     items_flat: list[int], a_scales: torch.Tensor) -> int:
+        return self.c_rt.kick_grouped(
+            group_id, bank, x, slot_ids, top_k, expert_meta_pack, group_map, items_flat, a_scales
+        )
+
+    def moe_result_act(self, seq: int, bank: int, a_scales: torch.Tensor, slot_ids: torch.Tensor,
+                       expert_meta_epi: torch.Tensor, total_rows: int, cache2: torch.Tensor,
+                       act_kind: int, wait: bool = True) -> None:
+        self.c_rt.moe_result_act(
+            seq, bank, a_scales, slot_ids, expert_meta_epi, total_rows, cache2, act_kind, wait
+        )
 
     def wait(self, seq: int, bank: int = 0) -> None:
         self.c_rt.wait(seq, bank)
@@ -317,3 +364,573 @@ def pci() -> str:
         return env
     p = torch.cuda.get_device_properties(torch.cuda.current_device())
     return f"{p.pci_domain_id:04x}:{p.pci_bus_id:02x}:{p.pci_device_id:02x}.0"
+
+
+def _linear_kernel(mod):
+    return getattr(getattr(mod, "quant_method", None), "kernel", None) or getattr(
+        getattr(mod, "scheme", None), "kernel", None
+    )
+
+
+def _has_zero_points(mod, kernel=None) -> bool:
+    if kernel is not None:
+        zp_name = getattr(kernel, "w_zp_name", None)
+        if zp_name and getattr(mod, zp_name, None) is not None:
+            return True
+    return (
+        getattr(mod, "weight_zero_point", None) is not None
+        or getattr(mod, "qzeros", None) is not None
+    )
+
+
+def _infer_group_size(k: int, n: int, w_s: torch.Tensor) -> int | None:
+    if w_s.dtype not in (torch.bfloat16, torch.float16):
+        return None
+    if w_s.dim() == 1:
+        return 0 if w_s.shape[0] == n else None
+    if w_s.dim() != 2 or w_s.shape[0] != n or w_s.shape[1] <= 0:
+        return None
+    if w_s.shape[1] == 1:
+        return 0
+    if k % w_s.shape[1] != 0:
+        return None
+    gs = k // w_s.shape[1]
+    return gs if gs in (32, 64, 128) else None
+
+
+def w4_packed_params(mod) -> tuple[torch.Tensor, torch.Tensor, int] | None:
+    """(w_q int8 [N, K//2], w_s bf16/fp16, group_size) for a symmetric
+    compressed-tensors W4A16 module (ExLlama-shuffled uint4b8, no zero points),
+    else None."""
+    if mod is None:
+        return None
+    kernel = _linear_kernel(mod)
+    if _has_zero_points(mod, kernel):
+        return None
+    candidates: list[tuple[str, str]] = []
+    if kernel is not None and hasattr(kernel, "w_q_name") and hasattr(kernel, "w_s_name"):
+        candidates.append((kernel.w_q_name, kernel.w_s_name))
+    candidates.extend([("weight_packed", "weight_scale"), ("qweight", "scales")])
+    seen: set[tuple[str, str]] = set()
+    for qname, sname in candidates:
+        if (qname, sname) in seen:
+            continue
+        seen.add((qname, sname))
+        w_q = getattr(mod, qname, None)
+        w_s = getattr(mod, sname, None)
+        if w_q is None or w_s is None or w_q.dim() != 2 or w_q.dtype != torch.int8:
+            continue
+        n, k = int(w_q.shape[0]), int(w_q.shape[1]) * 2
+        gs = _infer_group_size(k, n, w_s)
+        if gs is not None:
+            return w_q, w_s, gs
+    return None
+
+
+def w8_packed_params(mod) -> tuple[torch.Tensor, torch.Tensor, int] | None:
+    """(w_q uint8 [N, K], w_s bf16/fp16, group_size) for a symmetric
+    compressed-tensors W8A16 module (StrixW8A16LinearKernel excess-128 bytes
+    stored in weight_packed/qweight, no zero points), else None."""
+    if mod is None:
+        return None
+    kernel = _linear_kernel(mod)
+    if _has_zero_points(mod, kernel):
+        return None
+    candidates: list[tuple[str, str]] = []
+    if kernel is not None and hasattr(kernel, "w_q_name") and hasattr(kernel, "w_s_name"):
+        if kernel.w_q_name != "weight":
+            candidates.append((kernel.w_q_name, kernel.w_s_name))
+    candidates.extend([("weight_packed", "weight_scale"), ("qweight", "scales")])
+    seen: set[tuple[str, str]] = set()
+    for qname, sname in candidates:
+        if (qname, sname) in seen:
+            continue
+        seen.add((qname, sname))
+        w_q = getattr(mod, qname, None)
+        w_s = getattr(mod, sname, None)
+        if w_q is None or w_s is None or w_q.dim() != 2 or w_q.dtype != torch.uint8:
+            continue
+        n, k = int(w_q.shape[0]), int(w_q.shape[1])
+        gs = _infer_group_size(k, n, w_s)
+        if gs is not None:
+            return w_q, w_s, gs
+    return None
+
+
+def dequant_w4_rows(w_q: torch.Tensor, w_s: torch.Tensor, group_size: int) -> torch.Tensor:
+    """Dequantizes symmetric ExLlama-shuffled W4A16 int8 [N, K//2] + scales
+    to contiguous bf16 [N, K] (uses HIP w4a16_dequant on CUDA)."""
+    n, k = int(w_q.shape[0]), int(w_q.shape[1]) * 2
+    if (
+        w_q.is_cuda
+        and group_size > 0
+        and group_size % 16 == 0
+        and k % group_size == 0
+        and w_q.stride(1) == 1
+        and w_q.stride(0) % 8 == 0
+        and hasattr(torch.ops.strix, "w4a16_dequant")
+    ):
+        s_bf16 = w_s if (w_s.dtype == torch.bfloat16 and w_s.stride(1) == 1) else w_s.to(torch.bfloat16).contiguous()
+        return torch.ops.strix.w4a16_dequant(w_q, s_bf16, group_size)
+    packed_i32 = w_q.detach().contiguous().view(torch.int32)
+    shifts = torch.tensor([0, 16, 4, 20, 8, 24, 12, 28], dtype=torch.int32, device=w_q.device)
+    nibbles = ((packed_i32.unsqueeze(-1) >> shifts) & 0xF).reshape(n, k).to(torch.float32) - 8.0
+    if group_size == 0:
+        return (nibbles * w_s.detach().to(torch.float32).reshape(n, 1)).to(torch.bfloat16).contiguous()
+    g = k // group_size
+    return (
+        nibbles.view(n, g, group_size) * w_s.detach().to(torch.float32).reshape(n, g, 1)
+    ).reshape(n, k).to(torch.bfloat16).contiguous()
+
+
+def dequant_w8_rows(w_q: torch.Tensor, w_s: torch.Tensor, group_size: int) -> torch.Tensor:
+    """Dequantizes symmetric excess-128 W8A16 uint8 [N, K] (possibly row-padded)
+    + scales to contiguous bf16 [N, K] (uses HIP w8a16_dequant on CUDA)."""
+    n, k = int(w_q.shape[0]), int(w_q.shape[1])
+    if (
+        w_q.is_cuda
+        and w_q.stride(1) == 1
+        and w_q.stride(0) % 16 == 0
+        and w_q.data_ptr() % 16 == 0
+        and k % 16 == 0
+        and (group_size == 0 or (group_size % 16 == 0 and k % group_size == 0))
+        and hasattr(torch.ops.strix, "w8a16_dequant")
+    ):
+        s_bf16 = w_s.detach()
+        if s_bf16.dtype != torch.bfloat16:
+            s_bf16 = s_bf16.to(torch.bfloat16)
+        if group_size == 0:
+            s_bf16 = s_bf16.reshape(n).contiguous()
+        elif s_bf16.stride(1) != 1:
+            s_bf16 = s_bf16.contiguous()
+        return torch.ops.strix.w8a16_dequant(w_q, s_bf16, group_size)
+    wf = w_q.detach().contiguous().to(torch.float32) - 128.0
+    if group_size == 0:
+        return (wf * w_s.detach().to(torch.float32).reshape(n, 1)).to(torch.bfloat16).contiguous()
+    g = k // group_size
+    return (
+        wf.view(n, g, group_size) * w_s.detach().to(torch.float32).reshape(n, g, 1)
+    ).reshape(n, k).to(torch.bfloat16).contiguous()
+
+
+def fp8_params(mod) -> tuple[torch.Tensor, torch.Tensor] | None:
+    """(weight float8_e4m3fn [N, K], scale) for an FP8 linear module
+    (block-wise, per-channel, or per-tensor, using `weight_scale_inv` or
+    `weight_scale`), else None."""
+    if mod is None:
+        return None
+    w = getattr(mod, "weight", None)
+    if not isinstance(w, torch.Tensor) or w.dim() != 2 or w.dtype != torch.float8_e4m3fn:
+        return None
+    s = getattr(mod, "weight_scale_inv", None)
+    if s is None:
+        s = getattr(mod, "weight_scale", None)
+    if not isinstance(s, torch.Tensor) or not s.is_floating_point():
+        return None
+    n, k = int(w.shape[0]), int(w.shape[1])
+    if s.numel() == 1:
+        return w, s
+    if s.dim() == 1 and int(s.shape[0]) == n:
+        return w, s
+    if s.dim() == 2:
+        if tuple(s.shape) == (n, 1):
+            return w, s
+        if (
+            s.shape[0] > 0
+            and s.shape[1] > 0
+            and n % int(s.shape[0]) == 0
+            and k % int(s.shape[1]) == 0
+        ):
+            return w, s
+    return None
+
+
+def dequant_fp8_rows(
+    w: torch.Tensor,
+    scale: torch.Tensor,
+    start: int = 0,
+    end: int | None = None,
+) -> torch.Tensor:
+    """Dequantizes `[start:end, :]` of a block-wise (e.g. 128x128),
+    per-channel (`(N,)` / `(N, 1)`), or per-tensor (scalar) FP8 weight to
+    contiguous BF16 without materializing the full matrix."""
+    if w.dim() != 2:
+        raise ValueError(f"expected 2D FP8 weight, got shape {tuple(w.shape)}")
+    n, k = int(w.shape[0]), int(w.shape[1])
+    s0, s1, _ = slice(start, end).indices(n)
+    rows = s1 - s0
+    if rows == 0:
+        return torch.empty((0, k), dtype=torch.bfloat16, device=w.device)
+    s = scale.detach()
+    if s.numel() == 1:
+        return (
+            w[s0:s1].detach().to(torch.float32) * s.to(torch.float32).reshape(())
+        ).to(torch.bfloat16).contiguous()
+    if (s.dim() == 1 and int(s.shape[0]) == n) or (
+        s.dim() == 2 and tuple(s.shape) == (n, 1)
+    ):
+        s_rows = s.reshape(n)[s0:s1].to(torch.float32).unsqueeze(1)
+        return (
+            w[s0:s1].detach().to(torch.float32) * s_rows
+        ).to(torch.bfloat16).contiguous()
+    if s.dim() == 2:
+        nb, kb = int(s.shape[0]), int(s.shape[1])
+        if nb <= 0 or kb <= 0 or n % nb != 0 or k % kb != 0:
+            raise ValueError(
+                f"unsupported FP8 block scale shape {tuple(s.shape)} for weight {(n, k)}"
+            )
+        bh, bw = n // nb, k // kb
+        if s0 % bh == 0 and rows % bh == 0:
+            b0, b1 = s0 // bh, s1 // bh
+            w_sub = w[s0:s1].detach().to(torch.float32).reshape(b1 - b0, bh, kb, bw)
+            s_sub = s[b0:b1].to(torch.float32)[:, None, :, None]
+            return (w_sub * s_sub).reshape(rows, k).to(torch.bfloat16).contiguous()
+        b0 = s0 // bh
+        b1 = (s1 + bh - 1) // bh
+        lo, hi = b0 * bh, b1 * bh
+        w_sub = w[lo:hi].detach().to(torch.float32).reshape(b1 - b0, bh, kb, bw)
+        s_sub = s[b0:b1].to(torch.float32)[:, None, :, None]
+        return (
+            (w_sub * s_sub).reshape(hi - lo, k)[s0 - lo : s1 - lo]
+            .to(torch.bfloat16)
+            .contiguous()
+        )
+    raise ValueError(
+        f"unsupported FP8 scale shape {tuple(s.shape)} for weight {(n, k)}"
+    )
+
+
+def linear_spec(mod) -> tuple[int, int, str] | None:
+    """(n_out, k_in, kind) for a linear module without materializing BF16.
+
+    Supports `"bf16"`, `"fp8"`, `"w8a8"`, `"fq4"`, `"ct_w8g<gs>"`,
+    `"ct_w4g<gs>"`, and dense overlays (`"lut16"`, `"w5"`, `"w8g32"`,
+    `"w8g128"`). Returns None if unsupported.
+    """
+    if mod is None:
+        return None
+    if getattr(mod, "_strix_fq4_hip", False):
+        wp = getattr(mod, "weight_packed", None)
+        if isinstance(wp, torch.Tensor) and wp.dim() == 2:
+            return int(wp.shape[0]), int(wp.shape[1]) * 2, "fq4"
+        return None
+    overlay_kind = getattr(mod, "_strix_overlay_kind", None)
+    if overlay_kind is not None:
+        w = getattr(mod, "weight", None)
+        s = getattr(mod, "weight_scale", None)
+        if (
+            not isinstance(w, torch.Tensor)
+            or w.dim() != 2
+            or w.dtype != torch.uint8
+            or not isinstance(s, torch.Tensor)
+            or s.dim() != 2
+            or s.dtype != torch.bfloat16
+        ):
+            return None
+        n_out = int(w.shape[0])
+        if overlay_kind == "lut16g32":
+            k_in = int(w.shape[1]) * 2
+            if k_in % 32 == 0 and tuple(s.shape) == (n_out, k_in // 32):
+                return n_out, k_in, "lut16"
+        elif overlay_kind == "w5g32":
+            w_cols = int(w.shape[1])
+            if w_cols % 5 == 0:
+                k_in = (w_cols // 5) * 8
+                if k_in % 32 == 0 and tuple(s.shape) == (n_out, k_in // 32):
+                    return n_out, k_in, "w5"
+        elif overlay_kind in ("w8g32", "w8g128"):
+            k_in = int(w.shape[1])
+            g = 128 if overlay_kind == "w8g128" else 32
+            if k_in % g == 0 and tuple(s.shape) == (n_out, k_in // g):
+                return n_out, k_in, overlay_kind
+        return None
+    p8 = w8_packed_params(mod)
+    if p8 is not None:
+        return int(p8[0].shape[0]), int(p8[0].shape[1]), f"ct_w8g{p8[2]}"
+    p4 = w4_packed_params(mod)
+    if p4 is not None:
+        return int(p4[0].shape[0]), int(p4[0].shape[1]) * 2, f"ct_w4g{p4[2]}"
+    fp8 = fp8_params(mod)
+    if fp8 is not None:
+        return int(fp8[0].shape[0]), int(fp8[0].shape[1]), "fp8"
+    w = getattr(mod, "weight", None)
+    if isinstance(w, torch.Tensor) and w.dim() == 2:
+        n_out, k_in = int(w.shape[0]), int(w.shape[1])
+        if w.dtype == torch.bfloat16:
+            return n_out, k_in, "bf16"
+        if w.dtype in (torch.int8, torch.uint8):
+            s = getattr(mod, "weight_scale", None)
+            if (
+                isinstance(s, torch.Tensor)
+                and s.is_floating_point()
+                and not _has_zero_points(mod, _linear_kernel(mod))
+                and (
+                    (s.dim() == 1 and int(s.shape[0]) == n_out)
+                    or (s.dim() == 2 and tuple(s.shape) == (n_out, 1))
+                )
+            ):
+                return n_out, k_in, "w8a8"
+    return None
+
+
+def extract_bf16_rows(
+    mod,
+    kind: str,
+    start: int = 0,
+    end: int | None = None,
+) -> torch.Tensor:
+    """Extracts contiguous BF16 rows `[start:end, :]` for any linear `kind`
+    returned by `linear_spec`."""
+    if kind == "bf16":
+        w = mod.weight
+        s0, s1, _ = slice(start, end).indices(int(w.shape[0]))
+        return w[s0:s1].detach().contiguous()
+    if kind == "fp8":
+        p = fp8_params(mod)
+        if p is None:
+            raise ValueError("module does not have FP8 parameters")
+        return dequant_fp8_rows(p[0], p[1], start, end)
+    if kind == "w8a8":
+        w = mod.weight
+        s = mod.weight_scale
+        n, k = int(w.shape[0]), int(w.shape[1])
+        s0, s1, _ = slice(start, end).indices(n)
+        if s0 == s1:
+            return torch.empty((0, k), dtype=torch.bfloat16, device=w.device)
+        w_sub = w[s0:s1].detach()
+        wf = (
+            w_sub.to(torch.float32) - 128.0
+            if w_sub.dtype == torch.uint8
+            else w_sub.to(torch.float32)
+        )
+        s_sub = s.detach().reshape(n)[s0:s1].to(torch.float32).unsqueeze(1)
+        return (wf * s_sub).to(torch.bfloat16).contiguous()
+    if kind.startswith("ct_w4g"):
+        p4 = w4_packed_params(mod)
+        if p4 is None:
+            raise ValueError("module does not have W4A16 packed parameters")
+        w_q, w_s, gs = p4
+        s0, s1, _ = slice(start, end).indices(int(w_q.shape[0]))
+        if s0 == s1:
+            return torch.empty(
+                (0, int(w_q.shape[1]) * 2), dtype=torch.bfloat16, device=w_q.device
+            )
+        return dequant_w4_rows(w_q[s0:s1], w_s[s0:s1], gs)
+    if kind.startswith("ct_w8g"):
+        p8 = w8_packed_params(mod)
+        if p8 is None:
+            raise ValueError("module does not have W8A16 packed parameters")
+        w_q, w_s, gs = p8
+        s0, s1, _ = slice(start, end).indices(int(w_q.shape[0]))
+        if s0 == s1:
+            return torch.empty(
+                (0, int(w_q.shape[1])), dtype=torch.bfloat16, device=w_q.device
+            )
+        return dequant_w8_rows(w_q[s0:s1], w_s[s0:s1], gs)
+    if kind == "fq4":
+        w = mod.weight_packed
+        s = mod._strix_so_row
+        s0, s1, _ = slice(start, end).indices(int(w.shape[0]))
+        if s0 == s1:
+            return torch.empty(
+                (0, int(w.shape[1]) * 2), dtype=torch.bfloat16, device=w.device
+            )
+        return torch.ops.strix.fq4_dequant(
+            w[s0:s1].detach().contiguous(), s[s0:s1].detach().contiguous()
+        )
+    if kind == "lut16":
+        w = mod.weight
+        s = mod.weight_scale
+        s0, s1, _ = slice(start, end).indices(int(w.shape[0]))
+        if s0 == s1:
+            return torch.empty(
+                (0, int(w.shape[1]) * 2), dtype=torch.bfloat16, device=w.device
+            )
+        return torch.ops.strix.lut16_dequant(
+            w[s0:s1].detach().contiguous(), s[s0:s1].detach().contiguous()
+        )
+    if kind == "w5":
+        w = mod.weight
+        s = mod.weight_scale
+        s0, s1, _ = slice(start, end).indices(int(w.shape[0]))
+        if s0 == s1:
+            return torch.empty(
+                (0, (int(w.shape[1]) // 5) * 8), dtype=torch.bfloat16, device=w.device
+            )
+        return torch.ops.strix.w5_dequant(
+            w[s0:s1].detach().contiguous(), s[s0:s1].detach().contiguous()
+        )
+    if kind in ("w8g32", "w8g128"):
+        w = mod.weight
+        s = mod.weight_scale
+        s0, s1, _ = slice(start, end).indices(int(w.shape[0]))
+        if s0 == s1:
+            return torch.empty(
+                (0, int(w.shape[1])), dtype=torch.bfloat16, device=w.device
+            )
+        g = 128 if kind == "w8g128" else 32
+        return dequant_w8_rows(w[s0:s1], s[s0:s1], g)
+    raise ValueError(f"unsupported linear kind {kind!r}")
+
+
+def chunked_mm(
+    x: torch.Tensor,
+    w_bf16: torch.Tensor,
+    out: torch.Tensor,
+    k_chunk: int = 6656,
+) -> None:
+    """Computes `x @ w_bf16.T` into `out` in `K`-slices of `k_chunk` using
+    `torch.mm` + `torch.addmm` (or a single `torch.mm` when `K <= k_chunk`),
+    so hipBLASLt yields between chunks and does not starve high-priority
+    `side_stream` NPU kernels."""
+    if k_chunk <= 0:
+        raise ValueError(f"k_chunk must be positive, got {k_chunk}")
+    k = int(x.shape[1])
+    if k <= k_chunk:
+        torch.mm(x, w_bf16.t(), out=out)
+        return
+    torch.mm(x[:, :k_chunk], w_bf16[:, :k_chunk].t(), out=out)
+    for lo in range(k_chunk, k, k_chunk):
+        hi = min(lo + k_chunk, k)
+        torch.addmm(out, x[:, lo:hi], w_bf16[:, lo:hi].t(), out=out)
+
+
+def parse_hadamard_mode(
+    env_var: str, raw: str | None = None, *, default: int = 0
+) -> int:
+    """Parse an NPU Hadamard rotation env var (`0`=off, `1`=hadamard128, `2`=rht2_bf16)."""
+    use = raw if raw is not None else os.environ.get(env_var, "")
+    use = use.strip()
+    if not use:
+        return default
+    try:
+        val = int(use)
+    except ValueError as exc:
+        raise ValueError(
+            f"{env_var}: expected 0, 1, or 2; got {use!r}"
+        ) from exc
+    if val not in (0, 1, 2):
+        raise ValueError(f"{env_var}: expected 0, 1, or 2; got {val!r}")
+    return val
+
+
+def resolve_hadamard(mode: int, k: int) -> int:
+    """Clamp requested Hadamard mode (0/1/2) to what the loaded ops and K width support."""
+    if mode <= 0 or k <= 0 or (k % 128) != 0:
+        return 0
+    if mode >= 2 and 128 <= k <= 8192 and hasattr(torch.ops.strix, "rht2_bf16"):
+        return 2
+    if hasattr(torch.ops.strix, "hadamard128"):
+        return 1
+    return 0
+
+
+_H128_CPU_F32: torch.Tensor | None = None
+
+
+def _get_h128_cpu() -> torch.Tensor:
+    global _H128_CPU_F32
+    if _H128_CPU_F32 is None:
+        h = torch.tensor([[1.0]], dtype=torch.float32)
+        for _ in range(7):
+            h = torch.cat([torch.cat([h, h], dim=1), torch.cat([h, -h], dim=1)], dim=0)
+        _H128_CPU_F32 = (h * (1.0 / (128.0 ** 0.5))).contiguous()
+    return _H128_CPU_F32
+
+
+def _rotate_bf16_cpu(x: torch.Tensor, mode: int, out: torch.Tensor | None) -> torch.Tensor:
+    """Exact CPU reference for `hadamard128` (`mode=1`) / `rht2_bf16` (`mode=2`)."""
+    h = _get_h128_cpu()
+    rows, d = int(x.shape[0]), int(x.shape[1])
+    xf = x.float()
+    if mode == 1:
+        y = (xf.reshape(-1, 128) @ h).reshape(rows, d).to(x.dtype)
+    else:
+        # Match csrc/norm/rht2_bf16.hip: Q = diag(s1) @ H128 @ P(D/128, 128) @ diag(s2) @ H128
+        def _signs(length: int, seed: int) -> torch.Tensor:
+            vals = []
+            for idx in range(length):
+                v = (idx ^ seed) & 0xFFFFFFFF
+                v ^= v >> 16
+                v = (v * 0x85EBCA6B) & 0xFFFFFFFF
+                v ^= v >> 13
+                v = (v * 0xC2B2AE35) & 0xFFFFFFFF
+                v ^= v >> 16
+                vals.append(-1.0 if (v & 1) else 1.0)
+            return torch.tensor(vals, dtype=torch.float32)
+
+        b = d // 128
+        s1 = _signs(d, 0x9E3779B9)
+        s2 = _signs(d, 0x7F4A7C15)
+        p1 = ((xf * s1).reshape(rows, b, 128) @ h).transpose(1, 2).reshape(rows, d)
+        y = (((p1 * s2).reshape(rows, b, 128) @ h).reshape(rows, d)).to(x.dtype)
+    if out is not None:
+        buf = out[:rows]
+        buf.copy_(y)
+        return buf
+    return y.contiguous()
+
+
+def rotate_bf16(
+    x: torch.Tensor, mode: int, *, out: torch.Tensor | None = None
+) -> torch.Tensor:
+    """Apply orthogonal Walsh-Hadamard rotation (`1`=hadamard128, `2`=rht2_bf16) along K.
+
+    When `out` is supplied (reusable `[>=rows, K]` contiguous 8-byte-aligned
+    BF16 scratch on the same device), non-contiguous inputs copy straight into
+    `out[:rows]` and rotate in-place (both `hadamard128` and `rht2_bf16` are
+    in-place safe), avoiding per-kick allocations."""
+    if mode <= 0:
+        return x
+    rows = int(x.shape[0])
+    use_out = (
+        out is not None
+        and out.device == x.device
+        and out.dtype == x.dtype
+        and out.dim() == 2
+        and out.shape[0] >= rows
+        and out.shape[1] == x.shape[1]
+        and out.is_contiguous()
+        and (out.data_ptr() & 7) == 0
+    )
+    if not x.is_cuda:
+        return _rotate_bf16_cpu(x, mode, out if use_out else None)
+    if not x.is_contiguous() or (x.data_ptr() & 7) != 0:
+        if use_out:
+            buf = out[:rows]
+            buf.copy_(x)
+            xc = buf
+        else:
+            xc = x.contiguous()
+            if (xc.data_ptr() & 7) != 0:
+                xc = xc.clone()
+            buf = xc
+    else:
+        xc = x
+        buf = out[:rows] if use_out else torch.empty_like(xc)
+    if mode >= 2:
+        torch.ops.strix.rht2_bf16(xc, buf)
+    else:
+        torch.ops.strix.hadamard128(xc, buf)
+    return buf
+
+
+def rotate_weight(
+    w: torch.Tensor | tuple[torch.Tensor, torch.Tensor], mode: int
+) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
+    """Rotate a BF16 weight or dequantize+rotate an `(i8_codes, f32_scales)` pair."""
+    if mode <= 0:
+        return w
+    if isinstance(w, tuple):
+        codes, scales = w
+        if codes.dtype == torch.uint8:
+            w_bf16 = (
+                (codes.to(torch.float32) - 128.0)
+                * scales.to(torch.float32).unsqueeze(1)
+            ).to(torch.bfloat16)
+        else:
+            w_bf16 = (
+                codes.to(torch.float32) * scales.to(torch.float32).unsqueeze(1)
+            ).to(torch.bfloat16)
+        return rotate_bf16(w_bf16, mode)
+    return rotate_bf16(w, mode)

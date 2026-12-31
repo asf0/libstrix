@@ -5,6 +5,7 @@ cmake_minimum_required(VERSION 3.26)
 # torch_ops.cpp) into <build>/strix/, for CPU tests of that layer;
 # python/strix is left alone. A full build is the default.
 option(STRIX_DISPATCH_ONLY "Build only the C++ dispatch layer of _C.so (CPU tests)" OFF)
+option(STRIX_W8S_LEGACY "Build legacy wvSplitK w8a16_skinny_gemm schedule (dev/bench oracle)" ON)
 if(STRIX_DISPATCH_ONLY)
   project(libstrix LANGUAGES CXX)
 else()
@@ -42,12 +43,18 @@ if(STRIX_DISPATCH_ONLY)
 else()
   set(STRIX_BUILDID_DISPATCH_ONLY 0)
 endif()
+if(STRIX_W8S_LEGACY)
+  set(STRIX_BUILDID_W8S_LEGACY 1)
+else()
+  set(STRIX_BUILDID_W8S_LEGACY 0)
+endif()
 add_custom_command(
   OUTPUT ${STRIX_BUILDID_CPP} ${STRIX_C_DIR}/_C.buildid
   COMMAND ${Python_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/csrc/dispatch/buildid.py
           --root ${CMAKE_CURRENT_SOURCE_DIR}
           --extra arch=${STRIX_GPU_ARCH}
           --extra dispatch_only=${STRIX_BUILDID_DISPATCH_ONLY}
+          --extra w8s_legacy=${STRIX_BUILDID_W8S_LEGACY}
           --out-cpp ${STRIX_BUILDID_CPP} --out-id ${STRIX_C_DIR}/_C.buildid
   DEPENDS ${STRIX_BUILDID_INPUTS} ${CMAKE_CURRENT_SOURCE_DIR}/CMakeLists.txt
   COMMENT "libstrix build id"
@@ -96,6 +103,10 @@ else()
   add_library(_C SHARED csrc/torch_ops.cpp ${STRIX_KERNELS} ${STRIX_DISPATCH}
               ${STRIX_BUILDID_CPP})
   set_source_files_properties(csrc/torch_ops.cpp PROPERTIES LANGUAGE HIP)
+  if(NOT STRIX_W8S_LEGACY)
+    set_source_files_properties(csrc/gemm/w8a16_skinny_gemm.hip
+                                PROPERTIES COMPILE_DEFINITIONS STRIX_W8S_LEGACY=0)
+  endif()
 endif()
 target_include_directories(_C PRIVATE csrc)
 # registry_table.inc, for the C++ sources only (the HIP compile lines stay as they were).

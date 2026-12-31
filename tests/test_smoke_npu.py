@@ -32,20 +32,20 @@ def asked(target: str) -> bool:
 
 
 def test_what_asks_for_the_npu():
-    assert not asked("qwen3.8-flash-next-dflash2.yaml")  # auto-NPU at GPU_UTIL=0.80
-    assert asked("qwen3.8-flash-next-dflash2.yaml:STRIX_ENABLE=npu")
-    assert not asked("qwen3.8-flash-next-dflash2.yaml:STRIX_ENABLE=")
-    assert not asked("qwen3.8-flash-next-dflash2.yaml:STRIX_DISABLE=npu")
-    assert not asked("qwen3.8-flash-next-dflash2.yaml:STRIX_DISABLE=all")
-    assert asked("qwen3.8-27b.yaml:GPU_UTIL=0.82,STRIX_NPU_DIAG=64")
-    assert asked("qwen3.8-27b.yaml:STRIX_NPU=1")
-    assert not asked("qwen3.8-27b.yaml")
-    assert asked("raon-1-mini-dflash2.yaml:STRIX_ENABLE=npu")
-    assert not asked("raon-1-mini-dflash2.yaml")
+    assert not asked("flashnext-gsq-df2.yaml")  # auto-NPU at GPU_UTIL=0.80
+    assert asked("flashnext-gsq-df2.yaml:STRIX_ENABLE=npu")
+    assert not asked("flashnext-gsq-df2.yaml:STRIX_ENABLE=")
+    assert not asked("flashnext-gsq-df2.yaml:STRIX_DISABLE=npu")
+    assert not asked("flashnext-gsq-df2.yaml:STRIX_DISABLE=all")
+    assert asked("qwen3.8-27b-df2.yaml:GPU_UTIL=0.82,STRIX_NPU_DIAG=64")
+    assert asked("qwen3.8-27b-df2.yaml:STRIX_NPU=1")
+    assert not asked("qwen3.8-27b-df2.yaml")
+    assert asked("raon-1-mini-df2.yaml:STRIX_ENABLE=npu")
+    assert not asked("raon-1-mini-df2.yaml")
 
 
 def test_recipe_env_resolves_defaults_over_common():
-    env = recipe_env("muse-glimmer-1.5-30b-dflash2.yaml")
+    env = recipe_env("glimmer-1.5-df2.yaml")
     assert env["STRIX_ENABLE"] == "dense_w8,dense_w8_verify"
     assert env["STRIX_NPU_DIAG"] == ""  # from common.yaml
 
@@ -165,12 +165,12 @@ def test_fast_recipes_all_exist_and_cover_new_families():
         assert (recipes_dir / name).is_file(), f"FAST_RECIPES entry missing: {name}"
     joined = " ".join(smoke.FAST_RECIPES)
     for family in (
-        "nemochonk-nano-95b-w4",
-        "nemochonk-nano-95b-gsq",
-        "muse-glimmer-1.5-30b-int4",
-        "muse-glimmer-1.5-30b-gsq",
+        "nemochonk-95b-strix-w5",
+        "glimmer-1.5-int4",
+        "glimmer-1.5-strix-w5",
         "qwen3-embedding",
-        "nemotron",
-        "qwen4-35b-a3b-mixed16",
+        "bolt-e4b",
+        "cascade-3-30b",
+        "qwen4-35b-strix-w4",
     ):
         assert family in joined, f"FAST_RECIPES missing family {family}"

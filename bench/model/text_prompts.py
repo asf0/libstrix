@@ -87,3 +87,49 @@ class TextPrompts:
     def batch(self, n: int, depth: int) -> list[list[int]]:
         """n prompts of exactly depth tokens, each from a new offset."""
         return [self.at(depth, self.next_offset()) for _ in range(n)]
+
+    def prefix(self, depth: int, offset: int) -> list[int]:
+        """Prefix of exactly `depth` tokens (`pre + corpus`, no closing `post`),
+        so priming it as a standalone request makes it a literal token prefix
+        of `prefix(d, off) + suffix(n, soff)` (including for GDN/Mamba models
+        that place state checkpoints at a primed request's tail)."""
+        n = depth - len(self.pre)
+        if n < 1:
+            raise ValueError(
+                f"prefix depth {depth} leaves no room for text: template prefix "
+                f"takes {len(self.pre)} tokens"
+            )
+        return self.pre + wrap_slice(self.ids, offset, n)
+
+    def suffix(self, length: int, offset: int) -> list[int]:
+        """Uncached suffix of exactly `length` tokens (`corpus + post`),
+        closing the user turn with the template instruction and generation
+        header."""
+        n = length - len(self.post)
+        if n < 1:
+            raise ValueError(
+                f"suffix length {length} leaves no room for text: template suffix "
+                f"takes {len(self.post)} tokens"
+            )
+        return wrap_slice(self.ids, offset, n) + self.post
+
+    def disjoint_suffix(
+        self, length: int, avoid_starts: list[list[int]]
+    ) -> list[int]:
+        """`suffix(length, offset)` from a fresh corpus offset whose leading
+        tokens do not match any sequence in `avoid_starts` (preventing nested
+        prefix streams or sibling tails from accidentally hitting cached blocks)."""
+        probe_len = max((len(a) for a in avoid_starts), default=0)
+        avoid = {tuple(a) for a in avoid_starts if a}
+        for _ in range(128):
+            off = self.next_offset()
+            cand = self.suffix(length, off)
+            if not probe_len or tuple(cand[:probe_len]) not in avoid:
+                return cand
+        # Fallback if corpus is tiny: mutate the first corpus token deterministically
+        # so block 0 of the suffix cannot collide with any avoided continuation.
+        cand = list(self.suffix(length, self.next_offset()))
+        avoid_first = {a[0] for a in avoid if a}
+        while cand[0] in avoid_first:
+            cand[0] = (cand[0] + 1) % max(len(self.ids), 1000)
+        return cand

@@ -42,6 +42,7 @@ GEMMA4 = (
 )
 
 EXPECTED_ARCHITECTURES = {
+    "cascade": ("NemotronHForCausalLM",),
     "flint": ("FlintForCausalLM",),
     "gemma4": GEMMA4,
     "inkling2": (
@@ -73,7 +74,9 @@ EXPECTED_ARCHITECTURES = {
 }
 
 EXPECTED_GATES = {
+    "moe_gemm_relu2": {"NemotronHForCausalLM"},
     "dense_w8": {
+        "NemotronHForCausalLM",
         *QWEN4,
         *QWEN35,
         *GEMMA4,
@@ -86,6 +89,7 @@ EXPECTED_GATES = {
         "Raon1MiniForCausalLM",
     },
     "dense_w8_verify": {
+        "NemotronHForCausalLM",
         *QWEN4,
         *QWEN35,
         *GEMMA4,
@@ -98,7 +102,14 @@ EXPECTED_GATES = {
     },
     "w8a8_decode": set(QWEN4),
     "moe_w4a8": set(QWEN4),
-    "moe_w4a16_decode": {*QWEN4, "Gemma4ForConditionalGeneration"},
+    "moe_w4a16_decode": {
+        *QWEN4,
+        "Gemma4ForConditionalGeneration",
+        "Lfm2MoeForCausalLM",
+        "MiniCPMV4_7ForConditionalGeneration",
+        "Qwen3_5MoeForConditionalGeneration",
+        "Qwen3_5MoeForCausalLM",
+    },
 }
 
 # -- arch gates ---------------------------------------------------------------
@@ -131,6 +142,7 @@ def test_fp16_unsafe_lists():
 def test_all_plugins_discovers_every_family():
     plugins = all_plugins()
     assert [p.name for p in plugins] == [
+        "cascade",
         "flint",
         "gemma4",
         "inkling2",
@@ -186,12 +198,13 @@ import sys
 import strix_vllm
 from strix_vllm.models import all_plugins
 
-assert len(all_plugins()) == 9, all_plugins()
+assert len(all_plugins()) == 10, all_plugins()
 heavy = sorted(m for m in ("strix", "torch", "vllm") if m in sys.modules)
 assert not heavy, heavy
 # The op modules load inside the register hooks, not with the descriptors.
-left = sorted(m for m in sys.modules if m.startswith(("strix_vllm.models.flint.ops",
-              "strix_vllm.dense_w8", "strix_vllm.models.raon1.npu")))
+left = sorted(m for m in sys.modules if m.startswith(("strix_vllm.models.cascade.mamba",
+              "strix_vllm.models.flint.ops", "strix_vllm.dense_w8",
+              "strix_vllm.models.raon1.npu")))
 assert not left, left
 # The legacy names resolve on first use, so importing strix_vllm loads none.
 lazy = sorted(m for m in sys.modules
@@ -234,16 +247,25 @@ CORE = (
 # The families' op modules, by path under strix_vllm: each family descriptor
 # imports its own inside its register hook (`from . import ...`).
 PRE_DENSE = (
+    "models.cascade.overlay",
     "models.flint.ops",
+    "models.gemma4.overlay",
     "models.gemma4.routing",
     "models.lfm2.short_conv",
     "models.mistral5.ops",
+    "models.muse_glimmer.overlay",
+    "models.muse_glimmer.abliteration",
+    "models.qwen3_5.overlay",
     "models.qwen3_5.norm",
     "models.qwen3_5.qk_norm",
+    "models.qwen4.overlay",
     "models.qwen4.hc_ops",
     "models.qwen4.exp",
+    "models.qwen4.abliteration",
 )
 POST_DENSE = (
+    "models.cascade.mamba",
+    "models.cascade.routing",
     "models.inkling2.model",
     "models.inkling2.attn_res",
     "models.inkling2.sconv",
@@ -253,6 +275,10 @@ POST_DENSE = (
     "models.raon1.decode",
 )
 NPU = (
+    "models.cascade.npu",
+    "models.flint.npu",
+    "models.gemma4.npu",
+    "models.lfm2.npu",
     "models.mistral5.npu",
     "models.muse_glimmer.npu",
     "models.qwen3_5.npu",
@@ -261,7 +287,7 @@ NPU = (
 )
 # Everything a model plugin installs, in the order of the plugin's own hooks.
 MODEL_OPS = (*PRE_DENSE, *POST_DENSE, *NPU)
-HEADS = ("dense_w8", "lm_head_w8", "draft_head")
+HEADS = ("dense_w8", "lm_head_w8", "draft_head", "suffix_cascade")
 
 
 def _logger() -> types.SimpleNamespace:
@@ -509,7 +535,11 @@ def test_register_installs_no_model_plugin_until_a_config_exists(lazy):
 
 def test_post_init_activates_only_the_target_family(lazy):
     lazy.vllm_config(lazy.model_config("Gemma4ForConditionalGeneration"))
-    assert lazy.model_ops() == ["models.gemma4.routing"]
+    assert lazy.model_ops() == [
+        "models.gemma4.overlay",
+        "models.gemma4.routing",
+        "models.gemma4.npu",
+    ]
     assert strix_vllm._activated_plugins == {"gemma4"}
     assert strix_vllm._active_plugin_names_seen == {"gemma4"}
     assert strix_vllm._config_seen is True
@@ -519,6 +549,7 @@ def test_post_init_activates_only_the_target_family(lazy):
 def test_post_init_activates_a_dense_qwen3_5(lazy):
     lazy.vllm_config(lazy.model_config("Qwen3_5ForConditionalGeneration"))
     assert lazy.model_ops() == [
+        "models.qwen3_5.overlay",
         "models.qwen3_5.norm",
         "models.qwen3_5.qk_norm",
         "models.qwen3_5.npu",
@@ -538,14 +569,17 @@ def test_post_init_activates_a_dense_qwen3_5(lazy):
                 "models.inkling2.sconv",
                 "models.inkling2.qr_rel",
                 "models.lfm2.short_conv",
+                "models.lfm2.npu",
             ],
         ),
         (
             "Qwen4ExpForCausalLM",
             "Raon1MiniForCausalLM",
             [
+                "models.qwen4.overlay",
                 "models.qwen4.hc_ops",
                 "models.qwen4.exp",
+                "models.qwen4.abliteration",
                 "models.raon1.mini",
                 "models.raon1.prefill",
                 "models.raon1.decode",
@@ -589,8 +623,10 @@ def test_post_init_activates_a_new_family_alone(lazy):
     # The hooks run before the wrapped body, so the config's own setup sees
     # them.
     assert lazy.calls[len(calls) :] == [
+        "models.qwen4.overlay",
         "models.qwen4.hc_ops",
         "models.qwen4.exp",
+        "models.qwen4.abliteration",
         "models.qwen4.npu",
         "__post_init__",
     ]
@@ -693,6 +729,7 @@ def test_late_draft_model_config_activates_the_draft_family(lazy):
     assert strix_vllm._activated_plugins == {"lfm2", "inkling2"}
     assert env.model_ops() == [
         "models.lfm2.short_conv",
+        "models.lfm2.npu",
         "models.inkling2.model",
         "models.inkling2.attn_res",
         "models.inkling2.sconv",

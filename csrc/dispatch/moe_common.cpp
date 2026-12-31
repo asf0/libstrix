@@ -139,13 +139,14 @@ constexpr ShapeTiles kFp8RawBlocks[] = {
 };
 
 // int4 experts, (w13 n, k) -> [(max tokens, block_m, block_n)], from
-// bench/kernels/moe_wna16.py. Qwen3.8-Flash-Next (E=512, top-10, inter 640,
-// group 128): 16x64 is ~2x the 32x64/64x128 tiles up to 256 tokens (only ~3
-// rows per expert). Past 4k tokens the bench's uniform routing favors 64x256,
-// but the model's skewed routing does not: in a 16k-token prefill 128x128
-// takes 3.26 s of expert GEMM against 3.40 s for 64x256.
+// bench/kernels/moe_wna16.py. Qwen3.8-Flash-Next GSQ-W4A16 (E=512, top-10,
+// inter 640, group 32): 64x64 V2 beats 16x64/32x64 by 1.20-1.28x at T<=256
+// (w13+w2: 6.94 vs 8.33 ms at T=128, 7.65 vs 9.31 at T=256); 64x128 V2 beats
+// 32x64 at T=512..1024 (7.84 vs 9.43, 8.81 vs 9.93) and beats 64x256 V1 by
+// 1.37x at T=2048 (11.16 vs 15.24 ms, since 64x256 skips V2); 128x128 V2 wins
+// at T>=4096 (17.90 / 30.54 / 53.90 ms at 4k / 8k / 16k).
 constexpr ShapeTiles kWna16Blocks[] = {
-    {1280, 2560, {{256, 16, 64}, {1024, 32, 64}, {2048, 64, 256}, {kAnyTokens, 128, 128}}},
+    {1280, 2560, {{256, 64, 64}, {2048, 64, 128}, {kAnyTokens, 128, 128}}},
     // Gemma-4-26B-A4B AWQ (E=128, top-8, inter 704, group 32): full-block
     // sweep showed 64x64 beats 32x64/64x128 by 1.22x at T=2, 1.21x at T=4,
     // 1.12x at T=8, 1.07x-1.08x at T=16-32, and 1.02x-1.05x at T=64-256;

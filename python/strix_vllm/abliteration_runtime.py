@@ -21,7 +21,11 @@ from strix_vllm import disabled
 from strix_vllm.abliteration import AbliterationSpec, load_abliteration_from_env
 
 _R_BUF = "_strix_ablate_r"
+_ALPHAS_BUF = "_strix_ablate_alphas"
 _ALPHA = "_strix_ablate_alpha"
+_ATTN_R_BUF = "_strix_ablate_attn_r"
+_ATTN_ALPHAS_BUF = "_strix_ablate_attn_alphas"
+_ATTN_ALPHA = "_strix_ablate_attn_alpha"
 _NORM = "_strix_ablate_norm_preserving"
 _POSITIVE = "_strix_ablate_positive_only"
 _OWNED = "_strix_ablate_owned"
@@ -128,7 +132,12 @@ def get_spec(device: str | torch.device | None = None) -> AbliterationSpec | Non
             _check_source(source, requested)
     if device is not None:
         target = torch.device(device)
-        if any(t.device != target for t in _spec.directions.values()):
+        needs_move = any(t.device != target for t in _spec.directions.values())
+        if _spec.attn_directions:
+            needs_move = needs_move or any(
+                t.device != target for t in _spec.attn_directions.values()
+            )
+        if needs_move:
             _spec = _spec.to(target)
             if _spec_source is not None:
                 _spec_source.spec = _spec
@@ -138,7 +147,7 @@ def get_spec(device: str | torch.device | None = None) -> AbliterationSpec | Non
 def _project_with_params(
     x: torch.Tensor,
     r: torch.Tensor,
-    alpha: float,
+    alpha: float | torch.Tensor,
     norm_preserving: bool,
     positive_only: bool,
 ) -> torch.Tensor:
@@ -146,7 +155,7 @@ def _project_with_params(
 
     if x.dtype != torch.bfloat16:
         raise TypeError(f"abliteration expects BF16 residual states, got {x.dtype}")
-    d = r.numel()
+    d = int(r.shape[-1])
     if d == 0 or x.shape[-1] % d:
         raise ValueError(
             f"residual width {x.shape[-1]} is not divisible by direction width {d}"
@@ -158,13 +167,27 @@ def _project_with_params(
     original_shape = x.shape
     flat = x if x.is_contiguous() else x.contiguous()
     flat = flat.reshape(-1, d)
-    out = torch.ops.strix.proj_ablate_bf16(
-        flat,
-        r,
-        float(alpha),
-        bool(norm_preserving),
-        bool(positive_only),
-    )
+    if r.ndim == 2:
+        alphas_t = (
+            alpha
+            if isinstance(alpha, torch.Tensor)
+            else torch.tensor(alpha, dtype=torch.float32, device=x.device)
+        )
+        out = torch.ops.strix.proj_ablate_multi_bf16(
+            flat,
+            r,
+            alphas_t,
+            bool(norm_preserving),
+            bool(positive_only),
+        )
+    else:
+        out = torch.ops.strix.proj_ablate_bf16(
+            flat,
+            r,
+            float(alpha),
+            bool(norm_preserving),
+            bool(positive_only),
+        )
     return out.reshape(original_shape)
 
 
@@ -229,14 +252,26 @@ def _clear_layer(layer: torch.nn.Module) -> None:
     if not _has_owned_binding(layer):
         return
     buffers = getattr(layer, "_buffers", None)
-    if buffers is not None and _R_BUF in buffers:
-        del buffers[_R_BUF]
+    if buffers is not None:
+        for name in (_R_BUF, _ALPHAS_BUF, _ATTN_R_BUF, _ATTN_ALPHAS_BUF):
+            buffers.pop(name, None)
     non_persistent = getattr(layer, "_non_persistent_buffers_set", None)
     if non_persistent is not None:
-        non_persistent.discard(_R_BUF)
+        for name in (_R_BUF, _ALPHAS_BUF, _ATTN_R_BUF, _ATTN_ALPHAS_BUF):
+            non_persistent.discard(name)
     state = getattr(layer, "__dict__", None)
     if state is not None:
-        for name in (_R_BUF, _ALPHA, _NORM, _POSITIVE, _OWNED):
+        for name in (
+            _R_BUF,
+            _ALPHAS_BUF,
+            _ALPHA,
+            _ATTN_R_BUF,
+            _ATTN_ALPHAS_BUF,
+            _ATTN_ALPHA,
+            _NORM,
+            _POSITIVE,
+            _OWNED,
+        ):
             state.pop(name, None)
 
 
@@ -245,16 +280,53 @@ def _reserved_state_exists(layer: torch.nn.Module) -> bool:
     state = getattr(layer, "__dict__", ())
     return any(
         (buffers is not None and name in buffers) or name in state
-        for name in (_R_BUF, _ALPHA, _NORM, _POSITIVE)
+        for name in (
+            _R_BUF,
+            _ALPHA,
+            _ATTN_R_BUF,
+            _ATTN_ALPHA,
+            _NORM,
+            _POSITIVE,
+        )
     )
+
+
+def _bind_slot(
+    layer: torch.nn.Module,
+    r: torch.Tensor,
+    raw_alpha: float | tuple[float, ...],
+    device: torch.device | None,
+    r_buf_name: str,
+    alphas_buf_name: str,
+    alpha_attr_name: str,
+) -> None:
+    r_local = r.detach().contiguous()
+    if device is not None and r_local.device != device:
+        r_local = r_local.to(device=device)
+    layer.register_buffer(r_buf_name, r_local, persistent=False)
+    if r_local.ndim == 2:
+        a_vec = (
+            list(raw_alpha)
+            if isinstance(raw_alpha, tuple)
+            else [float(raw_alpha)] * int(r_local.shape[0])
+        )
+        a_t = torch.tensor(
+            a_vec, dtype=torch.float32, device=r_local.device
+        ).contiguous()
+        layer.register_buffer(alphas_buf_name, a_t, persistent=False)
+        setattr(layer, alpha_attr_name, a_t)
+    else:
+        setattr(layer, alpha_attr_name, float(raw_alpha))
 
 
 def bind_layer(
     layer: torch.nn.Module, spec: AbliterationSpec | None, index: int
 ) -> None:
-    """Attach or clear one layer's direction and scalar options at load time."""
+    """Attach or clear one layer's direction(s) and scalar options at load time."""
 
-    if spec is None or index not in spec.active_alphas:
+    has_post = spec is not None and index in spec.active_alphas
+    has_attn = spec is not None and index in spec.active_attn_alphas
+    if not has_post and not has_attn:
         _clear_layer(layer)
         return
     if not _has_owned_binding(layer) and _reserved_state_exists(layer):
@@ -263,14 +335,30 @@ def bind_layer(
             "reserved state without an owned binding"
         )
     _clear_layer(layer)
-    r = spec.directions[index].detach().contiguous()
     device = _layer_device(layer)
-    if device is not None and r.device != device:
-        # Binding happens after model construction/device placement, never in a
-        # forward pass.  This also keeps a CPU-loaded spec safe with a GPU model.
-        r = r.to(device=device)
-    layer.register_buffer(_R_BUF, r, persistent=False)
-    setattr(layer, _ALPHA, float(spec.active_alphas[index]))
+    if has_post:
+        assert spec is not None
+        _bind_slot(
+            layer,
+            spec.directions[index],
+            spec.active_alphas[index],
+            device,
+            _R_BUF,
+            _ALPHAS_BUF,
+            _ALPHA,
+        )
+    if has_attn:
+        assert spec is not None and spec.attn_directions is not None
+        _bind_slot(
+            layer,
+            spec.attn_directions[index],
+            spec.active_attn_alphas[index],
+            device,
+            _ATTN_R_BUF,
+            _ATTN_ALPHAS_BUF,
+            _ATTN_ALPHA,
+        )
+    assert spec is not None
     setattr(layer, _NORM, bool(spec.norm_preserving))
     setattr(layer, _POSITIVE, bool(spec.positive_only))
     setattr(layer, _OWNED, True)
@@ -284,7 +372,7 @@ def bind_layers(stack: Any, spec: AbliterationSpec | None) -> None:
 
 
 def project_bound(x: torch.Tensor, layer: torch.nn.Module) -> torch.Tensor:
-    """Project using only tensors/scalars already bound on ``layer``."""
+    """Project post-layer state using only tensors/scalars bound on ``layer``."""
 
     if not _has_owned_binding(layer):
         return x
@@ -300,10 +388,58 @@ def project_bound(x: torch.Tensor, layer: torch.nn.Module) -> torch.Tensor:
     )
 
 
+def project_bound_attn(x: torch.Tensor, layer: torch.nn.Module) -> torch.Tensor:
+    """Project post-attention state using only tensors/scalars bound on ``layer``."""
+
+    if not _has_owned_binding(layer):
+        return x
+    r = getattr(layer, _ATTN_R_BUF, None)
+    if r is None:
+        return x
+    return _project_with_params(
+        x,
+        r,
+        getattr(layer, _ATTN_ALPHA),
+        getattr(layer, _NORM),
+        getattr(layer, _POSITIVE),
+    )
+
+
 def has_bound_projection(layer: torch.nn.Module) -> bool:
-    """Whether a layer has an active projection bound at load time."""
+    """Whether a layer has an active post-layer projection bound at load time."""
 
     return _has_owned_binding(layer) and getattr(layer, _R_BUF, None) is not None
+
+
+def has_bound_attn_projection(layer: torch.nn.Module) -> bool:
+    """Whether a layer has an active post-attention projection bound at load time."""
+
+    return _has_owned_binding(layer) and getattr(layer, _ATTN_R_BUF, None) is not None
+
+
+def _hash_layer_table(
+    h: Any,
+    layers: dict[int, float | tuple[float, ...]],
+    directions: dict[int, torch.Tensor],
+) -> None:
+    for index in sorted(layers):
+        h.update(str(index).encode("ascii"))
+        h.update(b"\x00")
+        la = layers[index]
+        if isinstance(la, tuple):
+            h.update(struct.pack("!Q", len(la)))
+            for a in la:
+                h.update(struct.pack("!d", float(a)))
+        else:
+            h.update(struct.pack("!d", float(la)))
+        r = (
+            directions[index]
+            .detach()
+            .to(device="cpu", dtype=torch.float32)
+            .contiguous()
+        )
+        h.update(struct.pack("!Q", r.numel()))
+        h.update(r.numpy().tobytes())
 
 
 def fingerprint(spec: AbliterationSpec) -> str:
@@ -321,18 +457,12 @@ def fingerprint(spec: AbliterationSpec) -> str:
     # not truncate the arbitrary-precision active mask to a uint64.
     h.update(str(spec.active_layer_mask).encode("ascii"))
     h.update(b"\x00")
-    for index in sorted(spec.layers):
-        h.update(str(index).encode("ascii"))
+    _hash_layer_table(h, spec.layers, spec.directions)
+    if spec.attn_layers and spec.attn_directions:
+        h.update(b"post-attn\x00")
+        h.update(str(spec.active_attn_layer_mask).encode("ascii"))
         h.update(b"\x00")
-        h.update(struct.pack("!d", float(spec.layers[index])))
-        r = (
-            spec.directions[index]
-            .detach()
-            .to(device="cpu", dtype=torch.float32)
-            .contiguous()
-        )
-        h.update(struct.pack("!Q", r.numel()))
-        h.update(r.numpy().tobytes())
+        _hash_layer_table(h, spec.attn_layers, spec.attn_directions)
     return h.hexdigest()
 
 

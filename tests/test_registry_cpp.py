@@ -24,12 +24,14 @@ LEG = legacy.load("registry")
 # Rows added to csrc/registry/kernels.py after tests/legacy was frozen (the
 # frozen copies stay as they are): the table minus these equals the snapshot.
 ADDED = (
+    "proj_ablate_multi_bf16",
     "proj_ablate_bf16",
     "gemma_rmsnorm_bf16",
     "fused_qk_rmsnorm_rope_gate_bf16",
     "fused_sigmoid_gate_mul_bf16",
     "flint_rms_norm_bf16",
     "flint_silu_and_mul_bf16",
+    "gelu_tanh_and_mul_bf16",
     "flint_qk_norm_rope_bf16",
     "inkling2_attn_res_bf16",
     "gemma4_routing_bf16",
@@ -42,6 +44,12 @@ ADDED = (
     "gdn_chunk_fwd_ckpt_k128_v128_c64_bf16",
     "causal_conv1d_update_bf16",
     "gdn_conv_post_fused_bf16",
+    "mamba_chunk_cumsum",
+    "mamba_state_passing",
+    "mamba_bmm",
+    "mamba_chunk_state",
+    "mamba_chunk_scan",
+    "mamba_selective_scan_update",
     "gdn_decode_bf16",
     "gdn_recoverssm_commit",
     "attn_rows_q8",
@@ -56,6 +64,9 @@ ADDED = (
     "inkling_moe_decode",
     "inkling_loop_blend",
     "inkling_loop_big",
+    "raon_moe_w4_decode",
+    "raon_moe_w8_decode",
+    "raon_situ_glu_interleaved",
     "raon_moe_sweep",
     "raon_route_bf16",
     "raon_combine_bf16",
@@ -75,6 +86,7 @@ ADDED = (
     "mxfp8_wmma_gemm_cfg",
     "mxfp8_gemv",
     "mxfp8_dequant",
+    "w8a16_dequant",
     "moe_w4a8_pair",
     "moe_w8a8_pair",
     "qsa_expand_indices",
@@ -104,6 +116,8 @@ ADDED = (
     "moe_topk_sum_bf16",
     "moe_topk_sum_rmsnorm_bf16",
     "gdn_gated_rmsnorm_g64_bf16",
+    "mamba_gated_rmsnorm_bf16",
+    "rht2_bf16",
     "gdp_decode_fused_gates_bf16",
     "wide_residual_read_norm_bf16",
     "wide_residual_write_bf16",
@@ -116,6 +130,10 @@ ADDED = (
     "fq4_w4a16_stream_gemm",
     "fq4_w4a8_wmma_gemm",
     "fq4_dequant",
+    "suffix_cascade_propose",
+    "suffix_corpus_ingest",
+    "suffix_observe",
+    "suffix_cascade_sync_logits",
 )
 # Added rows that share a name with frozen rows of their op, by (name, op,
 # constraint, value): the moe_decode streaming kernel at the Qwen4-35B-A3B
@@ -124,13 +142,20 @@ ADDED = (
 # mixer (no injection rows).
 LR = LEG.Range
 ADDED_ROWS = (
+    ("moe_gemm_bf16", "moe_gemm", "activation", "relu2_no_mul"),
+    ("moe_gemm_bf16", "moe_gemm", "activation", "none"),
     ("moe_decode", "moe_i8_w8a16", "quant", "int8_w8a16"),
+    ("moe_decode", "moe_relu2_bf16_decode", "activation", "relu2_no_mul"),
+    ("moe_decode", "moe_relu2_bf16_decode", "activation", "none"),
     ("moe_decode", "moe_w4a16_decode", "k", (2048,)),
     ("moe_decode", "moe_w4a16_decode", "k", (512,)),
     ("moe_decode", "moe_w4a16_decode", "k", (2816,)),
     ("moe_decode", "moe_w4a16_decode", "k", (704,)),
     ("moe_decode", "moe_w4a16_decode", "tokens", LR(17, 48)),
     ("moe_decode", "moe_w4a16_decode", "tokens", LR(17, 48)),
+    ("moe_decode", "moe_w4a16_decode", "k", (1536,)),
+    ("moe_decode", "moe_w4a16_decode", {"k": (2560,), "group_size": (32,)}),
+    ("moe_decode", "moe_w4a16_decode", {"k": (640,), "group_size": (32,)}),
     ("attn_prefill_bf16", "attn_prefill", {"head_dim": 256, "gqa": 4}),
     ("attn_prefill_bf16", "attn_prefill", {"head_dim": 512, "gqa": 4}),
     ("attn_decode_bf16", "attn_decode", {"head_dim": 128, "gqa": 4}),
@@ -587,12 +612,15 @@ def test_geometries_match_legacy(op):
             # dc1bdc1 expanded moe_gemm_w4a16 group_size from (32,64,128) to (16,32,64,128).
             gi = keys.index("group_size")
             want = want | {(*t[:gi], 16, *t[gi + 1:]) for t in want if t[gi] == 32}
-        elif op in ("attn_prefill", "attn_decode"):
+        elif op in ("attn_prefill", "attn_decode", "moe_gemm"):
             assert want <= got
             want = DATA.geometries(op, *keys, **where)
         assert got == want and sorted(map(repr, got)) == sorted(map(repr, want)), (op, keys, where)
         assert isinstance(got, set)
-        if not ((op == "moe_gemm_w4a16" and "group_size" in keys) or op in ("attn_prefill", "attn_decode")):
+        if not (
+            (op == "moe_gemm_w4a16" and "group_size" in keys)
+            or op in ("attn_prefill", "attn_decode", "moe_gemm")
+        ):
             assert DATA.geometries(op, *keys, **where) == want
         else:
             assert DATA.geometries(op, *keys, **where) == got

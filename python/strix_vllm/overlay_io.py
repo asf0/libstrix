@@ -17,11 +17,13 @@ the standard Hugging Face cache (`/cache/huggingface` in Docker recipes).
 
 from __future__ import annotations
 
+import json
 import logging
 import os
 from pathlib import Path
 
 _DEFAULT_OVERLAY_DIR = "/models/overlays"
+BAKED_OVERLAY_FILENAME = "strix_overlay.safetensors"
 
 
 def _log(msg: str) -> None:
@@ -106,3 +108,103 @@ def resolve_overlay_path(
     if not path.is_file():
         raise FileNotFoundError(f"{env_name} not found: {path}")
     return path
+
+
+def detect_baked_overlay_spec(
+    root: object,
+    model_source: str | Path | None = None,
+) -> str | None:
+    """Return the baked overlay filename declared by `root` or `model_source`, if any.
+
+    Checks in order:
+      1. `strix_overlay` attribute on `root.config`, `root.text_config`, or
+         `root.language_model.config`.
+      2. For a local checkpoint directory `model_source`: `"strix_overlay"` in
+         `params.json` / `config.json`, or a direct `strix_overlay.safetensors`
+         file inside `model_source`.
+    """
+    candidates = [root]
+    lm = getattr(root, "language_model", None)
+    if lm is not None:
+        candidates.append(lm)
+    for obj in candidates:
+        for attr in ("config", "text_config"):
+            cfg = getattr(obj, attr, None)
+            if cfg is None:
+                continue
+            spec = getattr(cfg, "strix_overlay", None)
+            if isinstance(spec, str) and spec.strip():
+                return spec.strip()
+
+    if model_source:
+        base = Path(str(model_source))
+        if base.is_dir():
+            for cfg_name in ("params.json", "config.json"):
+                cfg_path = base / cfg_name
+                if cfg_path.is_file():
+                    try:
+                        data = json.loads(cfg_path.read_text(encoding="utf-8"))
+                    except Exception:
+                        continue
+                    spec = data.get("strix_overlay") if isinstance(data, dict) else None
+                    if isinstance(spec, str) and spec.strip():
+                        return spec.strip()
+            if (base / BAKED_OVERLAY_FILENAME).is_file():
+                return BAKED_OVERLAY_FILENAME
+    return None
+
+
+def resolve_baked_overlay(
+    root: object,
+    model_source: str | Path | None = None,
+    *,
+    revision: str | None = None,
+    env_name: str = "baked_overlay",
+) -> Path | None:
+    """Resolve a baked `strix_overlay.safetensors` bundled inside a checkpoint.
+
+    Returns `None` for normal checkpoints without a baked overlay (zero network
+    traffic). For local directories, returns `<model_dir>/<filename>`. For
+    remote Hugging Face repo IDs whose config declares `strix_overlay`, fetches
+    `<filename>` via `hf_hub_download` into the standard HF cache.
+    """
+    src = str(model_source).strip() if model_source else ""
+    if not src:
+        cfg = getattr(root, "config", None)
+        src = str(getattr(cfg, "_name_or_path", "") or "").strip()
+
+    filename = detect_baked_overlay_spec(root, src or None)
+    if not filename:
+        return None
+
+    if src:
+        base = Path(src)
+        if base.is_dir():
+            cand = base / filename
+            if not cand.is_file():
+                raise FileNotFoundError(
+                    f"{env_name}: checkpoint declares strix_overlay={filename!r} "
+                    f"but {cand} is missing"
+                )
+            _log(f"{env_name}: using baked overlay {cand}")
+            return cand
+
+        # Remote Hugging Face repo ID (e.g. "asf0/NemoChonk-Nano-95B-Strix-W5").
+        if "/" in src and not src.startswith("/"):
+            from huggingface_hub import hf_hub_download
+
+            token = os.environ.get("HF_TOKEN") or None
+            _log(
+                f"{env_name}: fetching baked overlay {src}/{filename}"
+                + (f"@{revision}" if revision else "")
+                + " from Hugging Face Hub"
+            )
+            local_path = hf_hub_download(
+                repo_id=src,
+                filename=filename,
+                revision=revision,
+                token=token,
+            )
+            return Path(local_path)
+
+    return None

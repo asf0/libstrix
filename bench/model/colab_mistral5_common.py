@@ -15,6 +15,7 @@ without requiring external model-repo PRs. Provides:
 
 from __future__ import annotations
 
+import contextlib
 import json
 import math
 from dataclasses import dataclass
@@ -50,6 +51,34 @@ FP4_E2M1_F32 = (
 )
 
 GROUP_SIZE = 32
+
+_FP4_TABLE_CACHE: dict[torch.device, torch.Tensor] = {}
+_LUT16_TABLE_CACHE: dict[torch.device, torch.Tensor] = {}
+_W5_SHIFTS_CACHE: dict[torch.device, torch.Tensor] = {}
+
+
+def _fp4_table(device: torch.device) -> torch.Tensor:
+    t = _FP4_TABLE_CACHE.get(device)
+    if t is None:
+        t = torch.tensor(FP4_E2M1_F32, dtype=torch.bfloat16, device=device)
+        _FP4_TABLE_CACHE[device] = t
+    return t
+
+
+def _lut16_table(device: torch.device) -> torch.Tensor:
+    t = _LUT16_TABLE_CACHE.get(device)
+    if t is None:
+        t = torch.tensor(LUT16_SIGNMAG_F32, dtype=torch.float32, device=device)
+        _LUT16_TABLE_CACHE[device] = t
+    return t
+
+
+def _w5_shifts(device: torch.device) -> torch.Tensor:
+    t = _W5_SHIFTS_CACHE.get(device)
+    if t is None:
+        t = torch.arange(8, dtype=torch.uint8, device=device)
+        _W5_SHIFTS_CACHE[device] = t
+    return t
 
 
 @dataclass(frozen=True)
@@ -93,6 +122,8 @@ class CheckpointReader:
     def _handle(self, shard: str):
         h = self._handles.get(shard)
         if h is None:
+            if len(self._handles) >= 2:
+                self._handles.clear()
             h = safe_open(str(self.root / shard), framework="pt", device="cpu")
             self._handles[shard] = h
         return h
@@ -145,18 +176,13 @@ def dequant_mxfp8(w_fp8: torch.Tensor, scales: torch.Tensor) -> torch.Tensor:
 
 def dequant_mxfp4(w_u8: torch.Tensor, scales_u8: torch.Tensor) -> torch.Tensor:
     """Packed OCP MXFP4 uint8 [..., K/2] + e8m0 uint8 [..., K/32] -> bf16 [..., K]."""
-    table = torch.tensor(FP4_E2M1_F32, dtype=torch.float32, device=w_u8.device)
+    table = _fp4_table(w_u8.device)
     lo = table[(w_u8 & 0x0F).long()]
     hi = table[((w_u8 >> 4) & 0x0F).long()]
     vals = torch.stack((lo, hi), dim=-1).flatten(-2)
-    sf = torch.ldexp(
-        torch.ones(scales_u8.shape, dtype=torch.float32, device=scales_u8.device),
-        scales_u8.to(torch.int32) - 127,
-    )
-    sf = torch.where(scales_u8 == 0, torch.zeros_like(sf), sf)
-    return (vals.unflatten(-1, (scales_u8.shape[-1], 32)) * sf.unsqueeze(-1)).flatten(-2).to(
-        torch.bfloat16
-    )
+    # Exact IEEE-754 BF16 e8m0 exponent bit-shift: 0 -> 0.0, e in 1..254 -> 2^(e - 127)
+    sf = (scales_u8.to(torch.int16) << 7).view(torch.bfloat16)
+    return (vals.unflatten(-1, (scales_u8.shape[-1], 32)) * sf.unsqueeze(-1)).flatten(-2)
 
 
 def pack_lut16_nibbles(ordered_idx: torch.Tensor) -> torch.Tensor:
@@ -168,7 +194,7 @@ def pack_lut16_nibbles(ordered_idx: torch.Tensor) -> torch.Tensor:
 
 def dequant_lut16(w_u8: torch.Tensor, scales_bf16: torch.Tensor) -> torch.Tensor:
     """Exact bit-for-bit reference matching `torch.ops.strix.lut16_dequant`."""
-    table = torch.tensor(LUT16_SIGNMAG_F32, dtype=torch.float32, device=w_u8.device)
+    table = _lut16_table(w_u8.device)
     lo = table[(w_u8 & 0x0F).long()]
     hi = table[((w_u8 >> 4) & 0x0F).long()]
     vals = torch.stack((lo, hi), dim=-1).flatten(-2)
@@ -218,12 +244,9 @@ def dequant_w5g32(w_u8: torch.Tensor, scales_bf16: torch.Tensor) -> torch.Tensor
     blk = w_u8.reshape(n, g8, 5)
     lo_bytes = blk[..., :4]
     hi_byte = blk[..., 4]
-    u = torch.empty((n, g8, 8), dtype=torch.uint8, device=w_u8.device)
-    u[..., 0::2] = lo_bytes & 0x0F
-    u[..., 1::2] = (lo_bytes >> 4) & 0x0F
-    for j in range(8):
-        u[..., j] |= ((hi_byte >> j) & 1) << 4
-    q = u.to(torch.int16) - 16
+    lo = torch.stack((lo_bytes & 0x0F, (lo_bytes >> 4) & 0x0F), dim=-1).reshape(n, g8, 8)
+    hi = ((hi_byte.unsqueeze(-1) >> _w5_shifts(w_u8.device)) & 1) << 4
+    q = (lo | hi).to(torch.int16) - 16
     sf = scales_bf16.float()
     return (
         q.float().reshape(n, k // GROUP_SIZE, GROUP_SIZE) * sf.unsqueeze(-1)
@@ -369,6 +392,89 @@ def load_tekken_tokenizer(model_dir: str | Path):
     return tok.instruct_tokenizer.tokenizer
 
 
+class _FrozenMXFP4ExpertsFn(torch.autograd.Function):
+    """Memory-exact analytical autograd for frozen MXFP4 routed experts (O(1) VRAM)."""
+
+    @staticmethod
+    def forward(
+        ctx,
+        x: torch.Tensor,
+        topk_ids: torch.Tensor,
+        topk_weights: torch.Tensor,
+        w1_q: torch.Tensor,
+        w1_s: torch.Tensor,
+        w2_q: torch.Tensor,
+        w2_s: torch.Tensor,
+        clamp_scale: float,
+    ) -> torch.Tensor:
+        N, D = x.shape
+        out = torch.zeros((N, D), dtype=torch.float32, device=x.device)
+        flat_ids = topk_ids.reshape(-1)
+        flat_tok = torch.arange(N, device=x.device).unsqueeze(1).expand_as(topk_ids).reshape(-1)
+        flat_w = topk_weights.reshape(-1)
+        order = torch.argsort(flat_ids)
+        s_ids = flat_ids[order]
+        s_tok = flat_tok[order]
+        s_w = flat_w[order]
+        uniq, counts = torch.unique_consecutive(s_ids, return_counts=True)
+        offsets = torch.cat([counts.new_zeros(1), counts.cumsum(0)])
+        uniq_list = uniq.tolist()
+        off_list = offsets.tolist()
+        for idx, e in enumerate(uniq_list):
+            lo, hi = off_list[idx], off_list[idx + 1]
+            toks = s_tok[lo:hi]
+            w_e = s_w[lo:hi].unsqueeze(-1)
+            xe = x[toks]
+            w1 = dequant_mxfp4(w1_q[e], w1_s[e])
+            h = clamped_relu2(F.linear(xe, w1), clamp_scale, round_clamp=True)
+            w2 = dequant_mxfp4(w2_q[e], w2_s[e])
+            y = F.linear(h, w2).float()
+            out.index_add_(0, toks, y * w_e)
+        ctx.save_for_backward(x, order, s_tok, s_w, w1_q, w1_s, w2_q, w2_s)
+        ctx.uniq_list = uniq_list
+        ctx.off_list = off_list
+        ctx.clamp_scale = clamp_scale
+        ctx.topk_shape = topk_weights.shape
+        return out.to(x.dtype)
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        x, order, s_tok, s_w, w1_q, w1_s, w2_q, w2_s = ctx.saved_tensors
+        uniq_list = ctx.uniq_list
+        off_list = ctx.off_list
+        clamp_scale = ctx.clamp_scale
+        dev_ctx = torch.cuda.device(x.device) if x.device.type == "cuda" else contextlib.nullcontext()
+        with dev_ctx:
+            grad_out_f32 = grad_out.float()
+            grad_x = torch.zeros(x.shape, dtype=torch.float32, device=x.device)
+            need_w_grad = ctx.needs_input_grad[2]
+            grad_s_w = torch.zeros_like(s_w) if need_w_grad else None
+            inv_s = 1.0 / clamp_scale
+            for idx, e in enumerate(uniq_list):
+                lo, hi = off_list[idx], off_list[idx + 1]
+                toks = s_tok[lo:hi]
+                w1 = dequant_mxfp4(w1_q[e], w1_s[e])
+                w2 = dequant_mxfp4(w2_q[e], w2_s[e])
+                z = F.linear(x[toks], w1)
+                t = torch.tanh(z.float() * inv_s)
+                r = (clamp_scale * t).to(x.dtype).float().relu()
+                h = r.square().to(x.dtype)
+                g_y = grad_out_f32[toks]
+                we = s_w[lo:hi]
+                if need_w_grad:
+                    grad_s_w[lo:hi] = (g_y * F.linear(h, w2).float()).sum(dim=-1)
+                g_h = F.linear((g_y * we.unsqueeze(-1)).to(x.dtype), w2.t())
+                g_z = (g_h.float() * (2.0 * r) * (1.0 - t.square())).to(x.dtype)
+                grad_x.index_add_(0, toks, F.linear(g_z, w1.t()).float())
+            grad_x = grad_x.to(x.dtype)
+            grad_topk_weights = None
+            if need_w_grad:
+                grad_flat_w = torch.empty_like(s_w)
+                grad_flat_w[order] = grad_s_w
+                grad_topk_weights = grad_flat_w.view(ctx.topk_shape)
+        return grad_x, None, grad_topk_weights, None, None, None, None, None
+
+
 class RoutedMXFP4Experts(nn.Module):
     """Frozen native MXFP4 routed experts for one MoE layer (512 experts, top-10)."""
 
@@ -428,8 +534,11 @@ class RoutedMXFP4Experts(nn.Module):
         self, x: torch.Tensor, topk_ids: torch.Tensor, topk_weights: torch.Tensor
     ) -> torch.Tensor:
         # x: [N, 768] bf16, topk_ids: [N, 10] int64, topk_weights: [N, 10] f32
+        if self.w1_bf16 is None and torch.is_grad_enabled() and (x.requires_grad or topk_weights.requires_grad):
+            return _FrozenMXFP4ExpertsFn.apply(
+                x, topk_ids, topk_weights, self.w1_q, self.w1_s, self.w2_q, self.w2_s, self.clamp_scale
+            )
         N, D = x.shape
-        out = torch.zeros((N, D), dtype=torch.float32, device=x.device)
         flat_ids = topk_ids.reshape(-1)
         flat_tok = torch.arange(N, device=x.device).unsqueeze(1).expand_as(topk_ids).reshape(-1)
         flat_w = topk_weights.reshape(-1)
@@ -439,8 +548,9 @@ class RoutedMXFP4Experts(nn.Module):
         s_w = flat_w[order]
         uniq, counts = torch.unique_consecutive(s_ids, return_counts=True)
         offsets = torch.cat([counts.new_zeros(1), counts.cumsum(0)])
-        uniq_list = uniq.tolist()
         off_list = offsets.tolist()
+        out = torch.zeros((N, D), dtype=torch.float32, device=x.device)
+        uniq_list = uniq.tolist()
         use_bf = self.w1_bf16 is not None
         for idx, e in enumerate(uniq_list):
             lo, hi = off_list[idx], off_list[idx + 1]
@@ -744,38 +854,44 @@ class NemoChonkBlock(nn.Module):
 
     def forward(self, streams: torch.Tensor) -> torch.Tensor:
         # streams: [B, T, 3, D]
-        normed = wide_read_norm(streams, self.attn_read, self.input_layernorm, self.eps)
-        shortcut = None
-        if self.spec.ffn_kind == "E":
-            shortcut = wide_read_norm(streams, self.shortcut_read, self.shortcut_norm, self.eps)
+        dev_ctx = (
+            torch.cuda.device(streams.device)
+            if streams.device.type == "cuda"
+            else contextlib.nullcontext()
+        )
+        with dev_ctx:
+            normed = wide_read_norm(streams, self.attn_read, self.input_layernorm, self.eps)
+            shortcut = None
+            if self.spec.ffn_kind == "E":
+                shortcut = wide_read_norm(streams, self.shortcut_read, self.shortcut_norm, self.eps)
 
-        attn_out = self._run_gdp(normed) if self.spec.kind == "M" else self._run_sparse_mqa(normed)
-        streams = wide_write(streams, attn_out, self.attn_write, self.attn_ret, self.max_forget)
+            attn_out = self._run_gdp(normed) if self.spec.kind == "M" else self._run_sparse_mqa(normed)
+            streams = wide_write(streams, attn_out, self.attn_write, self.attn_ret, self.max_forget)
 
-        if self.spec.ffn is None:
-            return streams
+            if self.spec.ffn is None:
+                return streams
 
-        ffn_in = wide_read_norm(streams, self.ffn_read, self.post_attention_layernorm, self.eps)
-        if self.spec.ffn_kind == "-":
-            h = clamped_relu2(self.get_linear("mlp.w1")(ffn_in), self.clamp_scale)
-            update = self.get_linear("mlp.w2")(h)
-        else:
-            assert shortcut is not None
-            B, T, D = shortcut.shape
-            sc_flat = shortcut.reshape(B * T, D)
-            routed_in = self.get_linear("mlp.routed_expert_down_proj")(sc_flat)
-            gate_logits = F.linear(sc_flat, self.gate_w)
-            tw, tids = sigmoid_bias_route(
-                gate_logits, self.router_biases, topk=self.topk, routed_scale=self.routed_scale
-            )
-            routed = self.experts(routed_in, tids, tw)
-            routed = rms_norm(routed, self.routed_norm, self.eps)
-            routed = self.get_linear("mlp.routed_expert_up_proj")(routed).reshape(B, T, D)
+            ffn_in = wide_read_norm(streams, self.ffn_read, self.post_attention_layernorm, self.eps)
+            if self.spec.ffn_kind == "-":
+                h = clamped_relu2(self.get_linear("mlp.w1")(ffn_in), self.clamp_scale)
+                update = self.get_linear("mlp.w2")(h)
+            else:
+                assert shortcut is not None
+                B, T, D = shortcut.shape
+                sc_flat = shortcut.reshape(B * T, D)
+                routed_in = self.get_linear("mlp.routed_expert_down_proj")(sc_flat)
+                gate_logits = F.linear(sc_flat, self.gate_w)
+                tw, tids = sigmoid_bias_route(
+                    gate_logits, self.router_biases, topk=self.topk, routed_scale=self.routed_scale
+                )
+                routed = self.experts(routed_in, tids, tw)
+                routed = rms_norm(routed, self.routed_norm, self.eps)
+                routed = self.get_linear("mlp.routed_expert_up_proj")(routed).reshape(B, T, D)
 
-            sh_h = clamped_relu2(self.get_linear("mlp.shared_experts.w1")(ffn_in), self.clamp_scale)
-            shared = self.get_linear("mlp.shared_experts.w2")(sh_h)
-            update = routed + shared
-        return wide_write(streams, update, self.ffn_write, self.ffn_ret, self.max_forget)
+                sh_h = clamped_relu2(self.get_linear("mlp.shared_experts.w1")(ffn_in), self.clamp_scale)
+                shared = self.get_linear("mlp.shared_experts.w2")(sh_h)
+                update = routed + shared
+            return wide_write(streams, update, self.ffn_write, self.ffn_ret, self.max_forget)
 
 
 def vllm_linear_prefix(block_idx: int, suffix: str) -> str:

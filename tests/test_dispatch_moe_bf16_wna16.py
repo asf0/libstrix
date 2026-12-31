@@ -92,10 +92,13 @@ def set_env(monkeypatch, env=None):
         monkeypatch.setenv(k, v)
     OPS.moe_init()
     L = legacy.load("moe", fresh=True)
-    # Post-freeze changes: W4 decode cap raised 16 -> 128 and Flash-Next
-    # verify tokens 17..48 + Gemma-4-26B group 32 added to the live registry.
+    # Post-freeze changes: W4 decode cap raised 16 -> 128, Flash-Next g=32
+    # V2 tiles updated, and Flash-Next verify/g=32 + Gemma-4-26B g=32 added
+    # to the live registry.
     raw = os.environ.get("STRIX_MOE_W4_DECODE_MAX_TOKENS")
     L._W4_DECODE_MAX_TOKENS = min(128, int(raw) if raw else 128)
+    L._WNA16_BLOCKS = dict(L._WNA16_BLOCKS)
+    L._WNA16_BLOCKS[(1280, 2560)] = ((256, 64, 64), (2048, 64, 128), (1 << 62, 128, 128))
     L._w4_decode_geometry = lambda silu_mul, group, activation, tokens, n, k: strix.select(
         "moe_w4a16_decode",
         silu_mul=silu_mul,
@@ -364,7 +367,16 @@ def compare(fam, make_inst, args, log, plans):
     if fam == "wna16" and want[0] == C.MOE_WNA16_W4A16:
         m = args[1].size(0)
         w1 = args[2]
-        if (w1.size(1), w1.size(2) * 2) == (1408, 2816):
+        if (w1.size(1), w1.size(2) * 2) == (1280, 2560):
+            bm, bn = (64, 64) if m <= 256 else (64, 128) if m <= 2048 else (128, 128)
+            want_log = (
+                want_log[0],
+                want_log[1],
+                [(bm, ne) for _, ne in want_log[2]],
+                want_log[3],
+            )
+            want = (C.MOE_WNA16_W4A16, bm, bn)
+        elif (w1.size(1), w1.size(2) * 2) == (1408, 2816):
             bm, bn = (64, 64) if m <= 256 else (64, 128) if m <= 512 else (128, 128)
             want_log = (
                 want_log[0],
@@ -863,7 +875,7 @@ def test_policy_overrides_reach_the_plans(clean_env):
     assert plan_bf16(2) == (C.MOE_BF16_FLOOR, 0, 0, "min_rows")
     assert plan_wna16(2048) == (C.MOE_WNA16_W4A8, 64, 256, "")
     assert plan_wna16(1) == (C.MOE_WNA16_W4_DECODE, 0, 0, "")
-    assert plan_wna16(100) == (C.MOE_WNA16_W4A16, 16, 64, "")
+    assert plan_wna16(100) == (C.MOE_WNA16_W4A16, 64, 64, "")
     calls = []
     ov = Override("strix", COMPOSITE)
     ov.replace("moe_bf16_blocks", lambda t, top_k, e: calls.append(("bf16", t, top_k, e))

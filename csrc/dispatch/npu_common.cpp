@@ -188,6 +188,14 @@ class RealApi final : public RuntimeApi {
       static_cast<Builder*>(b)->add_layer(layer, shape_of(shape), weight, n_live);
     });
   }
+  int builder_add_layer_k(void* b, size_t layer, int shape, const uint16_t* weight,
+                          size_t n_live, size_t k) override {
+    return guarded([&] {
+      if (!b) npu::fail("null builder");
+      if (!weight) npu::fail("null weight");
+      static_cast<Builder*>(b)->add_layer_k(layer, shape_of(shape), weight, n_live, k);
+    });
+  }
   int builder_add_layer_i8(void* b, size_t layer, int shape, const int8_t* codes,
                            const float* scales, size_t n_live) override {
     return guarded([&] {
@@ -196,10 +204,46 @@ class RealApi final : public RuntimeApi {
       static_cast<Builder*>(b)->add_layer_i8(layer, shape_of(shape), codes, scales, n_live);
     });
   }
+  int builder_add_layer_i8_k(void* b, size_t layer, int shape, const int8_t* codes,
+                             const float* scales, size_t n_live, size_t k) override {
+    return guarded([&] {
+      if (!b) npu::fail("null builder");
+      if (!codes || !scales) npu::fail("null weight codes or scales");
+      static_cast<Builder*>(b)->add_layer_i8_k(layer, shape_of(shape), codes, scales, n_live, k);
+    });
+  }
   int builder_set_shift(void* b, int shape, int shift) override {
     return guarded([&] {
       if (!b) npu::fail("null builder");
       static_cast<Builder*>(b)->set_shift(shape_of(shape), shift);
+    });
+  }
+  int builder_add_moe_expert(void* b, size_t group_id, size_t expert, const uint16_t* weight,
+                             size_t n_live) override {
+    return guarded([&] {
+      if (!b) npu::fail("null builder");
+      if (!weight) npu::fail("null weight");
+      static_cast<Builder*>(b)->add_moe_expert(group_id, expert, weight, n_live);
+    });
+  }
+  int builder_add_moe_expert_i8(void* b, size_t group_id, size_t expert, const int8_t* codes,
+                                const float* scales, size_t n_live) override {
+    return guarded([&] {
+      if (!b) npu::fail("null builder");
+      if (!codes || !scales) npu::fail("null weight codes or scales");
+      static_cast<Builder*>(b)->add_moe_expert_i8(group_id, expert, codes, scales, n_live);
+    });
+  }
+  int builder_set_moe_shift(void* b, int shift) override {
+    return guarded([&] {
+      if (!b) npu::fail("null builder");
+      static_cast<Builder*>(b)->set_moe_shift(shift);
+    });
+  }
+  int builder_set_moe_arenas(void* b, size_t a_bytes, size_t c_bytes) override {
+    return guarded([&] {
+      if (!b) npu::fail("null builder");
+      static_cast<Builder*>(b)->set_moe_arenas(a_bytes, c_bytes);
     });
   }
   void builder_free(void* b) override { delete static_cast<Builder*>(b); }
@@ -268,12 +312,60 @@ class RealApi final : public RuntimeApi {
     guarded([&] { out = runtime_of(rt).layer_panels(layer, shape_of(shape)); });
     return out;
   }
+  int layer_shift(void* rt, size_t layer, int shape) override {
+    int out = -1;
+    guarded([&] { out = static_cast<int>(runtime_of(rt).layer_shift(layer, shape_of(shape))); });
+    return out;
+  }
   int prepare_bank(void* rt, size_t bank, void* stream) override {
     return guarded([&] { runtime_of(rt).prepare_bank(bank, stream); });
   }
   int kick(void* rt, size_t layer, int shape, size_t bank, size_t rows, void* stream,
            uint32_t* seq) override {
     return guarded([&] { *seq = runtime_of(rt).kick(layer, shape_of(shape), bank, rows, stream); });
+  }
+  int kick_grouped(void* rt, size_t group_id, size_t bank, const GroupedItemSpec* items,
+                   size_t count, void* stream, uint32_t* seq) override {
+    return guarded([&] {
+      if (!items && count) npu::fail("null grouped items");
+      std::vector<npu::GroupedItem> v;
+      v.reserve(count);
+      for (size_t i = 0; i < count; ++i)
+        v.push_back({items[i].expert, items[i].rows, items[i].a_off, items[i].c_off});
+      *seq = runtime_of(rt).kick_grouped(group_id, bank, std::move(v), stream);
+    });
+  }
+  int moe_scales(void* rt, size_t group_id, float* out, size_t n) override {
+    return guarded([&] {
+      if (!out) npu::fail("null output");
+      const std::vector<float>& s = runtime_of(rt).moe_scales(group_id);
+      for (size_t i = 0; i < n && i < s.size(); ++i) out[i] = s[i];
+    });
+  }
+  size_t moe_experts(void* rt, size_t group_id) override {
+    size_t out = 0;
+    guarded([&] { out = runtime_of(rt).moe_experts(group_id); });
+    return out;
+  }
+  size_t moe_panels(void* rt, size_t group_id) override {
+    size_t out = 0;
+    guarded([&] { out = runtime_of(rt).moe_panels(group_id); });
+    return out;
+  }
+  size_t moe_pitch(void* rt, size_t group_id) override {
+    size_t out = 0;
+    guarded([&] { out = runtime_of(rt).moe_pitch(group_id); });
+    return out;
+  }
+  uint32_t moe_shift(void* rt) override {
+    uint32_t out = 0;
+    guarded([&] { out = runtime_of(rt).moe_shift(); });
+    return out;
+  }
+  size_t moe_pinned_bytes(void* rt) override {
+    size_t out = 0;
+    guarded([&] { out = runtime_of(rt).moe_pinned_bytes(); });
+    return out;
   }
   int wait_gpu(void* rt, size_t bank, uint32_t seq, void* stream) override {
     return guarded([&] { runtime_of(rt).wait_gpu(bank, seq, stream); });
@@ -416,9 +508,11 @@ int64_t shift_for_int(int64_t max_abs) {
 struct FakeLayer {
   int64_t idx = 0;
   int64_t shape = 0;
-  at::Tensor codes;  // int8 [n, K]
+  at::Tensor codes;  // int8 [n, k]
   at::Tensor scale;  // fp32 [n]
   int64_t n = 0;
+  int64_t k = kK;
+  int64_t shift = -1;
 };
 
 struct FakeBuilder {
@@ -487,7 +581,7 @@ class FakeApi final : public RuntimeApi {
       return nullptr;
     }
     if (!npu::valid_chain_k(k_)) {
-      err("k " + std::to_string(k) + " is not a multiple of 128 in 1536..3200");
+      err("k " + std::to_string(k) + " is not a multiple of 128 in 512..3200");
       return nullptr;
     }
     auto b = std::make_unique<FakeBuilder>();
@@ -513,7 +607,26 @@ class FakeApi final : public RuntimeApi {
                        .view(at::kBFloat16)
                        .view({n_live, bld.k});
     auto [codes, scale] = quantize(w);
-    bld.layers.push_back({idx, shape, codes, scale, n_live});
+    bld.layers.push_back({idx, shape, codes, scale, n_live, bld.k, -1});
+    return 0;
+  }
+  int builder_add_layer_k(void* b, size_t idx_, int shape, const uint16_t* ptr,
+                          size_t n_live_, size_t k_) override {
+    const auto idx = static_cast<int64_t>(idx_);
+    const auto n_live = static_cast<int64_t>(n_live_);
+    const auto lk = static_cast<int64_t>(k_);
+    fake_log({"add_layer_k", idx, int64_t{shape}, n_live, lk});
+    if (failed("add_layer")) return -1;
+    FakeBuilder& bld = builder(b);
+    for (const auto& l : bld.layers)
+      if (l.idx == idx && l.shape == shape)
+        return err("layer " + std::to_string(idx) + " " + name(shape) + " is already in the builder");
+    at::Tensor w = at::from_blob(const_cast<uint16_t*>(ptr), {n_live * lk}, at::kShort)
+                       .clone()
+                       .view(at::kBFloat16)
+                       .view({n_live, lk});
+    auto [codes, scale] = quantize(w);
+    bld.layers.push_back({idx, shape, codes, scale, n_live, lk, -1});
     return 0;
   }
   int builder_add_layer_i8(void* b, size_t idx_, int shape, const int8_t* codes_ptr,
@@ -528,7 +641,23 @@ class FakeApi final : public RuntimeApi {
         return err("layer " + std::to_string(idx) + " " + name(shape) + " is already in the builder");
     at::Tensor codes = at::from_blob(const_cast<int8_t*>(codes_ptr), {n_live, bld.k}, at::kChar).clone();
     at::Tensor scale = at::from_blob(const_cast<float*>(scales_ptr), {n_live}, at::kFloat).clone();
-    bld.layers.push_back({idx, shape, codes, scale, n_live});
+    bld.layers.push_back({idx, shape, codes, scale, n_live, bld.k, -1});
+    return 0;
+  }
+  int builder_add_layer_i8_k(void* b, size_t idx_, int shape, const int8_t* codes_ptr,
+                             const float* scales_ptr, size_t n_live_, size_t k_) override {
+    const auto idx = static_cast<int64_t>(idx_);
+    const auto n_live = static_cast<int64_t>(n_live_);
+    const auto lk = static_cast<int64_t>(k_);
+    fake_log({"add_layer_i8_k", idx, int64_t{shape}, n_live, lk});
+    if (failed("add_layer")) return -1;
+    FakeBuilder& bld = builder(b);
+    for (const auto& l : bld.layers)
+      if (l.idx == idx && l.shape == shape)
+        return err("layer " + std::to_string(idx) + " " + name(shape) + " is already in the builder");
+    at::Tensor codes = at::from_blob(const_cast<int8_t*>(codes_ptr), {n_live, lk}, at::kChar).clone();
+    at::Tensor scale = at::from_blob(const_cast<float*>(scales_ptr), {n_live}, at::kFloat).clone();
+    bld.layers.push_back({idx, shape, codes, scale, n_live, lk, -1});
     return 0;
   }
   int builder_set_shift(void* b, int shape, int shift) override {
@@ -596,6 +725,11 @@ class FakeApi final : public RuntimeApi {
     const FakeLayer& l = layer_of(runtime(h), static_cast<int64_t>(layer), shape);
     return static_cast<size_t>((l.n + 1199) / 1200);
   }
+  int layer_shift(void* h, size_t layer, int shape) override {
+    const FakeRuntime& rt = runtime(h);
+    const FakeLayer& l = layer_of(rt, static_cast<int64_t>(layer), shape);
+    return static_cast<int>(l.shift >= 0 ? l.shift : rt.shift.at(shape));
+  }
   int prepare_bank(void* h, size_t bank, void*) override {
     fake_log({"prepare", static_cast<int64_t>(bank)});
     FakeRuntime& rt = runtime(h);
@@ -631,18 +765,19 @@ class FakeApi final : public RuntimeApi {
       at::Tensor v = (r * 7919 + n * 104729 + (ticket * 31 + layer * 17)).remainder(65536) - 32768;
       c.slice(1, 0, l.n).copy_(v.to(at::kShort));
     } else {
-      // The codes as [prog, K]: row-major from fakelib's CPU pack; in the
+      // The codes as [prog, lk]: row-major from fakelib's CPU pack; in the
       // chain layout from the real HIP pack (the fake on the GPU) or fill
       // "chain".
+      const int64_t lk = l.k;
       at::Tensor a =
           chain_
-              ? rt.a.at(bank).index_select(0, chain_offsets(prog, rt.k)).view(at::kChar).view({prog, rt.k})
-              : rt.a.at(bank).slice(0, 0, prog * rt.k).view(at::kChar).view({prog, rt.k});
+              ? rt.a.at(bank).index_select(0, chain_offsets(prog, lk)).view(at::kChar).view({prog, lk})
+              : rt.a.at(bank).slice(0, 0, prog * lk).view(at::kChar).view({prog, lk});
       a = a.to(at::kDouble);
       // exact: |S| < 2^53; the codes live on the host (from the caller's
       // bf16 bits), the A arena on the fake's device
       at::Tensor s = at::matmul(a, l.codes.to(a.device()).to(at::kDouble).t());
-      const int64_t sh = rt.shift.at(shape);
+      const int64_t sh = l.shift >= 0 ? l.shift : rt.shift.at(shape);
       at::Tensor c16 = at::floor((s + ((int64_t{1} << sh) >> 1)) / (int64_t{1} << sh))
                            .clamp(-32768, 32767)
                            .to(at::kShort);
@@ -821,16 +956,30 @@ class FakeApi final : public RuntimeApi {
         want = shift_for_int(127 * l1);
       }
       rt->shift[s] = want;
+      for (auto& [key, l] : rt->layers) {
+        if (key.second != s) continue;
+        // Preserve exact legacy FakeLib parity on uniform-K scenarios while
+        // giving custom-K layers their per-layer auto shift.
+        if (b.shift.at(static_cast<size_t>(s)) < 0 && l.k != rt->k) {
+          const int64_t v = l.codes.abs().sum({1}, false, at::kLong).max().item<int64_t>();
+          l.shift = shift_for_int(127 * v);
+        } else {
+          l.shift = want;
+        }
+      }
     }
     rt->full = {padded(b.rows_max), padded(b.rows_max)};
     if (used.empty()) TORCH_CHECK_VALUE(false, "max() arg is an empty sequence");
     int64_t a_bytes = 0;
     for (size_t i = 0; i < used.size(); ++i) {
       const int64_t full_rows = rt->full.at(static_cast<size_t>(used[i]));
+      int64_t max_k = rt->k;
+      for (const auto& [key, l] : rt->layers)
+        if (key.second == used[i] && l.k > max_k) max_k = l.k;
       const int64_t v =
-          rt->k == kK ? geom(used[i], full_rows).at(12)
+          max_k == kK ? geom(used[i], full_rows).at(12)
                       : static_cast<int64_t>(npu::chain_a_bytes(static_cast<size_t>(full_rows),
-                                                                static_cast<size_t>(rt->k)));
+                                                                static_cast<size_t>(max_k)));
       if (i == 0 || v > a_bytes) a_bytes = v;
     }
     const auto u8 = at::TensorOptions().dtype(at::kByte).device(device_);

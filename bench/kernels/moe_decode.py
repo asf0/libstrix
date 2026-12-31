@@ -65,6 +65,15 @@ MODELS = {
         "fmt": "w4",
         "group": 128,
     },
+    "flash-next-w4-g32": {
+        "e": 512,
+        "top_k": 10,
+        "h": 2560,
+        "i": 640,
+        "act": "silu",
+        "fmt": "w4",
+        "group": 32,
+    },
 }
 
 

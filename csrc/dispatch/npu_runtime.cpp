@@ -273,6 +273,8 @@ struct NpuBuilder : torch::CustomClassHolder {
       : lib(runtime_api()), rows_max_(rows_max), k_(k) {
     request_ = shift_request(std::nullopt);
     want_norms_ = diag_chains() > 0 || request_[0].rms || request_[1].rms;
+    const std::string moe_raw = py_strip(env::raw("STRIX_NPU_MOE_SHIFT").value_or(""));
+    want_moe_norms_ = moe_raw.rfind("rms:", 0) == 0;
     b_ = k == kK ? lib->builder_new(static_cast<size_t>(rows_max))
                  : lib->builder_new_k(static_cast<size_t>(rows_max), static_cast<size_t>(k));
     if (!b_) check(*lib, -1, "builder");
@@ -280,9 +282,12 @@ struct NpuBuilder : torch::CustomClassHolder {
   // Always release unconsumed native builder memory (pure host memory).
   ~NpuBuilder() override { free(); }
 
-  // Layer `idx`'s fused weight for `shape`: [n_live, k_], any dtype and device.
+  // Layer `idx`'s fused weight for `shape`: [n_live, lk], any dtype and device,
+  // where `lk` is k_ (or any native K in 512..3200 multiple of 128 on shared PDI).
   void add_layer(int64_t idx, int64_t shape, const Tensor& w_) {
-    if (w_.dim() != 2 || w_.size(1) != k_)
+    const int64_t lk = w_.dim() == 2 ? w_.size(1) : -1;
+    if (w_.dim() != 2 ||
+        (lk != k_ && !(lk >= 0 && strix::npu::valid_chain_k(static_cast<uint32_t>(lk)))))
       value_error("layer " + std::to_string(idx) + ": weight " + py_tuple(w_.sizes()) +
                   ", expected [n, " + std::to_string(k_) + "]");
     if (want_norms_) {
@@ -290,12 +295,21 @@ struct NpuBuilder : torch::CustomClassHolder {
       auto it = norms_.find(shape);
       const auto [o1, o2] = it == norms_.end() ? std::pair<double, double>{0.0, 0.0} : it->second;
       norms_[shape] = {l1 > o1 ? l1 : o1, l2 > o2 ? l2 : o2};
+      auto itk = norms_k_.find({shape, lk});
+      const auto [k1, k2] = itk == norms_k_.end() ? std::pair<double, double>{0.0, 0.0} : itk->second;
+      norms_k_[{shape, lk}] = {l1 > k1 ? l1 : k1, l2 > k2 ? l2 : k2};
     }
     const Tensor w = w_.detach().to(at::kCPU, at::kBFloat16).contiguous();
-    check(*lib,
-          lib->builder_add_layer(b_, static_cast<size_t>(idx), static_cast<int>(shape),
-                                 static_cast<const uint16_t*>(w.data_ptr()), static_cast<size_t>(w.size(0))),
-          "layer " + std::to_string(idx));
+    const int rc =
+        lk == k_
+            ? lib->builder_add_layer(b_, static_cast<size_t>(idx), static_cast<int>(shape),
+                                     static_cast<const uint16_t*>(w.data_ptr()),
+                                     static_cast<size_t>(w.size(0)))
+            : lib->builder_add_layer_k(b_, static_cast<size_t>(idx), static_cast<int>(shape),
+                                       static_cast<const uint16_t*>(w.data_ptr()),
+                                       static_cast<size_t>(w.size(0)), static_cast<size_t>(lk));
+    check(*lib, rc, "layer " + std::to_string(idx));
+    layer_k_[{idx, shape}] = lk;
     for (auto& [l, s, n] : live_)
       if (l == idx && s == shape) {
         n = w.size(0);
@@ -304,10 +318,12 @@ struct NpuBuilder : torch::CustomClassHolder {
     live_.emplace_back(idx, shape, w.size(0));
   }
 
-  // Layer `idx`'s pre-quantized int8 (or excess-128 uint8) weight codes [n_live, k_]
+  // Layer `idx`'s pre-quantized int8 (or excess-128 uint8) weight codes [n_live, lk]
   // and per-channel fp32 scales [n_live].
   void add_layer_i8(int64_t idx, int64_t shape, const Tensor& codes_, const Tensor& scales_) {
-    if (codes_.dim() != 2 || codes_.size(1) != k_)
+    const int64_t lk = codes_.dim() == 2 ? codes_.size(1) : -1;
+    if (codes_.dim() != 2 ||
+        (lk != k_ && !(lk >= 0 && strix::npu::valid_chain_k(static_cast<uint32_t>(lk)))))
       value_error("layer " + std::to_string(idx) + ": weight " + py_tuple(codes_.sizes()) +
                   ", expected [n, " + std::to_string(k_) + "]");
     if (codes_.scalar_type() != at::kChar && codes_.scalar_type() != at::kByte)
@@ -332,20 +348,92 @@ struct NpuBuilder : torch::CustomClassHolder {
       const auto [o1, o2] = it == norms_.end() ? std::pair<double, double>{0.0, 0.0} : it->second;
       const double rl2 = std::sqrt(l2);
       norms_[shape] = {l1 > o1 ? l1 : o1, rl2 > o2 ? rl2 : o2};
+      auto itk = norms_k_.find({shape, lk});
+      const auto [k1, k2] = itk == norms_k_.end() ? std::pair<double, double>{0.0, 0.0} : itk->second;
+      norms_k_[{shape, lk}] = {l1 > k1 ? l1 : k1, rl2 > k2 ? rl2 : k2};
     }
     const Tensor c_cpu = codes.to(at::kCPU, at::kChar).contiguous();
     const Tensor s_cpu = s_flat.to(at::kCPU, at::kFloat).contiguous();
-    check(*lib,
-          lib->builder_add_layer_i8(b_, static_cast<size_t>(idx), static_cast<int>(shape),
-                                    c_cpu.data_ptr<int8_t>(), s_cpu.data_ptr<float>(),
-                                    static_cast<size_t>(c_cpu.size(0))),
-          "layer " + std::to_string(idx));
+    const int rc =
+        lk == k_
+            ? lib->builder_add_layer_i8(b_, static_cast<size_t>(idx), static_cast<int>(shape),
+                                        c_cpu.data_ptr<int8_t>(), s_cpu.data_ptr<float>(),
+                                        static_cast<size_t>(c_cpu.size(0)))
+            : lib->builder_add_layer_i8_k(b_, static_cast<size_t>(idx), static_cast<int>(shape),
+                                          c_cpu.data_ptr<int8_t>(), s_cpu.data_ptr<float>(),
+                                          static_cast<size_t>(c_cpu.size(0)),
+                                          static_cast<size_t>(lk));
+    check(*lib, rc, "layer " + std::to_string(idx));
+    layer_k_[{idx, shape}] = lk;
     for (auto& [l, s, n] : live_)
       if (l == idx && s == shape) {
         n = c_cpu.size(0);
         return;
       }
     live_.emplace_back(idx, shape, c_cpu.size(0));
+  }
+
+  void add_moe_expert(int64_t group_id, int64_t expert, const Tensor& w_) {
+    if (w_.dim() != 2 || w_.size(1) != k_)
+      value_error("moe group " + std::to_string(group_id) + " expert " + std::to_string(expert) +
+                  ": weight " + py_tuple(w_.sizes()) + ", expected [n, " + std::to_string(k_) + "]");
+    if (want_moe_norms_) {
+      const auto [l1, l2] = code_norms(w_);
+      moe_l1_ = std::max(moe_l1_, l1);
+      moe_l2_ = std::max(moe_l2_, l2);
+    }
+    const Tensor w = w_.detach().to(at::kCPU, at::kBFloat16).contiguous();
+    check(*lib,
+          lib->builder_add_moe_expert(b_, static_cast<size_t>(group_id),
+                                      static_cast<size_t>(expert),
+                                      static_cast<const uint16_t*>(w.data_ptr()),
+                                      static_cast<size_t>(w.size(0))),
+          "moe group " + std::to_string(group_id));
+    if (std::find(moe_groups_.begin(), moe_groups_.end(), group_id) == moe_groups_.end())
+      moe_groups_.push_back(group_id);
+  }
+
+  void add_moe_expert_i8(int64_t group_id, int64_t expert, const Tensor& codes_,
+                         const Tensor& scales_) {
+    if (codes_.dim() != 2 || codes_.size(1) != k_)
+      value_error("moe group " + std::to_string(group_id) + " expert " + std::to_string(expert) +
+                  ": weight " + py_tuple(codes_.sizes()) + ", expected [n, " + std::to_string(k_) +
+                  "]");
+    if (codes_.scalar_type() != at::kChar && codes_.scalar_type() != at::kByte)
+      value_error("moe group " + std::to_string(group_id) + ": expected int8 or uint8 codes");
+    const Tensor s_flat = scales_.detach().reshape(-1);
+    if (s_flat.numel() != codes_.size(0))
+      value_error("moe group " + std::to_string(group_id) + ": scales length differs from weight rows");
+    Tensor codes = codes_.detach();
+    if (codes.scalar_type() == at::kByte)
+      codes = codes.contiguous().bitwise_xor(0x80).view(at::kChar);
+    if (want_moe_norms_) {
+      at::NoGradGuard no_grad;
+      for (const Tensor& chunk : codes.split(2048)) {
+        const Tensor c = chunk.to(at::kFloat);
+        moe_l1_ = std::max(moe_l1_, c.abs().sum({1}).max().item<double>());
+        moe_l2_ = std::max(moe_l2_, std::sqrt(c.square().sum({1}).max().item<double>()));
+      }
+    }
+    const Tensor c_cpu = codes.to(at::kCPU, at::kChar).contiguous();
+    const Tensor s_cpu = s_flat.to(at::kCPU, at::kFloat).contiguous();
+    check(*lib,
+          lib->builder_add_moe_expert_i8(b_, static_cast<size_t>(group_id),
+                                         static_cast<size_t>(expert), c_cpu.data_ptr<int8_t>(),
+                                         s_cpu.data_ptr<float>(), static_cast<size_t>(c_cpu.size(0))),
+          "moe group " + std::to_string(group_id));
+    if (std::find(moe_groups_.begin(), moe_groups_.end(), group_id) == moe_groups_.end())
+      moe_groups_.push_back(group_id);
+  }
+
+  void set_moe_shift(int64_t shift) {
+    moe_shift_override_ = shift;
+  }
+
+  void set_moe_arenas(int64_t a_bytes, int64_t c_bytes) {
+    check(*lib, lib->builder_set_moe_arenas(b_, static_cast<size_t>(std::max<int64_t>(0, a_bytes)),
+                                            static_cast<size_t>(std::max<int64_t>(0, c_bytes))),
+          "moe arenas");
   }
 
   // Frees a builder that will not be opened.
@@ -372,6 +460,23 @@ struct NpuBuilder : torch::CustomClassHolder {
       for (int64_t shape : used)
         check(L, L.builder_set_shift(b_, static_cast<int>(shape), static_cast<int>(shifts_.at(shape))),
               name_of(shape) + " shift");
+      if (!moe_groups_.empty()) {
+        int64_t msh = moe_shift_override_;
+        if (msh == -2) {
+          const std::string raw = py_strip(env::raw("STRIX_NPU_MOE_SHIFT").value_or(""));
+          if (raw.empty() || raw == "auto") {
+            msh = -1;
+          } else if (raw.rfind("rms:", 0) == 0) {
+            const double r = py_float(raw.substr(4));
+            if (!(0 < r && r <= 127))
+              value_error("STRIX_NPU_MOE_SHIFT=" + raw + ": the RMS must be in (0, 127]");
+            msh = rms_shift(moe_l1_, moe_l2_, r, k_);
+          } else {
+            msh = py_int(raw);
+          }
+        }
+        check(L, L.builder_set_moe_shift(b_, static_cast<int>(msh)), "moe shift");
+      }
       // A chain's NPU time is bounded by the watchdog; an NPU waking from idle
       // has taken 177 ms.
       watchdog = py_int(env::raw("STRIX_NPU_WATCHDOG_MS").value_or("1000"));
@@ -384,7 +489,8 @@ struct NpuBuilder : torch::CustomClassHolder {
     void* h = L.open(b, pci.c_str(), static_cast<size_t>(banks), static_cast<uint64_t>(watchdog));
     if (!h) check(L, -1, "open");
     try {
-      auto rt = c10::make_intrusive<NpuRuntime>(lib, h, rows_max_, banks, live_, norms_);
+      auto rt = c10::make_intrusive<NpuRuntime>(lib, h, rows_max_, banks, live_, norms_, moe_groups_,
+                                                layer_k_, norms_k_);
       if (keepalive_ms) rt->set_keepalive(keepalive_ms);
       return rt;
     } catch (...) {
@@ -402,8 +508,14 @@ struct NpuBuilder : torch::CustomClassHolder {
   bool want_norms_ = false;
   void* b_ = nullptr;
   Live live_;
+  std::map<std::pair<int64_t, int64_t>, int64_t> layer_k_;
   Norms norms_;
+  NormsK norms_k_;
   std::map<int64_t, int64_t> shifts_;
+  std::vector<int64_t> moe_groups_;
+  bool want_moe_norms_ = false;
+  double moe_l1_ = 0.0, moe_l2_ = 0.0;
+  int64_t moe_shift_override_ = -2;  // -2: read STRIX_NPU_MOE_SHIFT (default auto=-1)
 };
 
 // ---- pybind -----------------------------------------------------------------
@@ -479,11 +591,21 @@ TORCH_LIBRARY_FRAGMENT(strix, m) {
       .def("shapes", &NpuRuntime::shapes)
       .def("live", &NpuRuntime::live)
       .def("shift", &NpuRuntime::shift)
+      .def("layer_shift", &NpuRuntime::layer_shift)
+      .def("diag_active", &NpuRuntime::diag_active)
       .def("panels", &NpuRuntime::panels)
       .def("a_arena", &NpuRuntime::a_arena)
       .def("c_arena", &NpuRuntime::c_arena)
       .def("a_scale", &NpuRuntime::a_scale)
-      .def("b_scale", &NpuRuntime::b_scale);
+      .def("b_scale", &NpuRuntime::b_scale)
+      .def("kick_grouped", &NpuRuntime::kick_grouped)
+      .def("moe_result_act", &NpuRuntime::moe_result_act)
+      .def("moe_b_scale", &NpuRuntime::moe_b_scale)
+      .def("moe_shift", &NpuRuntime::moe_shift)
+      .def("moe_pitch", &NpuRuntime::moe_pitch)
+      .def("moe_panels", &NpuRuntime::moe_panels)
+      .def("moe_experts", &NpuRuntime::moe_experts)
+      .def("moe_groups", &NpuRuntime::moe_groups);
   m.class_<NpuBuilder>("NpuBuilder")
       .def(torch::init<int64_t>())
       .def_static("with_k",
@@ -492,6 +614,10 @@ TORCH_LIBRARY_FRAGMENT(strix, m) {
                   })
       .def("add_layer", &NpuBuilder::add_layer)
       .def("add_layer_i8", &NpuBuilder::add_layer_i8)
+      .def("add_moe_expert", &NpuBuilder::add_moe_expert)
+      .def("add_moe_expert_i8", &NpuBuilder::add_moe_expert_i8)
+      .def("set_moe_shift", &NpuBuilder::set_moe_shift)
+      .def("set_moe_arenas", &NpuBuilder::set_moe_arenas)
       .def("free", &NpuBuilder::free)
       .def("open", &NpuBuilder::open)
       .def_static("code_norms", [](const at::Tensor& w) { return strix::npu_api::code_norms(w); });

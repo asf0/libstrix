@@ -108,21 +108,160 @@ def _logger():
 
 def _linear_spec(mod) -> tuple[int, int, str] | None:
     """(n_out, k_in, kind) for a projection module the NPU can load, else None.
-    `kind` is 'bf16' (plain bf16 weight) or 'i8' (W8A8 per-channel symmetric
-    int8 or excess-128 uint8 weight + weight_scale, no zero point)."""
-    w = getattr(mod, "weight", None)
-    if w is None or w.dim() != 2:
-        return None
-    if w.dtype == torch.bfloat16:
-        return int(w.shape[0]), int(w.shape[1]), "bf16"
-    if w.dtype in (torch.uint8, torch.int8):
+    `kind` is 'bf16' (plain bf16 weight), 'i8' (W8A8 per-channel symmetric
+    int8 or excess-128 uint8 weight + weight_scale, no zero point), 'w8a16'
+    (compressed-tensors W8A16 weight_packed), 'w4a16' (compressed-tensors
+    symmetric W4A16 weight_packed), or a baked strix overlay ('lut16', 'w5',
+    'w8g32', 'w8g128')."""
+    overlay_kind = getattr(mod, "_strix_overlay_kind", None)
+    if overlay_kind is not None:
+        w = getattr(mod, "weight", None)
         s = getattr(mod, "weight_scale", None)
-        if s is None or s.numel() != w.shape[0] or s.dim() > 2 or (s.dim() == 2 and s.shape[1] != 1):
-            return None
-        if getattr(mod, "weight_zero_point", None) is not None or getattr(mod, "qzeros", None) is not None:
-            return None
-        return int(w.shape[0]), int(w.shape[1]), "i8"
+        if (
+            isinstance(w, torch.Tensor)
+            and w.dim() == 2
+            and w.dtype == torch.uint8
+            and isinstance(s, torch.Tensor)
+            and s.dim() == 2
+            and s.dtype == torch.bfloat16
+        ):
+            n_out = int(w.shape[0])
+            if overlay_kind == "lut16g32":
+                k_in = int(w.shape[1]) * 2
+                if k_in % 32 == 0 and tuple(s.shape) == (n_out, k_in // 32):
+                    return n_out, k_in, "lut16"
+            elif overlay_kind == "w5g32":
+                w_cols = int(w.shape[1])
+                if w_cols % 5 == 0:
+                    k_in = (w_cols // 5) * 8
+                    if k_in % 32 == 0 and tuple(s.shape) == (n_out, k_in // 32):
+                        return n_out, k_in, "w5"
+            elif overlay_kind in ("w8g32", "w8g128"):
+                k_in = int(w.shape[1])
+                g = 128 if overlay_kind == "w8g128" else 32
+                if k_in % g == 0 and tuple(s.shape) == (n_out, k_in // g):
+                    return n_out, k_in, overlay_kind
+        return None
+    w = getattr(mod, "weight", None)
+    if w is not None and w.dim() == 2:
+        if w.dtype == torch.bfloat16:
+            return int(w.shape[0]), int(w.shape[1]), "bf16"
+        if w.dtype in (torch.uint8, torch.int8):
+            s = getattr(mod, "weight_scale", None)
+            if s is None or s.numel() != w.shape[0] or s.dim() > 2 or (s.dim() == 2 and s.shape[1] != 1):
+                return None
+            if getattr(mod, "weight_zero_point", None) is not None or getattr(mod, "qzeros", None) is not None:
+                return None
+            return int(w.shape[0]), int(w.shape[1]), "i8"
+    p8 = npu.w8_packed_params(mod)
+    if p8 is not None:
+        return int(p8[0].shape[0]), int(p8[0].shape[1]), "w8a16"
+    p4 = npu.w4_packed_params(mod)
+    if p4 is not None:
+        return int(p4[0].shape[0]), int(p4[0].shape[1] * 2), "w4a16"
     return None
+
+
+def _linear_n_out(mod) -> int:
+    spec = _linear_spec(mod)
+    if spec is not None:
+        return spec[0]
+    return int(mod.weight.shape[0])
+
+
+def _is_bf16_linear(mod) -> bool:
+    w = getattr(mod, "weight", None)
+    return (
+        w is not None
+        and w.dim() == 2
+        and w.dtype == torch.bfloat16
+        and not getattr(mod, "_strix_hadamard128", False)
+    )
+
+
+def _align_h128_weight(
+    w: torch.Tensor, *, baked_h128: bool, keep_h128: bool
+) -> torch.Tensor:
+    """Align a BF16 weight matrix to target H128 space (`H128^2 = I`):
+    - baked_h128 == keep_h128: no-op (already in target space).
+    - baked_h128 != keep_h128: apply orthogonal H128 once along K."""
+    if baked_h128 == keep_h128:
+        return w
+    if w.shape[1] % 128 != 0:
+        raise ValueError(
+            f"cannot apply H128 alignment to K={w.shape[1]} (not multiple of 128)"
+        )
+    return npu.rotate_bf16(w, 1)
+
+
+def _module_bf16_weight(
+    mod, col_slice: tuple[int, int] | None = None, *, keep_h128: bool = False
+) -> torch.Tensor:
+    """Contiguous bf16 [N, K] (or [N, hi-lo] for col_slice) for a bf16,
+    w4a16, w8a16, or baked strix overlay projection module, aligned to H128
+    space when `keep_h128=True` (or un-rotated when `keep_h128=False`)."""
+    spec = _linear_spec(mod)
+    if spec is None:
+        raise TypeError(f"unsupported projection module {type(mod).__name__}")
+    _n, _k, kind = spec
+    baked_h128 = bool(getattr(mod, "_strix_hadamard128", False))
+    if col_slice is not None and baked_h128 != keep_h128:
+        lo, hi = col_slice
+        if lo % 128 != 0 or hi % 128 != 0:
+            raise ValueError(
+                f"H128 alignment requires 128-aligned col_slice, got {(lo, hi)}"
+            )
+    if kind == "bf16":
+        w = mod.weight.detach()
+        if col_slice is not None:
+            lo, hi = col_slice
+            w = w[:, lo:hi].contiguous()
+    elif kind in ("w8g32", "w8g128"):
+        g = 128 if kind == "w8g128" else 32
+        w_q = mod.weight
+        w_s = mod.weight_scale
+        if col_slice is not None:
+            lo, hi = col_slice
+            if lo % g == 0 and hi % g == 0:
+                w = npu.dequant_w8_rows(w_q[:, lo:hi], w_s[:, lo // g : hi // g], g)
+            else:
+                w = npu.dequant_w8_rows(w_q, w_s, g)[:, lo:hi].contiguous()
+        else:
+            w = npu.dequant_w8_rows(w_q, w_s, g)
+    elif kind in ("lut16", "w5"):
+        w = npu.extract_bf16_rows(mod, kind)
+        if col_slice is not None:
+            lo, hi = col_slice
+            w = w[:, lo:hi].contiguous()
+    elif kind == "w8a16":
+        w_q, w_s, gs = npu.w8_packed_params(mod)
+        if col_slice is not None:
+            lo, hi = col_slice
+            if gs > 0:
+                if lo % gs != 0 or hi % gs != 0:
+                    w = npu.dequant_w8_rows(w_q, w_s, gs)[:, lo:hi].contiguous()
+                else:
+                    w = npu.dequant_w8_rows(w_q[:, lo:hi], w_s[:, lo // gs : hi // gs], gs)
+            else:
+                w = npu.dequant_w8_rows(w_q[:, lo:hi], w_s, 0)
+        else:
+            w = npu.dequant_w8_rows(w_q, w_s, gs)
+    elif kind == "w4a16":
+        w_q, w_s, gs = npu.w4_packed_params(mod)
+        if col_slice is not None:
+            lo, hi = col_slice
+            if gs > 0:
+                if lo % gs != 0 or hi % gs != 0:
+                    w = npu.dequant_w4_rows(w_q, w_s, gs)[:, lo:hi].contiguous()
+                else:
+                    w = npu.dequant_w4_rows(w_q[:, lo // 2 : hi // 2], w_s[:, lo // gs : hi // gs], gs)
+            else:
+                w = npu.dequant_w4_rows(w_q[:, lo // 2 : hi // 2], w_s, 0)
+        else:
+            w = npu.dequant_w4_rows(w_q, w_s, gs)
+    else:
+        raise TypeError(f"unsupported bf16 extraction kind {kind!r}")
+    return _align_h128_weight(w, baked_h128=baked_h128, keep_h128=keep_h128)
 
 
 def _quantize_bf16_i8(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
@@ -136,11 +275,15 @@ def _quantize_bf16_i8(w: torch.Tensor) -> tuple[torch.Tensor, torch.Tensor]:
     return q.to(torch.int8).contiguous(), scale.to(torch.float32).contiguous()
 
 
-def _module_i8(mod) -> tuple[torch.Tensor, torch.Tensor]:
-    """(codes [N, K] int8, scales [N] fp32) for a bf16 or W8A8 linear module."""
+def _module_i8(mod, *, keep_h128: bool = False) -> tuple[torch.Tensor, torch.Tensor]:
+    """(codes [N, K] int8, scales [N] fp32) for a bf16, W8A8, W8A16, W4A16, or overlay module."""
+    spec = _linear_spec(mod)
+    if spec is None:
+        raise TypeError(f"unsupported projection module {type(mod).__name__}")
+    kind = spec[2]
+    if kind != "i8":
+        return _quantize_bf16_i8(_module_bf16_weight(mod, keep_h128=keep_h128))
     w = mod.weight.detach()
-    if w.dtype == torch.bfloat16:
-        return _quantize_bf16_i8(w)
     if w.dtype == torch.uint8:
         # strix::w8a8_prep stores excess-128 bytes (possibly row-padded).
         codes = w.contiguous().bitwise_xor(0x80).view(torch.int8)
@@ -149,11 +292,14 @@ def _module_i8(mod) -> tuple[torch.Tensor, torch.Tensor]:
     else:
         raise TypeError(f"unsupported projection weight dtype {w.dtype}")
     scales = mod.weight_scale.detach().to(torch.float32).reshape(-1).contiguous()
+    baked_h128 = bool(getattr(mod, "_strix_hadamard128", False))
+    if baked_h128 != keep_h128:
+        return _quantize_bf16_i8(npu.rotate_weight((codes, scales), 1))
     return codes, scales
 
 
-def _indexer_weight(layer) -> torch.Tensor | None:
-    """The QSA indexer's index_qk_proj weight, or None when it cannot ride the
+def _indexer_mod(layer):
+    """The QSA indexer's index_qk_proj module, or None when it cannot ride the
     QSA panels (off, missing, or the fused width would pass the pitch)."""
     if not _INDEXER:
         return None
@@ -163,11 +309,18 @@ def _indexer_weight(layer) -> torch.Tensor | None:
         return None
     qkv_spec = _linear_spec(getattr(a, "qkv_proj", None))
     idx_spec = _linear_spec(idx)
-    if qkv_spec is None or idx_spec is None or idx_spec[2] != "bf16":
+    if qkv_spec is None or idx_spec is None or idx_spec[2] == "i8":
         return None
     if idx_spec[1] != qkv_spec[1]:
         return None
     if qkv_spec[0] + idx_spec[0] > npu.pitch(npu.QSA_IN):
+        return None
+    return idx
+
+
+def _indexer_weight(layer) -> torch.Tensor | None:
+    idx = _indexer_mod(layer)
+    if idx is None or not _is_bf16_linear(idx):
         return None
     return idx.weight
 
@@ -182,8 +335,9 @@ def _projection_modules(layer) -> tuple[int, tuple] | None:
         return npu.GDN_IN, (qkvz, ba)
     if hasattr(layer, "self_attn") and hasattr(layer.self_attn, "qkv_proj"):
         a = layer.self_attn
-        if _indexer_weight(layer) is not None:
-            return npu.QSA_IN, (a.qkv_proj, a.indexer.index_qk_proj)
+        idx = _indexer_mod(layer)
+        if idx is not None:
+            return npu.QSA_IN, (a.qkv_proj, idx)
         return npu.QSA_IN, (a.qkv_proj,)
     return None
 
@@ -206,11 +360,13 @@ def _projection_spec(layer) -> tuple[int, int, int] | None:
     return shape, n_live, k
 
 
-def _projection_weight(layer) -> tuple[int, torch.Tensor | tuple[torch.Tensor, torch.Tensor]] | None:
+def _projection_weight(
+    layer, *, keep_h128: bool = False
+) -> tuple[int, torch.Tensor | tuple[torch.Tensor, torch.Tensor]] | None:
     """(shape, weight) for the layer's fused input projection. Returns a plain
-    bf16 tensor when all constituent linears are bf16, or a pre-quantized
-    (codes_i8, scales_f32) pair when any linear is W8A8 (avoiding silent uint8
-    -> bf16 promotion and zero-loss loading onto the NPU)."""
+    bf16 tensor when all constituent linears are bf16 / W4A16 / W8A16 / overlay,
+    or a pre-quantized (codes_i8, scales_f32) pair when any linear is W8A8
+    (zero-loss loading onto the NPU)."""
     got = _projection_modules(layer)
     if got is None:
         return None
@@ -218,10 +374,13 @@ def _projection_weight(layer) -> tuple[int, torch.Tensor | tuple[torch.Tensor, t
     specs = [_linear_spec(m) for m in mods]
     if any(s is None for s in specs):
         return None
-    if all(s[2] == "bf16" for s in specs):
-        w = mods[0].weight if len(mods) == 1 else torch.cat([m.weight for m in mods])
-        return shape, w
-    parts = [_module_i8(m) for m in mods]
+    if all(s[2] != "i8" for s in specs):
+        if len(mods) == 1:
+            return shape, _module_bf16_weight(mods[0], keep_h128=keep_h128)
+        return shape, torch.cat(
+            [_module_bf16_weight(m, keep_h128=keep_h128) for m in mods], dim=0
+        )
+    parts = [_module_i8(m, keep_h128=keep_h128) for m in mods]
     if len(parts) == 1:
         return shape, parts[0]
     codes = torch.cat([c for c, _ in parts], dim=0)
@@ -392,15 +551,15 @@ def _assemble(layer, rt, shape, seq, bank, k, x, ev=None, stats=None):  # noqa: 
     the wait so it overlaps the chain's end. With the stats on (NpuGroup
     set_stats), the group records the chain's relay stats and the events
     around the wait. The caller retires the bank after the mixer is enqueued."""
-    ws = _projection_weights(layer)
-    if all(w.dtype == torch.bfloat16 for w in ws):
-        return tuple(_State.group.assemble_qwen4(layer.layer_idx, shape, seq, bank, k, x, list(ws)))
-    # Quantized projections (e.g. W8A8 uint8/int8): run GPU tail rows through
+    _, mods = _projection_modules(layer)
+    if all(_is_bf16_linear(mod) for mod in mods):
+        ws = [mod.weight for mod in mods]
+        return tuple(_State.group.assemble_qwen4(layer.layer_idx, shape, seq, bank, k, x, ws))
+    # Quantized projections (W8A8 / W8A16 / W4A16): run GPU tail rows through
     # the linear modules themselves (not raw bf16 at::mm_out) before waiting on
     # the NPU chain, then write the NPU epilogue into rows [:k] in place.
     m = x.shape[0]
-    _, mods = _projection_modules(layer)
-    outs = [torch.empty((m, mod.weight.shape[0]), dtype=x.dtype, device=x.device) for mod in mods]
+    outs = [torch.empty((m, _linear_n_out(mod)), dtype=x.dtype, device=x.device) for mod in mods]
     if k < m:
         tail_x = x[k:]
         for out, mod in zip(outs, mods):
@@ -836,13 +995,13 @@ _VALID_MODES = ("auto", "banks", "banks3")
 
 def mode(hidden_size: int | None = None) -> str:
     """STRIX_NPU_QWEN4_MODE parsed: 'banks', 'banks3', or 'auto'
-    (default: 'banks3' for hidden_size == 2048 such as Qwen4-35B-A3B, 'banks'
-    for hidden_size == 2560 such as Qwen3.8-Flash-Next)."""
+    (default: 'banks3' for hidden_size in (2048, 2560) such as Qwen4-35B-A3B
+    and Qwen3.8-Flash-Next, 'banks' otherwise)."""
     raw = os.environ.get("STRIX_NPU_QWEN4_MODE", "auto").strip().lower() or "auto"
     if raw not in _VALID_MODES:
         raise ValueError(f"STRIX_NPU_QWEN4_MODE: unknown {raw!r}; use auto, banks, or banks3")
     if raw == "auto" and hidden_size is not None:
-        return "banks3" if hidden_size == 2048 else "banks"
+        return "banks3" if hidden_size in (2048, 2560) else "banks"
     return raw
 
 

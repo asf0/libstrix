@@ -27,7 +27,7 @@ constexpr int kDimK = 128, kDimV = 128;
 constexpr int kThreads = 256, kWarps = kThreads / kWave;
 constexpr int kChunkV = 32, kNumChunks = kDimV / kChunkV;
 constexpr int kRowsPerWarp = kChunkV / kWarps;
-constexpr int kMaxMtpTokens = 8;
+constexpr int kMaxMtpTokens = 16;
 constexpr int kDtF32 = 0, kDtBf16 = 1, kDtF16 = 2;
 static_assert(kRowsPerWarp == 4, "row bookkeeping below assumes 4 rows per wave");
 
@@ -68,7 +68,8 @@ __device__ __forceinline__ void store_state4_opt(StateT* s, float4 v) {
 // NT: nontemporal global stores for per-token state writes (each dst_slot is
 // never read again by this kernel, so bypassing L1/L2 allocation avoids RFO
 // and cache pollution).
-template <typename StateT, int VPK, bool SigmoidGate, int InFlight, bool NT>
+template <typename StateT, int VPK, bool SigmoidGate, int InFlight, bool NT,
+          int MaxTok = 8>
 __global__ __launch_bounds__(kThreads, 2) void gdn_decode_mtp_kernel(
     const uint16_t* __restrict__ mixed_qkv, const uint16_t* __restrict__ a,
     const uint16_t* __restrict__ b, const float* __restrict__ a_log,
@@ -90,7 +91,7 @@ __global__ __launch_bounds__(kThreads, 2) void gdn_decode_mtp_kernel(
                               : 0;
   // num_tokens past this request's state_indices row would read and write
   // slots that are not its own: zero the outputs as for a missing state.
-  if (source_slot <= 0 || num_tokens > si_width || num_tokens > kMaxMtpTokens) {
+  if (source_slot <= 0 || num_tokens > si_width || num_tokens > MaxTok) {
     for (int i = tid; i < num_tokens * kDimV; i += kThreads) {
       const int token = bos + i / kDimV, v = i % kDimV;
       out[(int64_t(token) * HV + vh) * kDimV + v] = 0;
@@ -99,11 +100,11 @@ __global__ __launch_bounds__(kThreads, 2) void gdn_decode_mtp_kernel(
   }
 
   const int kh = vh / VPK;
-  __shared__ __attribute__((aligned(16))) float s_q[kMaxMtpTokens][kDimK];
-  __shared__ __attribute__((aligned(16))) float s_k[kMaxMtpTokens][kDimK];
-  __shared__ uint16_t s_v[kMaxMtpTokens][kDimV];
-  __shared__ uint16_t s_out[kMaxMtpTokens][kDimV];
-  __shared__ float s_decay[kMaxMtpTokens], s_beta[kMaxMtpTokens];
+  __shared__ __attribute__((aligned(16))) float s_q[MaxTok][kDimK];
+  __shared__ __attribute__((aligned(16))) float s_k[MaxTok][kDimK];
+  __shared__ uint16_t s_v[MaxTok][kDimV];
+  __shared__ uint16_t s_out[MaxTok][kDimV];
+  __shared__ float s_decay[MaxTok], s_beta[MaxTok];
 
   // Each thread reads its 4 rows x 4 columns of a chunk straight from global
   // (a wave covers 512 contiguous bytes per row): staging the chunk in LDS,
@@ -115,8 +116,8 @@ __global__ __launch_bounds__(kThreads, 2) void gdn_decode_mtp_kernel(
   // 233 us), so InFlight chunks are read before the token loop.
   const StateT* src = state + int64_t(source_slot) * st.state_slot + vh * kDimV * kDimK;
 
-  if (warp < num_tokens) {
-    const int t = warp, token = bos + t;
+  for (int t = warp; t < num_tokens; t += kWarps) {
+    const int token = bos + t;
     const int64_t base = int64_t(token) * st.mixed_row;
     float qv[4], kv[4], qsq = 0.f, ksq = 0.f;
 #pragma unroll
@@ -216,8 +217,8 @@ __global__ __launch_bounds__(kThreads, 2) void gdn_decode_mtp_kernel(
   }
   barrier();
 
-  if (warp < num_tokens) {
-    const int t = warp, token = bos + t;
+  for (int t = warp; t < num_tokens; t += kWarps) {
+    const int token = bos + t;
     float ov[4], ss = 0.f;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
@@ -289,7 +290,7 @@ void gdn_decode_mtp_bf16(
   TORCH_CHECK(hv % h == 0 && ((vpk >= 1 && vpk <= 4) || vpk == 8), "HV/H in {1, 2, 3, 4, 8}");
   TORCH_CHECK(state_indices.dim() == 2 && state_indices.size(1) >= 1 &&
                   state_indices.size(1) <= kMaxMtpTokens,
-              "state_indices [N, S], 1 <= S <= 8");
+              "state_indices [N, S], 1 <= S <= 16");
   const int n = state_indices.size(0);
   TORCH_CHECK(cu_seqlens.numel() == n + 1 && num_accepted_tokens.numel() == n, "N mismatch");
   TORCH_CHECK(a.size(0) == num_tokens && a.size(1) == hv && b.size(0) == num_tokens &&
@@ -317,28 +318,35 @@ void gdn_decode_mtp_bf16(
   const char* nt_env = std::getenv("STRIX_GDN_MTP_NT");
   const int nt = nt_env && *nt_env ? std::atoi(nt_env) : 0;
   TORCH_CHECK(nt == 0 || nt == 1, "STRIX_GDN_MTP_NT must be 0 or 1");
-#define STRIX_GDN_MTP_IN(ST, VPK, SIG, IN, NT)                               \
-  gdn_decode_mtp_kernel<ST, VPK, SIG, IN, NT><<<grid, kThreads, 0, stream>>>(\
-      reinterpret_cast<const uint16_t*>(mixed_qkv.data_ptr()),               \
-      reinterpret_cast<const uint16_t*>(a.data_ptr()),                       \
-      reinterpret_cast<const uint16_t*>(b.data_ptr()), a_log.data_ptr<float>(), \
+  const int si_width = state_indices.size(1);
+#define STRIX_GDN_MTP_IN(ST, VPK, SIG, IN, NT, MT)                               \
+  gdn_decode_mtp_kernel<ST, VPK, SIG, IN, NT, MT><<<grid, kThreads, 0, stream>>>(\
+      reinterpret_cast<const uint16_t*>(mixed_qkv.data_ptr()),                   \
+      reinterpret_cast<const uint16_t*>(a.data_ptr()),                           \
+      reinterpret_cast<const uint16_t*>(b.data_ptr()), a_log.data_ptr<float>(),  \
       dt_bias.data_ptr(), state_indices.data_ptr<int>(), cu_seqlens.data_ptr<int>(), \
       num_accepted_tokens.data_ptr<int>(), reinterpret_cast<ST*>(state.data_ptr()), \
-      reinterpret_cast<const uint16_t*>(output_gate.data_ptr()),             \
-      norm_weight.data_ptr(), reinterpret_cast<uint16_t*>(out.data_ptr()), h, hv, \
-      state_indices.size(1), dt_type, norm_weight.scalar_type() == ScalarType::BFloat16, \
+      reinterpret_cast<const uint16_t*>(output_gate.data_ptr()),                 \
+      norm_weight.data_ptr(), reinterpret_cast<uint16_t*>(out.data_ptr()), h, hv,\
+      si_width, dt_type, norm_weight.scalar_type() == ScalarType::BFloat16,      \
       static_cast<float>(scale), static_cast<float>(norm_eps), st)
-#define STRIX_GDN_MTP_NT(ST, VPK, SIG, IN)                                   \
-  do {                                                                       \
-    if (nt) STRIX_GDN_MTP_IN(ST, VPK, SIG, IN, true);                        \
-    else STRIX_GDN_MTP_IN(ST, VPK, SIG, IN, false);                          \
+#define STRIX_GDN_MTP_NT(ST, VPK, SIG, IN, MT)                                   \
+  do {                                                                           \
+    if (nt) STRIX_GDN_MTP_IN(ST, VPK, SIG, IN, true, MT);                        \
+    else STRIX_GDN_MTP_IN(ST, VPK, SIG, IN, false, MT);                          \
   } while (0)
-#define STRIX_GDN_MTP(ST, VPK, SIG)                                          \
-  switch (chunks) {                                                          \
-    case 1: STRIX_GDN_MTP_NT(ST, VPK, SIG, 1); break;                        \
-    case 2: STRIX_GDN_MTP_NT(ST, VPK, SIG, 2); break;                        \
-    default: STRIX_GDN_MTP_NT(ST, VPK, SIG, 4); break;                       \
-  }
+#define STRIX_GDN_MTP(ST, VPK, SIG)                                              \
+  do {                                                                           \
+    if (si_width > 8) {                                                          \
+      STRIX_GDN_MTP_NT(ST, VPK, SIG, 1, 16);                                     \
+    } else {                                                                     \
+      switch (chunks) {                                                          \
+        case 1: STRIX_GDN_MTP_NT(ST, VPK, SIG, 1, 8); break;                     \
+        case 2: STRIX_GDN_MTP_NT(ST, VPK, SIG, 2, 8); break;                     \
+        default: STRIX_GDN_MTP_NT(ST, VPK, SIG, 4, 8); break;                    \
+      }                                                                          \
+    }                                                                            \
+  } while (0)
 #define STRIX_GDN_MTP_VPK(ST, SIG)                                           \
   switch (vpk) {                                                             \
     case 1: STRIX_GDN_MTP(ST, 1, SIG); break;                                \

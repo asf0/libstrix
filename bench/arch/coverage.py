@@ -53,6 +53,7 @@ from .schema import (
     LINEAR,
     MHC,
     MLA,
+    MAMBA,
     MOE,
     MXFP4,
     MXFP8,
@@ -531,6 +532,33 @@ def _moe(layer: Layer, env: _Env) -> list[Verdict]:
     act = g.get("activation")
     if not (e and inter and hidden):
         return [_v(layer, "any", None, None, NONE, "MoE geometry unknown")]
+    if not g.get("gated", True):
+        if layer.fmt == BF16 and act == "relu2_no_mul" and not g.get("bias"):
+            if env is None or not env.ready:
+                return [_v(layer, "any", "moe_gemm_relu2", None, NONE, "plugin/registry unavailable")]
+            if env.disabled("moe_gemm") or not env.gate("moe_gemm_relu2"):
+                why = "moe_gemm_relu2 disabled or arch-gated off; vLLM Triton"
+                return [
+                    _v(layer, "decode", "moe_gemm_relu2", None, VLLM, why),
+                    _v(layer, "prefill", "moe_gemm_relu2", None, VLLM, why),
+                ]
+            if inter % 64 != 0 or hidden % 64 != 0:
+                why = f"non-gated ReLU2 alignment needs inter/hidden % 64 == 0 (got {inter}/{hidden}); vLLM Triton"
+                return [
+                    _v(layer, "decode", "moe_gemm_relu2", None, VLLM, why),
+                    _v(layer, "prefill", "moe_gemm_relu2", None, VLLM, why),
+                ]
+            return [
+                _v(layer, "decode", "moe_gemm_relu2", "moe_gemm_bf16", HIP,
+                   "full-width grouped WMMA (BN=64); opt-in moe_decode via STRIX_ENABLE=moe_bf16_decode"),
+                _v(layer, "prefill", "moe_gemm_relu2", "moe_gemm_bf16", HIP,
+                   "full-width grouped WMMA (BN=64)"),
+            ]
+        why = "non-gated up_proj/down_proj experts: strix BF16 MoE takes gated SiLU/GELU or Cascade ReLU2 only; vLLM Triton"
+        return [
+            _v(layer, "decode", None, None, VLLM, why),
+            _v(layer, "prefill", None, None, VLLM, why),
+        ]
     n13, k13, n2, k2 = 2 * inter, hidden, hidden, inter
     fmt = layer.fmt
     stock = "vLLM's Triton fused_moe"
@@ -807,6 +835,47 @@ def _qsa(layer: Layer, env: _Env) -> list[Verdict]:
     return [dec, pre]
 
 
+# --------------------------------------------------------------------- Mamba2
+
+
+def _mamba(layer: Layer, env: _Env) -> list[Verdict]:
+    g = layer.geometry
+    if env is None or not env.ready:
+        return [_v(layer, "any", "mamba_ssd", None, NONE, "plugin/registry unavailable")]
+    cascade_active = any(
+        p.name == "cascade" for p in env.sv.plugins_for_architectures(env.archs)
+    )
+    if not cascade_active:
+        why = "Mamba2 HIP hooks are registered by the cascade plugin (NemotronHForCausalLM) only; vLLM Triton"
+        return [
+            _v(layer, "decode", "mamba_ssd", None, VLLM, why),
+            _v(layer, "prefill", "mamba_ssd", None, VLLM, why),
+        ]
+    tc = env.inv.text_config
+    dstate = g.get("state_size") or 0
+    chunk_size = tc.get("chunk_size") or 128
+    conv_w = g.get("conv_width") or 0
+    conv_ch = g.get("conv_channels") or 0
+    conv_ok = not env.disabled("mamba_conv") and 2 <= conv_w <= 4 and conv_ch % 8 == 0
+    ssd_ok = not env.disabled("mamba_ssd") and 0 < dstate <= 128 and 0 < chunk_size <= 128
+    conv_note = (
+        "conv on causal_conv1d_update_bf16 / gdn_causal_conv1d_w4_bf16"
+        if conv_ok
+        else ("mamba_conv disabled" if env.disabled("mamba_conv") else f"conv width={conv_w} ch={conv_ch} -> Triton")
+    )
+    if not ssd_ok:
+        why = "mamba_ssd disabled" if env.disabled("mamba_ssd") else f"dstate={dstate} chunk_size={chunk_size} (>128) -> Triton"
+        return [
+            _v(layer, "decode", "mamba_ssd", None, VLLM, f"{why}; {conv_note}"),
+            _v(layer, "prefill", "mamba_ssd", None, VLLM, f"{why}; {conv_note}"),
+        ]
+    return [
+        _v(layer, "decode", "mamba_ssd", "mamba_selective_scan_update", HIP, conv_note),
+        _v(layer, "prefill", "mamba_ssd", "mamba_chunk_scan", HIP,
+           f"cumsum/bmm/chunk_state/state_passing/chunk_scan; {conv_note}"),
+    ]
+
+
 # --------------------------------------------------------------------- GDN
 
 
@@ -1023,7 +1092,7 @@ def _cat(*parts: str | None) -> str | None:
     return s or None
 
 
-_FAMILY = {LINEAR: _linear, MOE: _moe, ATTN: _attn, QSA: _qsa, GDN: _gdn, INKLING: _inkling, NORM: _norm,
+_FAMILY = {LINEAR: _linear, MOE: _moe, ATTN: _attn, QSA: _qsa, GDN: _gdn, MAMBA: _mamba, INKLING: _inkling, NORM: _norm,
            KDA: _kda, MLA: _mla, MHC: _mhc}
 
 

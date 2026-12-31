@@ -10,6 +10,7 @@ from __future__ import annotations
 
 import importlib.util
 import json
+import os
 import sys
 from pathlib import Path
 
@@ -177,8 +178,9 @@ def test_points_build(name, point):
 
 
 def test_model_constants_match_configs():
-    roots = [Path("/mnt/8tb-usb/models"), Path("/home/ubuntu/local-llm/models/safetensors"),
-             Path("/models")]
+    env_models = os.environ.get("MODELS")
+    roots = [Path(env_models)] if env_models else []
+    roots.append(Path("/models"))
 
     def cfg(name):
         for r in roots:

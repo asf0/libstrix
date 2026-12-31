@@ -77,10 +77,17 @@ class Design {
   void place_program(Tile core, std::span<const uint32_t> words);
   // Initial contents of a core's or mem tile's data memory at a byte offset.
   void write_data(Tile t, uint32_t offset, std::span<const uint32_t> words);
+  // Per-command contents written into a core's or mem tile's data memory in
+  // both transaction streams before run_bd / run_start / shim transfers (not
+  // placed in the PDI).
+  void run_write_data(Tile t, uint32_t offset, std::span<const uint32_t> words);
 
   // ---- locks, buffer descriptors, channels of core and mem tiles ----
   void lock(Tile t, unsigned id, unsigned value);
   void bd(Tile t, unsigned id, const Bd& desc);
+  // Per-command buffer descriptor written in both transaction streams before
+  // run_start / shim transfers (not placed in the PDI).
+  void run_bd(Tile t, unsigned id, const Bd& desc);
   // Starts `channel` on BD `first_bd`, running the chain `repeat` times
   // (1..256); a chain whose last BD points back at the first never ends.
   void start(Tile t, Dir d, unsigned channel, unsigned first_bd, unsigned repeat = 1);
@@ -147,9 +154,9 @@ class Design {
   bool merge_sync_ = false;
   Router router_;
   std::map<Tile, Core> cores_;
-  std::map<Tile, std::vector<std::pair<uint32_t, std::vector<uint32_t>>>> data_;
+  std::map<Tile, std::vector<std::pair<uint32_t, std::vector<uint32_t>>>> data_, run_data_;
   std::map<Tile, std::map<unsigned, unsigned>> locks_;
-  std::map<Tile, std::map<unsigned, Bd>> bds_;
+  std::map<Tile, std::map<unsigned, Bd>> bds_, run_bds_;
   std::vector<Start> starts_, run_starts_;
   std::map<Tile, uint32_t> cascade_;
   std::map<Tile, std::vector<ShimMux>> mux_;

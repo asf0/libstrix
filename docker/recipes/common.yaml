@@ -32,6 +32,9 @@ services:
       # A Qwen4Exp MTP draft head restricted to this many vocabulary rows
       # (empty: the checkpoint's own mtp_draft_vocab_size).
       MTP_VOCAB: ${MTP_VOCAB:-}
+      # Optional JSON batch-size schedule for MTP dynamic speculative decoding,
+      # e.g. [[1,2,3],[3,8,2]] (empty: static MTP).
+      MTP_SCHEDULE: ${MTP_SCHEDULE:-}
       SERVED_MODEL_NAME: ${SERVED_MODEL_NAME:-}
       STRIX_DISABLE: ${STRIX_DISABLE:-}
       STRIX_ENABLE: ${STRIX_ENABLE:-}
@@ -48,6 +51,7 @@ services:
       STRIX_NPU_RAON: ${STRIX_NPU_RAON:-}
       STRIX_NPU_MISTRAL5: ${STRIX_NPU_MISTRAL5:-}
       STRIX_NPU_MUSE: ${STRIX_NPU_MUSE:-}
+      STRIX_NPU_CASCADE: ${STRIX_NPU_CASCADE:-}
       STRIX_MISTRAL5_OVERLAY: ${STRIX_MISTRAL5_OVERLAY:-}
       STRIX_MISTRAL5_MTP_OVERLAY: ${STRIX_MISTRAL5_MTP_OVERLAY:-}
       STRIX_QWEN4_MTP_OVERLAY: ${STRIX_QWEN4_MTP_OVERLAY:-}
@@ -79,6 +83,12 @@ services:
       STRIX_LM_HEAD_W8: ${STRIX_LM_HEAD_W8:-}
       STRIX_LM_HEAD_W4_MAX_ROWS: ${STRIX_LM_HEAD_W4_MAX_ROWS:-}
       STRIX_DRAFT_HEAD_W4: ${STRIX_DRAFT_HEAD_W4:-}
+      STRIX_DRAFT_HEAD_VOCAB: ${STRIX_DRAFT_HEAD_VOCAB:-}
+      STRIX_DRAFT_HEAD_QUANT: ${STRIX_DRAFT_HEAD_QUANT:-}
+      STRIX_DRAFT_MOE_QUANT: ${STRIX_DRAFT_MOE_QUANT:-}
+      STRIX_SUFFIX_CASCADE: ${STRIX_SUFFIX_CASCADE:-}
+      STRIX_SUFFIX_CORPUS_TOKENS: ${STRIX_SUFFIX_CORPUS_TOKENS:-}
+      STRIX_SUFFIX_MAX_DEPTH: ${STRIX_SUFFIX_MAX_DEPTH:-}
       STRIX_LM_HEAD_RESCORE_K: ${STRIX_LM_HEAD_RESCORE_K:-}
       STRIX_LM_HEAD_W4_MISS: ${STRIX_LM_HEAD_W4_MISS:-}
       # Defaults add per-request data to responses so llama-swap's Activity

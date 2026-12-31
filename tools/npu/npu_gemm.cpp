@@ -27,7 +27,7 @@ static const char kHelp[] =
     "  --cols N                array columns 4..8 (default 8); below 8 the bring-up slice: 80 * (2N-1)\n"
     "                          columns per panel, --panels panels (default 1)\n"
     "  --panels N              panels of the layer (default: the shape's; 1 for a slice)\n"
-    "  --k K                   GEMM inputs, a multiple of 128 in 1536..3200 (default 2560)\n"
+    "  --k K                   GEMM inputs, a multiple of 128 in 512..3200 (default 2560)\n"
     "  --shift auto|S          the int16 shift: auto = smallest with |sum| + 2^(S-1) < 2^(15+S) over the\n"
     "                          data (exact sums when cheap, else a Cauchy-Schwarz bound); default auto\n"
     "  --program-dir DIR       load <DIR>/<shape>/<rows> (csrc/npu/provider.h layout) instead of building\n"

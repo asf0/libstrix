@@ -54,6 +54,7 @@ LAYERS = {
     "gemma-31b-sliding": (32, 16, 256, 1023, False),
     "muse-full": (32, 2, 128, -1, False),
     "muse-sliding": (32, 2, 128, 2047, False),
+    "nemotron-cascade-3": (32, 2, 128, -1, False),
     "flint-full": (32, 4, 128, -1, True),
     "flint-sliding": (32, 4, 128, 512, True),
     "qwen3.6-35b": (16, 2, 256, -1, False),
@@ -73,34 +74,45 @@ DRAFTS = {
 # recipe -> its attention layers
 MODELS = {
     ("gemma-26b-full", "gemma-26b-sliding"): (
-        "gemma-4-26b-a4b",
-        "gemma-4-26b-a4b-awq-int4",
-        "gemma-4-26b-a4b-fp8",
+        "gemma-4-26b",
+        "gemma-4-26b-fp8",
+        "gemma-4-26b-gsq",
     ),
     ("gemma-31b-full", "gemma-31b-sliding"): (
-        "gemma-4-31b",
-        "gemma-4-31b-fp8",
-        "gemma-4-31b-qat-int4",
+        "gemma-4-31b-df",
+        "gemma-4-31b-fp8-df",
+        "gemma-4-31b-gsq-df",
+        "gemma-4-31b-strix-mix-df",
     ),
     ("muse-full", "muse-sliding"): (
-        "muse-glimmer-30b-fp8-dflash2",
-        "muse-glimmer-1.5-30b-dflash2",
-        "muse-glimmer-1.5-30b-int4-dflash2",
-        "muse-glimmer-1.5-30b-gsq-dflash2",
+        "glimmer-1.5-df2",
+        "glimmer-1.5-int4-df2",
+        "glimmer-1.5-strix-w5-df2",
+        "glimmer-1.5-gsq-df2",
     ),
-    ("flint-full", "flint-sliding"): ("flint-fp8",),
+    ("flint-full", "flint-sliding"): ("flint-1.1-gsq-df2",),
     ("qwen3.6-35b",): (
-        "qwen3.6-35b-a3b",
-        "qwen3.6-35b-a3b-fp8-dflash2",
-        "minicpm-v-4.7-35b-a3b-fp8",
+        "qwen3.6-35b-df2",
+        "qwen3.6-35b-fp8-df2",
+        "qwen3.6-35b-gsq-df2",
+        "qwen3.6-35b-strix-mix-df2",
+        "minicpm-4.7-35b-fp8-ds",
+        "minicpm-4.7-35b-gsq-ds",
+        "minicpm-4.7-35b-strix-mix-ds",
     ),
     ("qwen3.8-27b",): (
-        "qwen3.8-27b",
-        "qwen3.8-27b-int8",
-        "qwen3.8-27b-awq-int4",
-        "qwen3.8-27b-fp8-dflash2",
+        "qwen3.8-27b-df2",
+        "qwen3.8-27b-fp8-df2",
+        "qwen3.8-27b-gsq-df2",
+        "qwen3.8-27b-strix-mix-df2",
+        "qwen3.8-27b-strix-w5-df2",
     ),
-    ("lfm2.5",): ("lfm2.5-24b-a2b", "lfm2.5-24b-a2b-fp8-dspark"),
+    ("lfm2.5",): (
+        "lfm2.5-24b",
+        "lfm2.5-24b-fp8-ds",
+        "lfm2.5-24b-gsq-ds",
+    ),
+    ("nemotron-cascade-3",): ("cascade-3-30b",),
 }
 RECIPE_LAYERS = {r: layers for layers, rs in MODELS.items() for r in rs}
 
@@ -111,22 +123,27 @@ RECIPE_LAYERS = {r: layers for layers, rs in MODELS.items() for r in rs}
 # layers on vLLM's MLA backends, prefill on mla_prefill_bf16 through
 # strix_vllm/models/raon1/prefill.py; RDA layers keep a recurrent state, no KV;
 # its DFlash 2 draft's attention runs on ROCM_ATTN), and
-# `nemotron-3.5-bolt-e4b`, whose Gemma-4-E4B layers (head dims and GQA this
-# table has no route entry for) are not measured here.
+# `bolt-e4b` / `bolt-e4b-gsq-w8`, whose Gemma-4-E4B layers (head
+# dims and GQA this table has no route entry for) are not measured here.
 OTHER_RECIPES = {
-    "qwen3.8-flash-next-dflash2",
-    "qwen4-35b-a3b",
-    "qwen4-35b-a3b-int8",
-    "qwen4-35b-a3b-int4",
-    "qwen4-35b-a3b-mixed16",
-    "qwen4-35b-a3b-fp8",
-    "inkling-2-mini-dflash2",
-    "raon-1-mini-dflash2",
-    "nemotron-3.5-bolt-e4b",
-    "nemochonk-nano-95b",
-    "nemochonk-nano-95b-w8",
-    "nemochonk-nano-95b-w4",
-    "nemochonk-nano-95b-gsq",
+    "flashnext-gsq-df2",
+    "qwen4-35b",
+    "qwen4-35b-fp8",
+    "qwen4-35b-gsq",
+    "qwen4-35b-strix-mix",
+    "qwen4-35b-strix-w8",
+    "qwen4-35b-strix-w4",
+    "agent-venus-35b-gsq",
+    "agent-venus-35b-strix-mix",
+    "agent-venus-125b-gsq",
+    "agent-venus-125b-strix-mix",
+    "inkling-2-mini-df2",
+    "raon-1-mini-df2",
+    "raon-1-mini-gsq-df2",
+    "bolt-e4b",
+    "bolt-e4b-gsq-w8",
+    "nemochonk-95b",
+    "nemochonk-95b-strix-w5",
     "qwen3-embedding-4b",
 }
 
@@ -147,6 +164,8 @@ ROUTES = {
     "qwen3.6-35b": ((D, D, D, D), R, P),
     "qwen3.8-27b": ((D, D, D, D), V, P),
     "lfm2.5": ((D, D, D, D), V, P),
+    # Cascade-3 does not draft in its base recipe: one query uses decode.
+    "nemotron-cascade-3": ((D, D, D, D), D, P),
 }
 
 # Kernels (kernel, head dim, GQA, KV dtype) that no recipe's steady state runs: full
@@ -181,25 +200,20 @@ UNREACHED = {
     (P, 64, 4, "bf16"): BF16_KV,
     (P, 128, 8, "bf16"): BF16_KV,
     (P, 128, 16, "bf16"): BF16_KV,
-    (P, 256, 2, "bf16"): BF16_KV,
     (P, 256, 6, "bf16"): BF16_KV,
     (P, 256, 8, "bf16"): BF16_KV,
-    (P, 512, 8, "bf16"): BF16_KV,
     (V, 128, 8, "bf16"): BF16_KV,
     (V, 128, 16, "bf16"): BF16_KV,
-    (V, 256, 2, "bf16"): BF16_KV,
     (V, 256, 6, "bf16"): BF16_KV,
     (V, 256, 8, "bf16"): BF16_KV,
-    (V, 512, 8, "bf16"): BF16_KV,
     (D, 64, 4, "bf16"): BF16_KV,
     (D, 128, 8, "bf16"): BF16_KV,
     (D, 128, 16, "bf16"): BF16_KV,
-    (D, 256, 2, "bf16"): BF16_KV,
+    (D, 256, 2, "bf16"): DRAFTED,
     (D, 256, 6, "bf16"): BF16_KV,
     (D, 256, 8, "bf16"): BF16_KV,
-    (D, 512, 8, "bf16"): BF16_KV,
+    (D, 512, 8, "bf16"): DRAFTED,
     (D, 128, 8, "int8"): DRAFTED,
-    (D, 128, 16, "int8"): DRAFTED,
     (D, 256, 2, "int8"): DRAFTED,
     (D, 256, 6, "int8"): DRAFTED,
     (D, 256, 8, "int8"): DRAFTED,
@@ -221,12 +235,13 @@ def recipe(name):
         assert found or default is not None, f"{name}: no {pattern}"
         return found.group(1) if found else default
 
-    kv = setting(r"--kv-cache-dtype=(?:\$\{KV_CACHE_DTYPE:-)?(\w+)")
-    assert kv == "int8_per_token_head", f"{name}: {kv}"
+    kv_raw = setting(r"--kv-cache-dtype=(?:\$\{KV_CACHE_DTYPE:-)?(\w+)")
+    assert kv_raw in ("int8_per_token_head", "auto"), f"{name}: {kv_raw}"
+    kv = "int8" if kv_raw == "int8_per_token_head" else "bf16"
     # A recipe that drafts must say how much, or it would pass as draft-free.
     speculates = "--speculative-config" in text
     return SimpleNamespace(
-        kv="int8",
+        kv=kv,
         queries=1
         + int(setting(r"SPEC_TOKENS:-(\d+)", default=None if speculates else "0")),
         chunk=int(setting(r"MAX_BATCHED_TOKENS:-(\d+)")),
@@ -262,11 +277,15 @@ def test_recipe_routes(name, layer, batch):
     r = recipe(name)
     one_query, drafted, prefill = ROUTES[layer]
     one_query = one_query[BATCHES.index(batch)]
+    if r.kv == "bf16":
+        # attn_rows is int8-only; bf16 KV falls through to decode / verify.
+        one_query = D if one_query == R else one_query
+        drafted = V if drafted == R else drafted
 
-    assert run(layer, 1, batch, r.max_seq_len)[0] == one_query
-    step = run(layer, r.queries, batch, r.max_seq_len)[0]
+    assert run(layer, 1, batch, r.max_seq_len, kv=r.kv)[0] == one_query
+    step = run(layer, r.queries, batch, r.max_seq_len, kv=r.kv)[0]
     assert step == (one_query if r.queries == 1 else drafted)
-    assert run(layer, r.chunk, batch, r.max_seq_len)[0] == prefill
+    assert run(layer, r.chunk, batch, r.max_seq_len, kv=r.kv)[0] == prefill
 
 
 def table_kernels():
