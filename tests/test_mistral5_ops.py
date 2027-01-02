@@ -1839,6 +1839,11 @@ def test_register_patches_the_image_and_decode(monkeypatch):
         monkeypatch.setattr(
             ops, name, lambda name=name: ran.append(name), raising=False
         )
+    from strix_vllm.models.mistral5 import abliteration as m5_abliteration
+    from strix_vllm.models.mistral5 import overlay as m5_overlay
+
+    monkeypatch.setattr(m5_abliteration, "register", lambda: None)
+    monkeypatch.setattr(m5_overlay, "register", lambda: None)
     monkeypatch.setattr(ops, "disabled", lambda name: name == ops.EXPERTS_NAME)
 
     ops.register()

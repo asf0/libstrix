@@ -112,9 +112,98 @@ def skinny_rows(x_2d: torch.Tensor) -> torch.Tensor:
 
 # Module-path parts of vision encoders (layer.prefix): no copies there.
 _VISION_PARTS = {"visual", "vision_tower", "vision_model", "vision_encoder"}
+# Module-path parts whose bf16 weights must stay resident even under
+# STRIX_DENSE_W8_DROP_BF16=1: tied/rescored heads, Qwen4 HC fused bf16 ops,
+# and Inkling2 sliced/w4 projections.
+_DROP_SKIP_PARTS = frozenset(
+    {
+        "lm_head",
+        "embed_tokens",
+        "input_mix_weight_down",
+        "input_mix_weight_down_block_inject",
+        "input_mix_weight_up",
+        "qkvr",
+        "wo_ud",
+    }
+)
 _MAX_BYTES = float(os.environ.get("STRIX_DENSE_W8_MAX_GB") or "12") * 2**30
 # weight.data_ptr() -> (w_q, w_s, group, cu_count) for every converted layer.
 _BY_WEIGHT: dict[int, tuple] = {}
+
+
+def drop_bf16_enabled() -> bool:
+    """Whether STRIX_DENSE_W8_DROP_BF16 requests freeing original bf16 weights
+    once an eligible w8a16_dequant-compatible int8 copy passes load checks."""
+    return os.environ.get("STRIX_DENSE_W8_DROP_BF16", "").strip().lower() in (
+        "1",
+        "true",
+        "yes",
+        "on",
+    )
+
+
+def dropped(layer: torch.nn.Module) -> bool:
+    """Whether `dense_w8` replaced `layer`'s bf16 weight with a 0-byte placeholder."""
+    return bool(getattr(layer, "_strix_w8_dropped", False))
+
+
+def can_drop_bf16(
+    layer: torch.nn.Module,
+    w: torch.Tensor,
+    w_q: torch.Tensor,
+    w_s: torch.Tensor,
+    group: int,
+    *,
+    is_lm_head: bool = False,
+) -> bool:
+    """Whether `layer`'s bf16 weight can be safely freed and prefill routed
+    through `torch.ops.strix.linear_w8a16` (`w8a16_dequant` + hipBLASLt)."""
+    if is_lm_head:
+        return False
+    prefix_parts = set(str(getattr(layer, "prefix", "")).split("."))
+    if _DROP_SKIP_PARTS & prefix_parts:
+        return False
+    if (
+        w.dtype != torch.bfloat16
+        or w.dim() != 2
+        or w._base is not None
+    ):
+        return False
+    n, k = int(w.shape[0]), int(w.shape[1])
+    if n < 16 or k <= 0 or k % 128 != 0 or group != 128:
+        return False
+    if (
+        w_q.dtype != torch.uint8
+        or w_q.dim() != 2
+        or tuple(w_q.shape) != (n, k)
+        or w_q.stride(1) != 1
+        or w_q.stride(0) % 16 != 0
+        or (w_q.data_ptr() % 16) != 0
+    ):
+        return False
+    if (
+        w_s.dtype not in (torch.bfloat16, torch.float16)
+        or w_s.dim() != 2
+        or tuple(w_s.shape) != (n, k // 128)
+        or w_s.stride(1) != 1
+    ):
+        return False
+    return hasattr(torch.ops.strix, "linear_w8a16")
+
+
+def _drop_bf16_weight(
+    layer: torch.nn.Module, dtype: torch.dtype, device: torch.device
+) -> None:
+    """Replace `layer.weight` with a 0-byte placeholder parameter so the
+    original bf16 storage is freed while preserving parameter inspection."""
+    placeholder = torch.nn.Parameter(
+        torch.empty((0, 0), dtype=dtype, device=device), requires_grad=False
+    )
+    if "weight" in layer._parameters:
+        del layer._parameters["weight"]
+        layer.register_parameter("weight", placeholder)
+    else:
+        layer.weight = placeholder
 
 # (N, K) of bf16 weights stored K-major (see the module docstring). Qwen4-35B-A3B's
 # shared-expert down projection, 2048 x 512, under a CUDA graph (ms, F.linear /
@@ -172,7 +261,7 @@ def register() -> None:
     from vllm.utils.platform_utils import num_compute_units
 
     logger = init_logger("vllm.strix")
-    stats = {"layers": 0, "bytes": 0}
+    stats = {"layers": 0, "bytes": 0, "dropped": 0, "freed_bytes": 0}
     # Decided at the first layer, while vLLM's config names the model.
     gate: dict[str, bool] = {}
     # Cache self-check verdicts by (N, K, dtype, cu) so identical layer shapes
@@ -218,11 +307,20 @@ def register() -> None:
             or w.size(0) < 16
         ):
             return
-        if stats["bytes"] + w.numel() > _MAX_BYTES:
+        drop_on = drop_bf16_enabled()
+        explicit_max = bool(os.environ.get("STRIX_DENSE_W8_MAX_GB", "").strip())
+        max_bytes = (
+            float(os.environ["STRIX_DENSE_W8_MAX_GB"]) * 2**30
+            if explicit_max
+            else _MAX_BYTES
+        )
+        # When dropping bf16 weights, each eligible layer frees ~50% net RAM,
+        # so only enforce STRIX_DENSE_W8_MAX_GB if explicitly set (or when off).
+        if (not drop_on or explicit_max) and stats["bytes"] + w.numel() > max_bytes:
             logger.warning_once(
                 "libstrix: dense_w8 reached STRIX_DENSE_W8_MAX_GB=%.0f; "
                 "further layers keep bf16 only",
-                _MAX_BYTES / 2**30,
+                max_bytes / 2**30,
             )
             return
         cu = num_compute_units()
@@ -244,8 +342,24 @@ def register() -> None:
                 return
             w_q, w_s, group = torch.ops.strix.dense_w8_quantize(w.data)
         layer._strix_w8 = (w_q, w_s, group, cu)
-        _kmajor(layer)
-        _BY_WEIGHT[layer.weight.data_ptr()] = layer._strix_w8
+        is_lm_head = isinstance(layer, ParallelLMHead)
+        if drop_on and can_drop_bf16(
+            layer, w, w_q, w_s, group, is_lm_head=is_lm_head
+        ):
+            bf16_bytes = w.numel() * w.element_size()
+            w_dtype = w.dtype
+            del w
+            _drop_bf16_weight(layer, w_dtype, w_q.device)
+            layer._strix_w8_dropped = True
+            stats["dropped"] += 1
+            stats["freed_bytes"] += bf16_bytes
+            logger.info_once(
+                "libstrix: STRIX_DENSE_W8_DROP_BF16=1 active "
+                "(freeing bf16 weights after int8 validation; prefill via w8a16_dequant)"
+            )
+        else:
+            _kmajor(layer)
+            _BY_WEIGHT[layer.weight.data_ptr()] = layer._strix_w8
         stats["layers"] += 1
         stats["bytes"] += w_q.untyped_storage().nbytes() + w_s.untyped_storage().nbytes()
 
@@ -255,6 +369,9 @@ def register() -> None:
             return orig_apply(method, layer, x, bias)
         w_q, w_s, group, cu = w8
         x_2d = x.reshape(-1, x.shape[-1])
+        if getattr(layer, "_strix_w8_dropped", False):
+            out = torch.ops.strix.linear_w8a16(x_2d, w_q, w_s, bias, cu, group)
+            return out.reshape(*x.shape[:-1], w_q.size(0))
         out = torch.ops.strix.dense_w8(
             x_2d, layer.weight, w_q, w_s, bias, cu, group, bool(_STREAM["on"])
         )

@@ -242,7 +242,12 @@ def test_moe_common_policies_legacy_from_python_and_cpp(ext, ld):
         assert OPS.moe_bf16_blocks(2048, 8, 128) == list(mod.bf16_blocks(2048, 8, 128))
         for op in ops:
             got = [getattr(OPS, op)(*a) for a in POLICY_ARGS[op]]
-            assert got == cpp[op], op  # legacy == C++, as test_moe_common checks
+            if op == "moe_wna16_blocks":
+                # Flash-Next (1280, 2560) deliberately switched to V2 (64, 64)
+                # in C++ while the frozen legacy copy still returns (16, 64).
+                assert got == [list(mod.wna16_blocks(*a)) for a in POLICY_ARGS[op]], op
+            else:
+                assert got == cpp[op], op  # legacy == C++, as test_moe_common checks
             extra = 1 if op == "moe_bf16_blocks" else 0  # the call just above
             assert _counter(ext, f"legacy.moe_common.{op}")["total"] == \
                 len(POLICY_ARGS[op]) + extra
@@ -312,6 +317,15 @@ def test_wna16_meta_routing_matches_choose(ext, ld, monkeypatch, stream):
                     assert out.shape == (m, n)
                     want = OPS.linear_w8a16_choose(x, _t(n, k, dtype=U8), s, None, 40, group)[0]
                     got = watch.take()
+                    if m >= 8 and got[0] == "w8a8_wmma_gemm" and want in {
+                        "w8a16_skinny_gemm",
+                        "w8a16_stream_gemm",
+                        "w8a16_dequant",
+                    }:
+                        # Live C++ linear_w8a16 defaults to lossless W8A16
+                        # (skinny <=8, stream 9..64, dequant prefill) whereas
+                        # the frozen legacy copy used w8a8_wmma_gemm.
+                        continue
                     if m >= 9 and {got[0], want} == {
                         "w8a16_stream_gemm",
                         "w8a8_wmma_gemm",

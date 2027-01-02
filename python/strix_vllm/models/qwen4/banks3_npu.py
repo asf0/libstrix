@@ -251,6 +251,86 @@ def _runtime(model):
         if not in_plan and not sh_plan and not out_plan:
             raise RuntimeError(f"no supported K={rt_k} projections for banks3 NPU offload")
 
+        budget = npu.budget_bytes()
+        if budget is not None:
+            est_banks = 4 if max((nh for _, _, nh in out_plan), default=0) >= 3 else 3
+            if sh_down_plan:
+                est_banks += 1
+            arena_est = npu.estimate_arena_bytes(rows_max, rt_k, est_banks, (npu.GDN_IN,))
+            cands: list[npu.NpuSiteCandidate] = []
+            for idx, mods in in_plan:
+                n_live = sum(q4._linear_n_out(m) for m in mods)
+                cands.append(
+                    npu.NpuSiteCandidate(
+                        site_id=f"in:{idx}",
+                        group="in_proj",
+                        layer_idx=idx,
+                        pinned_bytes=npu.estimate_panel_bytes(n_live, rt_k),
+                        flops=2.0 * float(n_live) * float(rt_k),
+                        priority=npu.SITE_PRIORITY["in_proj"],
+                    )
+                )
+            for idx, sh in sh_plan:
+                n_live = q4._linear_n_out(sh.gate_up_proj)
+                cands.append(
+                    npu.NpuSiteCandidate(
+                        site_id=f"sh:{idx}",
+                        group="shared",
+                        layer_idx=idx,
+                        pinned_bytes=npu.estimate_panel_bytes(n_live, rt_k),
+                        flops=2.0 * float(n_live) * float(rt_k),
+                        priority=npu.SITE_PRIORITY["shared"],
+                    )
+                )
+            for idx, _sh, dn_out, dn_k in sh_down_plan:
+                cands.append(
+                    npu.NpuSiteCandidate(
+                        site_id=f"shd:{idx}",
+                        group="shared_down",
+                        layer_idx=idx,
+                        pinned_bytes=npu.estimate_panel_bytes(dn_out, dn_k),
+                        flops=2.0 * float(dn_out) * float(dn_k),
+                        priority=npu.SITE_PRIORITY["shared_down"],
+                    )
+                )
+            for idx, mod, n_halves in out_plan:
+                sp = q4._linear_spec(mod)
+                n_live = sp[0] if sp is not None else q4._linear_n_out(mod)
+                k_in = sp[1] if sp is not None else n_halves * rt_k
+                chunk_ks = []
+                for h in range(n_halves):
+                    rem = min(k_in, (h + 1) * rt_k) - h * rt_k
+                    chunk_ks.append(rem if (rem == rt_k or npu.valid_k(rem)) else rt_k)
+                cands.append(
+                    npu.NpuSiteCandidate(
+                        site_id=f"out:{idx}",
+                        group="out_proj",
+                        layer_idx=idx,
+                        pinned_bytes=npu.estimate_panel_bytes(n_live, chunk_ks),
+                        flops=2.0 * float(n_live) * float(k_in),
+                        priority=npu.SITE_PRIORITY["out_proj"],
+                    )
+                )
+            kept, est_bytes = npu.select_sites_under_budget(cands, budget, arena_bytes=arena_est)
+            kept_ids = {c.site_id for c in kept}
+            in_plan = [e for e in in_plan if f"in:{e[0]}" in kept_ids]
+            sh_plan = [e for e in sh_plan if f"sh:{e[0]}" in kept_ids]
+            kept_sh_idx = {e[0] for e in sh_plan}
+            sh_down_plan = [
+                e for e in sh_down_plan if f"shd:{e[0]}" in kept_ids and e[0] in kept_sh_idx
+            ]
+            out_plan = [e for e in out_plan if f"out:{e[0]}" in kept_ids]
+            if not in_plan and not sh_plan and not out_plan:
+                raise RuntimeError(
+                    f"STRIX_NPU_BUDGET_GB={budget / 2**30:.2f} too small for banks3 arenas + 1 site"
+                )
+            log.info(
+                "libstrix: npu budget %.2f GiB (Qwen4 banks3): kept %d in_proj, %d shared, "
+                "%d shared_down, %d out_proj (~%.2f GiB est pinned)",
+                budget / 2**30, len(in_plan), len(sh_plan), len(sh_down_plan), len(out_plan),
+                est_bytes / 2**30,
+            )
+
         has_baked_h128 = (
             any(getattr(m, "_strix_hadamard128", False) for _, mods in in_plan for m in mods)
             or any(getattr(sh.gate_up_proj, "_strix_hadamard128", False) for _, sh in sh_plan)

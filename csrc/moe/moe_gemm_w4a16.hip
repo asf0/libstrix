@@ -214,6 +214,20 @@ __global__ __launch_bounds__(WAVES_M* WAVES_N* kWave) void moe_gemm_w4a16_kernel
           *reinterpret_cast<uint4*>(dst + 8) = make_uint4(pr[4], pr[5], pr[6], pr[7]);
           continue;
         }
+        if constexpr (LUT16) {
+          uint32_t o[8];
+#pragma unroll
+          for (int h = 0; h < 2; ++h) {
+            uint32_t q[4];
+            decode_lut16_offset_x8(rb[2 * i + h], q[0], q[1], q[2], q[3]);
+#pragma unroll
+            for (int p = 0; p < 4; ++p)
+              o[4 * h + p] = pack_bf16x2(bf16_lo(q[p]) * rs[i], bf16_hi(q[p]) * rs[i]);
+          }
+          *reinterpret_cast<uint4*>(dst) = make_uint4(o[0], o[1], o[2], o[3]);
+          *reinterpret_cast<uint4*>(dst + 8) = make_uint4(o[4], o[5], o[6], o[7]);
+          continue;
+        }
         float f[16];
 #pragma unroll
         for (int h = 0; h < 2; ++h) {
@@ -221,9 +235,7 @@ __global__ __launch_bounds__(WAVES_M* WAVES_N* kWave) void moe_gemm_w4a16_kernel
           const uint32_t wd = rb[2 * i + h];
 #pragma unroll
           for (int j = 0; j < 8; ++j)
-            f[8 * h + j] = (LUT16 ? kLut16F32[(wd >> (4 * j)) & 15u]
-                                  : float(int((wd >> (4 * j)) & 15u) - 8)) *
-                           rs[i];
+            f[8 * h + j] = float(int((wd >> (4 * j)) & 15u) - 8) * rs[i];
         }
         uint4 lo = make_uint4(pack_bf16x2(f[0], f[1]), pack_bf16x2(f[2], f[3]),
                               pack_bf16x2(f[4], f[5]), pack_bf16x2(f[6], f[7]));
@@ -495,19 +507,23 @@ void moe_gemm_w4a16_v2_kernel(
       for (int h = 0; h < 2; ++h) {
         // Plain order: nibble j of the word holds logical k = 8h + j.
         const uint32_t wd = rb[2 * i + h];
-        float g[8];
+        if constexpr (LUT16) {
+          uint32_t q[4];
+          decode_lut16_offset_x8(wd, q[0], q[1], q[2], q[3]);
 #pragma unroll
-        for (int j = 0; j < 8; ++j) {
-          if constexpr (LUT16) {
-            g[j] = kLut16F32[(wd >> (4 * j)) & 15u] * sc;
-          } else {
+          for (int p = 0; p < 4; ++p)
+            o[4 * h + p] = pack_bf16x2(bf16_lo(q[p]) * sc, bf16_hi(q[p]) * sc);
+        } else {
+          float g[8];
+#pragma unroll
+          for (int j = 0; j < 8; ++j) {
             // Nibble j into bits 16-19 of 0x43000000 (128.0f): the fp32 128 + q.
             const uint32_t sh = j < 4 ? wd << (16 - 4 * j) : wd >> (4 * j - 16);
             g[j] = __builtin_fmaf(__uint_as_float((sh & 0x000F0000u) | 0x43000000u), sc, c136);
           }
-        }
 #pragma unroll
-        for (int p = 0; p < 4; ++p) o[4 * h + p] = pack_bf16x2(g[2 * p], g[2 * p + 1]);
+          for (int p = 0; p < 4; ++p) o[4 * h + p] = pack_bf16x2(g[2 * p], g[2 * p + 1]);
+        }
       }
       *reinterpret_cast<uint4*>(dst) = make_uint4(o[0], o[1], o[2], o[3]);
       *reinterpret_cast<uint4*>(dst + 8) = make_uint4(o[4], o[5], o[6], o[7]);
@@ -728,29 +744,21 @@ void moe_gemm_w4a16_impl(torch::Tensor& c, const torch::Tensor& a,
       int(n / 2),
       grid,
       stream};
-  // DEFER for groups of a multiple of kBK (64, 128), the per-weight staging
-  // for group 32.
-  const bool defer = group_size % kBK == 0;
-  // V2 unless STRIX_MOE_STAGE_V2=0 (per call). Not for DEFER (group % 64 == 0): V2
-  // changes nothing in its staging, and its 64x256 / 128x64 copies spilled.
-  const bool v2 = moe_stage_v2_enabled() && !defer &&
+  // All power-of-two groups (16 / 32 / 64 / 128 / ...) take V2 per-weight
+  // staging (live-row fragment skipping, 6 waves/EU at 153 VGPRs, zero spills).
+  // Retiring V1 DEFER eliminates the 3 pre-existing VGPR spills on the 128x64
+  // DEFER=true instances (vspill=6/3/3) and avoids DEFER's extra rsum WMMA +
+  // dual-accumulator VGPR pressure.
+  const bool v2 = moe_stage_v2_enabled() &&
                   (group_size & (group_size - 1)) == 0;  // group as a shift
-#define STRIX_MOE_W4_ACT(BM, BN, WM, WN, DF, V2)                              \
+#define STRIX_MOE_W4_ACT(BM, BN, WM, WN, V2)                                  \
   do {                                                                        \
     if (act == kActNone) {                                                    \
-      launch_moe_w4<BM, BN, WM, WN, kActNone, DF, V2>(m);                     \
+      launch_moe_w4<BM, BN, WM, WN, kActNone, false, V2>(m);                  \
     } else if (act == kActSilu) {                                             \
-      launch_moe_w4<BM, BN, WM, WN, kActSilu, DF, V2>(m);                     \
+      launch_moe_w4<BM, BN, WM, WN, kActSilu, false, V2>(m);                  \
     } else {                                                                  \
-      launch_moe_w4<BM, BN, WM, WN, kActGeluTanh, DF, V2>(m);                 \
-    }                                                                         \
-  } while (0)
-#define STRIX_MOE_W4_DF(BM, BN, WM, WN, V2)                                   \
-  do {                                                                        \
-    if (defer) {                                                              \
-      STRIX_MOE_W4_ACT(BM, BN, WM, WN, true, V2);                             \
-    } else {                                                                  \
-      STRIX_MOE_W4_ACT(BM, BN, WM, WN, false, V2);                            \
+      launch_moe_w4<BM, BN, WM, WN, kActGeluTanh, false, V2>(m);              \
     }                                                                         \
   } while (0)
 // V2 for the tiles the plugin's tables use; 64x256 keeps V1 (its V2
@@ -775,11 +783,11 @@ void moe_gemm_w4a16_impl(torch::Tensor& c, const torch::Tensor& a,
     }                                                                         \
     if constexpr (!(BM == 128 && BN == 64) && !(BM == 64 && BN == 256)) {     \
       if (v2) {                                                               \
-        STRIX_MOE_W4_ACT(BM, BN, WM, WN, false, true);                        \
+        STRIX_MOE_W4_ACT(BM, BN, WM, WN, true);                               \
         break;                                                                \
       }                                                                       \
     }                                                                         \
-    STRIX_MOE_W4_DF(BM, BN, WM, WN, false);                                   \
+    STRIX_MOE_W4_ACT(BM, BN, WM, WN, false);                                  \
   } while (0)
   if (block_m == 16 && block_n == 64) STRIX_MOE_W4(16, 64, 1, 4);
   else if (block_m == 32 && block_n == 64) STRIX_MOE_W4(32, 64, 2, 2);
@@ -790,7 +798,6 @@ void moe_gemm_w4a16_impl(torch::Tensor& c, const torch::Tensor& a,
   else if (block_m == 64 && block_n == 256) STRIX_MOE_W4(64, 256, 2, 4);
   else TORCH_CHECK(false, "unsupported block_m/block_n ", block_m, "/", block_n);
 #undef STRIX_MOE_W4
-#undef STRIX_MOE_W4_DF
 #undef STRIX_MOE_W4_ACT
 }
 

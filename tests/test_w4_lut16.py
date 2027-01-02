@@ -406,3 +406,31 @@ def test_wna16_hadamard_lut16_g16_end_to_end(tokens, route_name):
     c2_ref = act_mul_strix(gu, "silu", torch.bfloat16)
     ref = gemm_ref(had_ref(c2_ref), d2, e, ids, 1, tw).to(torch.bfloat16)
     torch.testing.assert_close(c3.float(), ref.float(), rtol=3e-2, atol=3e-2)
+
+
+@pytest.mark.parametrize("tokens", [1, 4, 24])
+@pytest.mark.parametrize("h,i,group", [(2048, 512, 16), (2048, 512, 32), (2560, 640, 32)])
+@pytest.mark.parametrize("gemm", ["w13", "w2"])
+def test_w4_lut16_h128_bitwise_vs_unfused(tokens, h, i, group, gemm):
+    """Fused moe_decode mode 'w4_lut16_h128' must match unfused hadamard128 +
+    moe_decode mode 'w4_lut16' bit-for-bit across all Strix-Mix shapes."""
+    e, top_k = Q4["e"], Q4["top_k"]
+    n, k = (2 * i, h) if gemm == "w13" else (h, i)
+    w, s, _ = w4_lut16_experts(e, n, k, group, seed=400 + tokens + h + group)
+    ids = routes(tokens, e, top_k, seed=401 + tokens)
+    if gemm == "w13":
+        x = randn((tokens, k), seed=402 + tokens)
+        a_top_k, tw, act = top_k, None, "silu"
+    else:
+        x = randn((tokens * top_k, k), seed=402 + tokens)
+        a_top_k = 1
+        tw = torch.rand(tokens * top_k, device="cuda", generator=gen(403 + tokens))
+        act = "none"
+    x_rot = torch.empty_like(x)
+    OPS.hadamard128(x, x_rot)
+    ref = run_w4_decode("w4_lut16", act, x_rot, w, s, ids, tw, a_top_k)
+    got = run_w4_decode("w4_lut16_h128", act, x, w, s, ids, tw, a_top_k)
+    assert torch.equal(got, ref), (
+        f"w4_lut16_h128 != hadamard128+w4_lut16 ({gemm} K={k} g={group} T={tokens}): "
+        f"max_abs={(got.float() - ref.float()).abs().max().item()}"
+    )

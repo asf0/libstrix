@@ -181,10 +181,16 @@ def test_eager_column_slice_and_null_slots():
 
 
 def test_past_eight_tokens_keeps_triton():
-    """9-16 tokens per request: the Triton port, bit for bit."""
-    inp = _inputs(2, 12, 32, torch.float32, seed=5)
-    want_out, want_state = _run(_triton(), inp)
-    got_out, got_state = _run(_impl(), inp)
+    """Up to 16 tokens per request runs HIP; past 16 keeps the Triton port bit for bit."""
+    inp12 = _inputs(2, 12, 32, torch.float32, seed=5)
+    want12, want_st12 = _run(_triton(), inp12)
+    got12, got_st12 = _run(_impl(), inp12)
+    torch.testing.assert_close(got12.float(), want12.float(), atol=3e-2, rtol=3e-2)
+    torch.testing.assert_close(got_st12, want_st12, atol=1e-3, rtol=1e-3)
+
+    inp17 = _inputs(2, 17, 32, torch.float32, seed=6)
+    want_out, want_state = _run(_triton(), inp17)
+    got_out, got_state = _run(_impl(), inp17)
     assert torch.equal(got_out, want_out) and torch.equal(got_state, want_state)
 
 

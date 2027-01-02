@@ -12,6 +12,8 @@ services:
       service: strix
     environment:
       MTP: ${MTP:-2}
+      MTP_SCHEDULE: ${MTP_SCHEDULE:-[[1,4,2],[5,8,1]]}
+      STRIX_DRAFT_HEAD_QUANT: ${STRIX_DRAFT_HEAD_QUANT:-w2rescore}
       # Int4 LM head with exact bf16 top-K rescore (STRIX_LM_HEAD_W8=w2rescore for int2).
       STRIX_LM_HEAD_W8: ${STRIX_LM_HEAD_W8:-w4rescore}
       HF_REPO: asf0/NemoChonk-Nano-95B-Strix-W5

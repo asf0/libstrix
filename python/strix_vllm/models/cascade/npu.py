@@ -117,14 +117,49 @@ def _logger() -> logging.Logger:
     return logging.getLogger(f"vllm.{__name__}")
 
 
-def _bf16_linear_ok(mod, expected_k: int, max_n: int) -> bool:
+def _linear_ok(
+    mod, expected_k: int, max_n: int, *, require_cuda: bool = True
+) -> tuple[int, str] | None:
+    """Return `(n_out, kind)` when `mod` is an eligible no-bias CUDA linear
+    (plain BF16 or `dense_w8`-dropped INT8 copy) matching `expected_k`."""
     if mod is None or getattr(mod, "bias", None) is not None:
-        return False
+        return None
+    spec = npu.linear_spec(mod)
+    if spec is None:
+        return None
+    n_out, k_in, kind = spec
+    if k_in != expected_k or not (0 < n_out <= max_n):
+        return None
+    if kind == "bf16":
+        if require_cuda and not mod.weight.is_cuda:
+            return None
+        return n_out, kind
+    if kind.startswith("ct_w8g"):
+        p8 = npu.w8_packed_params(mod)
+        if p8 is None or (require_cuda and not p8[0].is_cuda):
+            return None
+        return n_out, kind
+    return None
+
+
+def _bf16_linear_ok(mod, expected_k: int, max_n: int) -> bool:
+    return _linear_ok(mod, expected_k, max_n) is not None
+
+
+def _gpu_linear_into(mod, x: torch.Tensor, out: torch.Tensor) -> None:
+    """Compute `mod(x)` into `out` (in-place `mm` for plain bf16, else `mod(x)`)."""
     w = getattr(mod, "weight", None)
-    if w is None or w.dim() != 2 or w.dtype != torch.bfloat16 or not w.is_cuda:
-        return False
-    n_out, k_in = int(w.shape[0]), int(w.shape[1])
-    return k_in == expected_k and 0 < n_out <= max_n
+    if (
+        isinstance(w, torch.Tensor)
+        and w.dim() == 2
+        and w.dtype == torch.bfloat16
+        and w.numel() > 0
+        and not getattr(mod, "_strix_w8_dropped", False)
+    ):
+        torch.mm(x, w.t(), out=out)
+        return
+    r = mod(x)
+    out.copy_(r[0] if isinstance(r, tuple) else r)
 
 
 def _round_down_16(x: int) -> int:
@@ -307,10 +342,10 @@ def _open(model) -> None:
 
     want = targets()
     pitch = int(npu.pitch(npu.GDN_IN))
-    ins: list[tuple[int, int, object, int]] = []
-    qkvs: list[tuple[int, int, object, int]] = []
-    sh_ups: list[tuple[int, int, object, int]] = []
-    sh_dns: list[tuple[int, int, object, int, int]] = []
+    ins: list[tuple[int, int, object, int, str]] = []
+    qkvs: list[tuple[int, int, object, int, str]] = []
+    sh_ups: list[tuple[int, int, object, int, str]] = []
+    sh_dns: list[tuple[int, int, object, int, int, str]] = []
 
     for idx in range(model.start_layer, model.end_layer):
         layer = model.layers[idx]
@@ -318,12 +353,14 @@ def _open(model) -> None:
             mixer = layer.mixer
             if len(getattr(mixer, "in_proj_groups", ())) == 1:
                 mod = getattr(mixer, "in_proj", None)
-                if _bf16_linear_ok(mod, k, pitch):
-                    ins.append((idx, _IN_ID + idx, mod, int(mod.weight.shape[0])))
+                ok = _linear_ok(mod, k, pitch)
+                if ok is not None:
+                    ins.append((idx, _IN_ID + idx, mod, ok[0], ok[1]))
         elif isinstance(layer, NemotronHAttentionDecoderLayer) and "qkv" in want:
             mod = getattr(layer.mixer, "qkv_proj", None)
-            if _bf16_linear_ok(mod, k, pitch):
-                qkvs.append((idx, _QKV_ID + idx, mod, int(mod.weight.shape[0])))
+            ok = _linear_ok(mod, k, pitch)
+            if ok is not None:
+                qkvs.append((idx, _QKV_ID + idx, mod, ok[0], ok[1]))
         elif isinstance(layer, NemotronHMoEDecoderLayer) and "shared" in want:
             moe = layer.mixer
             sh = getattr(moe, "shared_experts", None)
@@ -334,19 +371,21 @@ def _open(model) -> None:
                 and getattr(moe, "ep_size", 1) == 1
             ):
                 up_mod = getattr(sh, "up_proj", None)
-                if _bf16_linear_ok(up_mod, k, pitch):
-                    inter = int(up_mod.weight.shape[0])
-                    sh_ups.append((idx, _SHARED_UP_ID + idx, up_mod, inter))
+                ok_up = _linear_ok(up_mod, k, pitch)
+                if ok_up is not None:
+                    inter, up_kind = ok_up
+                    sh_ups.append((idx, _SHARED_UP_ID + idx, up_mod, inter, up_kind))
                     if "shared_down" in want and inter <= 2 * k:
                         dn_mod = getattr(sh, "down_proj", None)
-                        if _bf16_linear_ok(dn_mod, inter, pitch):
+                        ok_dn = _linear_ok(dn_mod, inter, pitch)
+                        if ok_dn is not None:
                             sh_dns.append(
-                                (idx, _SHARED_DN_ID + idx * 2, dn_mod, int(dn_mod.weight.shape[0]), inter)
+                                (idx, _SHARED_DN_ID + idx * 2, dn_mod, ok_dn[0], inter, ok_dn[1])
                             )
 
     if not ins and not qkvs and not sh_ups:
         _State.failed = True
-        log.info("libstrix: npu prefill off (Cascade): no eligible BF16 layers")
+        log.info("libstrix: npu prefill off (Cascade): no eligible BF16/W8 layers")
         return
 
     sizes = tuple(sorted(set(_SIZES)))
@@ -369,14 +408,17 @@ def _open(model) -> None:
             return _rotate(wc, had_mode)
 
         def _stream_layers():
-            for _idx, lid, mod, _n_out in ins:
-                yield (lid, npu.GDN_IN, _rot_w(mod.weight))
-            for _idx, lid, mod, _n_out in qkvs:
-                yield (lid, npu.GDN_IN, _rot_w(mod.weight))
-            for _idx, lid, mod, _n_out in sh_ups:
-                yield (lid, npu.GDN_IN, _rot_w(mod.weight))
-            for _idx, lid0, mod, _n_out, inter in sh_dns:
-                w = mod.weight.detach()
+            for _idx, lid, mod, _n_out, kind in ins:
+                w = npu.extract_bf16_rows(mod, kind)
+                yield (lid, npu.GDN_IN, _rot_w(w))
+            for _idx, lid, mod, _n_out, kind in qkvs:
+                w = npu.extract_bf16_rows(mod, kind)
+                yield (lid, npu.GDN_IN, _rot_w(w))
+            for _idx, lid, mod, _n_out, kind in sh_ups:
+                w = npu.extract_bf16_rows(mod, kind)
+                yield (lid, npu.GDN_IN, _rot_w(w))
+            for _idx, lid0, mod, _n_out, inter, kind in sh_dns:
+                w = npu.extract_bf16_rows(mod, kind)
                 yield (lid0, npu.GDN_IN, _rot_w(w[:, :k]))
                 rem = inter - k
                 tail = w[:, k:]
@@ -405,11 +447,11 @@ def _open(model) -> None:
         _State.rt = rt
         _State.k = k
         _State.sizes = sizes
-        _State.in_layers = {i: (lid, mod, n_out) for i, lid, mod, n_out in ins}
-        _State.qkv_layers = {i: (lid, mod, n_out) for i, lid, mod, n_out in qkvs}
-        _State.shared_up = {i: (lid, mod, n_out) for i, lid, mod, n_out in sh_ups}
+        _State.in_layers = {i: (lid, mod, n_out) for i, lid, mod, n_out, _kind in ins}
+        _State.qkv_layers = {i: (lid, mod, n_out) for i, lid, mod, n_out, _kind in qkvs}
+        _State.shared_up = {i: (lid, mod, n_out) for i, lid, mod, n_out, _kind in sh_ups}
         _State.shared_dn = {
-            i: (lid0, mod, n_out, inter) for i, lid0, mod, n_out, inter in sh_dns
+            i: (lid0, mod, n_out, inter) for i, lid0, mod, n_out, inter, _kind in sh_dns
         }
         _State.has_split = bool(ins or qkvs)
         _State.wake_lid = sample_lids[0]
@@ -552,7 +594,7 @@ def _split_project(
         out = torch.empty((n, n_out), dtype=x.dtype, device=x.device)
         ev0 = _event() if stats_sites is not None else None
         if r > 0:
-            torch.mm(x[:r], mod.weight.t(), out=out[:r])
+            _gpu_linear_into(mod, x[:r], out[:r])
         ev1 = _event() if stats_sites is not None else None
         if stats_sites is not None:
             rt.wait(seq, bank)
@@ -829,7 +871,7 @@ def _finish_shared_up_only(
     waited: set[int] = set()
     try:
         if done < n:
-            torch.mm(x[done:], up_mod.weight.t(), out=up_out[done:])
+            _gpu_linear_into(up_mod, x[done:], up_out[done:])
         ev1 = _event() if stats_sites is not None else None
         for _lo, _hi, seq, bank in chunks:
             rt.wait(seq, bank)

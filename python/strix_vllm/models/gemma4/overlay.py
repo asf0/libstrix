@@ -207,6 +207,7 @@ def _install_h128_forward_hooks(g4_mod) -> None:
             or hidden_states.dtype != torch.bfloat16
             or not hidden_states.is_cuda
             or hidden_states.dim() != 2
+            or kwargs.get("sp_num_tokens") is not None
             or getattr(self.self_attn, "fast_prefill_reader_layer_name", None)
             is not None
         ):

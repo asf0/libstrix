@@ -409,6 +409,7 @@ TORCH_LIBRARY_IMPL(strix, Meta, m) {
   m.impl("kda_chunk_fwd_k128_v128_c64_bf16", kNoop());
   m.impl("kda_decode_bf16", kNoop());
   m.impl("kv_cache_write_i8", kNoop());
+  m.impl("kv_cache_write_k8v4", kNoop());
   m.impl("mhc_post_bf16", kNoop());
   m.impl("mhc_post_pre_bf16", kNoop());
   m.impl("mhc_pre_bf16", kNoop());
@@ -422,6 +423,7 @@ TORCH_LIBRARY_IMPL(strix, Meta, m) {
   m.impl("moe_gemm_fp8", kNoop());
   m.impl("moe_gemm_fp8_raw", kNoop());
   m.impl("moe_gemm_i8_w8a16", kNoop());
+  m.impl("moe_gemm_u8_w8a16", kNoop());
   m.impl("moe_gemm_w4a16", kNoop());
   m.impl("moe_gemm_w4a16_lut16", kNoop());
   m.impl("moe_gemm_w4a8", kNoop());
@@ -437,6 +439,8 @@ TORCH_LIBRARY_IMPL(strix, Meta, m) {
   m.impl("nvfp4_moe_gemv", kNoop());
   m.impl("nvfp4_moe_wmma", kNoop());
   m.impl("qsa_decode_fp8", kNoop());
+  m.impl("qsa_decode_i8", kNoop());
+  m.impl("qsa_decode_k8v4", kNoop());
   m.impl("qsa_expand_indices", kNoop());
   m.impl("qsa_indexer_bf16", kNoop());
   m.impl("qsa_kv_to_f16", kNoop());

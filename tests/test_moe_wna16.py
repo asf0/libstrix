@@ -16,6 +16,7 @@ MODELS = {
     # 64 of the 512 experts: the fp32 reference of all 512 does not fit the
     # test memory cap, and the expert count only offsets the weight pointer.
     "qfn": (64, 10, 128, (1280, 2560), (2560, 640)),
+    "venus": (64, 10, 64, (1280, 2560), (2560, 640)),
 }
 
 
@@ -51,14 +52,13 @@ def pack(q: torch.Tensor) -> torch.Tensor:
 def dequant(w_u8: torch.Tensor, scales: torch.Tensor, group: int) -> torch.Tensor:
     """Decode the packed bytes the long way, so a nibble-order bug fails.
 
-    Groups that are a multiple of the kernel's 64-wide K step take its
-    deferred-scale path, which scales fp32 sums instead of bf16-rounded
-    weights; compare those against the exact fp32 weights."""
+    All power-of-two groups (16 / 32 / 64 / 128) take V2 per-weight bf16
+    staging."""
     q = torch.stack(
         [(w_u8 & 0xF).float() - 8.0, ((w_u8 >> 4) & 0xF).float() - 8.0], dim=-1
     ).reshape(*w_u8.shape[:-1], -1)
     w = q * scales.float().repeat_interleave(group, dim=-1)
-    return w if group % 64 == 0 else w.to(torch.bfloat16)
+    return w.to(torch.bfloat16)
 
 
 def reference(a, b, topk_ids, top_k, weights):
@@ -80,7 +80,7 @@ def reference(a, b, topk_ids, top_k, weights):
 @pytest.mark.parametrize(
     "gemm,activation", [("w13", "silu"), ("w13", "gelu_tanh"), ("w2", "silu")]
 )
-@pytest.mark.parametrize("model", ["gemma", "qfn"])
+@pytest.mark.parametrize("model", ["gemma", "qfn", "venus"])
 def test_matches_reference(
     model, tokens, block_m, block_n, gemm, activation, scale_dtype
 ):

@@ -13,6 +13,12 @@ def _register_post_dense() -> None:
     qr_rel.register()
 
 
+def _register_npu() -> None:
+    from . import npu
+
+    npu.register()
+
+
 PLUGIN = ModelPlugin(
     name="inkling2",
     architectures=(
@@ -29,4 +35,5 @@ PLUGIN = ModelPlugin(
         "dense_w8_verify": ("Inkling2LoopForConditionalGeneration",),
     },
     register_post_dense=_register_post_dense,
+    register_npu=_register_npu,
 )

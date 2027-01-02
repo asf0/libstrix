@@ -491,79 +491,13 @@ def _dequant_fp8_rows(
     row_end: int,
 ) -> torch.Tensor:
     """Dequantize ``w_full[row_start:row_end]`` (float8_e4m3fn) to contiguous bf16."""
-    n_full, k = int(w_full.shape[0]), int(w_full.shape[1])
-    rows = row_end - row_start
-    w_sl = w_full[row_start:row_end]
-    s_det = scale.detach()
-    has_hip_dq = (
-        w_sl.is_cuda
-        and w_sl.stride(1) == 1
-        and w_sl.stride(0) % 16 == 0
-        and hasattr(torch.ops.strix, "fp8_dequant")
-    )
-
-    # Per-tensor scale.
-    if s_det.numel() == 1:
-        if has_hip_dq and k % 16 == 0:
-            s_vec = s_det.to(torch.float32).reshape(1).expand(rows).contiguous()
-            return torch.ops.strix.fp8_dequant(w_sl, s_vec)
-        return (
-            w_sl.detach().to(torch.float32) * s_det.to(torch.float32).reshape(1, 1)
-        ).to(torch.bfloat16).contiguous()
-
-    # Per-output-channel scale.
-    if s_det.numel() == n_full and (
-        s_det.dim() == 1 or tuple(s_det.shape) == (n_full, 1)
-    ):
-        s_sl = s_det.reshape(n_full)[row_start:row_end]
-        if has_hip_dq and k % 16 == 0:
-            s_f32 = (
-                s_sl
-                if (s_sl.dtype == torch.float32 and s_sl.is_contiguous())
-                else s_sl.to(torch.float32).contiguous()
-            )
-            return torch.ops.strix.fp8_dequant(w_sl, s_f32)
-        return (
-            w_sl.detach().to(torch.float32) * s_sl.to(torch.float32).reshape(-1, 1)
-        ).to(torch.bfloat16).contiguous()
-
-    # 2D block-scaled FP8 (e.g. 128x128).
-    bn, bk = int(s_det.shape[0]), int(s_det.shape[1])
-    bw = k // bk
-    if bn == (n_full + 127) // 128 and bw == 128:
-        bh = 128
-    elif n_full % bn == 0:
-        bh = n_full // bn
-    else:
-        bh = (n_full + bn - 1) // bn
-
-    if has_hip_dq and bh == 128 and bw == 128 and k % 128 == 0:
-        r0_al = (row_start // 128) * 128
-        b0 = r0_al // 128
-        b1 = (row_end + 127) // 128
-        w_al = w_full[r0_al:row_end]
-        s_al = s_det[b0:b1]
-        s_f32 = (
-            s_al
-            if (s_al.dtype == torch.float32 and s_al.stride(1) == 1)
-            else s_al.to(torch.float32).contiguous()
-        )
-        dq = torch.ops.strix.fp8_dequant(w_al, s_f32)
-        if r0_al == row_start:
-            return dq
-        return dq[row_start - r0_al :].contiguous()
-
-    b0 = row_start // bh
-    b1 = (row_end + bh - 1) // bh
-    s_blk = s_det[b0:b1].to(torch.float32)
-    off = row_start - b0 * bh
-    s_rows = s_blk.repeat_interleave(bh, dim=0)[off : off + rows]
-    return (
-        w_sl.detach().to(torch.float32).view(rows, bk, bw) * s_rows.unsqueeze(-1)
-    ).reshape(rows, k).to(torch.bfloat16).contiguous()
+    return npu.dequant_fp8_rows(w_full, scale, start=row_start, end=row_end)
 
 
 def _dequant_overlay_rows(kind: str, w: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
+    if kind in ("w8g32", "w8g128"):
+        g = 128 if kind == "w8g128" else 32
+        return npu.dequant_w8_rows(w, s, g)
     if not w.is_contiguous():
         w = w.contiguous()
     if not s.is_contiguous():
@@ -572,9 +506,6 @@ def _dequant_overlay_rows(kind: str, w: torch.Tensor, s: torch.Tensor) -> torch.
         return torch.ops.strix.lut16_dequant(w, s)
     if kind == "w5":
         return torch.ops.strix.w5_dequant(w, s)
-    if kind in ("w8g32", "w8g128"):
-        g = 128 if kind == "w8g128" else 32
-        return npu.dequant_w8_rows(w, s, g)
     raise ValueError(f"unsupported Gemma4 NPU overlay kind {kind!r}")
 
 

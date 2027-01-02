@@ -110,6 +110,7 @@ EXPECTED_GATES = {
         "Qwen3_5MoeForConditionalGeneration",
         "Qwen3_5MoeForCausalLM",
     },
+    "hybrid_adaptive": set(),
 }
 
 # -- arch gates ---------------------------------------------------------------
@@ -278,6 +279,7 @@ NPU = (
     "models.cascade.npu",
     "models.flint.npu",
     "models.gemma4.npu",
+    "models.inkling2.npu",
     "models.lfm2.npu",
     "models.mistral5.npu",
     "models.muse_glimmer.npu",
@@ -287,7 +289,7 @@ NPU = (
 )
 # Everything a model plugin installs, in the order of the plugin's own hooks.
 MODEL_OPS = (*PRE_DENSE, *POST_DENSE, *NPU)
-HEADS = ("dense_w8", "lm_head_w8", "draft_head", "suffix_cascade")
+HEADS = ("dense_w8", "lm_head_w8", "draft_head", "suffix_cascade", "hybrid_adaptive")
 
 
 def _logger() -> types.SimpleNamespace:
@@ -497,6 +499,13 @@ def test_register_installs_model_plugins_after_the_heads(registered):
 
 def test_register_runs_a_familys_post_dense_before_its_npu(registered):
     for ops in (
+        (
+            "models.inkling2.model",
+            "models.inkling2.attn_res",
+            "models.inkling2.sconv",
+            "models.inkling2.qr_rel",
+            "models.inkling2.npu",
+        ),
         ("models.mistral5.ops", "models.mistral5.npu"),
         ("models.qwen3_5.norm", "models.qwen3_5.qk_norm", "models.qwen3_5.npu"),
         ("models.qwen4.hc_ops", "models.qwen4.exp", "models.qwen4.npu"),
@@ -569,6 +578,7 @@ def test_post_init_activates_a_dense_qwen3_5(lazy):
                 "models.inkling2.sconv",
                 "models.inkling2.qr_rel",
                 "models.lfm2.short_conv",
+                "models.inkling2.npu",
                 "models.lfm2.npu",
             ],
         ),
@@ -734,6 +744,7 @@ def test_late_draft_model_config_activates_the_draft_family(lazy):
         "models.inkling2.attn_res",
         "models.inkling2.sconv",
         "models.inkling2.qr_rel",
+        "models.inkling2.npu",
     ]
 
 

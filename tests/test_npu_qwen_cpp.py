@@ -98,6 +98,8 @@ def setup35(mod, monkeypatch):
     monkeypatch.setattr(mod, "_SIZES", SIZES)
     monkeypatch.setattr(mod, "_ROWS_MAX", SIZES[-1])
     monkeypatch.setattr(mod, "_GPU_ONLY", False)
+    if hasattr(mod, "_KEEPALIVE_MS"):
+        monkeypatch.setattr(mod, "_KEEPALIVE_MS", 0)
     monkeypatch.setattr(mod._State, "runtimes", None)
     monkeypatch.setattr(mod._State, "layers", set())
     if hasattr(mod._State, "groups"):
@@ -138,7 +140,8 @@ def scenario35(monkeypatch, half_runtimes, tmp_path):
         mod._stats_end(st, 48, 16)
         line = json.loads(path.read_text())
         line.pop("wall_ms")
-        line.pop("busy_pct", None)
+        for extra in ("busy_pct", "busy_ms", "chains", "hadamard", "shared_h128"):
+            line.pop(extra, None)
         out += [line, switches35(mod)]
         for rt in rts:
             rt.check()

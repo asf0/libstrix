@@ -77,13 +77,25 @@ __global__ __launch_bounds__(kThreads, 2) void gdn_decode_mtp_kernel(
     const int* __restrict__ cu_seqlens, const int* __restrict__ num_accepted,
     StateT* __restrict__ state, const uint16_t* __restrict__ output_gate,
     const void* __restrict__ norm_weight, uint16_t* __restrict__ out, int H, int HV,
-    int si_width, int dt_type, bool norm_w_bf16, float scale, float norm_eps,
-    Strides st) {
+    int si_width, int total_tokens, int num_requests, int dt_type, bool norm_w_bf16,
+    float scale, float norm_eps, Strides st) {
   const int request = blockIdx.x, vh = blockIdx.y;
   const int tid = threadIdx.x, lane = tid % kWave, warp = tid / kWave;
-  const int bos = cu_seqlens[request], eos = cu_seqlens[request + 1];
+  // Zero trailing CUDA-graph padding rows [cu_seqlens[num_requests], total_tokens)
+  // before any early return (the last request slot itself may be a padded slot).
+  // No-op on uniform batches where covered == total_tokens.
+  if (request == num_requests - 1) {
+    const int covered = min(max(cu_seqlens[num_requests], 0), total_tokens);
+    for (int t = covered + warp; t < total_tokens; t += kWarps) {
+#pragma unroll
+      for (int i = 0; i < 4; ++i)
+        out[(int64_t(t) * HV + vh) * kDimV + lane + i * 32] = 0;
+    }
+  }
+  const int bos = cu_seqlens[request];
+  const int eos = min(cu_seqlens[request + 1], total_tokens);
   const int num_tokens = eos - bos;
-  if (num_tokens <= 0) return;
+  if (bos < 0 || bos >= total_tokens || num_tokens <= 0) return;
 
   const int accepted = num_accepted[request];
   const int source_slot = accepted > 0 && accepted <= si_width
@@ -292,7 +304,7 @@ void gdn_decode_mtp_bf16(
                   state_indices.size(1) <= kMaxMtpTokens,
               "state_indices [N, S], 1 <= S <= 16");
   const int n = state_indices.size(0);
-  TORCH_CHECK(cu_seqlens.numel() == n + 1 && num_accepted_tokens.numel() == n, "N mismatch");
+  TORCH_CHECK(cu_seqlens.numel() >= n + 1 && num_accepted_tokens.numel() >= n, "N mismatch");
   TORCH_CHECK(a.size(0) == num_tokens && a.size(1) == hv && b.size(0) == num_tokens &&
                   b.size(1) == hv && a_log.numel() == hv && dt_bias.numel() == hv &&
                   output_gate.size(0) == num_tokens && output_gate.size(1) == hv &&
@@ -328,7 +340,8 @@ void gdn_decode_mtp_bf16(
       num_accepted_tokens.data_ptr<int>(), reinterpret_cast<ST*>(state.data_ptr()), \
       reinterpret_cast<const uint16_t*>(output_gate.data_ptr()),                 \
       norm_weight.data_ptr(), reinterpret_cast<uint16_t*>(out.data_ptr()), h, hv,\
-      si_width, dt_type, norm_weight.scalar_type() == ScalarType::BFloat16,      \
+      si_width, num_tokens, n, dt_type,                                          \
+      norm_weight.scalar_type() == ScalarType::BFloat16,                         \
       static_cast<float>(scale), static_cast<float>(norm_eps), st)
 #define STRIX_GDN_MTP_NT(ST, VPK, SIG, IN, MT)                                   \
   do {                                                                           \

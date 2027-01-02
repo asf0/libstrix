@@ -1,0 +1,34 @@
+# ThinkingCap-Qwen4-35B-A3B GSQ-W4A16 (Universal stock-vLLM v4.5: compressed-tensors
+# pack-quantized W4A16-g32 routed experts, 100% W8A16-g128 dense text backbone,
+# 3L W8-MoE, FP8 PLE n-gram table, baked Depth-5 MTP; 43.4 GiB).
+#
+#   docker compose -f thinkingcap-35b-gsq.yaml up -d
+#
+# Overrides go in .env (see .env.example) or the shell.
+services:
+  thinkingcap-35b-gsq:
+    extends:
+      file: common.yaml
+      service: strix
+    environment:
+      MTP: ${MTP:-3}
+      MTP_SCHEDULE: ${MTP_SCHEDULE:-[[1,4,3],[5,8,2]]}
+      STRIX_DRAFT_HEAD_QUANT: ${STRIX_DRAFT_HEAD_QUANT:-w2rescore}
+      STRIX_DRAFT_MOE_QUANT: ${STRIX_DRAFT_MOE_QUANT:-w4}
+      STRIX_LM_HEAD_W8: ${STRIX_LM_HEAD_W8:-w4rescore}
+      STRIX_QWEN4_MTP_OVERLAY: ${STRIX_QWEN4_MTP_OVERLAY:-}
+      HF_REPO: asf0/ThinkingCap-Qwen4-35B-A3B-GSQ-W4A16
+    command:
+      - /models/ThinkingCap-Qwen4-35B-A3B-GSQ-W4A16
+      - --trust-remote-code
+      - --mm-encoder-attn-backend=TRITON_ATTN
+      - '--engram-config={"disk_offload": false, "cpu_offload": false}'
+      - --kv-cache-dtype=${KV_CACHE_DTYPE:-int8_per_token_head}
+      - --gpu-memory-utilization=${GPU_UTIL:-0.80}
+      - --max-model-len=${MAX_MODEL_LEN:-131072}
+      - --max-num-batched-tokens=${MAX_BATCHED_TOKENS:-16384}
+      - --max-num-seqs=${MAX_NUM_SEQS:-8}
+      - --enable-auto-tool-choice
+      - --tool-call-parser=qwen4
+      - --reasoning-parser=qwen4
+      - '--override-generation-config={"temperature": 1.0, "top_p": 0.95, "top_k": 20}'

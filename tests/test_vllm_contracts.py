@@ -68,7 +68,9 @@ def _vllm_module_file(mod: str) -> pathlib.Path | None:
     return None
 
 
-def _ast_method_sig(rel_path: str, class_name: str | None, func_name: str) -> tuple[list[str], str | None, str | None]:
+def _ast_method_params(
+    rel_path: str, class_name: str | None, func_name: str
+) -> tuple[list[str], list[ast.expr], list[str], list[ast.expr | None], str | None, str | None]:
     path = VLLM_ROOT / rel_path
     assert path.is_file(), f"missing vLLM source file: {path}"
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
@@ -83,7 +85,20 @@ def _ast_method_sig(rel_path: str, class_name: str | None, func_name: str) -> tu
     )
     assert fn is not None, f"{rel_path}: missing {class_name + '.' if class_name else ''}{func_name}"
     pos = [a.arg for a in fn.args.posonlyargs] + [a.arg for a in fn.args.args]
-    return pos, (fn.args.vararg.arg if fn.args.vararg else None), (fn.args.kwarg.arg if fn.args.kwarg else None)
+    kwonly = [a.arg for a in fn.args.kwonlyargs]
+    return (
+        pos,
+        list(fn.args.defaults),
+        kwonly,
+        list(fn.args.kw_defaults),
+        fn.args.vararg.arg if fn.args.vararg else None,
+        fn.args.kwarg.arg if fn.args.kwarg else None,
+    )
+
+
+def _ast_method_sig(rel_path: str, class_name: str | None, func_name: str) -> tuple[list[str], str | None, str | None]:
+    pos, _, _, _, vararg, kwarg = _ast_method_params(rel_path, class_name, func_name)
+    return pos, vararg, kwarg
 
 
 def _ast_has_class(rel_path: str, class_name: str) -> bool:
@@ -266,6 +281,39 @@ def test_rocm_model_ast_contracts():
     assert (VLLM_ROOT / "models/flint/model.py").is_file()
 
 
+def test_qwen_gdn_and_gemma4_forward_contracts():
+    """Regression contracts for GDN forward_cuda (`output_projection`) and
+    Gemma4DecoderLayer.forward (`sp_num_tokens`)."""
+    pos, defaults, kwonly, kw_defaults, _, _ = _ast_method_params(
+        "model_executor/layers/mamba/gdn/qwen_gdn_linear_attn.py",
+        "QwenGatedDeltaNetAttention",
+        "forward_cuda",
+    )
+    assert pos == ["self", "hidden_states", "qkvz_input"]
+    # `qkvz_input` is optional (default None) so callers passing only hidden_states work.
+    assert len(pos) - len(defaults) == 2
+    assert isinstance(defaults[-1], ast.Constant) and defaults[-1].value is None
+    # No required keyword-only arguments; `output_projection` defaults to None when present.
+    assert all(d is not None for d in kw_defaults)
+    if "output_projection" in kwonly:
+        idx = kwonly.index("output_projection")
+        d = kw_defaults[idx]
+        assert isinstance(d, ast.Constant) and d.value is None
+
+    pos, defaults, kwonly, kw_defaults, _, kw = _ast_method_params(
+        "model_executor/models/gemma4.py",
+        "Gemma4DecoderLayer",
+        "forward",
+    )
+    assert pos[:4] == ["self", "positions", "hidden_states", "residual"]
+    assert kw is not None
+    assert all(d is not None for d in kw_defaults)
+    if "sp_num_tokens" in kwonly:
+        idx = kwonly.index("sp_num_tokens")
+        d = kw_defaults[idx]
+        assert isinstance(d, ast.Constant) and d.value is None
+
+
 def test_hot_ab_prefix_cache_contracts():
     """Contracts used by bench/model/hot_ab.py's cached-context workload:
     - SamplingParams.skip_reading_prefix_cache (cold isolation)
@@ -292,10 +340,16 @@ def test_hot_ab_prefix_cache_contracts():
         "v1/core/kv_cache_manager.py", "KVCacheManager", "evict_blocks_by_group"
     )
     assert pos == ["self", "block_ids"]
-    pos, _, _ = _ast_method_sig(
+    pos, defaults, _, kw_defaults, _, _ = _ast_method_params(
         "v1/core/kv_cache_manager.py", "KVCacheManager", "reset_prefix_cache"
     )
-    assert pos == ["self"]
+    assert pos[0] == "self"
+    assert pos in (["self"], ["self", "deferred_blocks"])
+    assert len(pos) - len(defaults) == 1
+    if "deferred_blocks" in pos:
+        d = defaults[0]
+        assert isinstance(d, ast.Tuple) and len(d.elts) == 0
+    assert all(d is not None for d in kw_defaults)
 
     pos, _, _ = _ast_method_sig("v1/core/block_pool.py", "BlockPool", "evict_blocks")
     assert pos == ["self", "block_ids"]

@@ -108,7 +108,13 @@ def _linear_n_out(mod) -> int:
 
 def _is_bf16_linear(mod) -> bool:
     w = getattr(mod, "weight", None)
-    return w is not None and w.dim() == 2 and w.dtype == torch.bfloat16
+    return (
+        w is not None
+        and w.dim() == 2
+        and w.numel() > 0
+        and w.dtype == torch.bfloat16
+        and not getattr(mod, "_strix_w8_dropped", False)
+    )
 
 
 def _extract_weight(mod, n_rows: int | None = None, *, had_mode: int = 0):

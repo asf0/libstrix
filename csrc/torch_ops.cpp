@@ -250,6 +250,16 @@ void qsa_decode_fp8(torch::Tensor& out, const torch::Tensor& q,
                     const torch::Tensor& key_cache, const torch::Tensor& value_cache,
                     const torch::Tensor& indices, const torch::Tensor& block_table,
                     const std::optional<torch::Tensor>& token_to_req);
+void qsa_decode_i8(torch::Tensor& out, const torch::Tensor& q,
+                   const torch::Tensor& key_cache, const torch::Tensor& value_cache,
+                   const torch::Tensor& k_scale, const torch::Tensor& v_scale,
+                   const torch::Tensor& indices, const torch::Tensor& block_table,
+                   const std::optional<torch::Tensor>& token_to_req);
+void qsa_decode_k8v4(torch::Tensor& out, const torch::Tensor& q,
+                     const torch::Tensor& key_cache, const torch::Tensor& value_cache,
+                     const torch::Tensor& k_scale, const torch::Tensor& v_scale,
+                     const torch::Tensor& indices, const torch::Tensor& block_table,
+                     const std::optional<torch::Tensor>& token_to_req);
 void qsa_expand_indices(torch::Tensor& out,
                         const torch::Tensor& block_indices,
                         const torch::Tensor& query_positions,
@@ -313,6 +323,15 @@ void moe_gemm_i8_w8a16(torch::Tensor& c, const torch::Tensor& a,
                        const std::optional<torch::Tensor>& topk_weights,
                        int64_t top_k, int64_t block_m, int64_t block_n,
                        bool silu_mul, c10::string_view activation);
+void moe_gemm_u8_w8a16(torch::Tensor& c, const torch::Tensor& a,
+                       const torch::Tensor& b, const torch::Tensor& scales,
+                       const torch::Tensor& sorted_ids,
+                       const torch::Tensor& expert_ids,
+                       const torch::Tensor& num_post_padded,
+                       const std::optional<torch::Tensor>& topk_weights,
+                       int64_t top_k, int64_t block_m, int64_t block_n,
+                       bool silu_mul, c10::string_view activation,
+                       int64_t group_size);
 void moe_act_quant_tok_i8(const torch::Tensor& x, torch::Tensor& q, torch::Tensor& s);
 void moe_gemm_w8a8(torch::Tensor& c, const torch::Tensor& qa, const torch::Tensor& sa,
                    const torch::Tensor& w, const torch::Tensor& w_scale,
@@ -511,6 +530,10 @@ void kv_cache_write_i8(const torch::Tensor& key, const torch::Tensor& value,
                        torch::Tensor& key_cache, torch::Tensor& value_cache,
                        torch::Tensor& k_scale, torch::Tensor& v_scale,
                        const torch::Tensor& slot_mapping);
+void kv_cache_write_k8v4(const torch::Tensor& key, const torch::Tensor& value,
+                         torch::Tensor& key_cache, torch::Tensor& value_cache,
+                         torch::Tensor& k_scale, torch::Tensor& v_scale,
+                         const torch::Tensor& slot_mapping);
 void attn_decode_bf16(torch::Tensor& out, const torch::Tensor& q,
                       const torch::Tensor& key_cache,
                       const torch::Tensor& value_cache,
@@ -1132,6 +1155,16 @@ TORCH_LIBRARY(strix, m) {
       "qsa_decode_fp8(Tensor(a!) out, Tensor q, Tensor key_cache, "
       "Tensor value_cache, Tensor indices, Tensor block_table, "
       "Tensor? token_to_req=None) -> ()");
+  // The same attention at decode / verify batch sizes on an int8_per_token_head cache.
+  m.def(
+      "qsa_decode_i8(Tensor(a!) out, Tensor q, Tensor key_cache, "
+      "Tensor value_cache, Tensor k_scale, Tensor v_scale, Tensor indices, "
+      "Tensor block_table, Tensor? token_to_req=None) -> ()");
+  // The same attention at decode / verify batch sizes on a k8v4_per_token_head cache.
+  m.def(
+      "qsa_decode_k8v4(Tensor(a!) out, Tensor q, Tensor key_cache, "
+      "Tensor value_cache, Tensor k_scale, Tensor v_scale, Tensor indices, "
+      "Tensor block_table, Tensor? token_to_req=None) -> ()");
   // Qwen4Exp QSA compressed-block index expansion + causal open-group tail.
   m.def(
       "qsa_expand_indices(Tensor(a!) out, Tensor block_indices, "
@@ -1181,6 +1214,11 @@ TORCH_LIBRARY(strix, m) {
       "Tensor sorted_ids, Tensor expert_ids, Tensor num_post_padded, "
       "Tensor? topk_weights, int top_k, int block_m, int block_n, "
       "bool silu_mul=False, str activation='silu') -> ()");
+  m.def(
+      "moe_gemm_u8_w8a16(Tensor(a!) c, Tensor a, Tensor b, Tensor scales, "
+      "Tensor sorted_ids, Tensor expert_ids, Tensor num_post_padded, "
+      "Tensor? topk_weights, int top_k, int block_m, int block_n, "
+      "bool silu_mul=False, str activation='silu', int group_size=128) -> ()");
   // W8A8 int8 experts at prefill sizes (moe_align layout, iu8 WMMA), and the
   // per-token int8 quantization (vLLM's per_token_quant_int8) feeding them.
   m.def("moe_act_quant_tok_i8(Tensor x, Tensor(a!) q, Tensor(b!) s) -> ()");
@@ -1417,6 +1455,13 @@ TORCH_LIBRARY(strix, m) {
   // Triton _reshape_cache_per_token_head (csrc/attn/kv_cache_write_i8.hip).
   m.def(
       "kv_cache_write_i8(Tensor key, Tensor value, Tensor(a!) key_cache, "
+      "Tensor(b!) value_cache, Tensor(c!) k_scale, Tensor(d!) v_scale, "
+      "Tensor slot_mapping) -> ()");
+  // Asymmetric k8v4_per_token_head KV cache write: symmetric per-(token, head)
+  // int8 K with fp32 k_scale + group-64 asymmetric uint4 V packed in uint8
+  // [B, bs, H, D/2] with packed fp16 (scale, zero) in v_scale [B, bs, H, D/64, 2].
+  m.def(
+      "kv_cache_write_k8v4(Tensor key, Tensor value, Tensor(a!) key_cache, "
       "Tensor(b!) value_cache, Tensor(c!) k_scale, Tensor(d!) v_scale, "
       "Tensor slot_mapping) -> ()");
   m.def(
@@ -1786,6 +1831,8 @@ TORCH_LIBRARY_IMPL(strix, CUDA, m) {
   m.impl("qsa_union_attn_bf16", &strix::qsa_union_attn_bf16);
   m.impl("qsa_rows_attn_bf16", &strix::qsa_rows_attn_bf16);
   m.impl("qsa_decode_fp8", &strix::qsa_decode_fp8);
+  m.impl("qsa_decode_i8", &strix::qsa_decode_i8);
+  m.impl("qsa_decode_k8v4", &strix::qsa_decode_k8v4);
   m.impl("qsa_kv_to_f16", &strix::qsa_kv_to_f16);
   m.impl("qsa_indexer_bf16", &strix::qsa_indexer_bf16);
   m.impl("qsa_expand_indices", &strix::qsa_expand_indices);
@@ -1810,6 +1857,7 @@ TORCH_LIBRARY_IMPL(strix, CUDA, m) {
   m.impl("moe_gemm_fp8", &strix::moe_gemm_fp8);
   m.impl("moe_gemm_fp8_raw", &strix::moe_gemm_fp8_raw);
   m.impl("moe_gemm_i8_w8a16", &strix::moe_gemm_i8_w8a16);
+  m.impl("moe_gemm_u8_w8a16", &strix::moe_gemm_u8_w8a16);
   m.impl("moe_act_quant_tok_i8", &strix::moe_act_quant_tok_i8);
   m.impl("moe_gemm_w8a8", &strix::moe_gemm_w8a8);
   m.impl("moe_w8a8_pair", &strix::moe_w8a8_pair);
@@ -1884,6 +1932,7 @@ TORCH_LIBRARY_IMPL(strix, CUDA, m) {
   m.impl("attn_decode_bf16", &strix::attn_decode_bf16);
   m.impl("attn_rows_q8", &strix::attn_rows_q8);
   m.impl("kv_cache_write_i8", &strix::kv_cache_write_i8);
+  m.impl("kv_cache_write_k8v4", &strix::kv_cache_write_k8v4);
   m.impl("w4a8_wmma_gemm", &strix::w4a8_wmma_gemm);
   m.impl("w4a16_skinny_gemm", &strix::w4a16_skinny_gemm);
   m.impl("w2a16_skinny_gemm", &strix::w2a16_skinny_gemm);

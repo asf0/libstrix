@@ -96,6 +96,10 @@ def test_hook_converts_and_matches_vllm(dtype, reqs, union_max, monkeypatch):
     expect = "qsa_union_attn_bf16" if reqs == 1 and union_max else "qsa_rows_attn_bf16"
     rows, ctx = 48, 3000
     q, k16, v16, indices, block_table, t2r = setup(rows, ctx, 257, reqs)
+    # Distinct tokens per row, as the indexer selects: qsa_union_attn_bf16
+    # deduplicates per-row membership in a bitmap, whereas vLLM counts repeats.
+    indices[:, :250] = torch.rand(rows, ctx, device="cuda").topk(250, dim=1).indices.int()
+    indices[3] = -1
     if dtype == "fp8":
         fp8 = qwen4_exp._FP8[0]
         k_cache, v_cache = (k16 * 0.25).to(fp8), (v16 * 0.25).to(fp8)

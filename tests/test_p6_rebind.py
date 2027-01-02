@@ -229,15 +229,16 @@ def _mtp_unsupported(kw):
 
 
 def test_mtp_gate():
-    for kw in (_mtp_call(), _mtp_call(per=8), _mtp_call(hv=8, h=8), _mtp_call(hv=24, h=8),
-               _mtp_call(hv=32, h=4), _mtp_call(state_dtype=torch.bfloat16),
+    for kw in (_mtp_call(), _mtp_call(per=8), _mtp_call(per=16), _mtp_call(hv=8, h=8),
+               _mtp_call(hv=24, h=8), _mtp_call(hv=32, h=4),
+               _mtp_call(state_dtype=torch.bfloat16),
                _mtp_call(width=9),  # the eager path's column slice of the block table
                _mtp_call(output_gate_activation="sigmoid"),
                _mtp_call(dt_bias=torch.zeros(8).bfloat16(), norm_weight=torch.ones(D).bfloat16())):
         assert _mtp_unsupported(kw) is None
     for kw, why in (
-        (_mtp_call(per=9), "tokens per request"),
-        (_mtp_call(per=16), "tokens per request"),
+        (_mtp_call(per=17), "tokens per request"),
+        (_mtp_call(per=24), "tokens per request"),
         (_mtp_call(state_dtype=torch.float16), "state"),
         (_mtp_call(k=64), "K = V = 128"),
         (_mtp_call(idx_dtype=torch.int64), "metadata"),
@@ -290,7 +291,7 @@ def test_mtp_impl_falls_back_to_the_triton_port():
     rec = Recorder("gdn_decode_mtp_bf16")
     try:
         fn = gdn._wrap_mtp_decode_impl(lambda **kw: triton.append(kw) or kw["out"])()
-        for kw in (_mtp_call(per=12), _mtp_call(state_dtype=torch.float16)):
+        for kw in (_mtp_call(per=17), _mtp_call(state_dtype=torch.float16)):
             assert fn(**kw, enable_pdl=False) is kw["out"]
             assert set(triton[-1]) == set(kw)  # no enable_pdl
             assert all(triton[-1][k] is kw[k] for k in kw)

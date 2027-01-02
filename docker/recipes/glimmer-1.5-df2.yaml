@@ -20,6 +20,9 @@ services:
       # XDNA2 NPU prefill overlap adds +13-17% prefill speed (KLD 0.0024).
       STRIX_ENABLE: ${STRIX_ENABLE:-dense_w8,dense_w8_verify}
       STRIX_DENSE_W8_MAX_GB: ${STRIX_DENSE_W8_MAX_GB:-28}
+      # Drop original BF16 weights after dense_w8 validation (-44 GiB RAM, +41 GiB KV;
+      # prefill via lossless w8a16_dequant + hipBLASLt; 32k KLD 0.00150, GSM8K p=1.000).
+      STRIX_DENSE_W8_DROP_BF16: ${STRIX_DENSE_W8_DROP_BF16:-1}
       STRIX_LM_HEAD_W8: ${STRIX_LM_HEAD_W8:-w4rescore}
       STRIX_LM_HEAD_W4_MAX_ROWS: ${STRIX_LM_HEAD_W4_MAX_ROWS:-64}
       STRIX_DRAFT_HEAD_W4: ${STRIX_DRAFT_HEAD_W4:-128}

@@ -91,8 +91,11 @@ def build_arch_gates() -> dict[str, tuple[str, ...]]:
       order than moe_gemm_w4a16's, so measured models only (strix_vllm/moe.py).
     - ``moe_gemm_relu2``: Cascade's non-gated ReLU² BF16 routed experts, with
       full-width grouped WMMA prefill and direct BF16 decode (strix_vllm/moe_bf16.py).
+    - ``hybrid_adaptive``: batch-uniform adaptive verification width for hybrid
+      ``UNIFORM_BATCH`` models (strix_vllm/hybrid_adaptive.py; opt-in via
+      ``STRIX_ENABLE=hybrid_adaptive`` until measured per family).
     """
-    gates: dict[str, list[str]] = {}
+    gates: dict[str, list[str]] = {"hybrid_adaptive": []}
     for plugin in all_plugins():
         for op, archs in plugin.arch_gates.items():
             gates.setdefault(op, []).extend(archs)

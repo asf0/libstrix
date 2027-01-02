@@ -13,6 +13,8 @@ services:
       service: strix
     environment:
       MTP: ${MTP:-0}
+      # Pure BF16 by default; opt in to load-time W8A16 (35.9 GiB wt / 47.8 GiB KV,
+      # 23.4/75.5/105.7 tok/s) with STRIX_ENABLE=dense_w8,dense_w8_verify STRIX_DENSE_W8_DROP_BF16=1.
       STRIX_LM_HEAD_W8: ${STRIX_LM_HEAD_W8:-w4rescore}
       STRIX_DRAFT_HEAD_W4: ${STRIX_DRAFT_HEAD_W4:-128}
       HF_REPO: google/gemma-4-31B-it

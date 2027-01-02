@@ -20,7 +20,7 @@ services:
       HF_REPO: asf0/LFM2.5-24B-A2B-GSQ-W4A16
     command:
       - /models/LFM2.5-24B-A2B-GSQ-W4A16
-      - '--speculative-config={"method": "dspark", "model": "/models/LFM2.5-24B-A2B-DSpark", "num_speculative_tokens": ${SPEC_TOKENS:-4}}'
+      - '--speculative-config={"method": "dspark", "model": "/models/LFM2.5-24B-A2B-DSpark", "num_speculative_tokens": ${SPEC_TOKENS:-4}, "enable_adaptive_verification": true}'
       - --attention-backend=TRITON_ATTN
       - --kv-cache-dtype=${KV_CACHE_DTYPE:-int8_per_token_head}
       - --gpu-memory-utilization=${GPU_UTIL:-0.80}

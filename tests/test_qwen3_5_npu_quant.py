@@ -210,3 +210,119 @@ def test_layer_body_moe_skips_compiled_tail(monkeypatch):
     h, r = q35._layer_body(layer, torch.ones(2, 4), torch.zeros(2, 4), None, None)
     assert called == ["moe"]
     assert torch.equal(h, torch.full((2, 4), 4.0))
+
+
+def test_dense_gpu_and_gateup_fp8_w8_slicing_cpu(monkeypatch):
+    """_dense_gpu_weight and _gateup_npu_weight must slice FP8/W8A16 weights
+    before dequantization (including non-128-multiple splits like 14400 / 2400
+    on Qwen3.8-27B FP8) instead of materializing the full matrix."""
+    n, k = 384, 256
+    w_f8 = torch.randn(n, k).clamp(-2, 2).to(torch.float8_e4m3fn)
+    bs = torch.rand(3, 2, dtype=torch.float32) * 0.1 + 0.01
+    mod_blk = torch.nn.Module()
+    mod_blk.weight = torch.nn.Parameter(w_f8, requires_grad=False)
+    mod_blk.weight_scale_inv = torch.nn.Parameter(bs, requires_grad=False)
+    ref_blk = (
+        w_f8.float().view(3, 128, 2, 128) * bs[:, None, :, None]
+    ).reshape(n, k).to(torch.bfloat16)
+
+    # Guard: neither helper may call _module_npu_weight on FP8 or grouped W8A16.
+    monkeypatch.setattr(
+        q35,
+        "_module_npu_weight",
+        lambda *a, **kw: (_ for _ in ()).throw(
+            AssertionError("must slice before dequant, not call _module_npu_weight")
+        ),
+    )
+
+    for split in (128, 192, 224):
+        got_npu = q35._gateup_npu_weight(mod_blk, split)
+        got_gpu = q35._dense_gpu_weight(mod_blk, "fp8", split, None)
+        assert got_npu.shape == (split, k) and got_npu.is_contiguous()
+        assert got_gpu.shape == (n - split, k) and got_gpu.is_contiguous()
+        assert torch.equal(got_npu, ref_blk[:split])
+        assert torch.equal(got_gpu, ref_blk[split:])
+
+    # FP8 per-channel
+    sc = torch.rand(n, dtype=torch.float32) * 0.1 + 0.01
+    mod_ch = torch.nn.Module()
+    mod_ch.weight = torch.nn.Parameter(w_f8, requires_grad=False)
+    mod_ch.weight_scale = torch.nn.Parameter(sc, requires_grad=False)
+    ref_ch = (w_f8.float() * sc.reshape(-1, 1)).to(torch.bfloat16)
+    assert torch.equal(q35._gateup_npu_weight(mod_ch, 192), ref_ch[:192])
+    assert torch.equal(q35._dense_gpu_weight(mod_ch, "fp8", 192, None), ref_ch[192:])
+
+    # W8A16 grouped 128
+    u8 = torch.randint(0, 256, (n, k), dtype=torch.uint8)
+    sc_g = (torch.rand(n, k // 128) * 0.05 + 0.01).to(torch.bfloat16)
+    mod_w8 = torch.nn.Module()
+    mod_w8.weight_packed = u8
+    mod_w8.weight_scale = sc_g
+    ref_w8 = (
+        (u8.to(torch.int16) - 128).float().view(n, 2, 128) * sc_g.float().unsqueeze(-1)
+    ).reshape(n, k).to(torch.bfloat16)
+    assert torch.equal(q35._gateup_npu_weight(mod_w8, 192), ref_w8[:192])
+    assert torch.equal(q35._dense_gpu_weight(mod_w8, "w8a16", 192, None), ref_w8[192:])
+
+
+def test_dequant_fp8_rows_cuda_fast_path_dispatch(monkeypatch):
+    """Verify npu.dequant_fp8_rows invokes torch.ops.strix.fp8_dequant on ONLY
+    the 128-aligned row slice for block-scaled FP8 (never the full matrix)."""
+    calls = []
+
+    class _FakeCudaTensor:
+        def __init__(self, t: torch.Tensor):
+            self._t = t
+
+        @property
+        def is_cuda(self):
+            return True
+
+        @property
+        def dtype(self):
+            return self._t.dtype
+
+        @property
+        def shape(self):
+            return self._t.shape
+
+        @property
+        def device(self):
+            return self._t.device
+
+        def dim(self):
+            return self._t.dim()
+
+        def stride(self, dim):
+            return self._t.stride(dim)
+
+        def detach(self):
+            return self
+
+        def __getitem__(self, item):
+            return _FakeCudaTensor(self._t[item])
+
+    def _fake_fp8_dequant(w_arg, s_arg):
+        wt = w_arg._t if isinstance(w_arg, _FakeCudaTensor) else w_arg
+        calls.append((tuple(wt.shape), tuple(s_arg.shape)))
+        bh, bw = 128, 128
+        nb, kb = s_arg.shape
+        return (
+            wt.float().view(nb, bh, kb, bw) * s_arg.float()[:, None, :, None]
+        ).reshape(wt.shape).to(torch.bfloat16)
+
+    monkeypatch.setattr(torch.ops.strix, "fp8_dequant", _fake_fp8_dequant, raising=False)
+
+    n, k = 512, 256
+    w_f8 = torch.randn(n, k).clamp(-2, 2).to(torch.float8_e4m3fn)
+    bs = torch.rand(4, 2, dtype=torch.float32) * 0.1 + 0.01
+    ref = (
+        w_f8.float().view(4, 128, 2, 128) * bs[:, None, :, None]
+    ).reshape(n, k).to(torch.bfloat16)
+
+    # Split at row 192 (non-128-multiple, like Qwen3.8-27B gate_up=14400 / down=2400):
+    # should align down to 128 and dequantize only rows [128:512] = 384 rows, not 512.
+    got = npu.dequant_fp8_rows(_FakeCudaTensor(w_f8), bs, start=192)
+    assert calls == [((384, 256), (3, 2))]
+    assert got.shape == (320, 256) and got.is_contiguous()
+    assert torch.equal(got, ref[192:])

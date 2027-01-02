@@ -142,8 +142,14 @@ def _linear_spec(mod) -> tuple[int, int, str] | None:
                 if k_in % g == 0 and tuple(s.shape) == (n_out, k_in // g):
                     return n_out, k_in, overlay_kind
         return None
+    p8 = npu.w8_packed_params(mod)
+    if p8 is not None:
+        return int(p8[0].shape[0]), int(p8[0].shape[1]), "w8a16"
+    p4 = npu.w4_packed_params(mod)
+    if p4 is not None:
+        return int(p4[0].shape[0]), int(p4[0].shape[1] * 2), "w4a16"
     w = getattr(mod, "weight", None)
-    if w is not None and w.dim() == 2:
+    if w is not None and w.dim() == 2 and w.shape[0] > 0 and w.shape[1] > 0:
         if w.dtype == torch.bfloat16:
             return int(w.shape[0]), int(w.shape[1]), "bf16"
         if w.dtype in (torch.uint8, torch.int8):
@@ -153,12 +159,6 @@ def _linear_spec(mod) -> tuple[int, int, str] | None:
             if getattr(mod, "weight_zero_point", None) is not None or getattr(mod, "qzeros", None) is not None:
                 return None
             return int(w.shape[0]), int(w.shape[1]), "i8"
-    p8 = npu.w8_packed_params(mod)
-    if p8 is not None:
-        return int(p8[0].shape[0]), int(p8[0].shape[1]), "w8a16"
-    p4 = npu.w4_packed_params(mod)
-    if p4 is not None:
-        return int(p4[0].shape[0]), int(p4[0].shape[1] * 2), "w4a16"
     return None
 
 
@@ -174,7 +174,9 @@ def _is_bf16_linear(mod) -> bool:
     return (
         w is not None
         and w.dim() == 2
+        and w.numel() > 0
         and w.dtype == torch.bfloat16
+        and not getattr(mod, "_strix_w8_dropped", False)
         and not getattr(mod, "_strix_hadamard128", False)
     )
 
@@ -222,10 +224,11 @@ def _module_bf16_weight(
         w_s = mod.weight_scale
         if col_slice is not None:
             lo, hi = col_slice
-            if lo % g == 0 and hi % g == 0:
-                w = npu.dequant_w8_rows(w_q[:, lo:hi], w_s[:, lo // g : hi // g], g)
-            else:
-                w = npu.dequant_w8_rows(w_q, w_s, g)[:, lo:hi].contiguous()
+            lo_g = (lo // g) * g
+            hi_g = ((hi + g - 1) // g) * g
+            w = npu.dequant_w8_rows(w_q[:, lo_g:hi_g], w_s[:, lo_g // g : hi_g // g], g)
+            if lo_g != lo or hi_g != hi:
+                w = w[:, lo - lo_g : hi - lo_g].contiguous()
         else:
             w = npu.dequant_w8_rows(w_q, w_s, g)
     elif kind in ("lut16", "w5"):
@@ -238,10 +241,11 @@ def _module_bf16_weight(
         if col_slice is not None:
             lo, hi = col_slice
             if gs > 0:
-                if lo % gs != 0 or hi % gs != 0:
-                    w = npu.dequant_w8_rows(w_q, w_s, gs)[:, lo:hi].contiguous()
-                else:
-                    w = npu.dequant_w8_rows(w_q[:, lo:hi], w_s[:, lo // gs : hi // gs], gs)
+                lo_g = (lo // gs) * gs
+                hi_g = ((hi + gs - 1) // gs) * gs
+                w = npu.dequant_w8_rows(w_q[:, lo_g:hi_g], w_s[:, lo_g // gs : hi_g // gs], gs)
+                if lo_g != lo or hi_g != hi:
+                    w = w[:, lo - lo_g : hi - lo_g].contiguous()
             else:
                 w = npu.dequant_w8_rows(w_q[:, lo:hi], w_s, 0)
         else:
@@ -251,10 +255,13 @@ def _module_bf16_weight(
         if col_slice is not None:
             lo, hi = col_slice
             if gs > 0:
-                if lo % gs != 0 or hi % gs != 0:
-                    w = npu.dequant_w4_rows(w_q, w_s, gs)[:, lo:hi].contiguous()
-                else:
-                    w = npu.dequant_w4_rows(w_q[:, lo // 2 : hi // 2], w_s[:, lo // gs : hi // gs], gs)
+                lo_g = (lo // gs) * gs
+                hi_g = ((hi + gs - 1) // gs) * gs
+                w = npu.dequant_w4_rows(
+                    w_q[:, lo_g // 2 : hi_g // 2], w_s[:, lo_g // gs : hi_g // gs], gs
+                )
+                if lo_g != lo or hi_g != hi:
+                    w = w[:, lo - lo_g : hi - lo_g].contiguous()
             else:
                 w = npu.dequant_w4_rows(w_q[:, lo // 2 : hi // 2], w_s, 0)
         else:
@@ -411,6 +418,7 @@ def _runtime(model):
         if why:
             raise RuntimeError(why)
         resident = []
+        resident_meta: list[tuple[int, int, int, int, object]] = []
         model_k = None
         for idx, layer in enumerate(model.layers):
             if idx < 2 or layer.ple is not None:
@@ -418,17 +426,64 @@ def _runtime(model):
             spec = _projection_spec(layer)
             if spec is None:
                 continue
-            shape, _n_live, k_in = spec
+            shape, n_live, k_in = spec
             if k_in % 64 or (k_in > npu.K and not npu.valid_k(k_in)):
                 continue
             if model_k is None:
                 model_k = k_in
             elif k_in != model_k:
                 continue
-            resident.append((idx, shape, layer))
-            _State.layers[idx] = shape
+            resident_meta.append((idx, shape, n_live, k_in, layer))
 
         rt_k = model_k if (model_k is not None and npu.valid_k(model_k)) else npu.K
+        budget = npu.budget_bytes()
+        if budget is not None and resident_meta:
+            shapes_all = tuple(sorted({s for _, s, _, _, _ in resident_meta}))
+            cands = [
+                npu.NpuSiteCandidate(
+                    site_id=f"L{idx}",
+                    group="in_proj" if shape == npu.GDN_IN else "qkv",
+                    layer_idx=idx,
+                    pinned_bytes=npu.estimate_panel_bytes(n_live, rt_k),
+                    flops=2.0 * float(n_live) * float(k_in),
+                    priority=npu.SITE_PRIORITY["in_proj" if shape == npu.GDN_IN else "qkv"],
+                )
+                for idx, shape, n_live, k_in, _ in resident_meta
+            ]
+            arena_all = npu.estimate_arena_bytes(_ROWS_MAX, rt_k, 2, shapes_all)
+            kept, est_bytes = npu.select_sites_under_budget(cands, budget, arena_bytes=arena_all)
+            # If pruning dropped an entire shape (e.g. QSA_IN), its C arena is
+            # not allocated; re-run with the smaller arena so freed bytes can
+            # hold more highest-ROI layers strictly under budget.
+            kept_ids_0 = {c.site_id for c in kept}
+            kept_shapes = tuple(
+                sorted({s for idx, s, _, _, _ in resident_meta if f"L{idx}" in kept_ids_0})
+            )
+            if kept_shapes and len(kept_shapes) < len(shapes_all):
+                arena_slim = npu.estimate_arena_bytes(_ROWS_MAX, rt_k, 2, kept_shapes)
+                kept_slim, est_slim = npu.select_sites_under_budget(
+                    [c for c in cands if (npu.GDN_IN if c.group == "in_proj" else npu.QSA_IN) in kept_shapes],
+                    budget,
+                    arena_bytes=arena_slim,
+                )
+                if len(kept_slim) > len(kept) and est_slim <= budget:
+                    kept, est_bytes = kept_slim, est_slim
+            kept_ids = {c.site_id for c in kept}
+            before_n = len(resident_meta)
+            resident_meta = [m for m in resident_meta if f"L{m[0]}" in kept_ids]
+            if not resident_meta:
+                raise RuntimeError(
+                    f"STRIX_NPU_BUDGET_GB={budget / 2**30:.2f} too small for NPU arenas + 1 layer"
+                )
+            log.info(
+                "libstrix: npu budget %.2f GiB (Qwen4): kept %d/%d layers (~%.2f GiB est pinned)",
+                budget / 2**30, len(resident_meta), before_n, est_bytes / 2**30,
+            )
+
+        _State.layers.clear()
+        for idx, shape, _n_live, _k_in, layer in resident_meta:
+            resident.append((idx, shape, layer))
+            _State.layers[idx] = shape
 
         def entries():
             # One fused weight at a time: the runtime opens in vLLM's profile

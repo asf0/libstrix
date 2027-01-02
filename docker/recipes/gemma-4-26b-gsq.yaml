@@ -2,8 +2,8 @@
 # pack-quantized MoE v4 W4A16-g32 routed experts + W8A16 dense backbone, 17.8 GiB
 # packed) + speculative decoding with Google's assistant drafter
 # (google/gemma-4-26B-A4B-it-assistant, mounted under /models). SPEC_TOKENS sets
-# the draft tokens per step. Defaults to bf16 KV (KV_CACHE_DTYPE=auto) to match
-# gemma-4-26b-fp8.yaml.
+# the draft tokens per step. Uses int8_per_token_head KV (~2x KV capacity and
+# faster long/batched decode; set KV_CACHE_DTYPE=auto for bf16 KV).
 #
 #   docker compose -f gemma-4-26b-gsq.yaml up -d
 #
@@ -24,7 +24,7 @@ services:
       - '--speculative-config={"method": "mtp", "model": "/models/gemma-4-26B-A4B-it-assistant", "num_speculative_tokens": ${SPEC_TOKENS:-7}}'
       - --mm-encoder-attn-backend=TRITON_ATTN
       - --attention-backend=TRITON_ATTN
-      - --kv-cache-dtype=${KV_CACHE_DTYPE:-auto}
+      - --kv-cache-dtype=${KV_CACHE_DTYPE:-int8_per_token_head}
       - --gpu-memory-utilization=${GPU_UTIL:-0.80}
       - --max-model-len=${MAX_MODEL_LEN:-262144}
       - --max-num-batched-tokens=${MAX_BATCHED_TOKENS:-8192}

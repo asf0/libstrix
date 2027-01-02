@@ -74,7 +74,7 @@ struct ConvUpdateParams {
   int64_t o_seq, o_tok, x_seq, x_tok;
   int64_t s_line, s_dim, s_tok;
   int64_t idx_stride, nacc_stride;
-  int dim, npos, ntok, seqlen, null_block_id;
+  int dim, npos, ntok, batch, seqlen, null_block_id;
   bool st_vec, has_null_block, x_aligned, out_aligned;
 };
 
@@ -111,6 +111,15 @@ __global__ __launch_bounds__(kThreads) void causal_conv1d_update_kernel(
   const int f0 = (blockIdx.y * kThreads + threadIdx.x) * kVec;
   if (f0 >= p.dim) return;
 
+  // Zero trailing CUDA-graph padding rows [qsl[batch], ntok) before any early
+  // return (the last sequence slot itself may be a padded NULL_BLOCK_ID slot).
+  if (p.qsl != nullptr && s == p.batch - 1) {
+    const int covered = min(max(p.qsl[p.batch], 0), p.ntok);
+    const float zero[kVec] = {};
+    for (int t = covered; t < p.ntok; ++t)
+      store8_maybe_aligned(p.out + int64_t(t) * p.o_tok + f0, zero, p.out_aligned);
+  }
+
   const int ci = p.indices != nullptr ? p.indices[int64_t(s) * p.idx_stride] : s;
   if (ci < 0 || (p.has_null_block && ci == p.null_block_id)) return;
 
@@ -120,7 +129,7 @@ __global__ __launch_bounds__(kThreads) void causal_conv1d_update_kernel(
     q0 = p.qsl[s];
     const int q1 = min(p.qsl[s + 1], p.ntok);
     qlen = q1 - q0;
-    if (qlen <= 0) return;
+    if (q0 < 0 || q0 >= p.ntok || qlen <= 0) return;
   }
 
   float wf[W][kVec], bf[kVec];
@@ -294,6 +303,7 @@ void causal_conv1d_update_bf16(
   p.dim = static_cast<int>(dim);
   p.npos = static_cast<int>(conv_states.size(2));
   p.ntok = static_cast<int>(ntok);
+  p.batch = static_cast<int>(batch);
   p.seqlen = static_cast<int>(seqlen);
   p.null_block_id = static_cast<int>(null_block_id);
   p.x_aligned = reinterpret_cast<uintptr_t>(p.x) % 16 == 0;

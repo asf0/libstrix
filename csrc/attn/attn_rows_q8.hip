@@ -39,7 +39,7 @@ namespace {
 typedef uint32_t u32x2 __attribute__((ext_vector_type(2), aligned(4)));
 typedef uint32_t u32x4 __attribute__((ext_vector_type(4), aligned(4)));
 
-template <int D, int G, int NT, int CG, int BN, int DW>
+template <int D, int G, int NT, int CG, int BN, int DW, bool V4 = false>
 __global__ __launch_bounds__(CG * (D / DW) * kWave) void attn_rows_q8_kernel(
     uint16_t* __restrict__ out, const uint16_t* __restrict__ q,
     const int8_t* __restrict__ k8, const int8_t* __restrict__ v8,
@@ -48,17 +48,19 @@ __global__ __launch_bounds__(CG * (D / DW) * kWave) void attn_rows_q8_kernel(
     const int32_t* __restrict__ block_table, int64_t bt_stride, int block_size,
     int64_t sq_t, int64_t sq_h, int64_t so_t, int64_t so_h, int64_t sk_b,
     int64_t sk_s, int64_t sk_h, int64_t sv_b, int64_t sv_s, int64_t sv_h,
-    int64_t ss_b, int64_t ss_s, int64_t ss_h, float scale_log2, int win_left,
+    int64_t ss_b, int64_t ss_s, int64_t ss_h,
+    int64_t svm_b, int64_t svm_s, int64_t svm_h, float scale_log2, int win_left,
     int nseg, int split_keys, float* __restrict__ o_part, float* __restrict__ ml_part) {
   constexpr int W = D / DW, NF = DW / 16, NS = BN / 16, PV = BN + 8;
   constexpr int NTG = NT / CG;  // tiles per group
   static_assert(NT % CG == 0 && NTG <= W && DW % 16 == 0 && BN % 16 == 0);
+  static_assert(!V4 || (D % 64 == 0 && 64 % DW == 0));
   __shared__ __attribute__((aligned(16))) uint16_t s_vt[D * PV];
   __shared__ __attribute__((aligned(16))) float s_x[W][NT][NS][kWave][8];
   __shared__ __attribute__((aligned(16))) uint16_t s_p[NT][NS][kWave][16];
   __shared__ float s_alpha[NT][16], s_l[NT][16];
   __shared__ int s_rescale[NT];
-  __shared__ float s_ks[BN], s_vs[BN];
+  __shared__ float s_ks[BN], s_vs[V4 ? 1 : BN];
 
   const int n = blockIdx.x, kvh = blockIdx.y, seg = blockIdx.z;
   const int tid = threadIdx.x, lane = tid % kWave, wave = tid / kWave;
@@ -116,10 +118,16 @@ __global__ __launch_bounds__(CG * (D / DW) * kWave) void attn_rows_q8_kernel(
   constexpr float kPScale = 1024.f, kPInv = 1.f / kPScale;
   const uint32_t p_sel = hi ? 0x01000504u : 0x05040100u;
   const bool stager = grp == 0;  // group 0 loads and stages V and the scales
+  const uint8_t* v4_h =
+      V4 ? (reinterpret_cast<const uint8_t*>(v8) + kvh * sv_h + wi * (DW / 2)) : nullptr;
+  const uint32_t* vmeta_h =
+      V4 ? (reinterpret_cast<const uint32_t*>(vsc) + kvh * svm_h + (wi * DW) / 64) : nullptr;
 
+  using raw_v_t = std::conditional_t<V4, uint32_t, u32x2>;
   u32x4 rk[NS * NF];
-  u32x2 rv[2][NS * NF];
-  float rks[NS], rvs[NS];
+  raw_v_t rv[2][NS * NF];
+  float rks[NS], rvs[V4 ? 1 : NS];
+  uint32_t rvm[2][V4 ? NS : 1];
   constexpr int kSpan = BN > 16 ? 3 : 2;
   const bool hoisted = BN <= (kSpan - 1) * block_size;
   auto slot_of = [&](int k0, int key, int& blk, int& slot, const int (&blks)[kSpan], int r0) {
@@ -159,11 +167,16 @@ __global__ __launch_bounds__(CG * (D / DW) * kWave) void attn_rows_q8_kernel(
 #pragma unroll
       for (int f = 0; f < NF; ++f) {
         rk[j * NF + f] = u32x4{};
-        if (vb == 0) rv[0][j * NF + f] = u32x2{};
-        else rv[1][j * NF + f] = u32x2{};
+        if (vb == 0) rv[0][j * NF + f] = raw_v_t{};
+        else rv[1][j * NF + f] = raw_v_t{};
       }
       rks[j] = 1.f;
-      rvs[j] = 1.f;
+      if constexpr (V4) {
+        if (vb == 0) rvm[0][j] = 0u;
+        else rvm[1][j] = 0u;
+      } else {
+        rvs[j] = 1.f;
+      }
       if (k0 + key >= k_end) continue;
       int blk, slot;
       slot_of(k0, key, blk, slot, blks, r0);
@@ -171,17 +184,34 @@ __global__ __launch_bounds__(CG * (D / DW) * kWave) void attn_rows_q8_kernel(
 #pragma unroll
       for (int f = 0; f < NF; ++f) rk[j * NF + f] = *reinterpret_cast<const u32x4*>(pk + f * 16);
       if (stager) {
-        const int8_t* pv = v8 + blk * sv_b + slot * sv_s + kvh * sv_h + wi * DW;
+        if constexpr (V4) {
+          const uint8_t* pv = v4_h + blk * sv_b + slot * sv_s;
 #pragma unroll
-        for (int f = 0; f < NF; ++f) {
-          const u32x2 x = *reinterpret_cast<const u32x2*>(pv + (hi + 2 * f) * 8);
-          if (vb == 0) rv[0][j * NF + f] = x;
-          else rv[1][j * NF + f] = x;
-        }
-        if (wi == 0) {
-          const int64_t ca = blk * ss_b + slot * ss_s + kvh * ss_h;
-          rks[j] = ksc[ca];
-          rvs[j] = vsc[ca];
+          for (int f = 0; f < NF; ++f) {
+            const uint32_t x = *reinterpret_cast<const uint32_t*>(pv + (hi + 2 * f) * 4);
+            if (vb == 0) rv[0][j * NF + f] = x;
+            else rv[1][j * NF + f] = x;
+          }
+          const uint32_t vm = vmeta_h[blk * svm_b + slot * svm_s];
+          if (vb == 0) rvm[0][j] = vm;
+          else rvm[1][j] = vm;
+          if (wi == 0) {
+            const int64_t ca = blk * ss_b + slot * ss_s + kvh * ss_h;
+            rks[j] = ksc[ca];
+          }
+        } else {
+          const int8_t* pv = v8 + blk * sv_b + slot * sv_s + kvh * sv_h + wi * DW;
+#pragma unroll
+          for (int f = 0; f < NF; ++f) {
+            const u32x2 x = *reinterpret_cast<const u32x2*>(pv + (hi + 2 * f) * 8);
+            if (vb == 0) rv[0][j * NF + f] = x;
+            else rv[1][j * NF + f] = x;
+          }
+          if (wi == 0) {
+            const int64_t ca = blk * ss_b + slot * ss_s + kvh * ss_h;
+            rks[j] = ksc[ca];
+            rvs[j] = vsc[ca];
+          }
         }
       }
     }
@@ -201,7 +231,7 @@ __global__ __launch_bounds__(CG * (D / DW) * kWave) void attn_rows_q8_kernel(
     for (int j = 0; j < NS; ++j) {
       if (stager && wi == 0 && hi == 0) {
         s_ks[16 * j + lo] = rks[j] * scale_log2;
-        s_vs[16 * j + lo] = rvs[j] * kPScale;
+        if constexpr (!V4) s_vs[16 * j + lo] = rvs[j] * kPScale;
       }
 #pragma unroll
       for (int f = 0; f < NF; ++f) {
@@ -237,7 +267,8 @@ __global__ __launch_bounds__(CG * (D / DW) * kWave) void attn_rows_q8_kernel(
 #pragma unroll
         for (int f = 0; f < NF; ++f) {
           uint32_t v[4];
-          q8x8_to_f16(rv[VB][j * NF + f].x, rv[VB][j * NF + f].y, v);
+          if constexpr (V4) q4x8_to_f16_dequant(rv[VB][j * NF + f], rvm[VB][j], v);
+          else q8x8_to_f16(rv[VB][j * NF + f].x, rv[VB][j * NF + f].y, v);
           uint16_t* row = vt + (hi + 2 * f) * 8 * PV + 16 * j + lo;
 #pragma unroll
           for (int e = 0; e < 4; ++e) {
@@ -289,7 +320,7 @@ __global__ __launch_bounds__(CG * (D / DW) * kWave) void attn_rows_q8_kernel(
           const int kk = 16 * j + 2 * e + hi;
           const float p = __builtin_amdgcn_exp2f(sv[j][e] - m_ref);
           l_loc += p;
-          const uint32_t mine = f16_bits(p * s_vs[kk]);
+          const uint32_t mine = f16_bits(p * (V4 ? kPScale : s_vs[kk]));
           const uint32_t other = __float_as_uint(xor_shuffle_f32(__uint_as_float(mine), 16));
           pw[e] = __builtin_amdgcn_perm(other, mine, p_sel);
         }
@@ -389,7 +420,7 @@ __global__ __launch_bounds__(CG * (D / DW) * kWave) void attn_rows_q8_kernel(
 // rows at ~1.08x), K staged raw in LDS for the fragment reads, V^T staged by
 // every thread, and no branch around a load. One more barrier per step (K
 // staging). Faster for one query row and for 5-8 rows at head 512.
-template <int D, int G, int NT, int CG, int BN, int DW>
+template <int D, int G, int NT, int CG, int BN, int DW, bool V4 = false>
 __global__ __launch_bounds__(CG * (D / DW) * kWave) void attn_rows_q8_lds_kernel(
     uint16_t* __restrict__ out, const uint16_t* __restrict__ q,
     const int8_t* __restrict__ k8, const int8_t* __restrict__ v8,
@@ -398,17 +429,21 @@ __global__ __launch_bounds__(CG * (D / DW) * kWave) void attn_rows_q8_lds_kernel
     const int32_t* __restrict__ block_table, int64_t bt_stride, int block_size,
     int64_t sq_t, int64_t sq_h, int64_t so_t, int64_t so_h, int64_t sk_b,
     int64_t sk_s, int64_t sk_h, int64_t sv_b, int64_t sv_s, int64_t sv_h,
-    int64_t ss_b, int64_t ss_s, int64_t ss_h, float scale_log2, int win_left,
+    int64_t ss_b, int64_t ss_s, int64_t ss_h,
+    int64_t svm_b, int64_t svm_s, int64_t svm_h, float scale_log2, int win_left,
     int nseg, int split_keys, float* __restrict__ o_part, float* __restrict__ ml_part) {
   constexpr int W = D / DW, NF = DW / 16, NS = BN / 16, PV = BN;  // V^T rows: no pad (frag reads are contiguous)
   constexpr int NTG = NT / CG;  // tiles per group
+  constexpr int NTH = CG * W * kWave, kGV = D / 64;
   static_assert(NT % CG == 0 && NTG <= W && DW % 16 == 0 && BN % 16 == 0);
+  static_assert(!V4 || (D % 64 == 0 && NTH >= BN * kGV));
   __shared__ __attribute__((aligned(16))) uint16_t s_vt[D * PV + D / 2];  // + 8 per 16 dims (banks)
   __shared__ __attribute__((aligned(16))) float s_x[W][NT][NS][kWave][8];
   __shared__ __attribute__((aligned(16))) uint16_t s_p[NT][NS][kWave][16];
   __shared__ float s_alpha[NT][16], s_l[NT][16];
   __shared__ int s_rescale[NT];
-  __shared__ float s_ks[BN], s_vs[BN];
+  __shared__ float s_ks[BN], s_vs[V4 ? 1 : BN];
+  __shared__ uint32_t s_vm[V4 ? BN * kGV : 1];
   // The step's raw K rows (int8), padded so the 16 rows of a fragment read
   // fall in different banks.
   constexpr int KP = D + 16;
@@ -475,10 +510,13 @@ __global__ __launch_bounds__(CG * (D / DW) * kWave) void attn_rows_q8_lds_kernel
   // buffers), K and V key-major: consecutive lanes read consecutive 16-byte
   // chunks of a row (a lane per key reads at ~1.3x the floor, whole rows at
   // ~1.08x). Threads tid < BN load key tid's scales.
-  constexpr int NTH = CG * W * kWave, CH = D / 16, NCH = BN * CH;
+  constexpr int CH = D / 16, NCH = BN * CH;
   constexpr int KL = (NCH + NTH - 1) / NTH;
-  u32x4 rk[2][KL], rv[2][KL];
-  float rks[2], rvs[2];
+  using raw_v_t = std::conditional_t<V4, u32x2, u32x4>;
+  u32x4 rk[2][KL];
+  raw_v_t rv[2][KL];
+  float rks[2], rvs[V4 ? 1 : 2];
+  uint32_t rvm[V4 ? 2 : 1];
   // A step's keys span at most kSpan cache blocks (block_size >= 16, checked
   // on the host), read a step ahead of their use: a block-table read used at
   // once would wait for every load in flight. A lane picks its block by
@@ -513,6 +551,8 @@ __global__ __launch_bounds__(CG * (D / DW) * kWave) void attn_rows_q8_lds_kernel
     // straight code, and waits for all of them after a conditional one. Keys
     // past k_end read the last key instead (finite; the softmax masks them).
     const int last = k_end - 1 - k0;
+    const uint8_t* v4 = V4 ? reinterpret_cast<const uint8_t*>(v8) : nullptr;
+    const uint32_t* vmeta = V4 ? reinterpret_cast<const uint32_t*>(vsc) : nullptr;
 #pragma unroll
     for (int i = 0; i < KL; ++i) {
       const int ch = NCH % NTH == 0 ? tid + i * NTH : (tid + i * NTH) % NCH;
@@ -520,14 +560,24 @@ __global__ __launch_bounds__(CG * (D / DW) * kWave) void attn_rows_q8_lds_kernel
       int blk, slot;
       locate(r0, kk, c, blk, slot);
       rk[VB][i] = *reinterpret_cast<const u32x4*>(k8 + blk * sk_b + slot * sk_s + kvh * sk_h + kc * 16);
-      rv[VB][i] = *reinterpret_cast<const u32x4*>(v8 + blk * sv_b + slot * sv_s + kvh * sv_h + kc * 16);
+      if constexpr (V4) {
+        rv[VB][i] = *reinterpret_cast<const u32x2*>(v4 + blk * sv_b + slot * sv_s + kvh * sv_h + kc * 8);
+      } else {
+        rv[VB][i] = *reinterpret_cast<const u32x4*>(v8 + blk * sv_b + slot * sv_s + kvh * sv_h + kc * 16);
+      }
     }
     {
       int blk, slot;
       locate(r0, min(tid % BN, last), c, blk, slot);
       const int64_t ca = blk * ss_b + slot * ss_s + kvh * ss_h;
       rks[VB] = ksc[ca];
-      rvs[VB] = vsc[ca];
+      if constexpr (V4) {
+        int vblk, vslot;
+        locate(r0, min((tid / kGV) % BN, last), c, vblk, vslot);
+        rvm[VB] = vmeta[vblk * svm_b + vslot * svm_s + kvh * svm_h + (tid % kGV)];
+      } else {
+        rvs[VB] = vsc[ca];
+      }
     }
     load_blks(k0 + BN);
   };
@@ -548,7 +598,10 @@ __global__ __launch_bounds__(CG * (D / DW) * kWave) void attn_rows_q8_lds_kernel
     }
     if (tid < BN) {
       s_ks[tid] = rks[VB] * scale_log2;
-      s_vs[tid] = rvs[VB] * kPScale;
+      if constexpr (!V4) s_vs[tid] = rvs[VB] * kPScale;
+    }
+    if constexpr (V4) {
+      if (tid < BN * kGV) s_vm[tid] = rvm[VB];
     }
     if (step + 1 < n_steps) fetch(k0 + BN, std::integral_constant<int, VB ^ 1>{});
     barrier();
@@ -588,8 +641,14 @@ __global__ __launch_bounds__(CG * (D / DW) * kWave) void attn_rows_q8_lds_kernel
       if (NCH % NTH != 0 && ch >= NCH) continue;
       const int vk = ch / CH, vc = ch % CH;
       uint32_t v[2][4];
-      q8x8_to_f16(rv[VB][i].x, rv[VB][i].y, v[0]);
-      q8x8_to_f16(rv[VB][i].z, rv[VB][i].w, v[1]);
+      if constexpr (V4) {
+        const uint32_t vm = s_vm[vk * kGV + (vc >> 2)];
+        q4x8_to_f16_dequant(rv[VB][i].x, vm, v[0]);
+        q4x8_to_f16_dequant(rv[VB][i].y, vm, v[1]);
+      } else {
+        q8x8_to_f16(rv[VB][i].x, rv[VB][i].y, v[0]);
+        q8x8_to_f16(rv[VB][i].z, rv[VB][i].w, v[1]);
+      }
       // dims vc * 16 ..: one 16-dim block, offset 8 per block, so the 32
       // lanes of a wave (one key, 32 blocks) spread over the banks.
       uint16_t* col = s_vt + vc * 16 * PV + vc * 8 + vk;
@@ -642,7 +701,7 @@ __global__ __launch_bounds__(CG * (D / DW) * kWave) void attn_rows_q8_lds_kernel
           const int kk = 16 * j + 2 * e + hi;
           const float p = __builtin_amdgcn_exp2f(sv[j][e] - m_ref);
           l_loc += p;
-          const uint32_t mine = f16_bits(p * s_vs[kk]);
+          const uint32_t mine = f16_bits(p * (V4 ? kPScale : s_vs[kk]));
           const uint32_t other = __float_as_uint(xor_shuffle_f32(__uint_as_float(mine), 16));
           pw[e] = __builtin_amdgcn_perm(other, mine, p_sel);
         }
@@ -754,20 +813,45 @@ void attn_rows_q8(torch::Tensor& out, const torch::Tensor& q, const torch::Tenso
               "q must be bf16 [T, Hq, D] with a contiguous head_dim");
   TORCH_CHECK(out.scalar_type() == at::kBFloat16 && out.sizes() == q.sizes() && out.stride(-1) == 1,
               "out must match q");
+  const bool v4 = value_cache.scalar_type() == at::kByte;
   TORCH_CHECK(key_cache.dim() == 4 && value_cache.dim() == 4 &&
-                  key_cache.scalar_type() == at::kChar && value_cache.scalar_type() == at::kChar,
-              "caches must be int8 [blocks, block_size, Hkv, D]");
+                  key_cache.scalar_type() == at::kChar &&
+                  (v4 || value_cache.scalar_type() == at::kChar),
+              "caches must be int8 [blocks, block_size, Hkv, D] (or uint8 value_cache [.., D/2] for k8v4)");
   const int64_t d = q.size(2), hq = q.size(1), hkv = key_cache.size(2);
-  for (const auto* t : {&key_cache, &value_cache})
-    TORCH_CHECK(t->size(-1) >= d && t->stride(-1) == 1 && t->stride(0) % 4 == 0 &&
-                    t->stride(1) % 4 == 0 && t->stride(2) % 4 == 0,
-                "cache head_dim must be at least q's, contiguous, 4-byte aligned rows");
-  for (const auto* t : {&k_scale, &v_scale})
-    TORCH_CHECK(t->scalar_type() == at::kFloat && t->dim() == 3 &&
-                    t->size(0) == key_cache.size(0) && t->size(1) == key_cache.size(1) &&
-                    t->size(2) == hkv,
-                "scales must be fp32 [blocks, block_size, Hkv]");
-  TORCH_CHECK(k_scale.strides() == v_scale.strides(), "k_scale and v_scale strides must match");
+  TORCH_CHECK(key_cache.size(-1) >= d && key_cache.stride(-1) == 1 && key_cache.stride(0) % 4 == 0 &&
+                  key_cache.stride(1) % 4 == 0 && key_cache.stride(2) % 4 == 0,
+              "key_cache head_dim must be at least q's, contiguous, 4-byte aligned rows");
+  TORCH_CHECK(value_cache.size(-1) >= (v4 ? d / 2 : d) && value_cache.stride(-1) == 1 &&
+                  value_cache.stride(0) % 4 == 0 && value_cache.stride(1) % 4 == 0 &&
+                  value_cache.stride(2) % 4 == 0,
+              "value_cache head_dim must be at least D (int8) or D/2 (k8v4), contiguous, 4-byte aligned rows");
+  TORCH_CHECK(k_scale.scalar_type() == at::kFloat && k_scale.dim() == 3 &&
+                  k_scale.size(0) == key_cache.size(0) && k_scale.size(1) == key_cache.size(1) &&
+                  k_scale.size(2) == hkv,
+              "k_scale must be fp32 [blocks, block_size, Hkv]");
+  int64_t svm_b = 0, svm_s = 0, svm_h = 0;
+  const float* vsc_ptr = nullptr;
+  if (v4) {
+    TORCH_CHECK(d % 64 == 0, "k8v4 attn_rows: head_dim must be a multiple of 64");
+    TORCH_CHECK(v_scale.scalar_type() == at::kHalf && v_scale.dim() == 5 &&
+                    v_scale.size(0) == key_cache.size(0) && v_scale.size(1) == key_cache.size(1) &&
+                    v_scale.size(2) == hkv && v_scale.size(3) == d / 64 && v_scale.size(4) == 2 &&
+                    v_scale.stride(4) == 1 && v_scale.stride(3) == 2 &&
+                    v_scale.stride(0) % 2 == 0 && v_scale.stride(1) % 2 == 0 &&
+                    v_scale.stride(2) % 2 == 0 &&
+                    reinterpret_cast<uintptr_t>(v_scale.data_ptr()) % 4 == 0,
+                "k8v4 v_scale must be 4-byte aligned fp16 [blocks, block_size, Hkv, D/64, 2]");
+    svm_b = v_scale.stride(0) / 2, svm_s = v_scale.stride(1) / 2, svm_h = v_scale.stride(2) / 2;
+    vsc_ptr = reinterpret_cast<const float*>(v_scale.data_ptr());
+  } else {
+    TORCH_CHECK(v_scale.scalar_type() == at::kFloat && v_scale.dim() == 3 &&
+                    v_scale.size(0) == key_cache.size(0) && v_scale.size(1) == key_cache.size(1) &&
+                    v_scale.size(2) == hkv,
+                "v_scale must be fp32 [blocks, block_size, Hkv]");
+    TORCH_CHECK(k_scale.strides() == v_scale.strides(), "k_scale and v_scale strides must match");
+    vsc_ptr = v_scale.data_ptr<float>();
+  }
   TORCH_CHECK(hq % hkv == 0, "Hq % Hkv");
   const int64_t g = hq / hkv, nseq = cu_seqlens_q.numel() - 1;
   TORCH_CHECK(cu_seqlens_q.scalar_type() == at::kInt && seq_lens.scalar_type() == at::kInt &&
@@ -790,44 +874,51 @@ void attn_rows_q8(torch::Tensor& out, const torch::Tensor& q, const torch::Tenso
   auto stream = at::hip::getCurrentHIPStream();
   const float scale_log2 = static_cast<float>(scale) * 1.4426950408889634f;
   const dim3 grid(nseq, hkv, num_splits);
-#define STRIX_ROWS(KERNEL, D, G, NT, CG, BN, DW)                                            \
-  KERNEL<D, G, NT, CG, BN, DW><<<grid, CG * (D / DW) * kWave, 0, stream>>>(                 \
+#define STRIX_ROWS(KERNEL, D, G, NT, CG, BN, DW, V4V)                                       \
+  KERNEL<D, G, NT, CG, BN, DW, V4V><<<grid, CG * (D / DW) * kWave, 0, stream>>>(            \
       reinterpret_cast<uint16_t*>(out.data_ptr()),                                          \
       reinterpret_cast<const uint16_t*>(q.data_ptr()),                                      \
       reinterpret_cast<const int8_t*>(key_cache.data_ptr()),                                \
       reinterpret_cast<const int8_t*>(value_cache.data_ptr()), k_scale.data_ptr<float>(),   \
-      v_scale.data_ptr<float>(), cu_seqlens_q.data_ptr<int32_t>(),                          \
+      vsc_ptr, cu_seqlens_q.data_ptr<int32_t>(),                                            \
       seq_lens.data_ptr<int32_t>(), block_table.data_ptr<int32_t>(), block_table.stride(0), \
       key_cache.size(1), q.stride(0), q.stride(1), out.stride(0), out.stride(1),            \
       key_cache.stride(0), key_cache.stride(1), key_cache.stride(2), value_cache.stride(0), \
       value_cache.stride(1), value_cache.stride(2), k_scale.stride(0), k_scale.stride(1),   \
-      k_scale.stride(2), scale_log2, static_cast<int>(window_left),                         \
+      k_scale.stride(2), svm_b, svm_s, svm_h, scale_log2, static_cast<int>(window_left),    \
       static_cast<int>(num_splits), static_cast<int>(split_keys), op, mp)
+#define STRIX_ROWS_DISPATCH(V4V)                                                            \
+  if (d == 512 && g == 8) {                                                                 \
+    if (rows == 1) STRIX_ROWS(attn_rows_q8_lds_kernel, 512, 8, 1, 1, 16, 64, V4V);          \
+    else if (rows == 2) STRIX_ROWS(attn_rows_q8_kernel, 512, 8, 1, 1, 16, 64, V4V);         \
+    else if (rows <= 4) STRIX_ROWS(attn_rows_q8_kernel, 512, 8, 2, 2, 16, 64, V4V);         \
+    else STRIX_ROWS(attn_rows_q8_lds_kernel, 512, 8, 4, 2, 16, 64, V4V);                    \
+  } else if (d == 256 && g == 6) {                                                          \
+    if (rows <= 2) STRIX_ROWS(attn_rows_q8_kernel, 256, 6, 1, 1, 32, 64, V4V);              \
+    else if (rows <= 5) STRIX_ROWS(attn_rows_q8_kernel, 256, 6, 2, 2, 32, 64, V4V);         \
+    else STRIX_ROWS(attn_rows_q8_kernel, 256, 6, 3, 3, 16, 64, V4V);                        \
+  } else if (d == 256 && g == 8) {                                                          \
+    if (rows <= 2) STRIX_ROWS(attn_rows_q8_lds_kernel, 256, 8, 1, 1, 16, 64, V4V);          \
+    else if (rows <= 4) STRIX_ROWS(attn_rows_q8_lds_kernel, 256, 8, 2, 2, 16, 64, V4V);     \
+    else STRIX_ROWS(attn_rows_q8_lds_kernel, 256, 8, 4, 2, 16, 64, V4V);                    \
+  } else if (d == 128 && g == 16) {                                                         \
+    if (rows == 1) STRIX_ROWS(attn_rows_q8_lds_kernel, 128, 16, 1, 1, 16, 32, V4V);         \
+    else if (rows == 2) STRIX_ROWS(attn_rows_q8_kernel, 128, 16, 2, 1, 32, 32, V4V);        \
+    else if (rows <= 4) STRIX_ROWS(attn_rows_q8_kernel, 128, 16, 4, 2, 32, 32, V4V);        \
+    else STRIX_ROWS(attn_rows_q8_lds_kernel, 128, 16, 8, 2, 16, 32, V4V);                   \
+  } else {                                                                                  \
+    done = false;                                                                           \
+  }
   // R x G columns in NT tiles of 16, CG column groups of D / DW waves; the
   // configuration and kernel of each row count measured fastest (graphs, vs
   // the bandwidth floor, 2k-128k keys).
   bool done = true;
-  if (d == 512 && g == 8) {
-    if (rows == 1) STRIX_ROWS(attn_rows_q8_lds_kernel, 512, 8, 1, 1, 16, 64);
-    else if (rows == 2) STRIX_ROWS(attn_rows_q8_kernel, 512, 8, 1, 1, 16, 64);
-    else if (rows <= 4) STRIX_ROWS(attn_rows_q8_kernel, 512, 8, 2, 2, 16, 64);
-    else STRIX_ROWS(attn_rows_q8_lds_kernel, 512, 8, 4, 2, 16, 64);
-  } else if (d == 256 && g == 6) {
-    if (rows <= 2) STRIX_ROWS(attn_rows_q8_kernel, 256, 6, 1, 1, 32, 64);
-    else if (rows <= 5) STRIX_ROWS(attn_rows_q8_kernel, 256, 6, 2, 2, 32, 64);
-    else STRIX_ROWS(attn_rows_q8_kernel, 256, 6, 3, 3, 16, 64);
-  } else if (d == 256 && g == 8) {
-    if (rows <= 2) STRIX_ROWS(attn_rows_q8_lds_kernel, 256, 8, 1, 1, 16, 64);
-    else if (rows <= 4) STRIX_ROWS(attn_rows_q8_lds_kernel, 256, 8, 2, 2, 16, 64);
-    else STRIX_ROWS(attn_rows_q8_lds_kernel, 256, 8, 4, 2, 16, 64);
-  } else if (d == 128 && g == 16) {
-    if (rows == 1) STRIX_ROWS(attn_rows_q8_lds_kernel, 128, 16, 1, 1, 16, 32);
-    else if (rows == 2) STRIX_ROWS(attn_rows_q8_kernel, 128, 16, 2, 1, 32, 32);
-    else if (rows <= 4) STRIX_ROWS(attn_rows_q8_kernel, 128, 16, 4, 2, 32, 32);
-    else STRIX_ROWS(attn_rows_q8_lds_kernel, 128, 16, 8, 2, 16, 32);
+  if (v4) {
+    STRIX_ROWS_DISPATCH(true);
   } else {
-    done = false;
+    STRIX_ROWS_DISPATCH(false);
   }
+#undef STRIX_ROWS_DISPATCH
 #undef STRIX_ROWS
   TORCH_CHECK(done, "attn_rows_q8: head_dim ", d, " GQA ", g,
               " not built (128: 16; 256: 6, 8; 512: 8)");

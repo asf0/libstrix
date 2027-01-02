@@ -22,6 +22,8 @@ gate, the KV-sizing reservation) and the names the hooks use:
 
 from __future__ import annotations
 
+from collections.abc import Sequence
+from dataclasses import dataclass
 import functools
 import logging
 import os
@@ -39,7 +41,153 @@ K = 2560
 K_MIN = 512
 K_MAX = 3200
 K_STEP = 128
+PANEL_N = 1200
+_PAGE_BYTES = 4096
 ROW_GRANULARITY = 16
+
+
+# Default overlap-ROI priority multipliers by projection site class for
+# STRIX_NPU_BUDGET_GB selection (higher = better prefill speedup per pinned GiB).
+SITE_PRIORITY: dict[str, float] = {
+    "gate_up": 1.50,
+    "in_proj": 1.40,
+    "shared": 1.35,
+    "qkv": 1.25,
+    "shared_down": 1.15,
+    "out_proj": 0.90,
+    "down": 0.70,
+}
+
+
+@dataclass(frozen=True)
+class NpuSiteCandidate:
+    """One candidate NPU projection site for STRIX_NPU_BUDGET_GB selection."""
+
+    site_id: str
+    group: str
+    layer_idx: int
+    pinned_bytes: int
+    flops: float
+    priority: float = 1.0
+
+    @property
+    def roi(self) -> float:
+        """Weighted compute-per-pinned-byte ROI (higher = selected earlier)."""
+        return (float(self.priority) * float(self.flops)) / max(int(self.pinned_bytes), 1)
+
+
+def _align_page(nbytes: int) -> int:
+    n = int(nbytes)
+    if n <= 0:
+        return 0
+    return ((n + _PAGE_BYTES - 1) // _PAGE_BYTES) * _PAGE_BYTES
+
+
+def budget_bytes(raw: str | None = None) -> int | None:
+    """Parse ``STRIX_NPU_BUDGET_GB`` (pinned SHMEM cap in GiB).
+
+    Returns integer bytes when a positive cap is set, or ``None`` when unset /
+    empty / ``0`` / ``off`` / ``none`` / ``unlimited``. Raises ``ValueError``
+    on negative or non-numeric values."""
+    val = os.environ.get("STRIX_NPU_BUDGET_GB", "") if raw is None else raw
+    s = str(val).strip().lower()
+    if not s or s in ("0", "0.0", "off", "none", "unlimited"):
+        return None
+    try:
+        gb = float(s)
+    except ValueError as exc:
+        raise ValueError(
+            f"STRIX_NPU_BUDGET_GB: expected positive GiB number, got {val!r}"
+        ) from exc
+    if gb < 0 or gb != gb or gb == float("inf"):
+        raise ValueError(
+            f"STRIX_NPU_BUDGET_GB: expected finite positive GiB number, got {val!r}"
+        )
+    if gb == 0.0:
+        return None
+    return int(gb * (1 << 30))
+
+
+def estimate_panel_bytes(
+    n_live: int, chunk_ks: int | Sequence[int]
+) -> int:
+    """Estimate pinned B-panel SHMEM bytes for one NPU layer entry."""
+    if n_live <= 0:
+        return 0
+    ks = (int(chunk_ks),) if isinstance(chunk_ks, int) else tuple(int(k) for k in chunk_ks)
+    panels = (int(n_live) + PANEL_N - 1) // PANEL_N
+    return sum(panels * _align_page(PANEL_N * k) for k in ks if k > 0)
+
+
+def estimate_arena_bytes(
+    rows_max: int,
+    max_k: int,
+    banks: int,
+    shapes: Sequence[int] = (GDN_IN,),
+) -> int:
+    """Estimate pinned A + C arena SHMEM bytes across ``banks``."""
+    if rows_max <= 0 or max_k <= 0 or banks <= 0:
+        return 0
+    kc = max(1, int(max_k) // 64)
+    g = max(1, (int(rows_max) + ROW_GRANULARITY - 1) // ROW_GRANULARITY)
+    steps = kc * ((g - 1) // 12) + 2 * (((g - 1) % 12) * kc // 24) + kc
+    a_bytes = _align_page(steps * 12288)
+    default_pitch = {GDN_IN: 16800, QSA_IN: 14400}
+    c_total = 0
+    for shape in shapes:
+        p = default_pitch.get(int(shape), 16800)
+        c_total += _align_page(int(rows_max) * p * 2)
+    return int(banks) * (a_bytes + c_total)
+
+
+def select_sites_under_budget(
+    candidates: Sequence[NpuSiteCandidate],
+    max_bytes: int | None,
+    *,
+    arena_bytes: int = 0,
+) -> tuple[list[NpuSiteCandidate], int]:
+    """Deterministically select highest-ROI NPU sites strictly under ``max_bytes``.
+
+    Ranks candidates by ``(roi = priority * flops / pinned_bytes, priority,
+    flops, -pinned_bytes, -layer_idx, -site_id)`` descending and greedily keeps
+    sites while ``arena_bytes + sum(pinned_bytes) <= max_bytes``. Returns
+    ``(selected_in_original_order, estimated_total_bytes)``."""
+    items = list(candidates)
+    arena = max(0, int(arena_bytes))
+    if max_bytes is None:
+        return items, arena + sum(c.pinned_bytes for c in items)
+    cap = max(0, int(max_bytes))
+    weight_cap = cap - arena
+    if weight_cap <= 0 or not items:
+        return [], 0
+    ranked = sorted(
+        items,
+        key=lambda c: (
+            -c.roi,
+            -float(c.priority),
+            -float(c.flops),
+            int(c.pinned_bytes),
+            int(c.layer_idx),
+            str(c.site_id),
+        ),
+    )
+    chosen_ids: set[str] = set()
+    used_weights = 0
+    for cand in ranked:
+        cost = int(cand.pinned_bytes)
+        if cost <= 0:
+            chosen_ids.add(cand.site_id)
+            continue
+        if used_weights + cost <= weight_cap:
+            chosen_ids.add(cand.site_id)
+            used_weights += cost
+        elif chosen_ids:
+            # Stop in strict ROI order once higher-priority sites fill the
+            # budget so tiny leftover slack does not activate a stray single
+            # layer of a lower-ROI site (or force an extra shape C-arena).
+            break
+    selected = [c for c in items if c.site_id in chosen_ids]
+    return selected, (arena + used_weights) if selected else 0
 
 
 def valid_k(k: int) -> bool:
@@ -427,12 +575,40 @@ def w4_packed_params(mod) -> tuple[torch.Tensor, torch.Tensor, int] | None:
     return None
 
 
+def dense_w8_dropped_params(mod) -> tuple[torch.Tensor, torch.Tensor, int] | None:
+    """(w_q uint8 [N, K], w_s bf16/fp16, group_size) when `dense_w8` replaced
+    `mod`'s bf16 weight with a 0-byte placeholder (`STRIX_DENSE_W8_DROP_BF16=1`),
+    else None."""
+    if mod is None or not getattr(mod, "_strix_w8_dropped", False):
+        return None
+    w8 = getattr(mod, "_strix_w8", None)
+    if not isinstance(w8, tuple) or len(w8) < 3:
+        return None
+    w_q, w_s, group = w8[0], w8[1], int(w8[2])
+    if (
+        not isinstance(w_q, torch.Tensor)
+        or not isinstance(w_s, torch.Tensor)
+        or w_q.dim() != 2
+        or w_q.dtype != torch.uint8
+    ):
+        return None
+    n, k = int(w_q.shape[0]), int(w_q.shape[1])
+    gs = _infer_group_size(k, n, w_s)
+    if gs is None or gs != group:
+        return None
+    return w_q, w_s, gs
+
+
 def w8_packed_params(mod) -> tuple[torch.Tensor, torch.Tensor, int] | None:
     """(w_q uint8 [N, K], w_s bf16/fp16, group_size) for a symmetric
     compressed-tensors W8A16 module (StrixW8A16LinearKernel excess-128 bytes
-    stored in weight_packed/qweight, no zero points), else None."""
+    stored in weight_packed/qweight, no zero points) or a `dense_w8` layer
+    whose bf16 weight was dropped (`STRIX_DENSE_W8_DROP_BF16=1`), else None."""
     if mod is None:
         return None
+    dropped_w8 = dense_w8_dropped_params(mod)
+    if dropped_w8 is not None:
+        return dropped_w8
     kernel = _linear_kernel(mod)
     if _has_zero_points(mod, kernel):
         return None
@@ -513,6 +689,58 @@ def dequant_w8_rows(w_q: torch.Tensor, w_s: torch.Tensor, group_size: int) -> to
     ).reshape(n, k).to(torch.bfloat16).contiguous()
 
 
+@torch.no_grad()
+def w8_to_npu_i8(
+    w_q: torch.Tensor,
+    w_s: torch.Tensor,
+    group_size: int,
+    *,
+    hadamard: int = 0,
+    chunk_rows: int = 2048,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Convert excess-128 uint8 W8A16 `(w_q [N, K], w_s, group_size)` into
+    per-channel `(codes_i8 [N, K], scales_f32 [N])` for direct
+    `NpuBuilder.add_layer_i8` loading without allocating a full `[N, K]` BF16
+    or FP32 intermediate.
+
+    Matches `csrc/npu/pack.cpp:quantize_row` (`scale = absmax / 127.0`,
+    round-half-to-even, clamped to `[-127, 127]`). For per-channel weights
+    (`group_size == 0`) with `hadamard == 0`, flips the excess-128 sign bit
+    directly with zero dequantization."""
+    n, k = int(w_q.shape[0]), int(w_q.shape[1])
+    if n == 0:
+        return (
+            torch.empty((0, k), dtype=torch.int8, device=w_q.device),
+            torch.empty((0,), dtype=torch.float32, device=w_q.device),
+        )
+    if group_size == 0 and hadamard == 0:
+        codes = w_q.detach().contiguous().bitwise_xor(0x80).view(torch.int8)
+        scales = w_s.detach().to(torch.float32).reshape(n).contiguous()
+        return codes, scales
+    codes_out = torch.empty((n, k), dtype=torch.int8, device=w_q.device)
+    scales_out = torch.empty((n,), dtype=torch.float32, device=w_q.device)
+    step = max(1, int(chunk_rows))
+    for r0 in range(0, n, step):
+        r1 = min(n, r0 + step)
+        s_sub = w_s[r0:r1] if w_s.dim() == 2 else w_s.reshape(n)[r0:r1]
+        w_bf16 = dequant_w8_rows(w_q[r0:r1], s_sub, group_size)
+        if hadamard > 0:
+            w_bf16 = rotate_bf16(w_bf16, hadamard)
+        wf = w_bf16.float()
+        amax = wf.abs().amax(dim=1)
+        scale = amax / 127.0
+        safe = torch.where(scale > 0, scale, torch.ones_like(scale))
+        q = torch.where(
+            scale.unsqueeze(1) > 0,
+            (wf / safe.unsqueeze(1)).round().clamp(-127, 127),
+            0.0,
+        )
+        codes_out[r0:r1].copy_(q.to(torch.int8))
+        scales_out[r0:r1].copy_(scale)
+        del w_bf16, wf, amax, scale, safe, q
+    return codes_out, scales_out
+
+
 def fp8_params(mod) -> tuple[torch.Tensor, torch.Tensor] | None:
     """(weight float8_e4m3fn [N, K], scale) for an FP8 linear module
     (block-wise, per-channel, or per-tensor, using `weight_scale_inv` or
@@ -553,7 +781,12 @@ def dequant_fp8_rows(
 ) -> torch.Tensor:
     """Dequantizes `[start:end, :]` of a block-wise (e.g. 128x128),
     per-channel (`(N,)` / `(N, 1)`), or per-tensor (scalar) FP8 weight to
-    contiguous BF16 without materializing the full matrix."""
+    contiguous BF16 without materializing the full matrix.
+
+    Uses the fused HIP `torch.ops.strix.fp8_dequant` kernel on CUDA when the
+    sliced view and scale layout satisfy its alignment constraints (zero FP32
+    intermediates), falling back to sliced PyTorch math on CPU or unaligned
+    shapes."""
     if w.dim() != 2:
         raise ValueError(f"expected 2D FP8 weight, got shape {tuple(w.shape)}")
     n, k = int(w.shape[0]), int(w.shape[1])
@@ -562,39 +795,86 @@ def dequant_fp8_rows(
     if rows == 0:
         return torch.empty((0, k), dtype=torch.bfloat16, device=w.device)
     s = scale.detach()
+    w_sl = w[s0:s1].detach()
+    has_hip_dq = (
+        w_sl.is_cuda
+        and w_sl.dtype == torch.float8_e4m3fn
+        and w_sl.stride(1) == 1
+        and w_sl.stride(0) % 16 == 0
+        and hasattr(torch.ops.strix, "fp8_dequant")
+    )
     if s.numel() == 1:
+        if has_hip_dq and k % 16 == 0:
+            s_vec = s.to(torch.float32).reshape(1).expand(rows).contiguous()
+            return torch.ops.strix.fp8_dequant(w_sl, s_vec)
         return (
-            w[s0:s1].detach().to(torch.float32) * s.to(torch.float32).reshape(())
+            w_sl.to(torch.float32) * s.to(torch.float32).reshape(())
         ).to(torch.bfloat16).contiguous()
     if (s.dim() == 1 and int(s.shape[0]) == n) or (
         s.dim() == 2 and tuple(s.shape) == (n, 1)
     ):
-        s_rows = s.reshape(n)[s0:s1].to(torch.float32).unsqueeze(1)
+        s_sl = s.reshape(n)[s0:s1]
+        if has_hip_dq and k % 16 == 0:
+            s_f32 = (
+                s_sl
+                if (s_sl.dtype == torch.float32 and s_sl.is_contiguous())
+                else s_sl.to(torch.float32).contiguous()
+            )
+            return torch.ops.strix.fp8_dequant(w_sl, s_f32)
         return (
-            w[s0:s1].detach().to(torch.float32) * s_rows
+            w_sl.to(torch.float32) * s_sl.to(torch.float32).unsqueeze(1)
         ).to(torch.bfloat16).contiguous()
     if s.dim() == 2:
         nb, kb = int(s.shape[0]), int(s.shape[1])
-        if nb <= 0 or kb <= 0 or n % nb != 0 or k % kb != 0:
+        if nb <= 0 or kb <= 0 or k % kb != 0:
             raise ValueError(
                 f"unsupported FP8 block scale shape {tuple(s.shape)} for weight {(n, k)}"
             )
-        bh, bw = n // nb, k // kb
+        bw = k // kb
+        if nb == (n + 127) // 128 and bw == 128:
+            bh = 128
+        elif n % nb == 0:
+            bh = n // nb
+        else:
+            raise ValueError(
+                f"unsupported FP8 block scale shape {tuple(s.shape)} for weight {(n, k)}"
+            )
+        if has_hip_dq and bh == 128 and bw == 128 and k % 128 == 0:
+            r0_al = (s0 // 128) * 128
+            b0 = r0_al // 128
+            b1 = (s1 + 127) // 128
+            w_al = w[r0_al:s1].detach()
+            s_al = s[b0:b1]
+            s_f32 = (
+                s_al
+                if (s_al.dtype == torch.float32 and s_al.stride(1) == 1)
+                else s_al.to(torch.float32).contiguous()
+            )
+            dq = torch.ops.strix.fp8_dequant(w_al, s_f32)
+            if r0_al == s0:
+                return dq
+            return dq[s0 - r0_al :].contiguous()
         if s0 % bh == 0 and rows % bh == 0:
             b0, b1 = s0 // bh, s1 // bh
-            w_sub = w[s0:s1].detach().to(torch.float32).reshape(b1 - b0, bh, kb, bw)
+            w_sub = w_sl.to(torch.float32).reshape(b1 - b0, bh, kb, bw)
             s_sub = s[b0:b1].to(torch.float32)[:, None, :, None]
             return (w_sub * s_sub).reshape(rows, k).to(torch.bfloat16).contiguous()
         b0 = s0 // bh
         b1 = (s1 + bh - 1) // bh
-        lo, hi = b0 * bh, b1 * bh
-        w_sub = w[lo:hi].detach().to(torch.float32).reshape(b1 - b0, bh, kb, bw)
-        s_sub = s[b0:b1].to(torch.float32)[:, None, :, None]
-        return (
-            (w_sub * s_sub).reshape(hi - lo, k)[s0 - lo : s1 - lo]
-            .to(torch.bfloat16)
-            .contiguous()
-        )
+        lo, hi = b0 * bh, min(b1 * bh, n)
+        if hi == b1 * bh:
+            w_sub = w[lo:hi].detach().to(torch.float32).reshape(b1 - b0, bh, kb, bw)
+            s_sub = s[b0:b1].to(torch.float32)[:, None, :, None]
+            return (
+                (w_sub * s_sub).reshape(hi - lo, k)[s0 - lo : s1 - lo]
+                .to(torch.bfloat16)
+                .contiguous()
+            )
+        s_rows = s[b0:b1].to(torch.float32).repeat_interleave(bh, dim=0)[
+            s0 - lo : s1 - lo
+        ]
+        w_sub = w_sl.to(torch.float32).reshape(rows, kb, bw)
+        return (w_sub * s_rows.unsqueeze(-1)).reshape(rows, k).to(torch.bfloat16).contiguous()
     raise ValueError(
         f"unsupported FP8 scale shape {tuple(s.shape)} for weight {(n, k)}"
     )
@@ -656,6 +936,8 @@ def linear_spec(mod) -> tuple[int, int, str] | None:
     w = getattr(mod, "weight", None)
     if isinstance(w, torch.Tensor) and w.dim() == 2:
         n_out, k_in = int(w.shape[0]), int(w.shape[1])
+        if n_out == 0 or k_in == 0:
+            return None
         if w.dtype == torch.bfloat16:
             return n_out, k_in, "bf16"
         if w.dtype in (torch.int8, torch.uint8):
@@ -698,13 +980,12 @@ def extract_bf16_rows(
         if s0 == s1:
             return torch.empty((0, k), dtype=torch.bfloat16, device=w.device)
         w_sub = w[s0:s1].detach()
-        wf = (
-            w_sub.to(torch.float32) - 128.0
-            if w_sub.dtype == torch.uint8
-            else w_sub.to(torch.float32)
-        )
-        s_sub = s.detach().reshape(n)[s0:s1].to(torch.float32).unsqueeze(1)
-        return (wf * s_sub).to(torch.bfloat16).contiguous()
+        s_vec = s.detach().reshape(n)[s0:s1]
+        if w_sub.dtype == torch.uint8:
+            return dequant_w8_rows(w_sub, s_vec, 0)
+        return (
+            w_sub.to(torch.float32) * s_vec.to(torch.float32).unsqueeze(1)
+        ).to(torch.bfloat16).contiguous()
     if kind.startswith("ct_w4g"):
         p4 = w4_packed_params(mod)
         if p4 is None:
@@ -924,10 +1205,7 @@ def rotate_weight(
     if isinstance(w, tuple):
         codes, scales = w
         if codes.dtype == torch.uint8:
-            w_bf16 = (
-                (codes.to(torch.float32) - 128.0)
-                * scales.to(torch.float32).unsqueeze(1)
-            ).to(torch.bfloat16)
+            w_bf16 = dequant_w8_rows(codes, scales, 0)
         else:
             w_bf16 = (
                 codes.to(torch.float32) * scales.to(torch.float32).unsqueeze(1)

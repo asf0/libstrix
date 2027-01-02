@@ -737,21 +737,23 @@ void qsa_union_attn_bf16(torch::Tensor& out, const torch::Tensor& q,
                          const std::optional<torch::Tensor>& k_scale,
                          const std::optional<torch::Tensor>& v_scale) {
   const auto ktype = key_cache.scalar_type();
-  const bool int8 = ktype == at::kChar;
+  const auto vtype = value_cache.scalar_type();
+  const bool k8v4 = (ktype == at::kChar && vtype == at::kByte);
+  const bool int8 = (ktype == at::kChar && vtype == at::kChar);
   const bool fp8 = ktype == at::kFloat8_e4m3fn || ktype == at::kFloat8_e4m3fnuz;
   TORCH_CHECK(q.scalar_type() == at::kBFloat16 && out.scalar_type() == at::kBFloat16 &&
-                  (int8 || fp8 || ktype == at::kBFloat16) &&
-                  value_cache.scalar_type() == ktype,
-              "qsa_union_attn_bf16: bf16 q and out, bf16, int8 or fp8 caches");
-  TORCH_CHECK(!(int8 || fp8) || compact_tokens > 0,
-              "an int8 or fp8 cache goes through the compact fp16 copy: pass its tokens");
+                  (k8v4 || (vtype == ktype && (int8 || fp8 || ktype == at::kBFloat16))),
+              "qsa_union_attn_bf16: bf16 q and out, bf16, int8, fp8, or k8v4 caches");
+  TORCH_CHECK(!(k8v4 || int8 || fp8) || compact_tokens > 0,
+              "a quantized cache goes through the compact fp16 copy: pass its tokens");
   TORCH_CHECK(indices.scalar_type() == at::kInt && block_table.scalar_type() == at::kInt,
               "int32 indices and block table");
   TORCH_CHECK(q.dim() == 3 && q.size(2) == 256 && q.stride(2) == 1 && out.stride(2) == 1,
               "q / out must be [rows, Hq, 256] with contiguous head_dim");
   TORCH_CHECK(key_cache.dim() == 4 && key_cache.size(3) == 256 &&
+                  value_cache.size(3) == (k8v4 ? 128 : 256) &&
                   key_cache.stride(3) == 1 && value_cache.stride(3) == 1,
-              "caches must be [blocks, block_size, Hkv, 256]");
+              "caches must be [blocks, block_size, Hkv, 256] (or 128 for k8v4 V)");
   const int64_t rows = q.size(0), hkv = key_cache.size(2);
   TORCH_CHECK(q.size(1) == 12 * hkv || q.size(1) == 8 * hkv, "GQA 12 or 8 only, got ",
               q.size(1), "/", hkv);

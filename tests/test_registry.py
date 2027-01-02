@@ -29,10 +29,15 @@ def test_every_registered_op_is_in_the_table():
     assert registered, "no m.def found in csrc/torch_ops.cpp"
     described = {k["name"] for k in strix.kernels()} | _PLUGIN_ONLY
     # _wmma_bf16_tile is a layout probe for tests/test_wmma_layout.py;
-    # raon_moe_ktile reports that the Raon expert ops take the ktile layout.
-    assert registered - described == {"_wmma_bf16_tile", "raon_moe_ktile"}, (
-        f"registered but not in the table: {registered - described}"
-    )
+    # raon_moe_ktile reports that the Raon expert ops take the ktile layout;
+    # npu_moe_* are internal NPU-MoE pointer helpers invoked by npu_moe.cpp.
+    assert registered - described == {
+        "_wmma_bf16_tile",
+        "raon_moe_ktile",
+        "npu_moe_bucket",
+        "npu_moe_pack_a_ptr",
+        "npu_moe_epilogue_act_ptr",
+    }, f"registered but not in the table: {registered - described}"
     assert described - registered == _PLUGIN_ONLY, (
         f"in the table but not registered: {described - registered - _PLUGIN_ONLY}"
     )
@@ -152,10 +157,10 @@ def test_inkling2_moe_wmma_tile_rows_match_the_launcher():
 
 def test_missing_geometry_is_reported():
     # 256 exists at GQA 2, 6 and 8, so head_dim alone is ambiguous and the
-    # other rows still report their constraint.
+    # other rows still report their constraint (10 bf16/int8 rows + 10 k8v4 rows).
     assert strix.select("attn_decode", head_dim=256) is None
     reasons = [r["reason"] for r in strix.explain("attn_decode", head_dim=256)]
-    assert reasons == [
+    one_tier = [
         "gqa not given",
         "head_dim=256, needs == 512",
         "gqa not given",
@@ -167,6 +172,7 @@ def test_missing_geometry_is_reported():
         "gqa not given",
         "head_dim=256, needs == 512",
     ]
+    assert reasons == one_tier + one_tier
 
 
 def test_unknown_op_explains_nothing():

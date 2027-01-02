@@ -114,10 +114,12 @@ def test_enabled_gating(monkeypatch):
     monkeypatch.delenv("STRIX_ENABLE", raising=False)
     monkeypatch.delenv("STRIX_DISABLE", raising=False)
 
-    # Opt-in only: stays off even when /dev/accel/accel0 is available.
+    # Auto-enabled when /dev/accel/accel0 is usable (GPU_UTIL <= 0.82 is
+    # additionally enforced in _open() via npu.util_blocks()).
     monkeypatch.setattr(strix_npu, "unavailable", lambda: None)
-    assert not flint_npu.enabled()
+    assert flint_npu.enabled()
 
+    # Off when the NPU is unavailable unless forced via STRIX_ENABLE=npu.
     monkeypatch.setattr(strix_npu, "unavailable", lambda: "no /dev/accel/accel0")
     assert not flint_npu.enabled()
 
@@ -128,7 +130,8 @@ def test_enabled_gating(monkeypatch):
     monkeypatch.setenv("STRIX_ENABLE", "dense_w8,npu")
     assert flint_npu.enabled()
 
-    # STRIX_DISABLE=npu or all always overrides STRIX_ENABLE=npu.
+    # STRIX_DISABLE=npu or all always overrides both auto-on and STRIX_ENABLE=npu.
+    monkeypatch.setattr(strix_npu, "unavailable", lambda: None)
     monkeypatch.setenv("STRIX_DISABLE", "npu")
     assert not flint_npu.enabled()
 

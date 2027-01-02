@@ -75,6 +75,37 @@ __global__ __launch_bounds__(256) void qsa_kv_i8_to_f16_kernel(
   v16[i] = __builtin_bit_cast(uint16_t, static_cast<_Float16>(vf));
 }
 
+// Asymmetric k8v4_per_token_head cache: int8 K [..., 256] with fp32 k_scale
+// [blocks, bs, Hkv], and packed uint4 V [..., 128] uint8 with fp16 v_scale
+// [blocks, bs, Hkv, 4, 2] ([..., 0] = scale, [..., 1] = zero).
+__global__ __launch_bounds__(kD) void qsa_kv_k8v4_to_f16_kernel(
+    uint16_t* __restrict__ k16, uint16_t* __restrict__ v16,
+    const int8_t* __restrict__ kc, const uint8_t* __restrict__ vc,
+    const float* __restrict__ ks, const uint32_t* __restrict__ vmeta,
+    const int32_t* __restrict__ bt, int width, int block_size,
+    int64_t sk_b, int64_t sk_s, int64_t sk_h, int64_t sv_b, int64_t sv_s,
+    int64_t sv_h, int64_t sks_b, int64_t sks_s, int64_t sks_h, int64_t svm_b,
+    int64_t svm_s, int64_t svm_h) {
+  const int token = int(blockIdx.x);
+  const int h = int(blockIdx.y);
+  const int d = int(threadIdx.x);
+  const int64_t page = bt[token / block_size];
+  const int slot = token % block_size;
+  const float kscale = ks[page * sks_b + int64_t(slot) * sks_s + h * sks_h];
+  const float kf =
+      float(kc[page * sk_b + int64_t(slot) * sk_s + h * sk_h + d]) * kscale;
+  const uint8_t vb = vc[page * sv_b + int64_t(slot) * sv_s + h * sv_h + (d >> 1)];
+  const uint32_t qv = (d & 1) ? ((vb >> 4) & 0xfu) : (vb & 0xfu);
+  const uint32_t sz =
+      vmeta[page * svm_b + int64_t(slot) * svm_s + h * svm_h + (d >> 6)];
+  const _Float16 sh = __builtin_bit_cast(_Float16, static_cast<uint16_t>(sz & 0xffffu));
+  const _Float16 zh = __builtin_bit_cast(_Float16, static_cast<uint16_t>(sz >> 16));
+  const _Float16 vh = static_cast<_Float16>(int(qv)) * sh + zh;
+  const int64_t dst = int64_t(token) * width + int64_t(h) * kD + d;
+  k16[dst] = __builtin_bit_cast(uint16_t, static_cast<_Float16>(kf));
+  v16[dst] = __builtin_bit_cast(uint16_t, vh);
+}
+
 // One e4m3 byte -> float, matching PyTorch's float8_e4m3fn (bias 7, NaN
 // 0x7f/0xff, +/-0 0x00/0x80) and float8_e4m3fnuz (bias 8, NaN 0x80, +0 0x00,
 // max +/-240) bit for bit.
@@ -136,29 +167,60 @@ void qsa_kv_to_f16(torch::Tensor& k16, torch::Tensor& v16,
                    const torch::Tensor& block_table, int64_t tokens,
                    const std::optional<torch::Tensor>& k_scale_opt,
                    const std::optional<torch::Tensor>& v_scale_opt) {
+  const auto ktype = key_cache.scalar_type();
+  const auto vtype = value_cache.scalar_type();
+  const bool k8v4 = (ktype == at::kChar && vtype == at::kByte);
+  const bool int8 = (ktype == at::kChar && vtype == at::kChar);
+  const bool fp8_fn = ktype == at::kFloat8_e4m3fn;
+  const bool fp8_fnuz = ktype == at::kFloat8_e4m3fnuz;
+  const bool fp8 = fp8_fn || fp8_fnuz;
   TORCH_CHECK(k16.scalar_type() == at::kHalf && v16.scalar_type() == at::kHalf,
               "k16 / v16 must be fp16");
   TORCH_CHECK(key_cache.dim() == 4 && value_cache.dim() == 4 &&
-                  key_cache.size(3) == kD && value_cache.size(3) == kD &&
+                  key_cache.size(3) == kD &&
+                  value_cache.size(3) == (k8v4 ? kD / 2 : kD) &&
                   key_cache.size(2) == value_cache.size(2) &&
                   key_cache.size(1) == value_cache.size(1) &&
                   key_cache.stride(3) == 1 && value_cache.stride(3) == 1,
-              "caches must be [blocks, block_size, kv_heads, 256]");
+              "caches must be [blocks, block_size, kv_heads, 256] (or 128 for k8v4 V)");
   const int hkv = int(key_cache.size(2));
   const int width = hkv * kD;
   TORCH_CHECK(k16.is_contiguous() && v16.is_contiguous() &&
                   k16.numel() >= tokens * width && v16.numel() >= tokens * width,
               "k16 / v16 must hold tokens * kv_heads * 256 elements");
-  const auto ktype = key_cache.scalar_type();
-  const bool int8 = ktype == at::kChar;
-  const bool fp8_fn = ktype == at::kFloat8_e4m3fn;
-  const bool fp8_fnuz = ktype == at::kFloat8_e4m3fnuz;
-  const bool fp8 = fp8_fn || fp8_fnuz;
-  TORCH_CHECK(value_cache.scalar_type() == ktype &&
-                  (int8 || fp8 || ktype == at::kBFloat16),
-              "caches must both be bf16, both int8, or both fp8 e4m3");
+  TORCH_CHECK(k8v4 || (vtype == ktype && (int8 || fp8 || ktype == at::kBFloat16)),
+              "caches must be bf16, int8, fp8 e4m3, or k8v4 (int8 K + uint8 V)");
   if (tokens == 0 || hkv == 0) return;
   auto stream = at::hip::getCurrentHIPStream();
+  if (k8v4) {
+    TORCH_CHECK(k_scale_opt.has_value() && v_scale_opt.has_value(),
+                "k8v4 caches need k_scale / v_scale");
+    const torch::Tensor& k_scale = *k_scale_opt;
+    const torch::Tensor& v_scale = *v_scale_opt;
+    TORCH_CHECK(k_scale.scalar_type() == at::kFloat && k_scale.dim() == 3 &&
+                    k_scale.size(2) == hkv,
+                "k8v4 k_scale must be fp32 [blocks, block_size, kv_heads]");
+    TORCH_CHECK(v_scale.scalar_type() == at::kHalf && v_scale.dim() == 5 &&
+                    v_scale.size(2) == hkv && v_scale.size(3) == kD / 64 &&
+                    v_scale.size(4) == 2 && v_scale.stride(4) == 1 &&
+                    v_scale.stride(3) == 2 && v_scale.stride(2) % 2 == 0 &&
+                    v_scale.stride(1) % 2 == 0 && v_scale.stride(0) % 2 == 0 &&
+                    reinterpret_cast<uintptr_t>(v_scale.data_ptr()) % 4 == 0,
+                "k8v4 v_scale must be fp16 [blocks, block_size, kv_heads, 4, 2] 4-byte aligned");
+    const dim3 k8v4_grid{static_cast<unsigned>(tokens), static_cast<unsigned>(hkv)};
+    qsa_kv_k8v4_to_f16_kernel<<<k8v4_grid, kD, 0, stream>>>(
+        reinterpret_cast<uint16_t*>(k16.data_ptr()),
+        reinterpret_cast<uint16_t*>(v16.data_ptr()),
+        key_cache.data_ptr<int8_t>(), value_cache.data_ptr<uint8_t>(),
+        k_scale.data_ptr<float>(),
+        reinterpret_cast<const uint32_t*>(v_scale.data_ptr()),
+        block_table.data_ptr<int32_t>(), width, int(key_cache.size(1)),
+        key_cache.stride(0), key_cache.stride(1), key_cache.stride(2),
+        value_cache.stride(0), value_cache.stride(1), value_cache.stride(2),
+        k_scale.stride(0), k_scale.stride(1), k_scale.stride(2),
+        v_scale.stride(0) / 2, v_scale.stride(1) / 2, v_scale.stride(2) / 2);
+    return;
+  }
   if (fp8) {
     struct ScaleView {
       const float* ptr = nullptr;

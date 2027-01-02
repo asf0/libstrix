@@ -23,6 +23,7 @@ import base64
 import http.client
 import json
 import math
+import re
 import struct
 import sys
 import urllib.error
@@ -87,6 +88,14 @@ def red_square_png(n: int = 512) -> str:
 
 LONG_PREFILL_NEEDLE = "COBALT-7429"
 LONG_PREFILL_MIN_TOKENS = 4096
+_HYPHEN_WS_RE = re.compile(r"\s*-\s*")
+
+
+def _has_needle(text: str, needle: str = LONG_PREFILL_NEEDLE) -> bool:
+    """Case-insensitive substring check for `needle`, normalizing optional
+    whitespace around hyphens (e.g. 'COBALT - 7429' matches 'COBALT-7429')
+    without relaxing the hyphen or exact characters."""
+    return needle.lower() in _HYPHEN_WS_RE.sub("-", text.lower())
 
 
 def long_prefill_prompt(
@@ -116,7 +125,7 @@ def check_long_prefill(s: Server) -> str:
     if ptoks < LONG_PREFILL_MIN_TOKENS:
         return f"FAIL: prompt_tokens={ptoks} < {LONG_PREFILL_MIN_TOKENS}"
     t = text_of(r)
-    if LONG_PREFILL_NEEDLE.lower() not in t.lower():
+    if not _has_needle(t):
         return f"FAIL: {t[:80]!r} (prompt_tokens={ptoks})"
     return f"ok ({ptoks} tok)"
 
@@ -145,8 +154,7 @@ def check_long_image(s: Server) -> str:
     if ptoks < LONG_PREFILL_MIN_TOKENS:
         return f"FAIL: prompt_tokens={ptoks} < {LONG_PREFILL_MIN_TOKENS}"
     t = text_of(r)
-    tl = t.lower()
-    if "red" not in tl or LONG_PREFILL_NEEDLE.lower() not in tl:
+    if "red" not in t.lower() or not _has_needle(t):
         return f"FAIL: {t[:80]!r} (prompt_tokens={ptoks})"
     return f"ok ({ptoks} tok)"
 

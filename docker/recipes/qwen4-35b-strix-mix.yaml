@@ -13,6 +13,8 @@ services:
     environment:
       MTP: ${MTP:-3}
       MTP_SCHEDULE: ${MTP_SCHEDULE:-[[1,4,3],[5,8,2]]}
+      STRIX_DRAFT_HEAD_QUANT: ${STRIX_DRAFT_HEAD_QUANT:-w2rescore}
+      STRIX_DRAFT_MOE_QUANT: ${STRIX_DRAFT_MOE_QUANT:-w4}
       # Per-channel int8 MoE layers (L22, L23, L26) run W8A16 decode without
       # dynamic activation quantization.
       STRIX_MOE_INT8_W8A16: ${STRIX_MOE_INT8_W8A16:-1}
@@ -25,7 +27,7 @@ services:
       - --trust-remote-code
       - --mm-encoder-attn-backend=TRITON_ATTN
       - '--engram-config={"disk_offload": false, "cpu_offload": false}'
-      - --kv-cache-dtype=${KV_CACHE_DTYPE:-fp8}
+      - --kv-cache-dtype=${KV_CACHE_DTYPE:-int8_per_token_head}
       - --gpu-memory-utilization=${GPU_UTIL:-0.80}
       - --max-model-len=${MAX_MODEL_LEN:-131072}
       - --max-num-batched-tokens=${MAX_BATCHED_TOKENS:-16384}

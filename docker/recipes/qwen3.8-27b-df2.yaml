@@ -21,7 +21,7 @@ services:
       HF_REPO: Qwen/Qwen3.8-27B
     command:
       - /models/Qwen3.8-27B
-      - '--speculative-config={"method": "dflash", "model": "/models/Qwen3.8-27B-DFlash2", "num_speculative_tokens": ${SPEC_TOKENS:-7}}'
+      - '--speculative-config={"method": "dflash", "model": "/models/Qwen3.8-27B-DFlash2", "num_speculative_tokens": ${SPEC_TOKENS:-7}, "enable_adaptive_verification": true}'
       - --mm-encoder-attn-backend=TRITON_ATTN
       - --attention-backend=TRITON_ATTN
       - --kv-cache-dtype=${KV_CACHE_DTYPE:-int8_per_token_head}

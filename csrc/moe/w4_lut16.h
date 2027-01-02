@@ -19,4 +19,35 @@ inline constexpr float kLut16F32[16] = {
      0.453125f,     0.58984375f,     0.7578125f,    1.0f,
 };
 
+#if defined(__HIPCC__) || defined(__CUDA_ARCH__)
+// Register-only v_perm_b32 decode of 8 offset-binary LUT16 nibbles (4 bytes,
+// low nibble = even k, high nibble = odd k) into 4 packed bf16x2 words.
+// Exact bit-for-bit match to kLut16Bf16[0..15] with zero memory loads:
+//   q >= 8 -> positive, mag_idx = q & 7
+//   q <  8 -> negative, mag_idx = (~q) & 7 = (q ^ 7) & 7, sign bit 0x8000
+__device__ __forceinline__ void decode_lut16_offset_x8(
+    uint32_t word, uint32_t& w0, uint32_t& w1, uint32_t& w2, uint32_t& w3) {
+  constexpr uint32_t kHiLo = 0x3E3E3E3Du, kHiHi = 0x3F3F3F3Eu;
+  constexpr uint32_t kLoLo = 0xAC6D0832u, kLoHi = 0x804217E8u;
+  const uint32_t inv = ~word;
+  const uint32_t s_e = inv & 0x08080808u;
+  const uint32_t sel_e = (word ^ (s_e - (s_e >> 3))) & 0x07070707u;
+  const uint32_t hi_e = __builtin_amdgcn_perm(kHiHi, kHiLo, sel_e) | (s_e << 4);
+  const uint32_t lo_e = __builtin_amdgcn_perm(kLoHi, kLoLo, sel_e);
+  const uint32_t s_o = inv & 0x80808080u;
+  const uint32_t s_o4 = s_o >> 4;
+  const uint32_t sel_o = ((word >> 4) ^ (s_o4 - (s_o4 >> 3))) & 0x07070707u;
+  const uint32_t hi_o = __builtin_amdgcn_perm(kHiHi, kHiLo, sel_o) | s_o;
+  const uint32_t lo_o = __builtin_amdgcn_perm(kLoHi, kLoLo, sel_o);
+  const uint32_t e02 = __builtin_amdgcn_perm(hi_e, lo_e, 0x05010400u);
+  const uint32_t e46 = __builtin_amdgcn_perm(hi_e, lo_e, 0x07030602u);
+  const uint32_t o13 = __builtin_amdgcn_perm(hi_o, lo_o, 0x05010400u);
+  const uint32_t o57 = __builtin_amdgcn_perm(hi_o, lo_o, 0x07030602u);
+  w0 = __builtin_amdgcn_perm(o13, e02, 0x05040100u);
+  w1 = __builtin_amdgcn_perm(o13, e02, 0x07060302u);
+  w2 = __builtin_amdgcn_perm(o57, e46, 0x05040100u);
+  w3 = __builtin_amdgcn_perm(o57, e46, 0x07060302u);
+}
+#endif
+
 }  // namespace strix

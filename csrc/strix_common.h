@@ -67,6 +67,14 @@ __device__ __forceinline__ float group_max(float x) {
   return x;
 }
 
+// Min over aligned groups of `Width` lanes (a power of two <= 32).
+template <int Width = kWave>
+__device__ __forceinline__ float group_min(float x) {
+#pragma unroll
+  for (int s = Width / 2; s >= 1; s >>= 1) x = fminf(x, xor_shuffle_f32(x, s));
+  return x;
+}
+
 // Workgroup barrier for LDS hand-offs. In WGP mode a workgroup's waves span
 // both CUs, whose LDS queues are not ordered, and the compiler may drop the
 // s_waitcnt it places before __syncthreads()'s s_barrier
@@ -207,6 +215,35 @@ __device__ __forceinline__ void q8x8_to_f16(uint32_t a, uint32_t b, uint32_t (&o
     o[2 * i] = __builtin_bit_cast(uint32_t, __builtin_bit_cast(h2, p0) - bias);
     o[2 * i + 1] = __builtin_bit_cast(uint32_t, __builtin_bit_cast(h2, p1) - bias);
   }
+}
+
+// 8 unsigned uint4 nibbles (one packed word, byte b = d_{2b} | (d_{2b+1} << 4))
+// + packed fp16 (scale in low 16 bits, zero in high 16 bits) -> 8 dequantized
+// fp16 values (q * scale + zero) in 4 packed uint32_t words:
+// o[0]=(d0,d1), o[1]=(d2,d3), o[2]=(d4,d5), o[3]=(d6,d7).
+// Each nibble u in 0..15 maps to exact fp16(1024 + u) - 1024, then packed
+// fp16 FMA applies (scale, zero) in registers with zero LDS/LUT traffic.
+__device__ __forceinline__ void q4x8_to_f16_dequant(uint32_t w, uint32_t sz_f16x2,
+                                                    uint32_t (&o)[4]) {
+  typedef _Float16 h2 __attribute__((ext_vector_type(2)));
+  const h2 bias = {static_cast<_Float16>(1024.f), static_cast<_Float16>(1024.f)};
+  const h2 sz = __builtin_bit_cast(h2, sz_f16x2);
+  const h2 sc = {sz.x, sz.x};
+  const h2 zp = {sz.y, sz.y};
+  const uint32_t lo = w & 0x0f0f0f0fu;
+  const uint32_t hi = (w >> 4) & 0x0f0f0f0fu;
+  const uint32_t p0 = __builtin_amdgcn_perm(hi, lo, 0x0c040c00u) | 0x64006400u;
+  const uint32_t p1 = __builtin_amdgcn_perm(hi, lo, 0x0c050c01u) | 0x64006400u;
+  const uint32_t p2 = __builtin_amdgcn_perm(hi, lo, 0x0c060c02u) | 0x64006400u;
+  const uint32_t p3 = __builtin_amdgcn_perm(hi, lo, 0x0c070c03u) | 0x64006400u;
+  const h2 q0 = __builtin_bit_cast(h2, p0) - bias;
+  const h2 q1 = __builtin_bit_cast(h2, p1) - bias;
+  const h2 q2 = __builtin_bit_cast(h2, p2) - bias;
+  const h2 q3 = __builtin_bit_cast(h2, p3) - bias;
+  o[0] = __builtin_bit_cast(uint32_t, q0 * sc + zp);
+  o[1] = __builtin_bit_cast(uint32_t, q1 * sc + zp);
+  o[2] = __builtin_bit_cast(uint32_t, q2 * sc + zp);
+  o[3] = __builtin_bit_cast(uint32_t, q3 * sc + zp);
 }
 
 // fp32 -> fp16 bits in the low half of the word (round to nearest even).

@@ -37,6 +37,15 @@ Modes (unset or empty = off; STRIX_DISABLE=lm_head_w8 also turns it off):
   the copy. STRIX_LM_HEAD_W4_MISS=1 (diagnostics, one extra bf16 head pass a
   step) counts the rows whose bf16 argmax is outside the int4 top-K, and
   logs the rate every 256 head calls and at exit.
+- `w4w8rescore` (also opt-in via `STRIX_LM_HEAD_W8=w4rescore` +
+  `STRIX_LM_HEAD_FREE_BF16=1`): int4 shortlist (`w4a16_skinny_gemm` /
+  `w4a16_stream_gemm`) with the top STRIX_LM_HEAD_RESCORE_K rows rescored
+  from a group-128 int8 copy (`w8a16`), freeing the bf16 `lm_head.weight`
+  strictly when untied (`lm_head.weight` does not share storage with
+  `embed_tokens.weight` and `tie_word_embeddings` is False; saves ~0.6–1.3 GiB
+  on 248k–262k vocab models). Tied heads automatically fall back to exact
+  `w4rescore` without allocating a redundant int8 copy. Rows above `max_rows`
+  run `lm_head_w8` directly (no bf16 weight needed).
 - `w2rescore`: `rescore` on an asymmetric int2 copy (group 64,
   strix::w2a16_skinny_gemm, built by draft_head.pack_w2). Keeps bf16.
 
@@ -68,10 +77,12 @@ MODES = {
     "replace64": (64, False),
     "rescore": (128, True),
     "w4rescore": (128, True),
+    "w4w8rescore": (128, False),
     "w2rescore": (64, True),
 }
 # Modes on the int4 / int2 copies.
-W4_MODES = frozenset({"w4rescore"})
+W4_MODES = frozenset({"w4rescore", "w4w8rescore"})
+W4W8_MODES = frozenset({"w4w8rescore"})
 W2_MODES = frozenset({"w2rescore"})
 W4_MAX_ROWS = strix._C.LM_HEAD_W4_MAX_ROWS
 # STRIX_LM_HEAD_W4_MISS: head calls between two log lines.
@@ -93,12 +104,61 @@ def _w4_max_rows(k_dim: int) -> int:
     return _W4_MAX_ROWS_WIDE if k_dim >= 4096 else _W4_MAX_ROWS_NARROW
 
 
+def free_bf16_opt_in() -> bool:
+    """Opt-in STRIX_LM_HEAD_FREE_BF16=1: upgrades `w4rescore` to `w4w8rescore`
+    (int8 top-K rescore + freeing untied bf16 `lm_head.weight`)."""
+    return os.environ.get("STRIX_LM_HEAD_FREE_BF16", "").strip().lower() in (
+        "1",
+        "true",
+        "on",
+        "yes",
+    )
+
+
 def mode() -> str | None:
     """The STRIX_LM_HEAD_W8 mode, or None when off or unknown."""
     m = os.environ.get("STRIX_LM_HEAD_W8", "").strip().lower()
     if not m or m in ("0", "off", "none"):
         return None
+    if m == "w4rescore" and free_bf16_opt_in():
+        return "w4w8rescore"
     return m if m in MODES else None
+
+
+def is_tied_lm_head(
+    layer: torch.nn.Module, embed_tokens: torch.nn.Module | None = None
+) -> bool:
+    """True when `layer.weight` shares storage with `embed_tokens.weight` (or,
+    when `embed_tokens` is not supplied, vLLM's active `hf_config` reports
+    `tie_word_embeddings=True`). Conservative: returns True whenever tied."""
+    w = getattr(layer, "weight", None)
+    if embed_tokens is not None:
+        ew = getattr(embed_tokens, "weight", None)
+        if isinstance(w, torch.Tensor) and isinstance(ew, torch.Tensor):
+            if w.data_ptr() == ew.data_ptr():
+                return True
+            try:
+                if w.untyped_storage().data_ptr() == ew.untyped_storage().data_ptr():
+                    return True
+            except RuntimeError:
+                pass
+        return False
+    try:
+        from vllm.config import get_current_vllm_config_or_none
+
+        cfg = get_current_vllm_config_or_none()
+        hf_cfg = getattr(getattr(cfg, "model_config", None), "hf_config", None)
+        if hf_cfg is not None:
+            if bool(getattr(hf_cfg, "tie_word_embeddings", False)):
+                return True
+            text_cfg = getattr(hf_cfg, "text_config", None)
+            if text_cfg is not None and bool(
+                getattr(text_cfg, "tie_word_embeddings", False)
+            ):
+                return True
+    except ImportError:
+        pass
+    return False
 
 
 def rescore_k() -> int:
@@ -142,7 +202,7 @@ def w4_miss_on() -> bool:
 def replaced(layer: torch.nn.Module) -> bool:
     """Whether `layer` is a converted head whose bf16 weight was dropped."""
     st = getattr(layer, "_strix_lm_w8", None)
-    return st is not None and st[5] == 0 and layer.weight.dtype == torch.uint8
+    return st is not None and layer.weight.dtype == torch.uint8
 
 
 # The ops under their Python names (tests and bench import these):
@@ -246,13 +306,138 @@ def _replace_weight(layer: torch.nn.Module, w_q: torch.Tensor) -> None:
     layer.register_parameter("weight", torch.nn.Parameter(w_q, requires_grad=False))
 
 
+def rescore_apply_w8(
+    logits: torch.Tensor,
+    top: torch.Tensor,
+    w_q8: torch.Tensor,
+    w_s8: torch.Tensor,
+    x_2d: torch.Tensor,
+    bias: torch.Tensor | None,
+    group: int,
+) -> torch.Tensor:
+    """Deterministic CUDA-graph-safe top-K rescore gathering only the `M * K`
+    selected rows from excess-128 uint8 `w_q8` [N, H] + `w_s8` [N, H // group].
+
+    Dequantizes only the gathered `[M, K, H]` rows in fp32, computes the exact
+    fixed-order fp32 dot product with `x_2d`, adds optional bias, rounds once
+    to `logits.dtype`, caps all non-top entries at `exact.amin(-1, keepdim=True)`,
+    and scatters `exact` back. Zero host syncs, fixed shapes."""
+    m, k = int(top.size(0)), int(top.size(1))
+    h = int(x_2d.size(1))
+    if m == 0 or k == 0:
+        return logits.clone()
+    g = h // group
+    flat_top = top.reshape(-1)
+    q_rows = w_q8.index_select(0, flat_top).view(m, k, g, group)
+    s_rows = w_s8.index_select(0, flat_top).view(m, k, g, 1)
+    w_rows = ((q_rows.to(torch.float32) - 128.0) * s_rows.to(torch.float32)).view(m, k, h)
+    exact = (w_rows * x_2d.to(torch.float32).unsqueeze(1)).sum(-1)
+    if bias is not None:
+        exact = exact + bias.to(torch.float32)[top]
+    exact = exact.to(logits.dtype)
+    out = torch.minimum(logits, exact.amin(-1, keepdim=True))
+    out.scatter_(1, top, exact)
+    return out
+
+
+def w4w8_rescore_with_top(
+    x_2d: torch.Tensor,
+    w_q4: torch.Tensor,
+    w_s4: torch.Tensor,
+    w_q8: torch.Tensor,
+    w_s8: torch.Tensor,
+    bias: torch.Tensor | None,
+    group4: int,
+    group8: int,
+    k: int,
+    out_fp32: bool,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Int4 shortlist logits with deterministic top-K rescore from an int8 copy."""
+    m, n = int(x_2d.size(0)), int(w_q8.size(0))
+    k = min(int(k), n)
+    if m == 0:
+        dt = torch.float32 if out_fp32 else x_2d.dtype
+        return (
+            torch.empty((0, n), dtype=dt, device=x_2d.device),
+            torch.empty((0, k), dtype=torch.int64, device=x_2d.device),
+        )
+    logits = w4_logits(x_2d, w_q4, w_s4, bias, group4, n)
+    if out_fp32:
+        logits = logits.to(torch.float32)
+    chunk_rows = int(getattr(strix._C, "LM_HEAD_W8_RESCORE_ROWS", 64))
+    if m <= chunk_rows:
+        top = select_top(logits, k)
+        return rescore_apply_w8(logits, top, w_q8, w_s8, x_2d, bias, group8), top
+    out = torch.empty_like(logits)
+    top_all = torch.empty((m, k), dtype=torch.int64, device=x_2d.device)
+    for r0 in range(0, m, chunk_rows):
+        r1 = min(r0 + chunk_rows, m)
+        l_sl = logits[r0:r1]
+        t_sl = select_top(l_sl, k)
+        out[r0:r1] = rescore_apply_w8(l_sl, t_sl, w_q8, w_s8, x_2d[r0:r1], bias, group8)
+        top_all[r0:r1] = t_sl
+    return out, top_all
+
+
+@torch.no_grad()
+def check_w4w8(
+    weight: torch.Tensor,
+    w_q4: torch.Tensor,
+    w_s4: torch.Tensor,
+    w_q8: torch.Tensor,
+    w_s8: torch.Tensor,
+    w_s32: torch.Tensor,
+    cu_count: int,
+    group: int,
+    k: int,
+) -> str | None:
+    """Validate int4 shortlist + int8 top-K rescore and int8 fallback against bf16."""
+    why_w8 = check(weight, w_q8, w_s8, w_s32, cu_count, group, 0)
+    if why_w8 is not None:
+        return why_w8
+    from strix_vllm import draft_head as dh
+
+    g = torch.Generator(device=weight.device).manual_seed(0)
+    x = torch.randn(16, weight.size(1), device=weight.device, dtype=weight.dtype, generator=g)
+    try:
+        got = torch.ops.strix.w4a16_skinny_gemm(x[:1], w_q4, w_s4, None, group, -1)
+        got = got.float()[0, : weight.size(0)]
+        out, _ = w4w8_rescore_with_top(x, w_q4, w_s4, w_q8, w_s8, None, group, group, k, False)
+    except RuntimeError as e:
+        return f"kernel refused it ({e})"
+    want = torch.empty(weight.size(0), device=weight.device)
+    for r0 in range(0, weight.size(0), dh._CHUNK_ROWS):
+        q, s = dh.quantize_w4(weight[r0 : r0 + dh._CHUNK_ROWS], group)
+        want[r0 : r0 + q.size(0)] = dh.dequantize_w4(q, s, group) @ x[0].float()
+    err = float((got - want).norm() / want.norm().clamp_min(1e-6))
+    if not err < dh._MAX_ERR_W4:
+        return f"relative error {err:.4f} (int4, 1 row)"
+    ref = torch.nn.functional.linear(x, weight).float()
+    top = ref.amax(-1)
+    picked = ref.gather(1, out.argmax(-1, keepdim=True)).squeeze(1)
+    # INT8 group-128 rescore has ~0.5% relative tolerance (2^-6) on near-ties.
+    if bool(((top - picked) > top.abs() * 2**-6 + 1e-4).any()):
+        return "w4w8 rescored argmax differs from bf16"
+    return None
+
+
 @torch.no_grad()
 def convert(
-    layer: torch.nn.Module, mode_name: str, cu_count: int, k: int = DEFAULT_RESCORE_K
+    layer: torch.nn.Module,
+    mode_name: str,
+    cu_count: int,
+    k: int = DEFAULT_RESCORE_K,
+    *,
+    embed_tokens: torch.nn.Module | None = None,
 ) -> tuple[int, int] | str:
     """Convert `layer` (a module with a bf16/fp16 [N, K] `weight`) in place.
     Returns (bytes added, bytes freed) as measured by the caching allocator,
     or why it was left alone."""
+    if mode_name in W4W8_MODES and is_tied_lm_head(layer, embed_tokens):
+        # Tied head shares storage with embed_tokens: freeing lm_head.weight
+        # would free 0 bytes while wasting memory on an int8 copy. Fall back
+        # cleanly to exact w4rescore using the already-resident tied bf16 weight.
+        mode_name = "w4rescore"
     group, keep = MODES[mode_name]
     w = getattr(layer, "weight", None)
     if (
@@ -283,6 +468,37 @@ def convert(
             w_q, w_sm, w.dtype, group, cu_count, k, "w2", stats, [0], max_rows
         )
         return added, 0
+    if mode_name in W4W8_MODES:
+        from strix_vllm import draft_head as dh
+
+        w_q4, w_s4 = dh.pack_w4(w.data, group)
+        w_q8, w_s8, w_s32 = quantize(w.data, group)
+        added = torch.cuda.memory_allocated(w.device) - before
+        why = check_w4w8(w.data, w_q4, w_s4, w_q8, w_s8, w_s32, cu_count, group, k)
+        if why is not None:
+            return why
+        max_rows = _w4_max_rows(w.size(1))
+        bf16_bytes = w.numel() * w.element_size()
+        del w
+        mid = torch.cuda.memory_allocated(w_q8.device)
+        _replace_weight(layer, w_q8)
+        freed = mid - torch.cuda.memory_allocated(w_q8.device)
+        if freed < bf16_bytes:
+            gc.collect()
+            freed = mid - torch.cuda.memory_allocated(w_q8.device)
+        layer._strix_lm_w8 = (
+            w_q4,
+            w_s4,
+            (w_q8, w_s8, w_s32),
+            group,
+            cu_count,
+            k,
+            "w4w8",
+            None,
+            [0],
+            max_rows,
+        )
+        return added, freed
     if mode_name in W4_MODES:
         from strix_vllm import draft_head as dh
 
@@ -355,6 +571,17 @@ def forward(
             )
             if stats is not None:
                 _log_miss(st, k)
+    elif len(st) > 6 and st[6] == "w4w8":
+        w_q8, w_s8, w_s32_8 = w_s32
+        max_rows = st[9]
+        if max_rows > 0 and x_2d.size(0) > max_rows:
+            out = head_logits(x_2d, w_q8, w_s8, w_s32_8, bias, cu, group)
+        elif skip_rescore:
+            out = w4_logits(x_2d, w_q, w_s, bias, group, w_q8.size(0))
+        else:
+            out, _ = w4w8_rescore_with_top(
+                x_2d, w_q, w_s, w_q8, w_s8, bias, group, group, k, out_fp32
+            )
     elif len(st) > 6 and st[6] == "w4":
         stats = st[7]
         max_rows = st[9]
@@ -443,21 +670,41 @@ def register() -> None:
 
     def convert_logged(layer: torch.nn.Module) -> None:
         res = convert(layer, name, num_compute_units(), k)
-        bits = "int2" if name in W2_MODES else ("int4" if name in W4_MODES else "int8")
+        st_after = getattr(layer, "_strix_lm_w8", None)
+        eff_name = (
+            "w4rescore"
+            if name in W4W8_MODES and st_after is not None and len(st_after) > 6 and st_after[6] == "w4"
+            else name
+        )
+        bits = "int2" if eff_name in W2_MODES else ("int4" if eff_name in W4_MODES else "int8")
         if isinstance(res, str):
             logger.warning("libstrix: lm_head %s %s not applied: %s", bits, name, res)
             return
         added, freed = res
-        extra = f", top {k} rescored from bf16" if MODES[name][1] else ""
-        s_lbl = "scales/mins" if name in W2_MODES else "scales"
+        if eff_name in W4W8_MODES:
+            extra = f", top {k} rescored from int8"
+        elif MODES[eff_name][1]:
+            extra = f", top {k} rescored from bf16"
+        else:
+            extra = ""
+        s_lbl = "scales/mins" if eff_name in W2_MODES else ("int8 + scales" if eff_name in W4W8_MODES else "scales")
+        if replaced(layer) and freed <= 0:
+            # vLLM's device_loading_context loop still holds a reference to the
+            # old bf16 Parameter until it exits right after convert() returns.
+            freed_mb = (layer.weight.numel() * 2) / 1e6
+            freed_lbl = "bf16 released"
+        else:
+            freed_mb = freed / 1e6
+            freed_lbl = "bf16 freed"
         logger.info(
-            "libstrix: lm_head %s %s (%.0f MB %s + %s, %.0f MB bf16 freed%s)",
+            "libstrix: lm_head %s %s (%.0f MB %s + %s, %.0f MB %s%s)",
             bits,
-            name,
+            eff_name,
             added / 1e6,
             bits,
             s_lbl,
-            freed / 1e6,
+            freed_mb,
+            freed_lbl,
             extra,
         )
         if (name in W4_MODES or name in W2_MODES) and w4_miss_on():

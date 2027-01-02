@@ -101,24 +101,28 @@ struct Plan {
 __device__ __forceinline__ Plan make_plan(const CommitParams& p, int b) {
   Plan pl;
   pl.source = p.state_indices[b * p.s_si];
-  const int64_t req = p.request_indices ? int64_t(p.request_indices[b * p.s_req]) : int64_t(b);
-  const int num_accepted = p.num_accepted[req * p.s_acc];
-  const int query_len = p.query_start_loc[(b + 1) * p.s_qsl] - p.query_start_loc[b * p.s_qsl];
-  int commit_len = min(max(num_accepted, 0), query_len);
-  commit_len = min(commit_len, p.spec_query_len);
+  const int bos = p.query_start_loc[b * p.s_qsl];
+  const int eos = p.query_start_loc[(b + 1) * p.s_qsl];
+  const int query_len = max(eos - bos, 0);
+  int commit_len = 0;
   int64_t final_idx = pl.source, boundary_idx = p.null_block;
   int boundary_len = 0;
-  if (p.block_table) {
-    const int mbs = p.mamba_block_size;
-    const int computed = p.num_computed[req * p.s_nc];
-    const int final_computed = computed + commit_len;
-    const int final_col = min(max(final_computed - 1, 0) / mbs, p.bt_width - 1);
-    const int* row = p.block_table + req * p.s_bt_row;
-    final_idx = row[final_col * p.s_bt_col];
-    const int next_boundary = (computed / mbs + 1) * mbs;
-    boundary_len = next_boundary - computed;
-    if (final_computed >= next_boundary)
-      boundary_idx = row[int64_t(next_boundary / mbs - 1) * p.s_bt_col];
+  if (pl.source > p.null_block && query_len > 0) {
+    const int64_t req = p.request_indices ? int64_t(p.request_indices[b * p.s_req]) : int64_t(b);
+    const int num_accepted = p.num_accepted[req * p.s_acc];
+    commit_len = min(min(max(num_accepted, 0), query_len), p.spec_query_len);
+    if (p.block_table && commit_len > 0) {
+      const int mbs = p.mamba_block_size;
+      const int computed = p.num_computed[req * p.s_nc];
+      const int final_computed = computed + commit_len;
+      const int final_col = min(max(final_computed - 1, 0) / mbs, p.bt_width - 1);
+      const int* row = p.block_table + req * p.s_bt_row;
+      final_idx = row[final_col * p.s_bt_col];
+      const int next_boundary = (computed / mbs + 1) * mbs;
+      boundary_len = next_boundary - computed;
+      if (final_computed >= next_boundary)
+        boundary_idx = row[int64_t(next_boundary / mbs - 1) * p.s_bt_col];
+    }
   }
   const bool valid = pl.source > p.null_block && commit_len > 0;
   pl.commit_len = valid ? commit_len : 0;
@@ -318,7 +322,7 @@ void gdn_recoverssm_commit(
                   (conv.element_size() == 2 || conv.element_size() == 4),
               "gdn_recoverssm_commit: conv state [blocks, dim, len], 2- or 4-byte, history <= 8");
   TORCH_CHECK(rows == 32 || rows == 64, "gdn_recoverssm_commit: rows must be 32 or 64");
-  TORCH_CHECK(query_start_loc.size(0) == batch + 1 && commit_lens.size(0) >= batch &&
+  TORCH_CHECK(query_start_loc.size(0) >= batch + 1 && commit_lens.size(0) >= batch &&
                   final_indices.size(0) >= batch && boundary_indices.size(0) >= batch &&
                   boundary_lens.size(0) >= batch,
               "gdn_recoverssm_commit: plan buffers or query_start_loc too short");

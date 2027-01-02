@@ -70,19 +70,19 @@ def test_recipe_base_env_and_ignored_flags():
 
 
 def test_recipe_tokenizer_and_engram_config():
-    # Qwen4-35B-A3B: its own tokenizer (remote code), fp8 KV, the checkpoint's MTP
-    # head (MTP defaults to 2); the bf16 n-gram table on disk, the FP8 one in
-    # GPU memory.
+    # Qwen4-35B-A3B: its own tokenizer (remote code), int8_per_token_head KV,
+    # the checkpoint's MTP head (MTP defaults to 3); the bf16 n-gram table on
+    # disk, the FP8 one in GPU memory.
     kwargs, _ = util.recipe_llm_kwargs("qwen4-35b", {})
     assert kwargs["engram_config"] == {"disk_offload": True}
-    assert kwargs["speculative_config"] == {"method": "mtp", "num_speculative_tokens": 2}
+    assert kwargs["speculative_config"] == {"method": "mtp", "num_speculative_tokens": 3}
     kwargs, _ = util.recipe_llm_kwargs("qwen4-35b-fp8", {})
     assert kwargs["model"] == "/models/Qwen4-35B-A3B-FP8"
     assert "tokenizer" not in kwargs
     assert kwargs["trust_remote_code"] is True
     assert kwargs["engram_config"] == {"disk_offload": False, "cpu_offload": False}
-    assert kwargs["kv_cache_dtype"] == "fp8"
-    assert kwargs["speculative_config"] == {"method": "mtp", "num_speculative_tokens": 2}
+    assert kwargs["kv_cache_dtype"] == "int8_per_token_head"
+    assert kwargs["speculative_config"] == {"method": "mtp", "num_speculative_tokens": 3}
     kwargs, _ = util.recipe_llm_kwargs("qwen4-35b-fp8:MTP=0", {})
     assert "speculative_config" not in kwargs
     ignored = util.recipe_ignored_flags("qwen4-35b-fp8")
@@ -151,7 +151,7 @@ def test_recipe_new_flags_and_replayssm(tmp_path):
     assert "use_replayssm" not in kwargs_nospec
 
     kwargs_fn, _ = util.recipe_llm_kwargs("flashnext-gsq-df2", {})
-    assert kwargs_fn["kv_cache_memory_bytes"] == 9234179686
+    assert kwargs_fn["kv_cache_memory_bytes"] == 12884901888
     assert "use_replayssm" not in kwargs_fn
 
     r = tmp_path / "r.yaml"

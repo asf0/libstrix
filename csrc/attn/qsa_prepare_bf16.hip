@@ -41,6 +41,8 @@ enum CacheFmt : int {
   kBf16 = 0,
   kFp8Fn = 1,
   kFp8Fnuz = 2,
+  kInt8Pth = 3,
+  kK8V4Pth = 4,
 };
 
 struct IntPtr {
@@ -231,6 +233,107 @@ __device__ __forceinline__ void store_fp8_vec(uint8_t* __restrict__ p,
         pack_fp8x4<FNUZ>(q[4], q[5], q[6], q[7]),
         pack_fp8x4<FNUZ>(q[8], q[9], q[10], q[11]),
         pack_fp8x4<FNUZ>(q[12], q[13], q[14], q[15]));
+  }
+}
+
+// Per-(token, head) symmetric int8 quantization matching kv_cache_write_i8 and
+// vLLM's Triton _reshape_cache_per_token_head bit for bit. Writes kVec bytes
+// per lane (4-byte stores for kVec >= 4, 2-byte store for kVec == 2 so packed
+// V at offset MainD + 4 stays aligned) and the fp32 scale on lane 0.
+template <int kVec>
+__device__ __forceinline__ void store_int8_pth_half(
+    int8_t* __restrict__ dst, float* __restrict__ scale_dst,
+    const float (&vals)[kVec], bool round_bf16, int lane) {
+  float x[kVec];
+  float amax = 0.0f;
+#pragma unroll
+  for (int i = 0; i < kVec; ++i) {
+    x[i] = round_bf16 ? bf16_round_f32(vals[i]) : vals[i];
+    amax = fmaxf(amax, fabsf(x[i]));
+  }
+  amax = group_max<kWave>(amax);
+  const float scale = fmaxf(__fdiv_rn(amax, 127.0f), 1e-6f);
+  const float inv = __fdiv_rn(1.0f, scale);
+  uint32_t w[(kVec + 3) / 4] = {};
+#pragma unroll
+  for (int i = 0; i < kVec; ++i) {
+    const float prod = inv * x[i];
+    const float q = fmaf(inv, x[i], prod >= 0.0f ? 0.5f : -0.5f);
+    const float c = __builtin_amdgcn_fmed3f(q, -128.0f, 127.0f);
+    w[i / 4] |= (static_cast<uint32_t>(static_cast<int>(c)) & 0xffu)
+                << (8 * (i % 4));
+  }
+  int8_t* p = dst + lane * kVec;
+  if constexpr (kVec == 2) {
+    *reinterpret_cast<uint16_t*>(p) = static_cast<uint16_t>(w[0]);
+  } else {
+#pragma unroll
+    for (int c = 0; c < kVec / 4; ++c) {
+      reinterpret_cast<uint32_t*>(p)[c] = w[c];
+    }
+  }
+  if (lane == 0) *scale_dst = scale;
+}
+
+// Asymmetric group-64 uint4 V quantization matching kv_cache_write_k8v4 bit for
+// bit: low nibble = even dim, high nibble = odd dim, packed fp16 (scale, zero)
+// metadata per 64-element group in meta_dst[0 .. MainD/64 - 1].
+template <int MainD, int kVec>
+__device__ __forceinline__ void store_v_u4_g64(uint8_t* __restrict__ dst,
+                                               uint32_t* __restrict__ meta_dst,
+                                               const float (&vals)[kVec],
+                                               int lane) {
+  constexpr int kVBytes = kVec / 2;
+  constexpr int kGV = MainD / 64;
+  constexpr int kGroupLanes = kWave / kGV;
+  static_assert(MainD % 64 == 0 && kVec >= 2 && kVec % 2 == 0);
+  float vmin = vals[0], vmax = vals[0];
+#pragma unroll
+  for (int i = 1; i < kVec; ++i) {
+    vmin = fminf(vmin, vals[i]);
+    vmax = fmaxf(vmax, vals[i]);
+  }
+  vmin = group_min<kGroupLanes>(vmin);
+  vmax = group_max<kGroupLanes>(vmax);
+  constexpr float kF16Max = 32704.0f;
+  vmin = __builtin_amdgcn_fmed3f(vmin, -kF16Max, kF16Max);
+  vmax = __builtin_amdgcn_fmed3f(vmax, -kF16Max, kF16Max);
+  const _Float16 z_h = static_cast<_Float16>(vmin);
+  const float zero = static_cast<float>(z_h);
+  const float range = fmaxf(vmax - zero, 0.0f);
+  const _Float16 s_h = static_cast<_Float16>(range / 15.0f);
+  const float scale = static_cast<float>(s_h);
+  const float inv = scale > 0.0f ? (1.0f / scale) : 0.0f;
+
+  uint32_t w[(kVBytes + 3) / 4] = {};
+#pragma unroll
+  for (int j = 0; j < kVBytes; ++j) {
+    const float q0f = __builtin_amdgcn_fmed3f(fmaf(vals[2 * j] - zero, inv, 0.5f),
+                                              0.0f, 15.0f);
+    const float q1f = __builtin_amdgcn_fmed3f(fmaf(vals[2 * j + 1] - zero, inv, 0.5f),
+                                              0.0f, 15.0f);
+    const uint32_t q0 = static_cast<uint32_t>(static_cast<int>(q0f)) & 0xfu;
+    const uint32_t q1 = static_cast<uint32_t>(static_cast<int>(q1f)) & 0xfu;
+    w[j / 4] |= (q0 | (q1 << 4)) << (8 * (j % 4));
+  }
+  uint8_t* p = dst + lane * kVBytes;
+  if constexpr (kVBytes == 1) {
+    p[0] = static_cast<uint8_t>(w[0]);
+  } else if constexpr (kVBytes == 2) {
+    *reinterpret_cast<uint16_t*>(p) = static_cast<uint16_t>(w[0]);
+  } else if constexpr (kVBytes == 4) {
+    *reinterpret_cast<uint32_t*>(p) = w[0];
+  } else {
+    static_assert(kVBytes == 8);
+    reinterpret_cast<uint32_t*>(p)[0] = w[0];
+    reinterpret_cast<uint32_t*>(p)[1] = w[1];
+  }
+  if ((lane & (kGroupLanes - 1)) == 0) {
+    const int g = lane / kGroupLanes;
+    const uint32_t sz =
+        static_cast<uint32_t>(__builtin_bit_cast(uint16_t, s_h)) |
+        (static_cast<uint32_t>(__builtin_bit_cast(uint16_t, z_h)) << 16);
+    meta_dst[g] = sz;
   }
 }
 
@@ -430,6 +533,25 @@ __device__ __forceinline__ void qsa_prepare_main_wave(const MainParams& p,
       auto* dst16 = reinterpret_cast<uint16_t*>(p.cache) + dst_base;
       store_bf16_vec<kVec>(dst16 + lane * kVec, y);
       copy_bf16_vec<kVec>(dst16 + MainD + lane * kVec, v_src);
+    } else if (p.main_fmt == kInt8Pth) {
+      auto* dst8 = reinterpret_cast<int8_t*>(p.cache) + dst_base;
+      float v[kVec];
+      load_bf16_vec<kVec>(v_src, v);
+      store_int8_pth_half<kVec>(dst8, reinterpret_cast<float*>(dst8 + MainD), y,
+                                true, lane);
+      store_int8_pth_half<kVec>(dst8 + MainD + 4,
+                                reinterpret_cast<float*>(dst8 + 2 * MainD + 4),
+                                v, false, lane);
+    } else if (p.main_fmt == kK8V4Pth) {
+      auto* dst8 = reinterpret_cast<uint8_t*>(p.cache) + dst_base;
+      float v[kVec];
+      load_bf16_vec<kVec>(v_src, v);
+      store_int8_pth_half<kVec>(reinterpret_cast<int8_t*>(dst8),
+                                reinterpret_cast<float*>(dst8 + MainD), y,
+                                true, lane);
+      store_v_u4_g64<MainD, kVec>(
+          dst8 + MainD + 4,
+          reinterpret_cast<uint32_t*>(dst8 + MainD + 4 + MainD / 2), v, lane);
     } else {
       auto* dst8 = reinterpret_cast<uint8_t*>(p.cache) + dst_base;
       float v[kVec];
@@ -763,6 +885,12 @@ int parse_cache_fmt(at::ScalarType dt, const char* name) {
   return kBf16;
 }
 
+int parse_main_cache_fmt(at::ScalarType dt) {
+  if (dt == at::kChar) return kInt8Pth;
+  if (dt == at::kByte) return kK8V4Pth;
+  return parse_cache_fmt(dt, "main_kv_cache");
+}
+
 template <int MainD>
 void launch_prepare(const MainParams& mp, const IdxQParams& qp,
                     const IdxKParams& kp, int64_t num_q_waves,
@@ -844,8 +972,7 @@ void qsa_prepare_bf16(
   const int q_out_fmt = parse_cache_fmt(q_out.scalar_type(), "q_out");
   const int comp_fmt =
       parse_cache_fmt(compressed_cache.scalar_type(), "compressed_cache");
-  const int main_fmt =
-      parse_cache_fmt(main_kv_cache.scalar_type(), "main_kv_cache");
+  const int main_fmt = parse_main_cache_fmt(main_kv_cache.scalar_type());
 
   const int q_out_align = q_out_fmt == kBf16 ? 8 : 4;
   TORCH_CHECK(q_out.stride(0) % kIdxVec == 0 && q_out.stride(1) % kIdxVec == 0 &&
@@ -886,16 +1013,32 @@ void qsa_prepare_bf16(
 
   TORCH_CHECK(main_kv_cache.dim() == 4 && main_kv_cache.stride(3) == 1 &&
                   (main_kv_cache.size(3) % 2) == 0,
-              "qsa_prepare_bf16: main_kv_cache must be [B, P, HK, 2*MAIN_D]");
-  const int64_t main_d = main_kv_cache.size(3) / 2;
+              "qsa_prepare_bf16: main_kv_cache must be [B, P, HK, packed_row]");
+  const int64_t main_row = main_kv_cache.size(3);
+  int64_t main_d = 0;
+  if (main_fmt == kInt8Pth) {
+    main_d = main_row / 2 - 4;
+  } else if (main_fmt == kK8V4Pth) {
+    if (main_row == 104) main_d = 64;
+    else if (main_row == 204) main_d = 128;
+    else if (main_row == 404) main_d = 256;
+    else if (main_row == 804) main_d = 512;
+  } else {
+    main_d = main_row / 2;
+  }
   TORCH_CHECK(main_d == 64 || main_d == 128 || main_d == 256 || main_d == 512,
               "qsa_prepare_bf16: main_head_dim must be 64, 128, 256 or 512");
   const int64_t main_hk = main_kv_cache.size(2);
   const int64_t main_hq = main_q_out.size(1);
   const int64_t main_vec = main_d / kWave;
+  const bool main_packed_pth = (main_fmt == kInt8Pth || main_fmt == kK8V4Pth);
   const int main_bf16_align = static_cast<int>(std::min<int64_t>(16, main_vec * 2));
-  const int main_cache_align = static_cast<int>(
-      std::min<int64_t>(16, main_vec * (main_fmt == kBf16 ? 2 : 1)));
+  const int main_cache_align =
+      main_packed_pth
+          ? 4
+          : static_cast<int>(
+                std::min<int64_t>(16, main_vec * (main_fmt == kBf16 ? 2 : 1)));
+  const int64_t main_stride_align = main_packed_pth ? 4 : main_vec;
 
   TORCH_CHECK(main_qkv.dim() == 2 && main_qkv.size(0) == num_tokens &&
                   main_qkv.size(1) == 2 * (main_hq + main_hk) * main_d &&
@@ -915,9 +1058,9 @@ void qsa_prepare_bf16(
                   main_k_norm_weight.is_contiguous() && main_k_norm_weight.numel() == main_d &&
                   reinterpret_cast<uintptr_t>(main_k_norm_weight.data_ptr()) % main_bf16_align == 0,
               "qsa_prepare_bf16: main norm weights must be contiguous bf16 [MAIN_D]");
-  TORCH_CHECK(main_kv_cache.stride(0) % main_vec == 0 &&
-                  main_kv_cache.stride(1) % main_vec == 0 &&
-                  main_kv_cache.stride(2) % main_vec == 0 &&
+  TORCH_CHECK(main_kv_cache.stride(0) % main_stride_align == 0 &&
+                  main_kv_cache.stride(1) % main_stride_align == 0 &&
+                  main_kv_cache.stride(2) % main_stride_align == 0 &&
                   reinterpret_cast<uintptr_t>(main_kv_cache.data_ptr()) % main_cache_align == 0,
               "qsa_prepare_bf16: main_kv_cache strides/pointer must be vector-aligned");
 

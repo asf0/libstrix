@@ -250,7 +250,10 @@ def _w4_params(mod):
 
 
 def _w8_packed_params(mod):
-    """(w_q uint8 [N, K], w_s) for a W8A16 module, or None."""
+    """(w_q uint8 [N, K], w_s) for a W8A16 or dense_w8-dropped module, or None."""
+    p8 = npu.dense_w8_dropped_params(mod)
+    if p8 is not None:
+        return p8[0], p8[1]
     kernel = _kernel_of(mod)
     if kernel is not None and hasattr(kernel, "w_q_name"):
         w_q = getattr(mod, kernel.w_q_name, None)
@@ -294,7 +297,10 @@ def _module_spec(mod) -> tuple[int, int, str] | None:
                 if k_in % g == 0 and tuple(s.shape) == (n_out, k_in // g):
                     return n_out, k_in, overlay_kind
         return None
-    if w is not None and w.dim() == 2:
+    p8_drop = npu.dense_w8_dropped_params(mod)
+    if p8_drop is not None:
+        return int(p8_drop[0].shape[0]), int(p8_drop[0].shape[1]), "w8a16"
+    if w is not None and w.dim() == 2 and w.shape[0] > 0 and w.shape[1] > 0:
         if w.dtype == torch.bfloat16:
             return w.shape[0], w.shape[1], "bf16"
         if w.dtype == torch.float8_e4m3fn:
@@ -314,6 +320,9 @@ def _module_spec(mod) -> tuple[int, int, str] | None:
 
 
 def _dequant_overlay_rows(kind: str, w: torch.Tensor, s: torch.Tensor) -> torch.Tensor:
+    if kind in ("w8g32", "w8g128"):
+        g = 128 if kind == "w8g128" else 32
+        return npu.dequant_w8_rows(w, s, g)
     if not w.is_contiguous():
         w = w.contiguous()
     if not s.is_contiguous():
@@ -322,9 +331,6 @@ def _dequant_overlay_rows(kind: str, w: torch.Tensor, s: torch.Tensor) -> torch.
         return torch.ops.strix.lut16_dequant(w, s)
     if kind == "w5":
         return torch.ops.strix.w5_dequant(w, s)
-    if kind in ("w8g32", "w8g128"):
-        g = 128 if kind == "w8g128" else 32
-        return npu.dequant_w8_rows(w, s, g)
     raise ValueError(f"unsupported Qwen3.5 NPU overlay kind {kind!r}")
 
 
@@ -346,24 +352,40 @@ def _align_h128_weight(
     return w
 
 
-def _dequant_w4_awq(w_q: torch.Tensor, w_s: torch.Tensor, w_zp: torch.Tensor, gs: int) -> torch.Tensor:
-    """Unpacks RDNA/ExLlama skinny int8 [N, K//2] + zp into bf16 [N, K]."""
-    n, k = w_q.shape[0], w_q.shape[1] * 2
+def _dequant_w4_awq(
+    w_q: torch.Tensor,
+    w_s: torch.Tensor,
+    w_zp: torch.Tensor,
+    gs: int,
+    start: int = 0,
+    end: int | None = None,
+) -> torch.Tensor:
+    """Unpacks `[start:end, :]` of RDNA/ExLlama skinny int8 [N, K//2] + zp into bf16."""
+    n_total, k = w_q.shape[0], w_q.shape[1] * 2
     g = w_s.shape[1]
-    packed_i32 = w_q.contiguous().view(torch.int32)
+    s0, s1, _ = slice(start, end).indices(n_total)
+    n = s1 - s0
+    if n == 0:
+        return torch.empty((0, k), dtype=torch.bfloat16, device=w_q.device)
+    packed_i32 = w_q[s0:s1].contiguous().view(torch.int32)
     shifts = torch.tensor([0, 16, 4, 20, 8, 24, 12, 28], dtype=torch.int32, device=w_q.device)
     nibbles = ((packed_i32.unsqueeze(-1) >> shifts) & 0xF).reshape(n, k)
-    if w_zp.shape[0] * 8 == n and w_zp.shape[1] == g:
-        row_idx = torch.arange(n, dtype=torch.long, device=w_zp.device)
+    if w_zp.shape[0] * 8 == n_total and w_zp.shape[1] == g:
+        row_idx = torch.arange(s0, s1, dtype=torch.long, device=w_zp.device)
         zp_shifts = ((row_idx % 8) * 4).to(torch.int32)[:, None]
         zp = (w_zp[row_idx // 8] >> zp_shifts) & 0xF
-    elif w_zp.shape[0] == n and w_zp.shape[1] * 8 == g:
+    elif w_zp.shape[0] == n_total and w_zp.shape[1] * 8 == g:
         col_idx = torch.arange(g, dtype=torch.long, device=w_zp.device)
         zp_shifts = ((col_idx % 8) * 4).to(torch.int32)[None, :]
-        zp = (w_zp[:, col_idx // 8] >> zp_shifts) & 0xF
+        zp = (w_zp[s0:s1, col_idx // 8] >> zp_shifts) & 0xF
     else:
-        raise RuntimeError(f"unsupported W4A16 zero-point shape {tuple(w_zp.shape)} for N={n}, G={g}")
-    return ((nibbles.view(n, g, gs) - zp.unsqueeze(-1)).float() * w_s.float().unsqueeze(-1)).reshape(n, k).to(torch.bfloat16)
+        raise RuntimeError(
+            f"unsupported W4A16 zero-point shape {tuple(w_zp.shape)} for N={n_total}, G={g}"
+        )
+    return (
+        (nibbles.view(n, g, gs) - zp.unsqueeze(-1)).float()
+        * w_s[s0:s1].float().unsqueeze(-1)
+    ).reshape(n, k).to(torch.bfloat16)
 
 
 def _module_npu_weight(
@@ -388,10 +410,7 @@ def _module_npu_weight(
         if bs.dim() == 2 and bs.shape != (n, 1) and bs.numel() != n:
             if n % bs.shape[0] or k % bs.shape[1]:
                 return None
-            bh, bw = n // bs.shape[0], k // bs.shape[1]
-            w_out = (w.float().view(bs.shape[0], bh, bs.shape[1], bw) * bs.float()[:, None, :, None]).reshape(n, k).to(torch.bfloat16)
-        else:
-            w_out = (w.float() * bs.float().reshape(-1, 1)).to(torch.bfloat16)
+        w_out = npu.dequant_fp8_rows(w, bs)
         return _align_h128_weight(w_out, baked_h128=baked_h128, keep_h128=keep_h128)
     if kind == "w8a8":
         pair = (mod.weight, mod.weight_scale.detach().to(torch.float32).reshape(-1))
@@ -402,7 +421,7 @@ def _module_npu_weight(
             pair = (w_q, w_s.detach().to(torch.float32).reshape(-1))
             return _align_h128_weight(pair, baked_h128=baked_h128, keep_h128=keep_h128)
         g = w_s.shape[1]
-        w_out = ((w_q.to(torch.int16) - 128).float().view(n, g, k // g) * w_s.float().unsqueeze(-1)).reshape(n, k).to(torch.bfloat16)
+        w_out = npu.dequant_w8_rows(w_q, w_s, k // g)
         return _align_h128_weight(w_out, baked_h128=baked_h128, keep_h128=keep_h128)
     if kind == "w4a16":
         w_q, w_s, w_zp, gs = _w4_params(mod)
@@ -594,6 +613,31 @@ def _gateup_npu_weight(mod, n_gu: int, *, keep_h128: bool = False):
         return _align_h128_weight(w, baked_h128=baked_h128, keep_h128=keep_h128)
     if kind == "bf16":
         return _align_h128_weight(mod.weight.detach()[:n_gu], baked_h128=baked_h128, keep_h128=keep_h128)
+    if kind == "fp8":
+        w = mod.weight
+        bs = getattr(mod, "weight_scale_inv", None)
+        if bs is None:
+            bs = getattr(mod, "weight_scale")
+        w_out = npu.dequant_fp8_rows(w, bs, start=0, end=n_gu)
+        return _align_h128_weight(w_out, baked_h128=baked_h128, keep_h128=keep_h128)
+    if kind == "w8a16":
+        w_q, w_s = _w8_packed_params(mod)
+        if w_s.dim() == 1 or w_s.numel() == w_q.shape[0]:
+            pair = (
+                w_q[:n_gu].contiguous(),
+                w_s.detach().to(torch.float32).reshape(-1)[:n_gu].contiguous(),
+            )
+            return _align_h128_weight(pair, baked_h128=baked_h128, keep_h128=keep_h128)
+        gs = int(w_q.shape[1]) // int(w_s.shape[1])
+        w_out = npu.dequant_w8_rows(w_q[:n_gu], w_s[:n_gu], gs)
+        return _align_h128_weight(w_out, baked_h128=baked_h128, keep_h128=keep_h128)
+    if kind == "w4a16":
+        w_q, w_s, w_zp, gs = _w4_params(mod)
+        if w_zp is None:
+            w_out = npu.dequant_w4_rows(w_q[:n_gu], w_s[:n_gu], gs)
+        else:
+            w_out = _dequant_w4_awq(w_q, w_s, w_zp, gs, start=0, end=n_gu)
+        return _align_h128_weight(w_out, baked_h128=baked_h128, keep_h128=keep_h128)
     extracted = _module_npu_weight(mod, keep_h128=keep_h128)
     if extracted is None:
         return None
@@ -603,31 +647,41 @@ def _gateup_npu_weight(mod, n_gu: int, *, keep_h128: bool = False):
 def _dense_gpu_weight(
     mod, kind: str, n_gu: int, cached_w: torch.Tensor | None, *, keep_h128: bool = False
 ) -> torch.Tensor:
-    """Returns bf16 [N_total - N_gu, 5120] GPU slice for gate_up_proj."""
+    """Returns bf16 [N_total - N_gu, K] GPU slice for column-split dense projections."""
     if cached_w is not None:
         return cached_w
     baked_h128 = bool(getattr(mod, "_strix_hadamard128", False))
     if kind in ("lut16", "w5", "w8g32", "w8g128"):
         w = _dequant_overlay_rows(kind, mod.weight[n_gu:], mod.weight_scale[n_gu:])
         return _align_h128_weight(w, baked_h128=baked_h128, keep_h128=keep_h128)
+    if kind == "fp8":
+        w = mod.weight
+        bs = getattr(mod, "weight_scale_inv", None)
+        if bs is None:
+            bs = getattr(mod, "weight_scale")
+        w_out = npu.dequant_fp8_rows(w, bs, start=n_gu)
+        return _align_h128_weight(w_out, baked_h128=baked_h128, keep_h128=keep_h128)
     if kind == "w4a16":
         w_q, w_s, w_zp, gs = _w4_params(mod)
         if w_zp is None:
             return npu.dequant_w4_rows(w_q[n_gu:], w_s[n_gu:], gs)
-        return _dequant_w4_awq(w_q, w_s, w_zp, gs)[n_gu:]
+        return _dequant_w4_awq(w_q, w_s, w_zp, gs, start=n_gu)
     if kind == "w8a16":
         w_q, w_s = _w8_packed_params(mod)
         if w_s.dim() == 1 or w_s.numel() == w_q.shape[0]:
-            return ((w_q[n_gu:].to(torch.int16) - 128).float() * w_s[n_gu:].float().reshape(-1, 1)).to(torch.bfloat16)
-        g = w_s.shape[1]
-        k = w_q.shape[1]
-        return ((w_q[n_gu:].to(torch.int16) - 128).float().view(-1, g, k // g) * w_s[n_gu:].float().unsqueeze(-1)).reshape(-1, k).to(torch.bfloat16)
+            w_out = npu.dequant_w8_rows(w_q[n_gu:], w_s[n_gu:], 0)
+        else:
+            gs = int(w_q.shape[1]) // int(w_s.shape[1])
+            w_out = npu.dequant_w8_rows(w_q[n_gu:], w_s[n_gu:], gs)
+        return _align_h128_weight(w_out, baked_h128=baked_h128, keep_h128=keep_h128)
     extracted = _module_npu_weight(mod, keep_h128=keep_h128)
     if isinstance(extracted, tuple):
         codes, scales = extracted
-        if codes.dtype == torch.uint8:
-            codes = codes.contiguous().bitwise_xor(0x80).view(torch.int8)
-        return (codes[n_gu:].float() * scales[n_gu:].float().reshape(-1, 1)).to(torch.bfloat16)
+        c_sl = codes[n_gu:]
+        s_sl = scales.reshape(-1)[n_gu:]
+        if c_sl.dtype == torch.uint8:
+            return npu.dequant_w8_rows(c_sl, s_sl, 0)
+        return (c_sl.float() * s_sl.float().reshape(-1, 1)).to(torch.bfloat16)
     return extracted[n_gu:]
 
 
@@ -707,6 +761,107 @@ def _has_baked_h128(model, dense_plan: dict | None, use_dense: bool) -> bool:
     return False
 
 
+def _chunk_widths(k_in: int, n_chunks: int, pad_k: int) -> list[int]:
+    k_padded = k_in + pad_k
+    return [
+        min(k_padded, (c + 1) * npu.K) - c * npu.K
+        for c in range(n_chunks)
+    ]
+
+
+def apply_dense_budget(
+    model,
+    dense_plan: dict,
+    max_bytes: int | None,
+    *,
+    rows_max: int = _ROWS_MAX,
+) -> tuple[dict, int]:
+    """Prune `dense_plan` sites deterministically to fit strictly under
+    `max_bytes` (STRIX_NPU_BUDGET_GB), keeping highest-ROI sites first
+    (`gate_up` > `in_proj` > `qkv` > `out_proj` > `down`)."""
+    n_gu = int(dense_plan["n_gu"])
+    n_dn = int(dense_plan["n_dn"])
+    n_out = int(dense_plan["n_out"])
+    arena_est = npu.estimate_arena_bytes(rows_max, npu.K, 4, (npu.GDN_IN,))
+    cands: list[npu.NpuSiteCandidate] = []
+    for idx in dense_plan["gdn_layers"]:
+        mods = _layer_modules(model.layers[idx])
+        s0 = _module_spec(mods[0]) if mods else None
+        s1 = _module_spec(mods[1]) if mods else None
+        n_live = (int(s0[0]) + int(s1[0])) if (s0 and s1) else 16480
+        k_in = int(s0[1]) if s0 else 2 * npu.K
+        cands.append(
+            npu.NpuSiteCandidate(
+                site_id=f"gdn:{idx}",
+                group="in_proj",
+                layer_idx=idx,
+                pinned_bytes=npu.estimate_panel_bytes(n_live, (npu.K, npu.K)),
+                flops=2.0 * float(n_live) * float(k_in),
+                priority=npu.SITE_PRIORITY["in_proj"],
+            )
+        )
+    for idx in dense_plan["qkv_layers"]:
+        sp = _module_spec(model.layers[idx].self_attn.qkv_proj)
+        n_live = int(sp[0]) if sp else 10240
+        k_in = int(sp[1]) if sp else 2 * npu.K
+        cands.append(
+            npu.NpuSiteCandidate(
+                site_id=f"qkv:{idx}",
+                group="qkv",
+                layer_idx=idx,
+                pinned_bytes=npu.estimate_panel_bytes(n_live, (npu.K, npu.K)),
+                flops=2.0 * float(n_live) * float(k_in),
+                priority=npu.SITE_PRIORITY["qkv"],
+            )
+        )
+    for idx, _n_total, _kind in dense_plan["gateup_layers"]:
+        cands.append(
+            npu.NpuSiteCandidate(
+                site_id=f"gu:{idx}",
+                group="gate_up",
+                layer_idx=idx,
+                pinned_bytes=npu.estimate_panel_bytes(n_gu, (npu.K, npu.K)),
+                flops=2.0 * float(n_gu) * float(2 * npu.K),
+                priority=npu.SITE_PRIORITY["gate_up"],
+            )
+        )
+    for idx, _mod, _nt, k_in, _kind, n_chunks, pad_k in dense_plan["out_layers"]:
+        cands.append(
+            npu.NpuSiteCandidate(
+                site_id=f"out:{idx}",
+                group="out_proj",
+                layer_idx=idx,
+                pinned_bytes=npu.estimate_panel_bytes(n_out, _chunk_widths(k_in, n_chunks, pad_k)),
+                flops=2.0 * float(n_out) * float(k_in),
+                priority=npu.SITE_PRIORITY["out_proj"],
+            )
+        )
+    for idx, _nt, k_in, _kind, n_chunks, pad_k in dense_plan["down_layers"]:
+        cands.append(
+            npu.NpuSiteCandidate(
+                site_id=f"dn:{idx}",
+                group="down",
+                layer_idx=idx,
+                pinned_bytes=npu.estimate_panel_bytes(n_dn, _chunk_widths(k_in, n_chunks, pad_k)),
+                flops=2.0 * float(n_dn) * float(k_in),
+                priority=npu.SITE_PRIORITY["down"],
+            )
+        )
+    kept, est_bytes = npu.select_sites_under_budget(cands, max_bytes, arena_bytes=arena_est)
+    kept_ids = {c.site_id for c in kept}
+    pruned = {
+        "gdn_layers": [idx for idx in dense_plan["gdn_layers"] if f"gdn:{idx}" in kept_ids],
+        "qkv_layers": [idx for idx in dense_plan["qkv_layers"] if f"qkv:{idx}" in kept_ids],
+        "gateup_layers": [e for e in dense_plan["gateup_layers"] if f"gu:{e[0]}" in kept_ids],
+        "down_layers": [e for e in dense_plan["down_layers"] if f"dn:{e[0]}" in kept_ids],
+        "out_layers": [e for e in dense_plan["out_layers"] if f"out:{e[0]}" in kept_ids],
+        "n_gu": n_gu,
+        "n_dn": n_dn,
+        "n_out": n_out,
+    }
+    return pruned, est_bytes
+
+
 def _open(model) -> list | None:
     """The runtime(s) holding every GDN layer from 1 (1 chunk at K=2048 or 2 K halves at K=5120),
     plus full-attn qkv_proj and dense MLP gate_up_proj[:N_gu] when STRIX_NPU_QWEN35_DENSE_MLP=1."""
@@ -730,6 +885,31 @@ def _open(model) -> list | None:
         ):
             dense_plan = None
         use_dense = dense_plan is not None and bool(dense_plan["gateup_layers"])
+
+        budget = npu.budget_bytes()
+        if use_dense and budget is not None:
+            dense_plan, est_bytes = apply_dense_budget(model, dense_plan, budget)
+            if not (
+                dense_plan["gdn_layers"]
+                or dense_plan["qkv_layers"]
+                or dense_plan["gateup_layers"]
+                or dense_plan["down_layers"]
+                or dense_plan["out_layers"]
+            ):
+                raise RuntimeError(
+                    f"STRIX_NPU_BUDGET_GB={budget / 2**30:.2f} too small for Qwen3.5 dense arenas + 1 site"
+                )
+            log.info(
+                "libstrix: npu budget %.2f GiB (Qwen3.5 dense): kept %d gate_up, %d gdn, "
+                "%d qkv, %d out, %d down (~%.2f GiB est pinned)",
+                budget / 2**30,
+                len(dense_plan["gateup_layers"]),
+                len(dense_plan["gdn_layers"]),
+                len(dense_plan["qkv_layers"]),
+                len(dense_plan["out_layers"]),
+                len(dense_plan["down_layers"]),
+                est_bytes / 2**30,
+            )
 
         has_baked = _has_baked_h128(model, dense_plan, use_dense)
         req_had = dense_hadamard_mode(default_mode=1 if has_baked else 0)
@@ -772,8 +952,10 @@ def _open(model) -> list | None:
                         )
                         if isinstance(w_full, tuple):
                             c_t, s_t = w_full
-                            c_f = c_t.to(torch.float32) - (128.0 if c_t.dtype == torch.uint8 else 0.0)
-                            w_full = (c_f * s_t.to(torch.float32).unsqueeze(1)).to(torch.bfloat16)
+                            if c_t.dtype == torch.uint8:
+                                w_full = npu.dequant_w8_rows(c_t, s_t, 0)
+                            else:
+                                w_full = (c_t.to(torch.float32) * s_t.to(torch.float32).unsqueeze(1)).to(torch.bfloat16)
                         if pad_k > 0:
                             w_full = F.pad(w_full, (0, pad_k))
                         w_cols = int(w_full.shape[1])
@@ -790,8 +972,10 @@ def _open(model) -> list | None:
                         w_full = _gateup_npu_weight(mod, n_out, keep_h128=(site_had == 1))
                         if isinstance(w_full, tuple):
                             c_t, s_t = w_full
-                            c_f = c_t.to(torch.float32) - (128.0 if c_t.dtype == torch.uint8 else 0.0)
-                            w_full = (c_f * s_t.to(torch.float32).unsqueeze(1)).to(torch.bfloat16)
+                            if c_t.dtype == torch.uint8:
+                                w_full = npu.dequant_w8_rows(c_t, s_t, 0)
+                            else:
+                                w_full = (c_t.to(torch.float32) * s_t.to(torch.float32).unsqueeze(1)).to(torch.bfloat16)
                         if pad_k > 0:
                             w_full = F.pad(w_full, (0, pad_k))
                         w_cols = int(w_full.shape[1])
@@ -805,9 +989,47 @@ def _open(model) -> list | None:
 
                 extra_chunks = _extra_chunk_stream
         else:
-            for idx, layer in enumerate(model.layers):
-                if idx != 0 and _weight_supported(layer):
-                    weights[idx] = lambda layer=layer, kh=keep_h128: _weight(layer, keep_h128=kh)
+            gdn_indices = [
+                idx for idx, layer in enumerate(model.layers)
+                if idx != 0 and _weight_supported(layer)
+            ]
+            if budget is not None and gdn_indices:
+                cands = []
+                sample_k = npu.K
+                for idx in gdn_indices:
+                    mods = _layer_modules(model.layers[idx])
+                    s0, s1 = _module_spec(mods[0]), _module_spec(mods[1])
+                    n_live = int(s0[0]) + int(s1[0])
+                    k_in = int(s0[1])
+                    sample_k = npu.K if k_in == 2 * npu.K else k_in
+                    ks = (npu.K, npu.K) if k_in == 2 * npu.K else (k_in,)
+                    cands.append(
+                        npu.NpuSiteCandidate(
+                            site_id=f"gdn:{idx}",
+                            group="in_proj",
+                            layer_idx=idx,
+                            pinned_bytes=npu.estimate_panel_bytes(n_live, ks),
+                            flops=2.0 * float(n_live) * float(k_in),
+                            priority=npu.SITE_PRIORITY["in_proj"],
+                        )
+                    )
+                est_banks = 4 if (cands and _module_spec(_layer_modules(model.layers[gdn_indices[0]])[0])[1] == 2 * npu.K) else 2
+                arena_est = npu.estimate_arena_bytes(_ROWS_MAX, sample_k, est_banks, (npu.GDN_IN,))
+                kept, est_bytes = npu.select_sites_under_budget(cands, budget, arena_bytes=arena_est)
+                kept_ids = {c.site_id for c in kept}
+                before_n = len(gdn_indices)
+                gdn_indices = [idx for idx in gdn_indices if f"gdn:{idx}" in kept_ids]
+                if not gdn_indices:
+                    raise RuntimeError(
+                        f"STRIX_NPU_BUDGET_GB={budget / 2**30:.2f} too small for Qwen3.5 arenas + 1 layer"
+                    )
+                log.info(
+                    "libstrix: npu budget %.2f GiB (Qwen3.5): kept %d/%d GDN layers (~%.2f GiB est pinned)",
+                    budget / 2**30, len(gdn_indices), before_n, est_bytes / 2**30,
+                )
+            for idx in gdn_indices:
+                layer = model.layers[idx]
+                weights[idx] = lambda layer=layer, kh=keep_h128: _weight(layer, keep_h128=kh)
         if not weights:
             raise RuntimeError("no supported GDN projection weights")
         runtimes = open_runtimes(weights, hadamard=had_mode, extra_chunks=extra_chunks)
@@ -1115,7 +1337,13 @@ def _assemble_layer(
     else:
         mods = (layer.self_attn.qkv_proj,)
     ws = tuple(getattr(m, "weight", None) for m in mods)
-    if not x_is_h128 and all(w is not None and w.dtype == torch.bfloat16 for w in ws):
+    if not x_is_h128 and all(
+        w is not None
+        and w.dtype == torch.bfloat16
+        and w.numel() > 0
+        and not getattr(m, "_strix_w8_dropped", False)
+        for m, w in zip(mods, ws)
+    ):
         return _assemble(ws, x, k, seqs, bank)
     m = x.shape[0]
     outs = [

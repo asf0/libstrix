@@ -39,9 +39,14 @@ services:
       STRIX_DISABLE: ${STRIX_DISABLE:-}
       STRIX_ENABLE: ${STRIX_ENABLE:-}
       STRIX_DENSE_W8_MAX_GB: ${STRIX_DENSE_W8_MAX_GB:-}
+      # 1 frees original bf16 weights after dense_w8 passes load validation
+      # (prefill routes through lossless w8a16_dequant + hipBLASLt).
+      STRIX_DENSE_W8_DROP_BF16: ${STRIX_DENSE_W8_DROP_BF16:-}
       # The --gpu-memory-utilization above which the NPU prefill path stays off
       # (0.82 when empty; python/strix_vllm/npu.py).
       STRIX_NPU_MAX_UTIL: ${STRIX_NPU_MAX_UTIL:-}
+      # Optional GiB cap on NPU pinned SHMEM (keeps highest-ROI sites first).
+      STRIX_NPU_BUDGET_GB: ${STRIX_NPU_BUDGET_GB:-}
       # NPU prefill (python/strix_vllm/npu.py): minimum step length, int16 C
       # shift (empty: automatic) and saturation counter over that many chains.
       STRIX_NPU_MIN_TOKENS: ${STRIX_NPU_MIN_TOKENS:-}
@@ -89,6 +94,9 @@ services:
       STRIX_SUFFIX_CASCADE: ${STRIX_SUFFIX_CASCADE:-}
       STRIX_SUFFIX_CORPUS_TOKENS: ${STRIX_SUFFIX_CORPUS_TOKENS:-}
       STRIX_SUFFIX_MAX_DEPTH: ${STRIX_SUFFIX_MAX_DEPTH:-}
+      # Batch-uniform adaptive speculative verification width for hybrid models
+      # (python/strix_vllm/hybrid_adaptive.py; 1/on or key=val list, 0 = off).
+      STRIX_HYBRID_ADAPTIVE: ${STRIX_HYBRID_ADAPTIVE:-}
       STRIX_LM_HEAD_RESCORE_K: ${STRIX_LM_HEAD_RESCORE_K:-}
       STRIX_LM_HEAD_W4_MISS: ${STRIX_LM_HEAD_W4_MISS:-}
       # Defaults add per-request data to responses so llama-swap's Activity

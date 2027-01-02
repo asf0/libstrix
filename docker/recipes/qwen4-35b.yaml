@@ -20,6 +20,8 @@ services:
     environment:
       MTP: ${MTP:-3}
       MTP_SCHEDULE: ${MTP_SCHEDULE:-[[1,4,3],[5,8,2]]}
+      STRIX_DRAFT_HEAD_QUANT: ${STRIX_DRAFT_HEAD_QUANT:-w2rescore}
+      STRIX_DRAFT_MOE_QUANT: ${STRIX_DRAFT_MOE_QUANT:-w4}
       HF_REPO: Qwen/Qwen4-35B-A3B
       # Depth-5 distilled MTP drafter overlay (set empty to use checkpoint stock MTP).
       STRIX_QWEN4_MTP_OVERLAY: ${STRIX_QWEN4_MTP_OVERLAY-hf://asf0/Qwen4-35B-A3B-Strix-Overlays/qwen4-mtp-d5.safetensors}
@@ -30,7 +32,7 @@ services:
       - --trust-remote-code
       - --mm-encoder-attn-backend=TRITON_ATTN
       - '--engram-config={"disk_offload": true}'
-      - --kv-cache-dtype=${KV_CACHE_DTYPE:-fp8}
+      - --kv-cache-dtype=${KV_CACHE_DTYPE:-int8_per_token_head}
       - --gpu-memory-utilization=${GPU_UTIL:-0.80}
       - --max-model-len=${MAX_MODEL_LEN:-131072}
       - --max-num-batched-tokens=${MAX_BATCHED_TOKENS:-16384}

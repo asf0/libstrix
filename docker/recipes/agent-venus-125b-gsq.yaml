@@ -1,7 +1,7 @@
 # Agent-Venus-125BA6B GSQ-W4A16 (Universal stock-vLLM v4.5: compressed-tensors
 # pack-quantized W4A16-g64 routed experts with intra-actorder + CD-3 + SwiGLU
 # w-balance, 100% W8A16-g128 dense text backbone, 3L W8-MoE, 47.7 GiB FP8 PLE
-# n-gram table streamed from disk, native MTP-1 preserved; 123.2 GiB total /
+# n-gram table streamed from disk, baked Depth-5 MTP; 123.2 GiB total /
 # ~71.1 GiB active GPU).
 #
 #   docker compose -f agent-venus-125b-gsq.yaml up -d
@@ -13,7 +13,10 @@ services:
       file: common.yaml
       service: strix
     environment:
-      MTP: ${MTP:-1}
+      MTP: ${MTP:-3}
+      MTP_SCHEDULE: ${MTP_SCHEDULE:-[[1,4,3],[5,8,2]]}
+      STRIX_DRAFT_HEAD_QUANT: ${STRIX_DRAFT_HEAD_QUANT:-w2rescore}
+      STRIX_DRAFT_MOE_QUANT: ${STRIX_DRAFT_MOE_QUANT:-w4}
       STRIX_LM_HEAD_W8: ${STRIX_LM_HEAD_W8:-w4rescore}
       STRIX_QWEN4_MTP_OVERLAY: ${STRIX_QWEN4_MTP_OVERLAY:-}
     command:
@@ -21,9 +24,9 @@ services:
       - --trust-remote-code
       - --mm-encoder-attn-backend=TRITON_ATTN
       - '--engram-config={"disk_offload": true}'
-      - --kv-cache-dtype=${KV_CACHE_DTYPE:-fp8}
+      - --kv-cache-dtype=${KV_CACHE_DTYPE:-int8_per_token_head}
       - --gpu-memory-utilization=${GPU_UTIL:-0.80}
-      - --kv-cache-memory-bytes=${KV_CACHE_BYTES:-9234179686}
+      - --kv-cache-memory-bytes=${KV_CACHE_BYTES:-16106127360}
       - --max-model-len=${MAX_MODEL_LEN:-262144}
       - --max-num-batched-tokens=${MAX_BATCHED_TOKENS:-16384}
       - --max-num-seqs=${MAX_NUM_SEQS:-8}

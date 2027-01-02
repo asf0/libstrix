@@ -127,6 +127,7 @@ RECIPE_LAYERS = {r: layers for layers, rs in MODELS.items() for r in rs}
 # dims and GQA this table has no route entry for) are not measured here.
 OTHER_RECIPES = {
     "flashnext-gsq-df2",
+    "flashnext-strix-mix-df2",
     "qwen4-35b",
     "qwen4-35b-fp8",
     "qwen4-35b-gsq",
@@ -137,6 +138,7 @@ OTHER_RECIPES = {
     "agent-venus-35b-strix-mix",
     "agent-venus-125b-gsq",
     "agent-venus-125b-strix-mix",
+    "thinkingcap-35b-gsq",
     "inkling-2-mini-df2",
     "raon-1-mini-df2",
     "raon-1-mini-gsq-df2",
@@ -200,19 +202,23 @@ UNREACHED = {
     (P, 64, 4, "bf16"): BF16_KV,
     (P, 128, 8, "bf16"): BF16_KV,
     (P, 128, 16, "bf16"): BF16_KV,
+    (P, 256, 2, "bf16"): BF16_KV,
     (P, 256, 6, "bf16"): BF16_KV,
     (P, 256, 8, "bf16"): BF16_KV,
+    (P, 512, 8, "bf16"): BF16_KV,
     (V, 128, 8, "bf16"): BF16_KV,
     (V, 128, 16, "bf16"): BF16_KV,
+    (V, 256, 2, "bf16"): BF16_KV,
     (V, 256, 6, "bf16"): BF16_KV,
     (V, 256, 8, "bf16"): BF16_KV,
+    (V, 512, 8, "bf16"): BF16_KV,
     (D, 64, 4, "bf16"): BF16_KV,
     (D, 128, 8, "bf16"): BF16_KV,
     (D, 128, 16, "bf16"): BF16_KV,
-    (D, 256, 2, "bf16"): DRAFTED,
+    (D, 256, 2, "bf16"): BF16_KV,
     (D, 256, 6, "bf16"): BF16_KV,
     (D, 256, 8, "bf16"): BF16_KV,
-    (D, 512, 8, "bf16"): DRAFTED,
+    (D, 512, 8, "bf16"): BF16_KV,
     (D, 128, 8, "int8"): DRAFTED,
     (D, 256, 2, "int8"): DRAFTED,
     (D, 256, 6, "int8"): DRAFTED,
@@ -410,24 +416,24 @@ def test_disable_attn_decode(monkeypatch, rows_off):
 
 def test_sinks_and_window_come_from_the_table():
     # Only Flint's rows take sinks.
-    both = {"bf16", "int8"}
+    all_kvs = {"bf16", "int8", "k8v4"}
     for window in (False, True):
         flint = attn.layer_kernels(128, 8, sinks=True, window=window)
-        assert flint.prefill and flint.verify == flint.decode == both
+        assert flint.prefill and flint.verify == flint.decode == all_kvs
     for head, gqa in ((64, 4), (128, 16), (256, 2), (256, 6), (256, 8), (512, 8)):
         got = attn.layer_kernels(head, gqa, sinks=True, window=False)
         assert not (got.prefill or got.verify or got.decode)
     # Decode at head 256 GQA 6 and 8 takes no window; the others do.
     for gqa in (6, 8):
-        assert attn.layer_kernels(256, gqa, sinks=False, window=False).decode == both
+        assert attn.layer_kernels(256, gqa, sinks=False, window=False).decode == all_kvs
         assert not attn.layer_kernels(256, gqa, sinks=False, window=True).decode
     for head, gqa in ((128, 8), (128, 16), (256, 2), (512, 8)):
         for window in (False, True):
             got = attn.layer_kernels(head, gqa, sinks=False, window=window)
-            assert got.prefill and got.verify == got.decode == both
+            assert got.prefill and got.verify == got.decode == all_kvs
     # LFM: bf16 verify batches stay on Triton; decode takes no window.
     lfm = attn.layer_kernels(64, 4, sinks=False, window=False)
-    assert lfm.prefill and lfm.verify == {"int8"} and lfm.decode == {"bf16", "int8"}
+    assert lfm.prefill and lfm.verify == {"int8", "k8v4"} and lfm.decode == all_kvs
     assert not attn.layer_kernels(64, 4, sinks=False, window=True).decode
     assert run("lfm2.5", 5, 1, kv="bf16") == (T, 0)
     # A geometry without rows.
@@ -622,12 +628,12 @@ def test_verify_tiles_are_built():
     src = HIP.read_text()
     extra = {
         (int(d), int(g), int(t))
-        for d, g, t in re.findall(r"STRIX_PACKED\((\d+), (\d+), \w+, (\d+), \d+, Q8\)", src)
+        for d, g, t in re.findall(r"STRIX_PACKED\((\d+), (\d+), \w+, (\d+), \d+, Q8(?:, V4)?\)", src)
     }
     default = {
         (int(d), int(g)): int(t)
         for d, g, t in re.findall(
-            r"STRIX_TILE\((\d+), (\d+), \w+, \d+, \d+, \d+, \d+, (\d+), \d+, Q8\)", src
+            r"STRIX_TILE\((\d+), (\d+), \w+, \d+, \d+, \d+, \d+, (\d+), \d+, Q8(?:, V4)?\)", src
         )
     }
     assert extra and default

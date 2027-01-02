@@ -111,7 +111,7 @@ __device__ __forceinline__ void read_scales(const float* p, float (&o)[8]) {
 // layout. Adjacent subtiles share a 16-distance tile, so a step of NS
 // subtiles costs NS + 1 WMMAs.
 template <int D, int G, int HPB, int BN, typename XT, bool ALIAS, bool Q8, int QT = 1,
-          int REL = 0, bool PACK = false>
+          int REL = 0, bool PACK = false, bool V4 = false>
 __global__ __launch_bounds__(HPB * (D / dims_per_wave(D)) * QT * kWave)
 __attribute__((amdgpu_waves_per_eu(waves_target(HPB * (D / dims_per_wave(D)) * QT)))) void
 attn_prefill_kernel(
@@ -129,7 +129,8 @@ attn_prefill_kernel(
     const uint16_t* __restrict__ rel, int64_t sr_t, int64_t sr_h, int e_pad,
     const uint16_t* __restrict__ gate, int64_t sg_t,
     const uint16_t* __restrict__ tsink, int64_t ss_t,
-    const uint16_t* __restrict__ relp) {
+    const uint16_t* __restrict__ relp,
+    int64_t svm_b, int64_t svm_s, int64_t svm_h) {
   constexpr int kHalf = dims_per_wave(D);
   constexpr int kHD = D, W = D / kHalf;  // waves per head
   constexpr int kPK = kHD + 8;     // LDS pitch of the K tile [key][d]
@@ -140,6 +141,8 @@ attn_prefill_kernel(
                 "REL 1: a block lies in one 128-query tile, a step in one side of key0");
   static_assert(!REL || W == 1, "REL: one-wave heads");
   static_assert(!Q8 || kThreads >= BN, "Q8: the first BN lanes stage the scales");
+  static_assert(!V4 || (Q8 && !REL && D % 64 == 0 && kThreads % BN == 0),
+                "V4: requires Q8, no REL, D % 64 == 0, kThreads % BN == 0");
   // Cross-wave score partials: only heads split over W > 1 waves use them.
   typedef XT xbuf_t[W > 1 ? W * HPB * QT : 1][W > 1 ? NS : 1][kWave][8];
   constexpr int kKBytes = BN * kPK * 2, kXBytes = sizeof(xbuf_t);
@@ -149,8 +152,9 @@ attn_prefill_kernel(
   uint16_t* s_k = reinterpret_cast<uint16_t*>(s_kx);
   xbuf_t& s_x = *reinterpret_cast<xbuf_t*>(s_kx + (ALIAS ? 0 : kKBytes));
   // Q8 only: per-key dequant scales of the current K/V tile, staged next to
-  // the tiles so the score and P loops read them from LDS.
-  __shared__ __attribute__((aligned(16))) float s_ks[Q8 ? BN : 4], s_vs[Q8 ? BN : 4];
+  // the tiles so the score and P loops read them from LDS (V4 dequantizes V
+  // inline using group-64 fp16 (scale, zero)).
+  __shared__ __attribute__((aligned(16))) float s_ks[Q8 ? BN : 4], s_vs[(Q8 && !V4) ? BN : 4];
 
   // Last tiles first: causal tiles grow with position, so the longest blocks
   // start early and the short ones fill the tail.
@@ -296,21 +300,27 @@ attn_prefill_kernel(
   // only when a step enters another page. A lane adds its constant byte offset
   // within a step (one load instruction, no address arithmetic). Steps that
   // cross a page or the end of the sequence take the general path.
-  const int ss_k = int(sk_s), ss_v = int(sv_s), ss_c = int(sc_s);
+  const int ss_k = int(sk_s), ss_v = int(sv_s), ss_c = int(sc_s), ss_vm = int(svm_s);
   constexpr int kEs = Q8 ? 1 : 2;  // bytes per cache element
   const uint8_t* kbase = Q8 ? reinterpret_cast<const uint8_t*>(k8)
                             : reinterpret_cast<const uint8_t*>(kc);
   const uint8_t* vbase = Q8 ? reinterpret_cast<const uint8_t*>(v8)
                             : reinterpret_cast<const uint8_t*>(vc);
+  const uint32_t* vmeta = V4 ? reinterpret_cast<const uint32_t*>(vsc) : nullptr;
   uint32_t lkb[kLoads], lvb[kLoads];
+  const uint32_t lvm_row = V4 ? uint32_t((tid % BN) * ss_vm) * 4 : 0u;
 #pragma unroll
   for (int i = 0; i < kLoads; ++i) {
     const int ch = tid + i * kThreads;
     lkb[i] = uint32_t((ch / (kHD / 8)) * ss_k + (ch % (kHD / 8)) * 8) * kEs;
-    lvb[i] = uint32_t((ch % BN) * ss_v + (ch / BN) * 8) * kEs;
+    if constexpr (V4) {
+      lvb[i] = uint32_t((ch % BN) * ss_v + (ch / BN) * 4);
+    } else {
+      lvb[i] = uint32_t((ch % BN) * ss_v + (ch / BN) * 8) * kEs;
+    }
   }
   int pg_lo = 0, pg_hi = 0;
-  const uint8_t *pgk = nullptr, *pgv = nullptr;
+  const uint8_t *pgk = nullptr, *pgv = nullptr, *pgvm = nullptr;
   const float *pgks = nullptr, *pgvs = nullptr;
   // One 8-dim chunk. The asm keeps a lane's offset 32-bit inside the loop, so
   // that it is the load's own (scalar base + 32-bit offset) address.
@@ -322,48 +332,84 @@ attn_prefill_kernel(
     const int64_t blk = bt[fb];                                              \
     pg_lo = fb * block_size, pg_hi = pg_lo + block_size;                     \
     const int64_t ko = blk * sk_b + kvh * sk_h, vo = blk * sv_b + kvh * sv_h; \
-    pgk = kbase + ko * kEs, pgv = vbase + vo * kEs;                          \
+    pgk = kbase + ko * kEs;                                                  \
+    pgv = V4 ? (vbase + vo) : (vbase + vo * kEs);                            \
     const int64_t co = blk * sc_b + kvh * sc_h;                              \
-    if constexpr (Q8) pgks = ksc + co, pgvs = vsc + co;                      \
+    if constexpr (Q8) pgks = ksc + co;                                       \
+    if constexpr (Q8 && !V4) pgvs = vsc + co;                                \
+    if constexpr (V4)                                                        \
+      pgvm = reinterpret_cast<const uint8_t*>(vmeta + blk * svm_b + kvh * svm_h); \
   }                                                                          \
   const int f_key = (K0) - pg_lo;                                            \
   const uint8_t *fkp = pgk + int64_t(f_key) * ss_k * kEs;                    \
-  const uint8_t *fvp = pgv + int64_t(f_key) * ss_v * kEs;                    \
+  const uint8_t *fvp = pgv + int64_t(f_key) * ss_v * (V4 ? 1 : kEs);         \
+  const uint8_t *fvmp = V4 ? (pgvm + int64_t(f_key) * ss_vm * 4) : nullptr;  \
   if ((K0) + BN <= min(pg_hi, kv_len)) {                                     \
     _Pragma("unroll") for (int i = 0; i < kLoads; ++i) {                     \
       const int ch = tid + i * kThreads;                                     \
       if (kFullGrid || ch < kChunks) {                                       \
         uint32_t ok = lkb[i], ov = lvb[i];                                   \
-        asm volatile("" : "+v"(ok), "+v"(ov));                               \
-        const chunk_t a = STRIX_AT(fkp, ok), b = STRIX_AT(fvp, ov);          \
-        _Pragma("unroll") for (int w = 0; w < kWords; ++w)                   \
-          rk[kWords * i + w] = a[w], rv[kWords * i + w] = b[w];              \
+        if constexpr (V4) {                                                  \
+          uint32_t om = lvm_row + uint32_t((ch / BN) >> 3) * 4;              \
+          asm volatile("" : "+v"(ok), "+v"(ov), "+v"(om));                   \
+          const chunk_t a = STRIX_AT(fkp, ok);                               \
+          _Pragma("unroll") for (int w = 0; w < kWords; ++w)                 \
+            rk[kWords * i + w] = a[w];                                       \
+          rv[2 * i] = *reinterpret_cast<const uint32_t*>(fvp + ov);          \
+          rv[2 * i + 1] = *reinterpret_cast<const uint32_t*>(fvmp + om);     \
+        } else {                                                             \
+          asm volatile("" : "+v"(ok), "+v"(ov));                             \
+          const chunk_t a = STRIX_AT(fkp, ok), b = STRIX_AT(fvp, ov);        \
+          _Pragma("unroll") for (int w = 0; w < kWords; ++w)                 \
+            rk[kWords * i + w] = a[w], rv[kWords * i + w] = b[w];            \
+        }                                                                    \
       }                                                                      \
     }                                                                        \
-    if (Q8 && tid < BN) {                                                    \
-      const uint32_t o = uint32_t(tid * ss_c);                               \
-      rks = pgks[int64_t(f_key) * ss_c + o], rvs = pgvs[int64_t(f_key) * ss_c + o]; \
+    if constexpr (Q8) {                                                      \
+      if (tid < BN) {                                                        \
+        const uint32_t o = uint32_t(tid * ss_c);                             \
+        rks = pgks[int64_t(f_key) * ss_c + o];                               \
+        if constexpr (!V4) rvs = pgvs[int64_t(f_key) * ss_c + o];            \
+      }                                                                      \
     }                                                                        \
   } else {                                                                   \
     _Pragma("unroll") for (int i = 0; i < kLoads; ++i) {                     \
       const int ch = tid + i * kThreads;                                     \
       const int kkey = (K0) + ch / (kHD / 8), kd = (ch % (kHD / 8)) * 8;     \
       const int vkey = (K0) + ch % BN, vd = (ch / BN) * 8;                   \
-      chunk_t a = {}, b = {};                                                \
+      chunk_t a = {};                                                        \
       if (ch < kChunks && kkey < kv_len) {                                   \
         const int64_t o = (chunk_addr(kkey, sk_b, sk_s, sk_h) + kd) * kEs;   \
         a = STRIX_AT(kbase, o);                                              \
       }                                                                      \
-      if (ch < kChunks && vkey < kv_len) {                                   \
-        const int64_t o = (chunk_addr(vkey, sv_b, sv_s, sv_h) + vd) * kEs;   \
-        b = STRIX_AT(vbase, o);                                              \
-      }                                                                      \
       _Pragma("unroll") for (int w = 0; w < kWords; ++w)                     \
-        rk[kWords * i + w] = a[w], rv[kWords * i + w] = b[w];                \
+        rk[kWords * i + w] = a[w];                                           \
+      if constexpr (V4) {                                                    \
+        uint32_t b = 0u, m = 0u;                                             \
+        if (ch < kChunks && vkey < kv_len) {                                 \
+          const int64_t o = chunk_addr(vkey, sv_b, sv_s, sv_h) + (vd >> 1);  \
+          b = *reinterpret_cast<const uint32_t*>(vbase + o);                 \
+          const int64_t mo = chunk_addr(vkey, svm_b, svm_s, svm_h) + (vd >> 6); \
+          m = vmeta[mo];                                                     \
+        }                                                                    \
+        rv[2 * i] = b;                                                       \
+        rv[2 * i + 1] = m;                                                   \
+      } else {                                                               \
+        chunk_t b = {};                                                      \
+        if (ch < kChunks && vkey < kv_len) {                                 \
+          const int64_t o = (chunk_addr(vkey, sv_b, sv_s, sv_h) + vd) * kEs; \
+          b = STRIX_AT(vbase, o);                                            \
+        }                                                                    \
+        _Pragma("unroll") for (int w = 0; w < kWords; ++w)                   \
+          rv[kWords * i + w] = b[w];                                         \
+      }                                                                      \
     }                                                                        \
-    if (Q8 && tid < BN && (K0) + tid < kv_len) {                             \
-      const int64_t o = chunk_addr((K0) + tid, sc_b, sc_s, sc_h);            \
-      rks = ksc[o], rvs = vsc[o];                                            \
+    if constexpr (Q8) {                                                      \
+      if (tid < BN && (K0) + tid < kv_len) {                                 \
+        const int64_t o = chunk_addr((K0) + tid, sc_b, sc_s, sc_h);          \
+        rks = ksc[o];                                                        \
+        if constexpr (!V4) rvs = vsc[o];                                     \
+      }                                                                      \
     }                                                                        \
   }
 
@@ -387,7 +433,10 @@ attn_prefill_kernel(
         const int kkey = ch / (kHD / 8), kd = (ch % (kHD / 8)) * 8;
         const int vkey = ch % BN, vd = (ch / BN) * 8;
         uint32_t kk[4], vv[4];
-        if constexpr (Q8) {
+        if constexpr (V4) {
+          q8x8_to_f16(rk[2 * i], rk[2 * i + 1], kk);
+          q4x8_to_f16_dequant(rv[2 * i], rv[2 * i + 1], vv);
+        } else if constexpr (Q8) {
           // Two words of int8 each widen to four words of fp16.
           q8x8_to_f16(rk[2 * i], rk[2 * i + 1], kk);
           q8x8_to_f16(rv[2 * i], rv[2 * i + 1], vv);
@@ -404,12 +453,14 @@ attn_prefill_kernel(
         }
       }
     }
-    if (Q8 && tid < BN) {
-      // Keys of one parity side by side: a lane reads the eight it needs as two
-      // 16-byte loads. The K scale carries the softmax scale.
-      const int p = (tid & ~15) + (tid & 1) * 8 + (tid % 16) / 2;
-      s_ks[p] = rks * scale_log2;
-      s_vs[p] = rvs * kVGain;
+    if constexpr (Q8) {
+      if (tid < BN) {
+        // Keys of one parity side by side: a lane reads the eight it needs as two
+        // 16-byte loads. The K scale carries the softmax scale.
+        const int p = (tid & ~15) + (tid & 1) * 8 + (tid % 16) / 2;
+        s_ks[p] = rks * scale_log2;
+        if constexpr (!V4) s_vs[p] = rvs * kVGain;
+      }
     }
     barrier();
     if (step + 1 < n_steps) {
@@ -559,7 +610,7 @@ attn_prefill_kernel(
     for (int j = 0; j < NS; ++j) {
       bf16x16 pf;
       float vsv[8] = {};
-      if constexpr (Q8) read_scales(s_vs + 16 * j + 8 * hi, vsv);
+      if constexpr (Q8 && !V4) read_scales(s_vs + 16 * j + 8 * hi, vsv);
 #pragma unroll
       for (int e = 0; e < 8; ++e) {
         const float p = __builtin_amdgcn_exp2f(
@@ -571,8 +622,10 @@ attn_prefill_kernel(
         // selector puts key 2e low and 2e + 1 high.
         float pv = p;
         // V's per-key scale rides on P so the accumulator needs no
-        // per-element pass, and l stays the unweighted sum.
-        if constexpr (Q8) pv *= vsv[e];
+        // per-element pass, and l stays the unweighted sum (V4 already applied
+        // group-64 scale/zero into s_vt, keeping kVGain on P for subnormal headroom).
+        if constexpr (V4) pv *= kVGain;
+        else if constexpr (Q8) pv *= vsv[e];
         // Q8: P in fp16 for the fp16 WMMA, in the low half of the word; bf16
         // (ties round up) in the high half.
         const uint32_t mine = Q8 ? f16_bits(pv) : __float_as_uint(pv) + 0x8000u;
@@ -699,13 +752,21 @@ void attn_prefill_bf16(torch::Tensor& out, const torch::Tensor& q,
   TORCH_CHECK(q.scalar_type() == at::kBFloat16 && q.size(-1) == d &&
                   q.stride(-1) == 1,
               "q must be bf16 with a contiguous head_dim");
+  const bool v4 = key_cache.scalar_type() == at::kChar &&
+                  value_cache.scalar_type() == at::kByte;
   const bool q8 = key_cache.scalar_type() != at::kBFloat16;
-  const auto cache_dtype = q8 ? at::kChar : at::kBFloat16;
-  for (const auto* t : {&key_cache, &value_cache})
-    TORCH_CHECK(t->scalar_type() == cache_dtype && t->size(-1) >= d &&
-                    t->stride(-1) == 1,
-                "key/value caches must be bf16 or int8 with a contiguous "
-                "head_dim of at least head_dim elements");
+  if (v4) {
+    TORCH_CHECK(key_cache.size(-1) >= d && key_cache.stride(-1) == 1 &&
+                    value_cache.size(-1) >= d / 2 && value_cache.stride(-1) == 1,
+                "k8v4 caches: key [.., >= D] int8 and value [.., >= D/2] uint8 contiguous");
+  } else {
+    const auto cache_dtype = q8 ? at::kChar : at::kBFloat16;
+    for (const auto* t : {&key_cache, &value_cache})
+      TORCH_CHECK(t->scalar_type() == cache_dtype && t->size(-1) >= d &&
+                      t->stride(-1) == 1,
+                  "key/value caches must be bf16, int8, or (int8 K, uint8 V) for k8v4 "
+                  "with a contiguous head_dim");
+  }
   TORCH_CHECK(out.scalar_type() == at::kBFloat16 && out.sizes() == q.sizes() &&
                   out.stride(-1) == 1,
               "out must match q");
@@ -717,7 +778,30 @@ void attn_prefill_bf16(torch::Tensor& out, const torch::Tensor& q,
   const float* ksc_ptr = nullptr;
   const float* vsc_ptr = nullptr;
   int64_t sc_b = 0, sc_s = 0, sc_h = 0;
-  if (q8) {
+  int64_t svm_b = 0, svm_s = 0, svm_h = 0;
+  if (v4) {
+    TORCH_CHECK(k_scale.has_value() && v_scale.has_value(),
+                "k8v4 KV needs k_scale and v_scale");
+    const auto& ks = *k_scale;
+    const auto& vs = *v_scale;
+    TORCH_CHECK(ks.scalar_type() == at::kFloat && ks.dim() == 3 &&
+                    ks.size(0) == key_cache.size(0) &&
+                    ks.size(1) == key_cache.size(1) && ks.size(2) == hkv,
+                "k_scale must be fp32 [blocks, block_size, Hkv]");
+    TORCH_CHECK(vs.scalar_type() == at::kHalf && vs.dim() == 5 &&
+                    vs.size(0) == key_cache.size(0) &&
+                    vs.size(1) == key_cache.size(1) && vs.size(2) == hkv &&
+                    vs.size(3) == d / 64 && vs.size(4) == 2 &&
+                    vs.stride(4) == 1 && vs.stride(3) == 2 &&
+                    vs.stride(0) % 2 == 0 && vs.stride(1) % 2 == 0 &&
+                    vs.stride(2) % 2 == 0 &&
+                    reinterpret_cast<uintptr_t>(vs.data_ptr()) % 4 == 0,
+                "k8v4 v_scale must be 4-byte aligned fp16 [blocks, block_size, Hkv, D/64, 2]");
+    ksc_ptr = ks.data_ptr<float>();
+    vsc_ptr = reinterpret_cast<const float*>(vs.data_ptr());
+    sc_b = ks.stride(0), sc_s = ks.stride(1), sc_h = ks.stride(2);
+    svm_b = vs.stride(0) / 2, svm_s = vs.stride(1) / 2, svm_h = vs.stride(2) / 2;
+  } else if (q8) {
     TORCH_CHECK(k_scale.has_value() && v_scale.has_value(),
                 "int8 KV needs k_scale and v_scale");
     const auto& ks = *k_scale;
@@ -735,7 +819,7 @@ void attn_prefill_bf16(torch::Tensor& out, const torch::Tensor& q,
   }
   for (const torch::Tensor* t : {&q, static_cast<const torch::Tensor*>(&out)})
     TORCH_CHECK(t->stride(0) % 8 == 0 && t->stride(1) % 8 == 0, "16-byte aligned rows");
-  // An int8 cache is read 4 bytes at a time (its padded head stride is a
+  // An int8 / k8v4 cache is read 4 bytes at a time (its padded head stride is a
   // multiple of 4, not of 8).
   const int64_t cache_align = q8 ? 4 : 8;
   // The kernel adds a slot's offset inside a cache block in 32 bits.
@@ -745,6 +829,9 @@ void attn_prefill_bf16(torch::Tensor& out, const torch::Tensor& q,
   if (q8)
     TORCH_CHECK(key_cache.size(1) * sc_s < (int64_t(1) << 31),
                 "block_size * scale slot stride must fit in int32");
+  if (v4)
+    TORCH_CHECK(key_cache.size(1) * svm_s * 4 < (int64_t(1) << 31),
+                "block_size * v_scale byte slot stride must fit in int32");
   for (const auto* t : {&key_cache, &value_cache})
     TORCH_CHECK(t->stride(0) % cache_align == 0 && t->stride(1) % cache_align == 0 &&
                     t->stride(2) % cache_align == 0,
@@ -794,22 +881,22 @@ void attn_prefill_bf16(torch::Tensor& out, const torch::Tensor& q,
         value_cache.stride(0), value_cache.stride(1), value_cache.stride(2), sc_b, sc_s, sc_h,
         scale_log2, static_cast<int>(window_left), static_cast<int>(num_splits),
         static_cast<int>(split_keys), op, mp, sink_ptr, nullptr, 0, 0, 0, nullptr, 0,
-        nullptr, 0, nullptr);
+        nullptr, 0, nullptr, svm_b, svm_s, svm_h);
   };
-#define STRIX_K(D, G, HPB, BN, XT, Q8, QT, PACK) \
-  attn_prefill_kernel<D, G, HPB, BN, XT, false, Q8, QT, 0, PACK>
+#define STRIX_K(D, G, HPB, BN, XT, Q8, QT, PACK, V4) \
+  attn_prefill_kernel<D, G, HPB, BN, XT, false, Q8, QT, 0, PACK, V4>
 // HPB x BN x QT for unsplit launches, HPB x SBN for split ones, PHPB x PBN for
 // packed ones. Every tile exchanges its cross-wave score partials in XT: fp16
 // costs ~5e-4 relative on a partial, the order of P's own bf16 rounding, and
 // frees LDS and VGPRs.
-#define STRIX_TILE(D, G, XT, HPB, BN, QT, SBN, PHPB, PBN, Q8)                        \
+#define STRIX_TILE(D, G, XT, HPB, BN, QT, SBN, PHPB, PBN, Q8, V4)                   \
   (d == D && g == G) {                                                              \
     TORCH_CHECK(!packed || pack_tiles == 0 || pack_tiles == PHPB,                   \
                 "attn_prefill_bf16: no packed tile of ", pack_tiles,                \
                 " row tiles for head_dim ", d, " GQA ", g);                         \
-    launch(!split   ? STRIX_K(D, G, HPB, BN, XT, Q8, QT, false)                     \
-           : packed ? STRIX_K(D, G, PHPB, PBN, XT, Q8, 1, true)                     \
-                    : STRIX_K(D, G, HPB, SBN, XT, Q8, 1, false),                    \
+    launch(!split   ? STRIX_K(D, G, HPB, BN, XT, Q8, QT, false, V4)                 \
+           : packed ? STRIX_K(D, G, PHPB, PBN, XT, Q8, 1, true, V4)                 \
+                    : STRIX_K(D, G, HPB, SBN, XT, Q8, 1, false, V4),                \
            packed ? PHPB : HPB, split ? 1 : QT);                                    \
   }
 // Packed tiles a launch may ask for by pack_tiles besides the default PHPB of
@@ -820,44 +907,46 @@ void attn_prefill_bf16(torch::Tensor& out, const torch::Tensor& q,
 // default 32-wave block fits one; four tiles (16 waves) would spill at the
 // 192 VGPRs that block size allows, so 5-8 queries take two of these blocks
 // per KV head, which read the same keys at the same time.
-#define STRIX_PACKED(D, G, XT, PHPB, PBN, Q8)                                       \
+#define STRIX_PACKED(D, G, XT, PHPB, PBN, Q8, V4)                                   \
   (packed && d == D && g == G && pack_tiles == PHPB)                                \
-      launch(STRIX_K(D, G, PHPB, PBN, XT, Q8, 1, true), PHPB, 1);
-#define STRIX_TILES(Q8)                                                             \
-  if STRIX_PACKED(256, 6, _Float16, 2, 16, Q8)                                      \
-  else if STRIX_PACKED(256, 8, _Float16, 2, 16, Q8)                                 \
-  else if STRIX_PACKED(512, 8, _Float16, 2, 16, Q8)                                 \
-  else if STRIX_PACKED(128, 16, float, 4, 16, Q8)                                   \
-  else if STRIX_PACKED(128, 16, float, 8, 16, Q8)                                   \
+      launch(STRIX_K(D, G, PHPB, PBN, XT, Q8, 1, true, V4), PHPB, 1);
+#define STRIX_TILES(Q8, V4)                                                         \
+  if STRIX_PACKED(256, 6, _Float16, 2, 16, Q8, V4)                                  \
+  else if STRIX_PACKED(256, 8, _Float16, 2, 16, Q8, V4)                             \
+  else if STRIX_PACKED(512, 8, _Float16, 2, 16, Q8, V4)                             \
+  else if STRIX_PACKED(128, 16, float, 4, 16, Q8, V4)                               \
+  else if STRIX_PACKED(128, 16, float, 8, 16, Q8, V4)                               \
   /* 27B */                                                                         \
-  else if STRIX_TILE(256, 6, _Float16, 6, 32, 1, 32, 3, 16, Q8)                     \
+  else if STRIX_TILE(256, 6, _Float16, 6, 32, 1, 32, 3, 16, Q8, V4)                 \
   /* 35B: 512 threads at BN 32 need more than 192 VGPRs. */                         \
-  else if STRIX_TILE(256, 8, _Float16, 8, 16, 1, 16, 4, 32, Q8)                     \
+  else if STRIX_TILE(256, 8, _Float16, 8, 16, 1, 16, 4, 32, Q8, V4)                 \
   /* Gemma-4 full layers: four waves per head, all eight heads of a KV head per */  \
   /* block, so each K/V tile is staged once. */                                     \
-  else if STRIX_TILE(512, 8, _Float16, 8, 16, 1, 16, 8, 16, Q8)                     \
+  else if STRIX_TILE(512, 8, _Float16, 8, 16, 1, 16, 8, 16, Q8, V4)                 \
   /* Nemotron-3.5-Bolt / Gemma-4-E4B full layers (D=512, GQA=4). */                 \
-  else if STRIX_TILE(512, 4, _Float16, 4, 16, 1, 16, 4, 16, Q8)                     \
+  else if STRIX_TILE(512, 4, _Float16, 4, 16, 1, 16, 4, 16, Q8, V4)                 \
   /* Gemma-4 sliding layers: only two heads share a KV head, so four query tiles */ \
   /* share the staged K/V tile. */                                                  \
-  else if STRIX_TILE(256, 2, _Float16, 2, 16, 4, 16, 2, 16, Q8)                     \
+  else if STRIX_TILE(256, 2, _Float16, 2, 16, 4, 16, 2, 16, Q8, V4)                 \
   /* Nemotron-3.5-Bolt / Gemma-4-E4B sliding layers (D=256, GQA=4). */              \
-  else if STRIX_TILE(256, 4, _Float16, 4, 16, 2, 16, 4, 16, Q8)                     \
+  else if STRIX_TILE(256, 4, _Float16, 4, 16, 2, 16, 4, 16, Q8, V4)                 \
   /* LFM2.5 */                                                                      \
-  else if STRIX_TILE(64, 4, float, 4, 64, 4, 32, 2, 32, Q8)                         \
+  else if STRIX_TILE(64, 4, float, 4, 64, 4, 32, 2, 32, Q8, V4)                     \
   /* DFlash drafts: 32 query / 8 KV heads, 2048-key window; packed blocks of 4 */ \
   /* row tiles (1 or 2 were 0.65-1.0x Triton at 4 drafts, 4 is 1.2-3.8x). */       \
-  else if STRIX_TILE(128, 4, float, 4, 32, 4, 32, 4, 32, Q8)                         \
+  else if STRIX_TILE(128, 4, float, 4, 32, 4, 32, 4, 32, Q8, V4)                     \
   /* Flint (QT 4 is 3 % faster on full layers, 12 % slower on 513-key windows) */   \
-  else if STRIX_TILE(128, 8, float, 8, 32, 1, 32, 4, 32, Q8)                        \
+  else if STRIX_TILE(128, 8, float, 8, 32, 1, 32, 4, 32, Q8, V4)                    \
   /* Muse-Glimmer: BN 16 fits the 192 VGPRs of a 16-wave block, BN 32 does not. */  \
-  else if STRIX_TILE(128, 16, float, 16, 16, 1, 16, 16, 16, Q8)                     \
+  else if STRIX_TILE(128, 16, float, 16, 16, 1, 16, 16, 16, Q8, V4)                 \
   else TORCH_CHECK(false, "attn_prefill_bf16: head_dim ", d, " GQA ", g,       \
                    " not built (64: 4; 128: 4, 8, 16; 256: 2, 4, 6, 8; 512: 4, 8)")
-  if (q8) {
-    STRIX_TILES(true);
+  if (v4) {
+    STRIX_TILES(true, true);
+  } else if (q8) {
+    STRIX_TILES(true, false);
   } else {
-    STRIX_TILES(false);
+    STRIX_TILES(false, false);
   }
 #undef STRIX_TILES
 #undef STRIX_PACKED
@@ -956,7 +1045,8 @@ void inkling_rel_attn_prefill(torch::Tensor& out, const torch::Tensor& q,
           reinterpret_cast<const uint16_t*>(rel_logits.data_ptr()),                \
           rel_logits.stride(0), rel_logits.stride(1), static_cast<int>(rel_w),     \
           reinterpret_cast<const uint16_t*>(gate.data_ptr()), gate.stride(0),      \
-          reinterpret_cast<const uint16_t*>(sinks.data_ptr()), sinks.stride(0), relp)
+          reinterpret_cast<const uint16_t*>(sinks.data_ptr()), sinks.stride(0), relp, \
+          0, 0, 0)
 #define STRIX_REL_MODES(Q8, QT, BN)                    \
   if (kv.q8 == Q8 && q_tiles == QT && block_n == BN) { \
     if (fused) STRIX_REL(Q8, QT, BN, 2);               \

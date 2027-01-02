@@ -184,7 +184,13 @@ def _linear_n_out(mod) -> int:
 
 def _is_bf16_linear(mod) -> bool:
     w = getattr(mod, "weight", None)
-    return w is not None and w.dim() == 2 and w.dtype == torch.bfloat16
+    return (
+        w is not None
+        and w.dim() == 2
+        and w.numel() > 0
+        and w.dtype == torch.bfloat16
+        and not getattr(mod, "_strix_w8_dropped", False)
+    )
 
 
 def _run_linear_tail(mod, x_tail: torch.Tensor, out_tail: torch.Tensor) -> None:
@@ -455,6 +461,86 @@ def _runtime(model):
                 dp_sp = _shared_down_spec(sh, pitch)
                 if dp_sp is not None:
                     sh_down_plan.append((idx, sh, dp_sp[0], dp_sp[1]))
+
+        budget = npu.budget_bytes()
+        if budget is not None:
+            est_banks = 4 if max((nh for _, _, nh in out_plan), default=0) >= 3 else 3
+            if sh_down_plan:
+                est_banks += 1
+            arena_est = npu.estimate_arena_bytes(rows_max, rt_k, est_banks, (npu.GDN_IN,))
+            cands: list[npu.NpuSiteCandidate] = []
+            for idx, mods in in_plan:
+                n_live = sum(_linear_n_out(m) for m in mods)
+                cands.append(
+                    npu.NpuSiteCandidate(
+                        site_id=f"in:{idx}",
+                        group="in_proj",
+                        layer_idx=idx,
+                        pinned_bytes=npu.estimate_panel_bytes(n_live, rt_k),
+                        flops=2.0 * float(n_live) * float(rt_k),
+                        priority=npu.SITE_PRIORITY["in_proj"],
+                    )
+                )
+            for idx, sh in sh_plan:
+                n_live = _linear_n_out(sh.gate_up_proj)
+                cands.append(
+                    npu.NpuSiteCandidate(
+                        site_id=f"sh:{idx}",
+                        group="shared",
+                        layer_idx=idx,
+                        pinned_bytes=npu.estimate_panel_bytes(n_live, rt_k),
+                        flops=2.0 * float(n_live) * float(rt_k),
+                        priority=npu.SITE_PRIORITY["shared"],
+                    )
+                )
+            for idx, _sh, dn_out, dn_k in sh_down_plan:
+                cands.append(
+                    npu.NpuSiteCandidate(
+                        site_id=f"shd:{idx}",
+                        group="shared_down",
+                        layer_idx=idx,
+                        pinned_bytes=npu.estimate_panel_bytes(dn_out, dn_k),
+                        flops=2.0 * float(dn_out) * float(dn_k),
+                        priority=npu.SITE_PRIORITY["shared_down"],
+                    )
+                )
+            for idx, mod, n_chunks in out_plan:
+                sp = _linear_spec(mod)
+                n_live = sp[0] if sp is not None else _linear_n_out(mod)
+                k_in = sp[1] if sp is not None else n_chunks * rt_k
+                chunk_ks = []
+                for c in range(n_chunks):
+                    rem = min(k_in, (c + 1) * rt_k) - c * rt_k
+                    chunk_ks.append(rem if (rem == rt_k or npu.valid_k(rem)) else rt_k)
+                cands.append(
+                    npu.NpuSiteCandidate(
+                        site_id=f"out:{idx}",
+                        group="out_proj",
+                        layer_idx=idx,
+                        pinned_bytes=npu.estimate_panel_bytes(n_live, chunk_ks),
+                        flops=2.0 * float(n_live) * float(k_in),
+                        priority=npu.SITE_PRIORITY["out_proj"],
+                    )
+                )
+            kept, est_bytes = npu.select_sites_under_budget(cands, budget, arena_bytes=arena_est)
+            kept_ids = {c.site_id for c in kept}
+            in_plan = [e for e in in_plan if f"in:{e[0]}" in kept_ids]
+            sh_plan = [e for e in sh_plan if f"sh:{e[0]}" in kept_ids]
+            kept_sh_idx = {e[0] for e in sh_plan}
+            sh_down_plan = [
+                e for e in sh_down_plan if f"shd:{e[0]}" in kept_ids and e[0] in kept_sh_idx
+            ]
+            out_plan = [e for e in out_plan if f"out:{e[0]}" in kept_ids]
+            if not in_plan and not sh_plan and not out_plan:
+                raise RuntimeError(
+                    f"STRIX_NPU_BUDGET_GB={budget / 2**30:.2f} too small for qwen3_5 banks3 arenas + 1 site"
+                )
+            log.info(
+                "libstrix: npu budget %.2f GiB (Qwen3.5 banks3): kept %d in_proj, %d shared, "
+                "%d shared_down, %d out_proj (~%.2f GiB est pinned)",
+                budget / 2**30, len(in_plan), len(sh_plan), len(sh_down_plan), len(out_plan),
+                est_bytes / 2**30,
+            )
 
         had_mode = npu.resolve_hadamard(hadamard_mode(), rt_k)
         site_l1 = {"in_proj": 0.0, "shared": 0.0, "shared_down": 0.0, "out_proj": 0.0}

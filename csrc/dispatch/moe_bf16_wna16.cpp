@@ -89,6 +89,11 @@ enum Wna16Route : int64_t {
   kWna16W4Decode = 3,
   kWna16W4a8 = 4,
 };
+enum U8W8a16Route : int64_t {
+  kU8W8a16Triton = 0,
+  kU8W8a16Decode = 1,
+  kU8W8a16Gemm = 2,
+};
 constexpr const char* kFloorWhy = "min_rows";
 
 // ---- kernels and policies through the dispatcher -------------------------------
@@ -104,6 +109,7 @@ using MoeGemmW4a8Fn = void(Tensor&, CT, CT, CT, CT, CT, CT, CT, COT, int64_t, in
 const OpHandle<MoeGemmFn> kMoeGemmBf16{"strix::moe_gemm_bf16"};
 const OpHandle<MoeGemmW4a16Fn> kMoeGemmW4a16{"strix::moe_gemm_w4a16"};
 const OpHandle<MoeGemmW4a16Fn> kMoeGemmW4a16Lut16{"strix::moe_gemm_w4a16_lut16"};
+const OpHandle<MoeGemmW4a16Fn> kMoeGemmU8W8a16{"strix::moe_gemm_u8_w8a16"};
 const OpHandle<MoeGemmW4a8Fn> kMoeGemmW4a8{"strix::moe_gemm_w4a8"};
 const OpHandle<void(CT, Tensor&, Tensor&)> kActQuantI8{"strix::moe_act_quant_i8"};
 const OpHandle<void(CT, Tensor&)> kHadamard128{"strix::hadamard128"};
@@ -251,12 +257,14 @@ Plan bf16_plan(CT x, CT w1, CT w2, CT topk_ids, c10::string_view activation) {
 // writes the full [slots, n] activation expected by w2.
 void bf16_run(CT cache2_in, CT cache3_in, CT x, CT w1, CT w2, CT sorted_ids, CT expert_ids,
               CT num_post, CT topk_weights, int64_t top_k, int64_t bm, int64_t bn,
-              c10::string_view act, bool rw_on_input) {
+              c10::string_view act, bool rw_on_input, bool w2_only = false) {
   Tensor cache2 = cache2_in;
   Tensor cache3 = cache3_in;
   const bool relu2 = act == "relu2_no_mul";
-  kMoeGemmBf16(cache2, x, w1, sorted_ids, expert_ids, num_post, std::nullopt, top_k, bm, bn,
-               !relu2, relu2 ? "relu2_no_mul" : act);
+  if (!w2_only) {
+    kMoeGemmBf16(cache2, x, w1, sorted_ids, expert_ids, num_post, std::nullopt, top_k, bm, bn,
+                 !relu2, relu2 ? "relu2_no_mul" : act);
+  }
   std::optional<Tensor> weights;
   if (!rw_on_input) weights = topk_weights.reshape(-1).to(at::kFloat);
   const int64_t bn2 = (relu2 && bm == 128 && w2.size(1) % 128 == 0) ? 128 : bn;
@@ -362,9 +370,19 @@ const Tensor& need(COT t, const char* name) {
 void wna16_run(CT cache2_in, CT cache3_in, CT x, CT w1, CT w2, CT s1, CT s2, COT sorted_ids,
                COT expert_ids, COT num_post, CT topk_weights, CT topk_ids, int64_t route,
                int64_t bm, int64_t bn, int64_t group, c10::string_view act, bool rw_on_input,
-               bool reduce_out, bool hadamard128, bool lut16) {
+               bool reduce_out, bool hadamard128, bool lut16, bool w2_only, bool x_prerotated) {
   if (route == kWna16W4Decode) {
     TORCH_CHECK_VALUE(!reduce_out, "moe_wna16_run: reduce_out requires the moe_w4a8_pair route");
+    TORCH_CHECK_VALUE(!w2_only, "moe_wna16_run: w2_only requires the w4a16 or w4a8 route");
+    if (lut16 && hadamard128 && !x_prerotated && x.size(0) == 1) {
+      // Single-token decode: fused in-register H128 activation staging inside
+      // moe_w4_stream_kernel eliminates both hadamard128 launches and roundtrips.
+      // At T >= 2, standalone hadamard128 (once on T rows) + w4_lut16 avoids
+      // redundant per-(N-block, expert) H128 work and runs 1.4-1.65x faster.
+      moe::call::decode_pair(cache2_in, cache3_in, x, w1, w2, s1, s2, topk_weights, topk_ids, act,
+                             rw_on_input, "w4_lut16_h128");
+      return;
+    }
     const c10::string_view mode = lut16 ? "w4_lut16" : "w4";
     if (!hadamard128) {
       moe::call::decode_pair(cache2_in, cache3_in, x, w1, w2, s1, s2, topk_weights, topk_ids, act,
@@ -375,8 +393,11 @@ void wna16_run(CT cache2_in, CT cache3_in, CT x, CT w1, CT w2, CT s1, CT s2, COT
     const int64_t top_k = topk_ids.size(1);
     Tensor ids = topk_ids;
     if (ids.scalar_type() != at::kInt || !ids.is_contiguous()) ids = ids.to(at::kInt).contiguous();
-    Tensor x_rot = at::empty_like(x);
-    kHadamard128(x, x_rot);
+    Tensor x_rot = x;
+    if (!x_prerotated) {
+      x_rot = at::empty_like(x);
+      kHadamard128(x, x_rot);
+    }
     Tensor cache2 = cache2_in;
     kMoeDecode(cache2, x_rot, w1, s1, ids, std::nullopt, top_k, mode, act);
     kHadamard128(cache2, cache2);
@@ -396,6 +417,20 @@ void wna16_run(CT cache2_in, CT cache3_in, CT x, CT w1, CT w2, CT s1, CT s2, COT
   const int64_t top_k = topk_ids.size(1);
   Tensor cache2 = cache2_in;
   Tensor cache3 = cache3_in;
+  if (w2_only) {
+    TORCH_CHECK_VALUE(!reduce_out, "moe_wna16_run: w2_only does not support reduce_out");
+    std::optional<Tensor> weights;
+    if (!rw_on_input) weights = topk_weights.reshape(-1).to(at::kFloat);
+    if (route == kWna16W4a8) {
+      auto [qa2, sa2] = act_quant_i8(cache2);
+      kMoeGemmW4a8(cache3, qa2, sa2, w2, s2, srt, eid, npost, weights, 1, bm, bn, false, "silu");
+      return;
+    }
+    if (hadamard128) kHadamard128(cache2, cache2);
+    const auto& gemm = lut16 ? kMoeGemmW4a16Lut16 : kMoeGemmW4a16;
+    gemm(cache3, cache2, w2, s2, srt, eid, npost, weights, 1, bm, bn, false, "silu", group);
+    return;
+  }
   if (reduce_out) {
     TORCH_CHECK_VALUE(route == kWna16W4a8 && pair_ok(x, w1, w2, s1, s2, cache2, cache3, bm, bn),
                       "moe_wna16_run: reduce_out requires the moe_w4a8_pair route");
@@ -427,7 +462,7 @@ void wna16_run(CT cache2_in, CT cache3_in, CT x, CT w1, CT w2, CT s1, CT s2, COT
     return;
   }
   Tensor a_in = x;
-  if (hadamard128) {
+  if (hadamard128 && !x_prerotated) {
     a_in = at::empty_like(x);
     kHadamard128(x, a_in);
   }
@@ -439,21 +474,105 @@ void wna16_run(CT cache2_in, CT cache3_in, CT x, CT w1, CT w2, CT s1, CT s2, COT
   gemm(cache3, cache2, w2, s2, srt, eid, npost, weights, 1, bm, bn, false, "silu", group);
 }
 
+// ---- compressed-tensors W8A16 (excess-128 uint8, per-group scales) -------------
+
+// StrixTritonWNA16Experts when quant_config.use_int8_w8a16 is True (e.g.
+// GSQ-RCO v4 W8A16-g128/g64 layers on LFM2.5-24B, Agent-Venus, Flash-Next,
+// Gemma-4, Flint, etc.). Routes <= 16 tokens to moe_decode("u8_w8a16") and
+// larger batches to moe_gemm_u8_w8a16 (V2 live-row-skipping BF16 WMMA).
+Plan u8_w8a16_plan(CT x, CT w1, CT w2, COT s1, COT s2, CT topk_ids, int64_t group,
+                   c10::string_view act, bool gates_ok) {
+  if (env::disabled("moe_u8_w8a16")) return {kU8W8a16Triton, 0, 0, "disabled"};
+  const bool grp_ok = group == 16 || group == 32 || group == 64 || group == 128;
+  const bool s_ok = s1.has_value() && s2.has_value() && scale_dtype_ok(*s1) &&
+                    scale_dtype_ok(*s2) && s1->dim() == 3 && s2->dim() == 3 &&
+                    s1->stride(2) == 1 && s2->stride(2) == 1;
+  const bool w1_ok = w1.dim() == 3 && w1.scalar_type() == at::kByte && x.dim() == 2 &&
+                     x.size(1) == w1.size(2) && w1.size(1) % 128 == 0 && w1.size(2) % 64 == 0 &&
+                     grp_ok && w1.size(2) % group == 0 && w1.stride(2) == 1 &&
+                     w1.stride(1) % 16 == 0 && w1.stride(0) % 16 == 0 && s_ok &&
+                     s1->size(0) == w1.size(0) && s1->size(1) == w1.size(1) &&
+                     s1->size(2) == w1.size(2) / group;
+  const bool w2_ok = w2.dim() == 3 && w2.scalar_type() == at::kByte && w1.dim() == 3 &&
+                     w2.size(0) == w1.size(0) && w2.size(2) == w1.size(1) / 2 &&
+                     w2.size(1) % 128 == 0 && w2.size(2) % 64 == 0 && grp_ok &&
+                     w2.size(2) % group == 0 && w2.stride(2) == 1 && w2.stride(1) % 16 == 0 &&
+                     w2.stride(0) % 16 == 0 && s_ok && s2->size(0) == w2.size(0) &&
+                     s2->size(1) == w2.size(1) && s2->size(2) == w2.size(2) / group;
+  const std::pair<const char*, bool> checks[] = {
+      {"2d", x.dim() == 2 && topk_ids.dim() == 2 && topk_ids.size(0) == x.size(0)},
+      {"act_dtype", x.scalar_type() == at::kBFloat16},
+      {"w1_uint8", w1.scalar_type() == at::kByte},
+      {"w2_uint8", w2.scalar_type() == at::kByte},
+      {"scales", s_ok},
+      {"group", grp_ok},
+      {"activation", act == "silu" || act == "gelu_tanh"},
+      {"w13_row", w1_ok},
+      {"w2_row", w2_ok},
+  };
+  std::string why;
+  for (const auto& [name, ok] : checks) {
+    if (ok) continue;
+    if (!why.empty()) why += ", ";
+    why += name;
+  }
+  if (!why.empty() || !gates_ok) return {kU8W8a16Triton, 0, 0, why};
+  const int64_t num_tokens = x.size(0);
+  constexpr int64_t kU8DecMaxTokens = 16;
+  constexpr int64_t kU8ActLdsBudget = 60 * 1024;
+  const bool dec_lds_ok =
+      w1.size(2) * 2 + 64 * (w1.size(2) / group) * 4 <= kU8ActLdsBudget &&
+      w2.size(2) * 2 + 64 * (w2.size(2) / group) * 4 <= kU8ActLdsBudget;
+  if (!env::disabled("moe_u8_w8a16_decode") && 0 < num_tokens && num_tokens <= kU8DecMaxTokens &&
+      dec_lds_ok && op_registered("strix::moe_decode") && moe::call::decode_aligned(x, w1, w2))
+    return {kU8W8a16Decode, 0, 0, ""};
+  if (!op_registered("strix::moe_gemm_u8_w8a16"))
+    return {kU8W8a16Triton, 0, 0, "no_op"};
+  const moe::Blocks b = moe::call::wna16_blocks(num_tokens, w1.size(1), w1.size(2));
+  return {kU8W8a16Gemm, b.bm, b.bn, ""};
+}
+
+void u8_w8a16_run(CT cache2_in, CT cache3_in, CT x, CT w1, CT w2, CT s1, CT s2, COT sorted_ids,
+                  COT expert_ids, COT num_post, CT topk_weights, CT topk_ids, int64_t route,
+                  int64_t bm, int64_t bn, int64_t group, c10::string_view act, bool rw_on_input) {
+  if (route == kU8W8a16Decode) {
+    moe::call::decode_pair(cache2_in, cache3_in, x, w1, w2, s1, s2, topk_weights, topk_ids, act,
+                           rw_on_input, "u8_w8a16");
+    return;
+  }
+  TORCH_CHECK_VALUE(route == kU8W8a16Gemm, "moe_u8_w8a16_run: route ", route,
+                    " runs no strix kernel");
+  const Tensor& srt = need(sorted_ids, "sorted_ids");
+  const Tensor& eid = need(expert_ids, "expert_ids");
+  const Tensor& npost = need(num_post, "num_post");
+  const int64_t top_k = topk_ids.size(1);
+  Tensor cache2 = cache2_in;
+  Tensor cache3 = cache3_in;
+  kMoeGemmU8W8a16(cache2, x, w1, s1, srt, eid, npost, std::nullopt, top_k, bm, bn, true, act,
+                  group);
+  std::optional<Tensor> weights;
+  if (!rw_on_input) weights = topk_weights.reshape(-1).to(at::kFloat);
+  kMoeGemmU8W8a16(cache3, cache2, w2, s2, srt, eid, npost, weights, 1, bm, bn, false, "silu",
+                  group);
+}
+
 // ---- op kernels -------------------------------------------------------------------
 
 void bf16_run_op(const Tensor& cache2, const Tensor& cache3, CT x, CT w1, CT w2, CT sorted_ids,
                  CT expert_ids, CT num_post, CT topk_weights, int64_t top_k, int64_t bm,
-                 int64_t bn, c10::string_view act, bool rw_on_input) {
+                 int64_t bn, c10::string_view act, bool rw_on_input, bool w2_only) {
   bf16_run(cache2, cache3, x, w1, w2, sorted_ids, expert_ids, num_post, topk_weights, top_k, bm,
-           bn, act, rw_on_input);
+           bn, act, rw_on_input, w2_only);
 }
 
 // Meta / FakeTensor: the runs only write their caches.
 void bf16_run_meta(const Tensor&, const Tensor&, CT, CT, CT, CT, CT, CT, CT, int64_t, int64_t,
-                   int64_t, c10::string_view, bool) {}
+                   int64_t, c10::string_view, bool, bool) {}
 void wna16_run_meta(const Tensor&, const Tensor&, CT, CT, CT, CT, CT, COT, COT, COT, CT, CT,
-                    int64_t, int64_t, int64_t, int64_t, c10::string_view, bool, bool, bool, bool) {
-}
+                    int64_t, int64_t, int64_t, int64_t, c10::string_view, bool, bool, bool, bool,
+                    bool, bool) {}
+void u8_w8a16_run_meta(const Tensor&, const Tensor&, CT, CT, CT, CT, CT, COT, COT, COT, CT, CT,
+                       int64_t, int64_t, int64_t, int64_t, c10::string_view, bool) {}
 
 // strix._C constants: the routes the plans return.
 void add_py(pybind11::module_& m) {
@@ -465,6 +584,9 @@ void add_py(pybind11::module_& m) {
   m.attr("MOE_WNA16_W4A16") = static_cast<int64_t>(kWna16W4a16);
   m.attr("MOE_WNA16_W4_DECODE") = static_cast<int64_t>(kWna16W4Decode);
   m.attr("MOE_WNA16_W4A8") = static_cast<int64_t>(kWna16W4a8);
+  m.attr("MOE_U8_W8A16_TRITON") = static_cast<int64_t>(kU8W8a16Triton);
+  m.attr("MOE_U8_W8A16_DECODE") = static_cast<int64_t>(kU8W8a16Decode);
+  m.attr("MOE_U8_W8A16_GEMM") = static_cast<int64_t>(kU8W8a16Gemm);
 }
 
 }  // namespace
@@ -481,11 +603,12 @@ TORCH_LIBRARY_FRAGMENT(strix, m) {
       "moe_bf16_plan(Tensor x, Tensor w1, Tensor w2, Tensor topk_ids, str activation='silu') "
       "-> (int, int, int, str)");
   // Both moe_gemm_bf16 calls of MOE_BF16_GEMM into the caller's caches
-  // (moe_align_block_size's outputs in, moe_sum after).
+  // (moe_align_block_size's outputs in, moe_sum after). With w2_only=True,
+  // skips w13 (used when NPU computed w13 into cache2).
   m.def(
       "moe_bf16_run(Tensor(a!) cache2, Tensor(b!) cache3, Tensor x, Tensor w1, Tensor w2, "
       "Tensor sorted_ids, Tensor expert_ids, Tensor num_post, Tensor topk_weights, int top_k, "
-      "int bm, int bn, str act, bool rw_on_input) -> ()");
+      "int bm, int bn, str act, bool rw_on_input, bool w2_only=False) -> ()");
   // WNA16 experts: route MOE_WNA16_TRITON (why: the failed tensor checks,
   // empty when only the caller's gates failed: gates_ok False),
   // MOE_WNA16_FLOOR, MOE_WNA16_W4_DECODE, MOE_WNA16_W4A8 or MOE_WNA16_W4A16
@@ -502,7 +625,18 @@ TORCH_LIBRARY_FRAGMENT(strix, m) {
       "Tensor s1, Tensor s2, Tensor? sorted_ids, Tensor? expert_ids, Tensor? num_post, "
       "Tensor topk_weights, Tensor topk_ids, int route, int bm, int bn, int group, str act, "
       "bool rw_on_input, bool reduce_out=False, bool hadamard128=False, "
-      "bool lut16=False) -> ()");
+      "bool lut16=False, bool w2_only=False, bool x_prerotated=False) -> ()");
+  // Compressed-tensors W8A16 (excess-128 uint8, per-group scales) experts:
+  // route MOE_U8_W8A16_TRITON, MOE_U8_W8A16_DECODE (<= 16 tokens), or
+  // MOE_U8_W8A16_GEMM (with tile bm x bn).
+  m.def(
+      "moe_u8_w8a16_plan(Tensor x, Tensor w1, Tensor w2, Tensor? s1, Tensor? s2, Tensor topk_ids, "
+      "int group, str act, bool gates_ok=True) -> (int, int, int, str)");
+  m.def(
+      "moe_u8_w8a16_run(Tensor(a!) cache2, Tensor(b!) cache3, Tensor x, Tensor w1, Tensor w2, "
+      "Tensor s1, Tensor s2, Tensor? sorted_ids, Tensor? expert_ids, Tensor? num_post, "
+      "Tensor topk_weights, Tensor topk_ids, int route, int bm, int bn, int group, str act, "
+      "bool rw_on_input) -> ()");
   // The w4a8 prefill route's gate (STRIX_DISABLE per call, the token floor
   // of moe_init, group 128, n and k multiples of 128).
   m.def("moe_w4a8_ok(int tokens, int group, int n, int k) -> bool");
@@ -521,6 +655,8 @@ TORCH_LIBRARY_IMPL(strix, CompositeExplicitAutograd, m) {
   m.impl("moe_bf16_run", &f::bf16_run_op);
   m.impl("moe_wna16_plan", &f::wna16_plan);
   m.impl("moe_wna16_run", &f::wna16_run);
+  m.impl("moe_u8_w8a16_plan", &f::u8_w8a16_plan);
+  m.impl("moe_u8_w8a16_run", &f::u8_w8a16_run);
   m.impl("moe_w4a8_ok", &f::w4a8_ok);
   m.impl("moe_w4_decode_ok", &f::w4_decode_ok);
 }
@@ -530,4 +666,5 @@ TORCH_LIBRARY_IMPL(strix, Meta, m) {
   namespace f = strix::moe_bf16_wna16;
   m.impl("moe_bf16_run", &f::bf16_run_meta);
   m.impl("moe_wna16_run", &f::wna16_run_meta);
+  m.impl("moe_u8_w8a16_run", &f::u8_w8a16_run_meta);
 }

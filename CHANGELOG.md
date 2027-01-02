@@ -1,5 +1,66 @@
 # Changelog
 
+## v0.3.8 (2027-01-02): Native adaptive verification across hybrid & `PIECEWISE` models, 10/10 auto-NPU families, register-only `LUT16` + `moe_u8_w8a16`, native `int8`/`k8v4` QSA & `TRITON_ATTN` KV, baked Depth-5 Agent-Venus MTP, `Flash-Next Strix-Mix` & `ThinkingCap`
+
+Fork commit: `4ff4920c48` (branch `dev`, based on `2bb41ee495`).
+
+### Highlights
+
+- **Native per-request adaptive verification on hybrid GDN / ShortConv AND `PIECEWISE` breakable-graph models:** Extended varlen `query_start_loc` support across `gdn_recoverssm_verify_bf16`, `gdn_recoverssm_commit`, `gdn_decode_mtp_bf16`, `causal_conv1d_update_bf16`, `short_conv_bf16`, and `strix-vllm`'s `PIECEWISE` CUDA-graph runner — unlocking `enable_adaptive_verification: true` across **Qwen3.6-35B** (**`128.4 / 237.4 / 288.0 tok/s`**, `+6.2% / +6.0%`), **MiniCPM-V-4.7** (**`120.9 / 234.2 / 273.5`**), **Qwen3.8-27B** (`+9.4%` @ `n=8`), **LFM2.5-24B** (**`108.6 / 186.6 / 224.9`**, `+17.5% / +10.6%`), and disk-PLE **Qwen3.8-Flash-Next** (`K=7`: GSQ **`56.3 / 92.9 / 114.1`** `+8.5% / +8.4%`, Strix-Mix **`54.3 / 92.0 / 114.2`** `+2.8% / +6.3%`).
+- **10/10 XDNA2 NPU families auto-enabled (48/49 recipes) + `STRIX_NPU_BUDGET_GB` + `STRIX_DENSE_W8_DROP_BF16=1`:** Added auto-on XDNA2 NPU prefill for **Inkling 2 Mini** (`1.19 GiB` pinned, `0` C16 saturations) and promoted **Flint v1.1** (`1.34 GiB` pinned, `-10.2%` 8k TTFT) to auto-on; wired `STRIX_NPU_BUDGET_GB` ROI site pruning and `STRIX_DENSE_W8_DROP_BF16=1` (`glimmer-1.5-df2` weights `75 → 39.6 GiB`, `+41 GiB` KV, 32k KLD `0.00150`, GSM8K `187/250` `p=1.000`; opt-in on `gemma-4-31b-df` `35.9 GiB` wt / `47.8 GiB` KV / `23.4 / 75.5 / 105.7 tok/s`, GSM8K `248/250` `p=1.000`, and `qwen3.8-27b-df2` `32.6 GiB` wt / `48.5 GiB` KV / `32.2 / 89.6 / 130.4 tok/s`).
+- **Native `int8_per_token_head` QSA KV + opt-in asymmetric `k8v4_per_token_head` KV across `TRITON_ATTN` & QSA:** Added spill-free `qsa_decode_i8` (`7–18%` lower 32k KLD than `fp8` KV across Qwen4 / Agent-Venus / Flash-Next / ThinkingCap) and opt-in `k8v4_per_token_head` (int8 K + group-64 uint4 V via `kv_cache_write_k8v4`, `attn_decode_bf16`/`attn_prefill_bf16`/`attn_rows_q8`, and `qsa_decode_k8v4`), expanding KV token capacity by **`+24.7–28.7%`** on `TRITON_ATTN` (`+3.7–8.8%` 131k decode, GSM8K `p=1.0`) and **`+18.1–20.4%`** on QSA (`32k` KLD `0.01304`, flat `55.5 → 53.1 tok/s` to 131k).
+- **Register-only `v_perm_b32` `LUT16` + native `moe_u8_w8a16` + `w2rescore` / `draft_moe=w4` MTP quantization:** Replaced `.rodata` LUT16 loads with register-only `v_perm_b32` nibble decoding + fused `T=1` `H128` (`Qwen3.6` `122.0 → 128.4`, `MiniCPM-V-4.7` `114.9 → 120.9`), added native HIP `moe_u8_w8a16` for promoted W8A16 MoE layers (`LFM2.5 GSQ` `88.1 → 108.6`), and wired `STRIX_DRAFT_HEAD_QUANT=w2rescore` + `STRIX_DRAFT_MOE_QUANT=w4` across all Qwen4 / Agent-Venus / ThinkingCap / NemoChonk MTP recipes (`-1.0–3.45 GiB` draft VRAM, `Qwen4-35B GSQ` `78.9 → 100.2 tok/s`).
+- **Baked Depth-5 MTP on all 4 `Agent-Venus` checkpoints + new `Flash-Next Strix-Mix-H128` & `ThinkingCap-Qwen4-35B GSQ` recipes:** Distilled and baked Depth-5 MTP directly into all 4 `asf0/Agent-Venus-*` HF repos (`35B` up to **`91.0 / 162.2 / 201.2`**, `125B` up to **`48.6 / 81.0 / 96.4 tok/s`**), shipped standalone **`asf0/Qwen3.8-Flash-Next-Strix-Mix-H128`**, and onboarded **`ThinkingCap-Qwen4-35B-A3B-GSQ-W4A16`** (**`96.5 / 177.6 / 219.7 tok/s`**, 32k KLD `0.01201`).
+
+### Performance & Efficiency
+
+Before (`v0.3.7`) vs. After (`v0.3.8`, `GPU_UTIL=0.80`, shipped defaults; full tables in [docs/performance.md](docs/performance.md) & [docs/docker.md](docs/docker.md)):
+
+| Model | `v0.3.7` Served (`1 / 4 / 8`) | `v0.3.8` Served (`1 / 4 / 8`) | Gain (`n=1 / n=8`) | Key Driver |
+| --- | ---: | ---: | ---: | --- |
+| **Qwen4-35B-A3B GSQ-W4A16** | `78.9 / 147.4 / 190.7` | **`100.2 / 183.7 / 214.8`** | **`+27.0% / +12.6%`** | `w2rescore` + `draft_moe=w4` + `qsa_decode_i8` |
+| **Qwen4-35B-A3B Strix-Mix-H128** | `85.4 / 159.9 / 199.9` | **`95.2 / 174.3 / 218.4`** | **`+11.5% / +9.3%`** | `v_perm_b32` `LUT16` + `w2rescore` + `draft_moe=w4` |
+| **Agent-Venus-35B-A3B GSQ-W4A16** | `75.9 / 143.3 / 188.5` *(Mix)* | **`91.0 / 162.2 / 201.2`** | **`+19.9% / +6.7%`** | Baked Depth-5 MTP + `w2rescore` + `draft_moe=w4` |
+| **Agent-Venus-125B-A6B Strix-Mix** | `39.8 / 71.3 / 85.0` | **`46.1 / 76.7 / 92.4`** | **`+15.8% / +8.7%`** | Baked Depth-5 MTP + `draft_moe=w4` (`12G` KV) |
+| **Qwen3.6-35B-A3B Strix-Mix-H128** | `122.0 / 212.1 / 254.1` | **`128.4 / 237.4 / 288.0`** | **`+5.2% / +13.3%`** | Varlen GDN adaptive verify + `v_perm_b32` `LUT16` |
+| **MiniCPM-V-4.7-35B Strix-Mix** | `114.9 / 209.5 / 244.7` | **`120.9 / 234.2 / 273.5`** | **`+5.2% / +11.8%`** | Varlen GDN adaptive verify + `v_perm_b32` `LUT16` |
+| **LFM2.5-24B-A2B GSQ-W4A16** | `88.1 / 152.2 / 223.1` *(FP8)* | **`108.6 / 186.6 / 224.9`** | **`+23.3% / +0.8%`** | Native `moe_u8_w8a16` + ShortConv adaptive verify |
+| **gemma-4-26B-A4B GSQ-W4A16** | `93.0 / 207.6 / 285.5` | **`96.0 / 219.9 / 325.3`** | **`+3.2% / +13.9%`** | `int8` KV + `gqa4` HIP attn + suffix cascade |
+| **Qwen3.8-Flash-Next GSQ-W4A16** | `51.9 / 87.7 / 105.3` | **`56.3 / 92.9 / 114.1`** | **`+8.5% / +8.4%`** | `PIECEWISE` adaptive `K=7` + 5-bank NPU |
+| **Qwen3.8-27B Strix-Mix-H128** | `40.8 / 113.3 / 129.6` | **`40.5 / 113.1 / 143.8`** | **`-0.7% / +11.0%`** | Varlen GDN adaptive verify |
+| **NemoChonk-Nano-95B Strix-W5** | `57.4 / 112.4 / 138.6` | **`59.6 / 111.9 / 152.4`** | **`+3.8% / +10.0%`** | `MTP_SCHEDULE` + `w2rescore` draft head |
+| **Muse-Glimmer-1.5-30B (`df2`)** | `75 GiB` wt / `~8 GiB` KV | **`39.6 GiB` wt / `45.4 GiB` KV** | **`5.6×` KV** | `STRIX_DENSE_W8_DROP_BF16=1` (`0.00150` KLD) |
+
+### New Models & Recipes
+
+- [flashnext-strix-mix-df2.yaml](docker/recipes/flashnext-strix-mix-df2.yaml) (`asf0/Qwen3.8-Flash-Next-Strix-Mix-H128`: 45L `LUT16-g32+H128` + 3L `INT8+H128` + 192 `W8-g32+H128` baked overlay, disk FP8 PLE, DFlash2 adaptive `K=7`, `54.3 / 92.0 / 114.2 tok/s`).
+- [thinkingcap-35b-gsq.yaml](docker/recipes/thinkingcap-35b-gsq.yaml) (`asf0/ThinkingCap-Qwen4-35B-A3B-GSQ-W4A16`: universal v4.5 + baked Depth-5 MTP `[[1,4,3],[5,8,2]]`, `96.5 / 177.6 / 219.7 tok/s`, 32k KLD `0.01201`, GSM8K `242/250`).
+
+### Features
+
+- **Opt-in asymmetric `k8v4_per_token_head` KV (`TRITON_ATTN` + QSA):** Set `KV_CACHE_DTYPE=k8v4_per_token_head` for `+24.7–28.7%` KV tokens on `TRITON_ATTN` and `+18.1–20.4%` on QSA (`Qwen4`, `Agent-Venus`, `Flash-Next`, `ThinkingCap`).
+- **Opt-in `STRIX_LM_HEAD_W8=w4w8rescore` (`STRIX_LM_HEAD_FREE_BF16=1`):** Frees the target BF16 LM head while keeping DFlash2 & MTP `draft_head` zero-copy compatible (`0.01022` 8k KLD parity).
+- **Opt-in `STRIX_DENSE_W8_DROP_BF16=1` & `STRIX_NPU_BUDGET_GB`:** Load-time BF16 dense weight freeing (default on `glimmer-1.5-df2`, opt-in on `gemma-4-31b-df` and `qwen3.8-27b-df2`) and deterministic ROI pruning of NPU pinned SHMEM.
+- **Opt-in `STRIX_ENABLE=hybrid_adaptive` (`python/strix_vllm/hybrid_adaptive.py`):** Batch-uniform adaptive speculative width controller for hybrid models with zero-host-sync timing.
+
+### Bug Fixes
+
+- Fixed `STRIX_DENSE_W8_DROP_BF16=1` on `Qwen3.8-27B` BF16 + BF16 DFlash2: guarded empty `(0, 0)` dropped placeholders in `qwen3_5/npu.py:_assemble_layer()` and `qwen3_dflash.py:_reads_raw_weights()`.
+- Fixed `PIECEWISE` adaptive verification step-cost profiling (`cudagraph_utils.py:captured_token_counts()` fallback to `_capture_descs[PIECEWISE]`).
+- Fixed `lm_head_w8.py` logging to report `MB bf16 released` when `w4w8rescore` replaces `lm_head.weight` and freed CUDA memory is cached by the allocator.
+- Fixed `kv_cache_write_k8v4.hip` host `.is_cuda()` guard check and UMA `torch.cuda.empty_cache()` between eager `tail_sizes` in `profile_adaptive_verification`.
+
+<details>
+<summary>Technical & kernel details</summary>
+
+- **QSA `int8` & `k8v4` KV (`csrc/attn/{qsa_decode_i8,qsa_decode_k8v4,qsa_prepare_bf16,qsa_kv_to_f16,qsa_union_bf16}.hip`, `python/strix_vllm/models/qwen4/exp.py`, `strix-vllm/vllm/models/qwen4_exp/amd/qsa.py`):** Wave32 FP16-WMMA 0-spill sparse paged decode kernels (`qsa_decode_i8`, `qsa_decode_k8v4` with 404 B packed `D=256` rows and exact fp16 FMA `q*s+z`), `kK8V4Pth=4` prepare/scatter (`store_v_u4_g64`), and `qsa_kv_k8v4_to_f16` / `qsa_union_bf16` prefill support.
+- **`TRITON_ATTN` `k8v4` & GQA-4 (`csrc/attn/{kv_cache_write_k8v4,attn_decode_bf16,attn_prefill_bf16,attn_rows_q8}.hip`, `python/strix_vllm/attn.py`):** Asymmetric int8-K + group-64 uint4-V KV cache writes and decode/prefill/rows attention paths, plus native GQA-4 `(128/256/512, 4)` Gemma-4 attention kernels.
+- **Varlen hybrid & `PIECEWISE` adaptive verification (`csrc/gdn/{gdn_recoverssm_verify_bf16,gdn_recoverssm_commit,gdn_decode_mtp_bf16,causal_conv1d_update_bf16}.hip`, `csrc/conv/short_conv_bf16.hip`, `strix-vllm/vllm/{config/vllm,v1/attention/backends/{gdn,mamba,short_conv}_attn,v1/worker/gpu/{cudagraph_utils,model_runner,spec_decode/adaptive_verification}}.py`):** Added per-request `query_start_loc` support across GDN/ShortConv verify, commit, and conv kernels plus `PIECEWISE` adaptive graph capture/replay.
+- **MoE & LUT16 (`csrc/moe/{w4_lut16.h,moe_decode.hip,moe_gemm_w4a16.hip,moe_gemm_w8a16.hip}`, `csrc/dispatch/moe_bf16_wna16.cpp`, `python/strix_vllm/moe_wna16.py`):** Register-only `v_perm_b32` `decode_lut16_offset_x8`, fused `T=1` `w4_lut16_h128` decode, and native HIP `moe_u8_w8a16` (`moe_decode` + V2 live-row-skipping `moe_gemm_u8_w8a16`).
+- **NPU (`python/strix_vllm/models/{inkling2,flint,gemma4,qwen3_5,qwen4,lfm2,mistral5,cascade}/npu*.py`, `python/strix_vllm/npu.py`):** Auto-on `inkling2/npu.py` (5-bucket zero-pad, `1.19 GiB` pinned) and `flint/npu.py`, `STRIX_NPU_BUDGET_GB` greedy ROI pruning, `dense_w8_dropped_params` dequant audit across all NPU plugins, and 5-bank `shared_down` on `Flash-Next` / `Agent-Venus-125B`.
+
+</details>
+
 ## v0.3.7 (2026-12-31): Multi-K XDNA2 NPU across 9 families, dynamic speculation defaults, GSQ-RCO v4.5 & Strix-Mix-H128 fleet, Cascade-3, `strix_ablate_v2`, upstream vLLM sync
 
 Fork commit: `c1a571ff80` (branch `dev`, rebased 390 commits past `v0.3.6` onto upstream vLLM `cfafcf1416`).

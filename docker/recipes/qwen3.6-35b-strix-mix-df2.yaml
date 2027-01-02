@@ -22,7 +22,7 @@ services:
       STRIX_DRAFT_HEAD_W4: ${STRIX_DRAFT_HEAD_W4:-128}
     command:
       - /models/Qwen3.6-35B-A3B-Strix-Mix-H128
-      - '--speculative-config={"method": "dflash", "model": "/models/Qwen3.6-35B-A3B-DFlash2", "num_speculative_tokens": ${SPEC_TOKENS:-7}, "quantization": "fp8_per_channel", "num_speculative_tokens_per_batch_size": [[1, 2, 7], [3, 4, 5], [5, 8, 3]]}'
+      - '--speculative-config={"method": "dflash", "model": "/models/Qwen3.6-35B-A3B-DFlash2", "num_speculative_tokens": ${SPEC_TOKENS:-7}, "quantization": "fp8_per_channel", "enable_adaptive_verification": true}'
       - --mm-encoder-attn-backend=TRITON_ATTN
       - --attention-backend=TRITON_ATTN
       - --kv-cache-dtype=${KV_CACHE_DTYPE:-int8_per_token_head}

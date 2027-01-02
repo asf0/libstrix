@@ -68,8 +68,9 @@ def make_weights(fmt: str, e: int, n: int, k: int, g: torch.Generator):
         torch.bfloat16
     )
     ref = (q.float() - 8.0) * s.float().repeat_interleave(group, dim=-1)
-    # Groups of a multiple of 64 take the deferred-scale path (fp32 sums).
-    return w, s, ref if group % 64 == 0 else ref.to(torch.bfloat16).float()
+    # All power-of-two groups (16 / 32 / 64 / 128) take V2 per-weight bf16
+    # staging (V1 DEFER retired to eliminate the 3 pre-existing 128x64 spills).
+    return w, s, ref.to(torch.bfloat16).float()
 
 
 def reference(a, ref_w, flat, top_k, weights, gemm, activation):
@@ -92,7 +93,7 @@ def reference(a, ref_w, flat, top_k, weights, gemm, activation):
 # scales; K = 192 (a multiple of 64, not 128) for the per-channel formats.
 SHAPES = {"w13": (256, 256), "w2": (256, 128)}
 FORMATS = ["fp8_block", "fp8_channel", "raw_block", "raw_channel", "w4_g32",
-           "w4_g128"]
+           "w4_g64", "w4_g128"]
 TILES = [(16, 64), (32, 64), (64, 64), (64, 128), (128, 64), (128, 128), (64, 256)]
 
 

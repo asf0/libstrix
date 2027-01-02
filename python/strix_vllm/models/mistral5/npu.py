@@ -205,15 +205,21 @@ def _logger():
 
 
 def _linear_spec(mod, expected_k: int) -> tuple[int, int, str] | None:
-    """(n_out, k_in, kind) for a no-bias TP=1 BF16/MXFP8/MXFP4/LUT16 linear, or None."""
+    """(n_out, k_in, kind) for a no-bias TP=1 BF16/MXFP8/MXFP4/LUT16/dense_w8 linear, or None."""
     if mod is None:
         return None
     if getattr(mod, "bias", None) is not None:
         return None
     if getattr(mod, "tp_size", 1) != 1:
         return None
+    p8_drop = npu.dense_w8_dropped_params(mod)
+    if p8_drop is not None:
+        w_q, _w_s, gs = p8_drop
+        if int(w_q.shape[1]) == expected_k:
+            return int(w_q.shape[0]), expected_k, f"ct_w8g{gs}"
+        return None
     w = getattr(mod, "weight", None)
-    if w is None or w.dim() != 2:
+    if w is None or w.dim() != 2 or w.shape[0] == 0 or w.shape[1] == 0:
         return None
     n_out = int(w.shape[0])
     if w.dtype == torch.bfloat16 and int(w.shape[1]) == expected_k:
@@ -265,9 +271,22 @@ def _extract_bf16_slice(mod, kind: str, n_cols: int) -> torch.Tensor:
     If the overlaid linear carries `_strix_hadamard128=True`, un-rotate once at
     load time (H128 is symmetric/orthogonal) so the NPU stays in un-rotated
     activation space consistently across all targets."""
+    if kind.startswith("ct_w8g"):
+        p8 = npu.w8_packed_params(mod)
+        if p8 is None:
+            raise ValueError(f"module missing W8A16 parameters for kind {kind!r}")
+        w_q, w_s, gs = p8
+        w_bf16 = npu.dequant_w8_rows(w_q[:n_cols], w_s[:n_cols], gs)
+        if getattr(mod, "_strix_hadamard128", False):
+            return npu.rotate_bf16(w_bf16, 1)
+        return w_bf16
     w = mod.weight[:n_cols].detach()
     if kind == "bf16":
         w_bf16 = w.contiguous()
+    elif kind in ("w8g32", "w8g128"):
+        g = 128 if kind == "w8g128" else 32
+        s = mod.weight_scale[:n_cols].detach()
+        w_bf16 = npu.dequant_w8_rows(w, s, g)
     else:
         s = mod.weight_scale[:n_cols].detach()
         if not w.is_contiguous():
@@ -282,9 +301,6 @@ def _extract_bf16_slice(mod, kind: str, n_cols: int) -> torch.Tensor:
             w_bf16 = torch.ops.strix.lut16_dequant(w, s)
         elif kind == "w5":
             w_bf16 = torch.ops.strix.w5_dequant(w, s)
-        elif kind in ("w8g32", "w8g128"):
-            g = 128 if kind == "w8g128" else 32
-            w_bf16 = npu.dequant_w8_rows(w, s, g)
         else:
             raise ValueError(f"unsupported linear kind {kind!r}")
     if getattr(mod, "_strix_hadamard128", False):
@@ -322,10 +338,22 @@ def _can_zero_copy_dequant(
     return False
 
 
+def _linear_n_out(mod, kind: str) -> int:
+    if kind.startswith("ct_w8g"):
+        p8 = npu.w8_packed_params(mod)
+        if p8 is not None:
+            return int(p8[0].shape[0])
+    return int(mod.weight.shape[0])
+
+
 def _run_linear(mod, kind: str, x_slice: torch.Tensor, out_slice: torch.Tensor) -> None:
     """Compute `mod(x_slice)` into `out_slice` (zero-copy for bf16/dequant+mm)."""
     if kind == "bf16":
         torch.mm(x_slice, mod.weight.t(), out=out_slice)
+        return
+    if kind.startswith("ct_w8g"):
+        res = mod(x_slice)
+        out_slice.copy_(res[0] if isinstance(res, tuple) else res)
         return
     w = mod.weight
     s = mod.weight_scale
@@ -366,6 +394,17 @@ def _run_linear_col_slice(
     if kind == "bf16":
         torch.mm(x_slice, mod.weight[col_start:].t(), out=out_slice)
         return
+    if kind.startswith("ct_w8g"):
+        p8 = npu.w8_packed_params(mod)
+        if p8 is not None:
+            w_q, w_s, gs = p8
+            w_bf16 = npu.dequant_w8_rows(w_q[col_start:], w_s[col_start:], gs)
+            torch.mm(x_slice, w_bf16.t(), out=out_slice)
+            return
+        res = mod(x_slice)
+        y = res[0] if isinstance(res, tuple) else res
+        out_slice.copy_(y[:, col_start:])
+        return
     x_in = (
         npu.rotate_bf16(x_slice, 1)
         if getattr(mod, "_strix_hadamard128", False)
@@ -373,10 +412,11 @@ def _run_linear_col_slice(
     )
     w = mod.weight[col_start:]
     s = mod.weight_scale[col_start:]
-    if not w.is_contiguous():
-        w = w.contiguous()
-    if not s.is_contiguous():
-        s = s.contiguous()
+    if kind not in ("w8g32", "w8g128"):
+        if not w.is_contiguous():
+            w = w.contiguous()
+        if not s.is_contiguous():
+            s = s.contiguous()
     if _can_zero_copy_dequant(kind, x_in, w, s):
         if kind in ("w8g32", "w8g128"):
             g = 128 if kind == "w8g128" else 32
@@ -1058,7 +1098,7 @@ def _split_project(
     clamp_scale: float = 0.0,
 ) -> torch.Tensor | None:
     n = int(x.shape[0])
-    total = int(mod.weight.shape[0])
+    total = _linear_n_out(mod, kind)
     if s <= 0 or s > n or prog <= 0:
         return None
     rt = _State.rt
@@ -1371,7 +1411,7 @@ def _run_smqa_oproj_npu(
         return None
     lid0, mod, kind, c_npu, k_in, _n_chunks = op_info
     n = int(x.shape[0])
-    total = int(mod.weight.shape[0])
+    total = _linear_n_out(mod, kind)
     if x.dim() != 2 or int(x.shape[1]) != k_in or x.dtype != torch.bfloat16 or not x.is_cuda:
         return None
     if not x.is_contiguous():

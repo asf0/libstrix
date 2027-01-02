@@ -1,6 +1,6 @@
 # Agent-Venus-35BA3B Strix-Mix + Hadamard-128 (37L LUT16-g16 + H128 + 3L RCO
 # INT8 + H128 routed experts, 160 W8+H128 baked dense overlay, KL-QAD polished
-# norms, FP8 PLE n-gram table, native MTP-1 preserved; 47.8 GiB standalone).
+# norms, FP8 PLE n-gram table, baked Depth-5 MTP; 47.8 GiB standalone).
 #
 #   docker compose -f agent-venus-35b-strix-mix.yaml up -d
 #
@@ -11,7 +11,10 @@ services:
       file: common.yaml
       service: strix
     environment:
-      MTP: ${MTP:-1}
+      MTP: ${MTP:-3}
+      MTP_SCHEDULE: ${MTP_SCHEDULE:-[[1,2,3],[3,4,2],[5,8,1]]}
+      STRIX_DRAFT_HEAD_QUANT: ${STRIX_DRAFT_HEAD_QUANT:-w2rescore}
+      STRIX_DRAFT_MOE_QUANT: ${STRIX_DRAFT_MOE_QUANT:-w4}
       STRIX_MOE_INT8_W8A16: ${STRIX_MOE_INT8_W8A16:-1}
       STRIX_LM_HEAD_W8: ${STRIX_LM_HEAD_W8:-w4rescore}
       STRIX_QWEN4_MTP_OVERLAY: ${STRIX_QWEN4_MTP_OVERLAY:-}
@@ -20,7 +23,7 @@ services:
       - --trust-remote-code
       - --mm-encoder-attn-backend=TRITON_ATTN
       - '--engram-config={"disk_offload": false, "cpu_offload": false}'
-      - --kv-cache-dtype=${KV_CACHE_DTYPE:-fp8}
+      - --kv-cache-dtype=${KV_CACHE_DTYPE:-int8_per_token_head}
       - --gpu-memory-utilization=${GPU_UTIL:-0.80}
       - --max-model-len=${MAX_MODEL_LEN:-131072}
       - --max-num-batched-tokens=${MAX_BATCHED_TOKENS:-16384}

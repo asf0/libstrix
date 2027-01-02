@@ -212,14 +212,15 @@ __device__ void decode_seq(const Params& p, const Lane& ln, Conv<W>& cv, int s) 
   if (s == p.nd_units - 1) {
     // Decode rows past the last sequence (CUDA-graph padding of a verify
     // batch): zeros rather than whatever the allocator left there.
-    const int covered = p.qsl_d != nullptr ? max(0, p.qsl_d[p.nd_units]) : p.nd_units;
+    const int covered =
+        p.qsl_d != nullptr ? min(max(0, p.qsl_d[p.nd_units]), p.nd_tok) : p.nd_units;
     const float zero[kVec] = {};
     for (int t = covered; t < p.nd_tok; ++t) ln.store_y(t, zero);
   }
   int q0 = s, q1 = s + 1;
   if (p.qsl_d != nullptr) q0 = p.qsl_d[s], q1 = p.qsl_d[s + 1];
   q1 = min(q1, p.nd_tok);
-  if (q1 <= q0) return;
+  if (q0 < 0 || q0 >= p.nd_tok || q1 <= q0) return;
   const int ci = p.idx_d[s * p.idx_d_stride];
   const bool line = has_line(ci);
   int off = 0;

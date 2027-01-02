@@ -46,6 +46,7 @@ from test_moe_wna16 import align, pack
 pytestmark = pytest.mark.skipif(not strix.is_supported_device(), reason="needs gfx1151")
 
 QFN = {"e": 64, "top_k": 10, "h": 2560, "i": 640, "group": 128, "act": "silu"}
+QFN_G64 = {"e": 64, "top_k": 10, "h": 2560, "i": 640, "group": 64, "act": "silu"}
 QFN_G32 = {"e": 64, "top_k": 10, "h": 2560, "i": 640, "group": 32, "act": "silu"}
 Q4 = {"e": 64, "top_k": 8, "h": 2048, "i": 512, "group": 128, "act": "silu"}
 Q4_G64 = {"e": 64, "top_k": 8, "h": 2048, "i": 512, "group": 64, "act": "silu"}
@@ -54,12 +55,28 @@ GEMMA = {"e": 32, "top_k": 8, "h": 2816, "i": 704, "group": 32, "act": "gelu_tan
 LFM25 = {"e": 64, "top_k": 4, "h": 2048, "i": 1536, "group": 32, "act": "silu"}
 MODELS = pytest.mark.parametrize(
     "m",
-    [QFN, QFN_G32, Q4, Q4_G64, Q4_G32, GEMMA, LFM25],
-    ids=["flash-next", "flash-next-g32", "qwen4", "qwen4-g64", "qwen4-g32", "gemma4-26b", "lfm25"],
+    [QFN, QFN_G64, QFN_G32, Q4, Q4_G64, Q4_G32, GEMMA, LFM25],
+    ids=[
+        "flash-next",
+        "flash-next-g64",
+        "flash-next-g32",
+        "qwen4",
+        "qwen4-g64",
+        "qwen4-g32",
+        "gemma4-26b",
+        "lfm25",
+    ],
 )
 TOKENS = [1, 2, 3, 4, 5, 8, 11, 16, 24, 32, 64]
 # The kernel table's token range per shape (csrc/registry/kernels.py).
-GATE_TOKENS = {"flash-next": 48, "flash-next-g32": 64, "qwen4": 128, "gemma4-26b": 1, "lfm25": 48}
+GATE_TOKENS = {
+    "flash-next": 48,
+    "flash-next-g64": 64,
+    "flash-next-g32": 64,
+    "qwen4": 128,
+    "gemma4-26b": 1,
+    "lfm25": 48,
+}
 
 
 @pytest.fixture(autouse=True)
@@ -217,7 +234,7 @@ def test_rejects_other_shapes():
     m = QFN
     ids = routes(1, 4, m["top_k"], seed=94)
     x = randn((1, m["h"]), seed=95)
-    for group, sdt in ((64, torch.bfloat16), (128, torch.float32)):
+    for group, sdt in ((16, torch.bfloat16), (128, torch.float32)):
         w, s, _ = w4_experts(4, 2 * m["i"], m["h"], group, seed=96, scale_dtype=sdt)
         with pytest.raises(RuntimeError, match="w4: w13 K = 2560"):
             run_w4("silu", x, w, s, ids, None, m["top_k"])
@@ -238,6 +255,8 @@ def test_plugin_gate_token_range(monkeypatch, m):
     name = (
         "flash-next"
         if m is QFN
+        else "flash-next-g64"
+        if m is QFN_G64
         else "flash-next-g32"
         if m is QFN_G32
         else "gemma4-26b"

@@ -63,19 +63,22 @@ __device__ __forceinline__ float hi32(uint32_t w) {
   else return bf16_hi(w);
 }
 
-template <int D, int G, int KC, bool Q8, int KT = kThreads>
+template <int D, int G, int KC, bool Q8, int KT = kThreads, bool V4 = false>
 __global__ __launch_bounds__(KT) void attn_decode_kernel(
     uint16_t* __restrict__ out, const uint16_t* __restrict__ q,
     const uint16_t* __restrict__ kc, const uint16_t* __restrict__ vc,
     const int8_t* __restrict__ k8, const int8_t* __restrict__ v8,
     const float* __restrict__ ksc, const float* __restrict__ vsc,
+    const uint8_t* __restrict__ v4, const uint32_t* __restrict__ vmeta,
     const int32_t* __restrict__ seq_lens, const int32_t* __restrict__ block_table,
     int64_t bt_stride, int block_size, int64_t sq_t, int64_t sq_h, int64_t so_t,
     int64_t so_h, int64_t sk_b, int64_t sk_s, int64_t sk_h, int64_t sv_b,
     int64_t sv_s, int64_t sv_h, int64_t ss_b, int64_t ss_s, int64_t ss_h,
+    int64_t svm_b, int64_t svm_s, int64_t svm_h,
     float scale_log2, int win_left, int nseg, int split_keys,
     float* __restrict__ o_part, float* __restrict__ ml_part,
     const float* __restrict__ sinks) {
+  static_assert(!V4 || (Q8 && D % 64 == 0));
   constexpr int OPT = G * D / KT;   // output values per thread
   constexpr int kChunkLoads = (KC * D / 8 + KT - 1) / KT;  // guarded
   static_assert(G * D % KT == 0 && D % OPT == 0 && OPT % 2 == 0);
@@ -102,8 +105,9 @@ __global__ __launch_bounds__(KT) void attn_decode_kernel(
   __shared__ __attribute__((aligned(16))) uint16_t s_v[KC * D];
   __shared__ float s_p[G][KC];
   __shared__ float s_m[G], s_l[G], s_alpha[G];
-  // Q8 only: one dequant scale per staged key, read from the packed cache.
-  __shared__ float s_ks[Q8 ? KC : 1], s_vs[Q8 ? KC : 1];
+  // Q8 only: one dequant scale per staged key, read from the packed cache
+  // (V4 dequantizes V inline during staging using group-64 fp16 scale/zero).
+  __shared__ float s_ks[Q8 ? KC : 1], s_vs[(Q8 && !V4) ? KC : 1];
 
   const int n = blockIdx.x, kvh = blockIdx.y, seg = blockIdx.z;
   const int tid = threadIdx.x;
@@ -157,7 +161,7 @@ __global__ __launch_bounds__(KT) void attn_decode_kernel(
     // (a shared-memory NaN) poisons the accumulator.
     if (tid < KC) {
       s_ks[tid] = 1.f;
-      s_vs[tid] = 1.f;
+      if constexpr (!V4) s_vs[tid] = 1.f;
     }
   }
   float acc[OPT];
@@ -177,9 +181,12 @@ __global__ __launch_bounds__(KT) void attn_decode_kernel(
   // slot. Smaller cache blocks take the divide and table read per key.
   constexpr int kSpan = KC > 16 ? 3 : 2;
   const bool hoisted = KC <= (kSpan - 1) * block_size;
-  using raw_t = std::conditional_t<Q8, u32x2, u32x4>;
-  raw_t rk[kChunkLoads], rv[kChunkLoads];
-  float rks[kChunkLoads], rvs[kChunkLoads];
+  using raw_k_t = std::conditional_t<Q8, u32x2, u32x4>;
+  using raw_v_t = std::conditional_t<V4, uint32_t, std::conditional_t<Q8, u32x2, u32x4>>;
+  raw_k_t rk[kChunkLoads];
+  raw_v_t rv[kChunkLoads];
+  float rks[kChunkLoads], rvs[(Q8 && !V4) ? kChunkLoads : 1];
+  uint32_t rvm[V4 ? kChunkLoads : 1];
   // The chunk's block ids are read one chunk ahead (load_blks at the end of
   // fetch): read and used right away, every load in flight would be waited
   // for first, since vmcnt counts in order.
@@ -200,8 +207,9 @@ __global__ __launch_bounds__(KT) void attn_decode_kernel(
 #pragma unroll
     for (int i = 0; i < kChunkLoads; ++i) {
       const int ch = tid + i * KT;
-      rk[i] = raw_t{};
-      rv[i] = raw_t{};
+      rk[i] = raw_k_t{};
+      rv[i] = raw_v_t{};
+      if constexpr (V4) rvm[i] = 0u;
       if (ch >= KC * D / 8) continue;
       const int key = ch / (D / 8), d8 = (ch % (D / 8)) * 8;
       if (k0 + key >= k_end) continue;
@@ -218,7 +226,14 @@ __global__ __launch_bounds__(KT) void attn_decode_kernel(
       const int64_t ka = blk * sk_b + slot * sk_s + kvh * sk_h;
       const int64_t va = blk * sv_b + slot * sv_s + kvh * sv_h;
       const int64_t ca = blk * ss_b + slot * ss_s + kvh * ss_h;
-      if constexpr (Q8) {
+      if constexpr (V4) {
+        const int8_t* pk = k8 + ka + d8;
+        const uint8_t* pv = v4 + va + (d8 >> 1);
+        rk[i] = *reinterpret_cast<const u32x2*>(pk);
+        rv[i] = *reinterpret_cast<const uint32_t*>(pv);
+        if (d8 == 0) rks[i] = ksc[ca];
+        rvm[i] = vmeta[blk * svm_b + slot * svm_s + kvh * svm_h + (d8 >> 6)];
+      } else if constexpr (Q8) {
         // The byte cache's head stride is only 4-byte aligned.
         const int8_t* pk = k8 + ka + d8;
         const int8_t* pv = v8 + va + d8;
@@ -245,7 +260,14 @@ __global__ __launch_bounds__(KT) void attn_decode_kernel(
       if (ch >= KC * D / 8) continue;
       const int key = ch / (D / 8), d8 = (ch % (D / 8)) * 8;
       uint4 xk, xv;
-      if constexpr (Q8) {
+      if constexpr (V4) {
+        uint32_t dk[4], dv[4];
+        q8x8_to_f16(rk[i].x, rk[i].y, dk);
+        q4x8_to_f16_dequant(rv[i], rvm[i], dv);
+        xk = make_uint4(dk[0], dk[1], dk[2], dk[3]);
+        xv = make_uint4(dv[0], dv[1], dv[2], dv[3]);
+        if (d8 == 0 && k0 + key < k_end) s_ks[key] = rks[i];
+      } else if constexpr (Q8) {
         // Widened to fp16 without the scale (exact); the scale is applied to
         // the score and to P below.
         uint32_t dk[4], dv[4];
@@ -302,9 +324,9 @@ __global__ __launch_bounds__(KT) void attn_decode_kernel(
       const float m_ref = m_new == -INFINITY ? 0.f : m_new;
       const float p = __builtin_amdgcn_exp2f(v - m_ref);
       const float l_c = group_sum<KC>(p);
-      // Fold V's per-key scale into P; l stays the unweighted sum, as in
-      // attn_prefill's int8 path.
-      s_p[sh][sk] = Q8 ? p * s_vs[sk] : p;
+      // Fold V's per-key scale into P for int8; V4 already applied group-64
+      // (scale, zero) when staging V. l stays the unweighted sum.
+      s_p[sh][sk] = (Q8 && !V4) ? p * s_vs[sk] : p;
       // The group's reads of s_m / s_l above precede this write in the same
       // wave, so lane 0 can update them in place.
       if (sk == 0) {
@@ -402,23 +424,26 @@ __global__ __launch_bounds__(KT) void attn_decode_kernel(
 // fragments; V^T goes through LDS, private to the wave, so the exchange of the
 // partial scores is a step's only barrier. Its two buffers let a wave write the
 // next step's scores while another still reads this step's.
-template <int D, int G, int BN, int DW>
+template <int D, int G, int BN, int DW, bool V4 = false>
 __global__ __launch_bounds__(D / DW * kWave) void attn_decode_wmma_kernel(
     uint16_t* __restrict__ out, const uint16_t* __restrict__ q,
     const int8_t* __restrict__ k8, const int8_t* __restrict__ v8,
     const float* __restrict__ ksc, const float* __restrict__ vsc,
+    const uint8_t* __restrict__ v4, const uint32_t* __restrict__ vmeta,
     const int32_t* __restrict__ seq_lens, const int32_t* __restrict__ block_table,
     int64_t bt_stride, int block_size, int64_t sq_t, int64_t sq_h, int64_t so_t,
     int64_t so_h, int64_t sk_b, int64_t sk_s, int64_t sk_h, int64_t sv_b,
     int64_t sv_s, int64_t sv_h, int64_t ss_b, int64_t ss_s, int64_t ss_h,
+    int64_t svm_b, int64_t svm_s, int64_t svm_h,
     float scale_log2, int win_left, int nseg, int split_keys,
     float* __restrict__ o_part, float* __restrict__ ml_part,
     const float* __restrict__ sinks) {
   constexpr int W = D / DW, NF = DW / 16, NS = BN / 16, PV = BN + 8;
   static_assert(W > 1 && G <= 16 && DW % 16 == 0 && BN % 16 == 0);
+  static_assert(!V4 || (D % 64 == 0 && 64 % DW == 0));
   __shared__ __attribute__((aligned(16))) uint16_t s_vt[W * DW * PV];
   __shared__ float s_x[2 * W][NS][kWave][8];
-  __shared__ float s_ks[W * BN], s_vs[W * BN];
+  __shared__ float s_ks[W * BN], s_vs[V4 ? 1 : W * BN];
 
   const int n = blockIdx.x, kvh = blockIdx.y, seg = blockIdx.z;
   const int tid = threadIdx.x, lane = tid % kWave, wave = tid / kWave;
@@ -448,7 +473,8 @@ __global__ __launch_bounds__(D / DW * kWave) void attn_decode_wmma_kernel(
   const int h = kvh * G + lo % G;
   uint16_t* vt = s_vt + wave * DW * PV;
   float* my_ks = s_ks + wave * BN;
-  float* my_vs = s_vs + wave * BN;
+  float* my_vs = V4 ? nullptr : (s_vs + wave * BN);
+  const int vg = (wave * DW) / 64;
 
   // Q^T B fragments (row = head lo), rounded to fp16: only values outside
   // fp16's range (|q| > 65504) lose anything.
@@ -476,9 +502,11 @@ __global__ __launch_bounds__(D / DW * kWave) void attn_decode_wmma_kernel(
   // One step's raw K rows (key 16 j + lo, all DW dims; both halves of the wave
   // load the same ones, as the WMMA fragments need), V chunks (the dims
   // (hi + 2 i) * 8 of that key) and scales, in flight across the math below.
+  using raw_v_t = std::conditional_t<V4, uint32_t, u32x2>;
   u32x4 rk[NS * NF];
-  u32x2 rv[NS * NF];
-  float rks[NS], rvs[NS];
+  raw_v_t rv[NS * NF];
+  float rks[NS], rvs[V4 ? 1 : NS];
+  uint32_t rvm[V4 ? NS : 1];
   // Paged index: see attn_decode_kernel.
   constexpr int kSpan = BN > 16 ? 3 : 2;
   const bool hoisted = BN <= (kSpan - 1) * block_size;
@@ -505,10 +533,11 @@ __global__ __launch_bounds__(D / DW * kWave) void attn_decode_wmma_kernel(
 #pragma unroll
       for (int f = 0; f < NF; ++f) {
         rk[j * NF + f] = u32x4{};
-        rv[j * NF + f] = u32x2{};
+        rv[j * NF + f] = raw_v_t{};
       }
       rks[j] = 1.f;
-      rvs[j] = 1.f;
+      if constexpr (V4) rvm[j] = 0u;
+      else rvs[j] = 1.f;
       if (k0 + key >= k_end) continue;
       int blk, slot;
       if (hoisted) {
@@ -521,15 +550,25 @@ __global__ __launch_bounds__(D / DW * kWave) void attn_decode_wmma_kernel(
         blk = bt[(k0 + key) / block_size], slot = (k0 + key) % block_size;
       }
       const int8_t* pk = k8 + blk * sk_b + slot * sk_s + kvh * sk_h + wave * DW;
-      const int8_t* pv = v8 + blk * sv_b + slot * sv_s + kvh * sv_h + wave * DW;
       const int64_t ca = blk * ss_b + slot * ss_s + kvh * ss_h;
 #pragma unroll
       for (int f = 0; f < NF; ++f) {
         rk[j * NF + f] = *reinterpret_cast<const u32x4*>(pk + f * 16);
-        rv[j * NF + f] = *reinterpret_cast<const u32x2*>(pv + (hi + 2 * f) * 8);
       }
       rks[j] = ksc[ca];
-      rvs[j] = vsc[ca];
+      if constexpr (V4) {
+        const uint8_t* pv = v4 + blk * sv_b + slot * sv_s + kvh * sv_h + wave * (DW / 2);
+#pragma unroll
+        for (int f = 0; f < NF; ++f)
+          rv[j * NF + f] = *reinterpret_cast<const uint32_t*>(pv + (hi + 2 * f) * 4);
+        rvm[j] = vmeta[blk * svm_b + slot * svm_s + kvh * svm_h + vg];
+      } else {
+        const int8_t* pv = v8 + blk * sv_b + slot * sv_s + kvh * sv_h + wave * DW;
+#pragma unroll
+        for (int f = 0; f < NF; ++f)
+          rv[j * NF + f] = *reinterpret_cast<const u32x2*>(pv + (hi + 2 * f) * 8);
+        rvs[j] = vsc[ca];
+      }
     }
     load_blks(k0 + BN);
   };
@@ -542,7 +581,7 @@ __global__ __launch_bounds__(D / DW * kWave) void attn_decode_wmma_kernel(
 #pragma unroll
     for (int j = 0; j < NS; ++j) {
       my_ks[16 * j + lo] = rks[j];
-      my_vs[16 * j + lo] = rvs[j];
+      if constexpr (!V4) my_vs[16 * j + lo] = rvs[j];
 #pragma unroll
       for (int f = 0; f < NF; ++f) {
         const u32x4 r = rk[j * NF + f];
@@ -555,7 +594,8 @@ __global__ __launch_bounds__(D / DW * kWave) void attn_decode_wmma_kernel(
           kf[j * NF + f][2 * i + 1] = static_cast<short>(w[i / 4][i % 4] >> 16);
         }
         uint32_t v[4];
-        q8x8_to_f16(rv[j * NF + f].x, rv[j * NF + f].y, v);
+        if constexpr (V4) q4x8_to_f16_dequant(rv[j * NF + f], rvm[j], v);
+        else q8x8_to_f16(rv[j * NF + f].x, rv[j * NF + f].y, v);
         uint16_t* row = vt + (hi + 2 * f) * 8 * PV + 16 * j + lo;
 #pragma unroll
         for (int e = 0; e < 4; ++e) {
@@ -614,7 +654,8 @@ __global__ __launch_bounds__(D / DW * kWave) void attn_decode_wmma_kernel(
       for (int e = 0; e < 8; ++e) {
         const float p = __builtin_amdgcn_exp2f(s[j][e] - m_ref);
         l_loc += p;
-        const uint32_t mine = f16_bits(p * (kPScale * my_vs[16 * j + 2 * e + hi]));
+        const float pv_scale = V4 ? kPScale : (kPScale * my_vs[16 * j + 2 * e + hi]);
+        const uint32_t mine = f16_bits(p * pv_scale);
         const uint32_t other = __float_as_uint(xor_shuffle_f32(__uint_as_float(mine), 16));
         const uint32_t pk = __builtin_amdgcn_perm(other, mine, p_sel);
         pf[2 * e] = static_cast<short>(pk & 0xffffu);
@@ -686,16 +727,53 @@ void attn_decode_bf16(torch::Tensor& out, const torch::Tensor& q,
   TORCH_CHECK(q.scalar_type() == at::kBFloat16 && q.size(-1) == d &&
                   q.stride(-1) == 1,
               "q must be bf16 with a contiguous head_dim");
+  const bool v4 = key_cache.scalar_type() == at::kChar &&
+                  value_cache.scalar_type() == at::kByte;
   const bool q8 = key_cache.scalar_type() != at::kBFloat16;
-  TORCH_CHECK(key_cache.scalar_type() ==
-                  (q8 ? at::kChar : at::kBFloat16) &&
-                  value_cache.scalar_type() == key_cache.scalar_type(),
-              "caches must both be bf16 or both int8");
-  for (const auto* t : {&key_cache, &value_cache})
-    TORCH_CHECK(t->size(-1) >= d && t->stride(-1) == 1,
-                "cache head_dim must be at least q's, contiguous");
+  if (v4) {
+    TORCH_CHECK(d == 64 || d == 128 || d == 256 || d == 512,
+                "k8v4 decode: head_dim must be 64, 128, 256 or 512");
+    TORCH_CHECK(key_cache.size(-1) >= d && key_cache.stride(-1) == 1 &&
+                    value_cache.size(-1) >= d / 2 && value_cache.stride(-1) == 1,
+                "k8v4 caches: key [.., >= D] int8 and value [.., >= D/2] uint8 contiguous");
+  } else {
+    TORCH_CHECK(key_cache.scalar_type() == (q8 ? at::kChar : at::kBFloat16) &&
+                    value_cache.scalar_type() == key_cache.scalar_type(),
+                "caches must both be bf16, both int8, or (int8 K, uint8 V) for k8v4");
+    for (const auto* t : {&key_cache, &value_cache})
+      TORCH_CHECK(t->size(-1) >= d && t->stride(-1) == 1,
+                  "cache head_dim must be at least q's, contiguous");
+  }
   int64_t sc_b = 0, sc_s = 0, sc_h = 0;
-  if (q8) {
+  int64_t svm_b = 0, svm_s = 0, svm_h = 0;
+  const float* ksc_ptr = nullptr;
+  const float* vsc_ptr = nullptr;
+  const uint32_t* vmeta_ptr = nullptr;
+  if (v4) {
+    TORCH_CHECK(k_scale.has_value() && v_scale.has_value(),
+                "k8v4 KV needs k_scale and v_scale");
+    const auto& ks = *k_scale;
+    const auto& vs = *v_scale;
+    TORCH_CHECK(ks.scalar_type() == at::kFloat && ks.dim() == 3 &&
+                    ks.size(0) == key_cache.size(0) &&
+                    ks.size(1) == key_cache.size(1) &&
+                    ks.size(2) == key_cache.size(2),
+                "k_scale must be fp32 [blocks, block_size, Hkv]");
+    TORCH_CHECK(vs.scalar_type() == at::kHalf && vs.dim() == 5 &&
+                    vs.size(0) == key_cache.size(0) &&
+                    vs.size(1) == key_cache.size(1) &&
+                    vs.size(2) == key_cache.size(2) &&
+                    vs.size(3) == d / 64 && vs.size(4) == 2 &&
+                    vs.stride(4) == 1 && vs.stride(3) == 2 &&
+                    vs.stride(0) % 2 == 0 && vs.stride(1) % 2 == 0 &&
+                    vs.stride(2) % 2 == 0 &&
+                    reinterpret_cast<uintptr_t>(vs.data_ptr()) % 4 == 0,
+                "k8v4 v_scale must be 4-byte aligned fp16 [blocks, block_size, Hkv, D/64, 2]");
+    sc_b = ks.stride(0), sc_s = ks.stride(1), sc_h = ks.stride(2);
+    svm_b = vs.stride(0) / 2, svm_s = vs.stride(1) / 2, svm_h = vs.stride(2) / 2;
+    ksc_ptr = ks.data_ptr<float>();
+    vmeta_ptr = reinterpret_cast<const uint32_t*>(vs.data_ptr());
+  } else if (q8) {
     TORCH_CHECK(k_scale.has_value() && v_scale.has_value(),
                 "int8 KV needs k_scale and v_scale");
     const auto& ks = *k_scale;
@@ -707,9 +785,9 @@ void attn_decode_bf16(torch::Tensor& out, const torch::Tensor& q,
                       t->size(2) == key_cache.size(2),
                   "scales must be fp32 [blocks, block_size, Hkv]");
     sc_b = ks.stride(0), sc_s = ks.stride(1), sc_h = ks.stride(2);
+    ksc_ptr = ks.data_ptr<float>();
+    vsc_ptr = vs.data_ptr<float>();
   }
-  const float* ksc_ptr = q8 ? k_scale->data_ptr<float>() : nullptr;
-  const float* vsc_ptr = q8 ? v_scale->data_ptr<float>() : nullptr;
   TORCH_CHECK(out.scalar_type() == at::kBFloat16 && out.sizes() == q.sizes() &&
                   out.stride(-1) == 1,
               "out must match q");
@@ -754,40 +832,41 @@ void attn_decode_bf16(torch::Tensor& out, const torch::Tensor& q,
   TORCH_CHECK(split_keys >= 0 && split_keys < (1 << 30),
               "STRIX_DECODE_SPLIT_KEYS must be >= 0");
   const dim3 grid(nseq, hkv, num_splits);
-#define STRIX_DECODE(D, G, KC, Q8V, KT)                                          \
-  attn_decode_kernel<D, G, KC, Q8V, KT><<<grid, KT, 0, stream>>>(              \
+  const uint8_t* v4_ptr = v4 ? value_cache.data_ptr<uint8_t>() : nullptr;
+#define STRIX_DECODE(D, G, KC, Q8V, KT, V4V)                                     \
+  attn_decode_kernel<D, G, KC, Q8V, KT, V4V><<<grid, KT, 0, stream>>>(          \
       reinterpret_cast<uint16_t*>(out.data_ptr()),                           \
       reinterpret_cast<const uint16_t*>(q.data_ptr()),                       \
       reinterpret_cast<const uint16_t*>(key_cache.data_ptr()),               \
       reinterpret_cast<const uint16_t*>(value_cache.data_ptr()),             \
       reinterpret_cast<const int8_t*>(key_cache.data_ptr()),                 \
       reinterpret_cast<const int8_t*>(value_cache.data_ptr()), ksc_ptr,      \
-      vsc_ptr, seq_lens.data_ptr<int32_t>(),                                 \
+      vsc_ptr, v4_ptr, vmeta_ptr, seq_lens.data_ptr<int32_t>(),              \
       block_table.data_ptr<int32_t>(), block_table.stride(0),               \
       key_cache.size(1), q.stride(0), q.stride(1), out.stride(0),           \
       out.stride(1), key_cache.stride(0), key_cache.stride(1),               \
       key_cache.stride(2), value_cache.stride(0), value_cache.stride(1),     \
-      value_cache.stride(2), sc_b, sc_s, sc_h, scale_log2,                   \
-      static_cast<int>(window_left), static_cast<int>(num_splits),           \
+      value_cache.stride(2), sc_b, sc_s, sc_h, svm_b, svm_s, svm_h,          \
+      scale_log2, static_cast<int>(window_left), static_cast<int>(num_splits), \
       split_keys, op, mp, sink_ptr)
-#define STRIX_DECODE_WMMA(D, G, BN, DW)                                          \
-  attn_decode_wmma_kernel<D, G, BN, DW><<<grid, D / DW * kWave, 0, stream>>>( \
+#define STRIX_DECODE_WMMA(D, G, BN, DW, V4V)                                     \
+  attn_decode_wmma_kernel<D, G, BN, DW, V4V><<<grid, D / DW * kWave, 0, stream>>>( \
       reinterpret_cast<uint16_t*>(out.data_ptr()),                           \
       reinterpret_cast<const uint16_t*>(q.data_ptr()),                       \
       reinterpret_cast<const int8_t*>(key_cache.data_ptr()),                 \
       reinterpret_cast<const int8_t*>(value_cache.data_ptr()), ksc_ptr,      \
-      vsc_ptr, seq_lens.data_ptr<int32_t>(),                                 \
+      vsc_ptr, v4_ptr, vmeta_ptr, seq_lens.data_ptr<int32_t>(),              \
       block_table.data_ptr<int32_t>(), block_table.stride(0),               \
       key_cache.size(1), q.stride(0), q.stride(1), out.stride(0),           \
       out.stride(1), key_cache.stride(0), key_cache.stride(1),               \
       key_cache.stride(2), value_cache.stride(0), value_cache.stride(1),     \
-      value_cache.stride(2), sc_b, sc_s, sc_h, scale_log2,                   \
-      static_cast<int>(window_left), static_cast<int>(num_splits),           \
+      value_cache.stride(2), sc_b, sc_s, sc_h, svm_b, svm_s, svm_h,          \
+      scale_log2, static_cast<int>(window_left), static_cast<int>(num_splits), \
       split_keys, op, mp, sink_ptr)
-  // STRIX_DECODE(D, G, KC, q8, KT): KC keys per chunk, KT threads. KT is 256,
+  // STRIX_DECODE(D, G, KC, q8, KT, v4): KC keys per chunk, KT threads. KT is 256,
   // or 192 for GQA 6 (its factor of 3 must divide the threads); the softmax
   // phase needs G * KC <= KT, KC a power of two up to 32.
-  // STRIX_DECODE_WMMA(D, G, BN, DW), int8 KV: BN keys per step, DW dims per
+  // STRIX_DECODE_WMMA(D, G, BN, DW, v4), int8/k8v4 KV: BN keys per step, DW dims per
   // wave.
   //   (256, 2)   Gemma-4 sliding layers
   //   (256, 4)   Nemotron-3.5-Bolt / Gemma-4-E4B
@@ -799,30 +878,43 @@ void attn_decode_bf16(torch::Tensor& out, const torch::Tensor& q,
   //   (128, 8)   Flint
   //   (128, 16)  Muse-Glimmer
   //   (64, 4)    LFM2.5
-  if (q8) {
-    if (d == 256 && g == 2) STRIX_DECODE(256, 2, 16, true, 256);
-    else if (d == 256 && g == 4) STRIX_DECODE_WMMA(256, 4, 32, 64);
-    else if (d == 256 && g == 8) STRIX_DECODE_WMMA(256, 8, 32, 64);
-    else if (d == 256 && g == 6) STRIX_DECODE_WMMA(256, 6, 32, 64);
-    else if (d == 512 && g == 4) STRIX_DECODE_WMMA(512, 4, 16, 64);
-    else if (d == 512 && g == 8) STRIX_DECODE_WMMA(512, 8, 16, 64);
-    else if (d == 128 && g == 4) STRIX_DECODE_WMMA(128, 4, 32, 32);
-    else if (d == 128 && g == 8) STRIX_DECODE_WMMA(128, 8, 32, 32);
-    else if (d == 128 && g == 16) STRIX_DECODE_WMMA(128, 16, 32, 32);
-    else if (d == 64 && g == 4) STRIX_DECODE_WMMA(64, 4, 32, 32);
+  if (v4) {
+    if (d == 256 && g == 2) STRIX_DECODE(256, 2, 16, true, 256, true);
+    else if (d == 256 && g == 4) STRIX_DECODE_WMMA(256, 4, 32, 64, true);
+    else if (d == 256 && g == 8) STRIX_DECODE_WMMA(256, 8, 32, 64, true);
+    else if (d == 256 && g == 6) STRIX_DECODE_WMMA(256, 6, 32, 64, true);
+    else if (d == 512 && g == 4) STRIX_DECODE_WMMA(512, 4, 16, 64, true);
+    else if (d == 512 && g == 8) STRIX_DECODE_WMMA(512, 8, 16, 64, true);
+    else if (d == 128 && g == 4) STRIX_DECODE_WMMA(128, 4, 32, 32, true);
+    else if (d == 128 && g == 8) STRIX_DECODE_WMMA(128, 8, 32, 32, true);
+    else if (d == 128 && g == 16) STRIX_DECODE_WMMA(128, 16, 32, 32, true);
+    else if (d == 64 && g == 4) STRIX_DECODE_WMMA(64, 4, 32, 32, true);
+    else TORCH_CHECK(false, "attn_decode_bf16 k8v4: head_dim ", d, " GQA ", g,
+                     " not built (64: 4; 128: 4, 8, 16; 256: 2, 4, 6, 8; 512: 4, 8)");
+  } else if (q8) {
+    if (d == 256 && g == 2) STRIX_DECODE(256, 2, 16, true, 256, false);
+    else if (d == 256 && g == 4) STRIX_DECODE_WMMA(256, 4, 32, 64, false);
+    else if (d == 256 && g == 8) STRIX_DECODE_WMMA(256, 8, 32, 64, false);
+    else if (d == 256 && g == 6) STRIX_DECODE_WMMA(256, 6, 32, 64, false);
+    else if (d == 512 && g == 4) STRIX_DECODE_WMMA(512, 4, 16, 64, false);
+    else if (d == 512 && g == 8) STRIX_DECODE_WMMA(512, 8, 16, 64, false);
+    else if (d == 128 && g == 4) STRIX_DECODE_WMMA(128, 4, 32, 32, false);
+    else if (d == 128 && g == 8) STRIX_DECODE_WMMA(128, 8, 32, 32, false);
+    else if (d == 128 && g == 16) STRIX_DECODE_WMMA(128, 16, 32, 32, false);
+    else if (d == 64 && g == 4) STRIX_DECODE_WMMA(64, 4, 32, 32, false);
     else TORCH_CHECK(false, "attn_decode_bf16 int8: head_dim ", d, " GQA ", g,
                      " not built (64: 4; 128: 4, 8, 16; 256: 2, 4, 6, 8; 512: 4, 8)");
   } else {
-    if (d == 256 && g == 2) STRIX_DECODE(256, 2, 16, false, 256);
-    else if (d == 256 && g == 4) STRIX_DECODE(256, 4, 32, false, 256);
-    else if (d == 256 && g == 8) STRIX_DECODE(256, 8, 32, false, 256);
-    else if (d == 256 && g == 6) STRIX_DECODE(256, 6, 16, false, 192);
-    else if (d == 512 && g == 4) STRIX_DECODE(512, 4, 16, false, 128);
-    else if (d == 512 && g == 8) STRIX_DECODE(512, 8, 16, false, 256);
-    else if (d == 128 && g == 4) STRIX_DECODE(128, 4, 32, false, 256);
-    else if (d == 128 && g == 8) STRIX_DECODE(128, 8, 32, false, 256);
-    else if (d == 128 && g == 16) STRIX_DECODE(128, 16, 16, false, 256);
-    else if (d == 64 && g == 4) STRIX_DECODE(64, 4, 32, false, 128);
+    if (d == 256 && g == 2) STRIX_DECODE(256, 2, 16, false, 256, false);
+    else if (d == 256 && g == 4) STRIX_DECODE(256, 4, 32, false, 256, false);
+    else if (d == 256 && g == 8) STRIX_DECODE(256, 8, 32, false, 256, false);
+    else if (d == 256 && g == 6) STRIX_DECODE(256, 6, 16, false, 192, false);
+    else if (d == 512 && g == 4) STRIX_DECODE(512, 4, 16, false, 128, false);
+    else if (d == 512 && g == 8) STRIX_DECODE(512, 8, 16, false, 256, false);
+    else if (d == 128 && g == 4) STRIX_DECODE(128, 4, 32, false, 256, false);
+    else if (d == 128 && g == 8) STRIX_DECODE(128, 8, 32, false, 256, false);
+    else if (d == 128 && g == 16) STRIX_DECODE(128, 16, 16, false, 256, false);
+    else if (d == 64 && g == 4) STRIX_DECODE(64, 4, 32, false, 128, false);
     else TORCH_CHECK(false, "attn_decode_bf16: head_dim ", d, " GQA ", g,
                      " not built (64: 4; 128: 4, 8, 16; 256: 2, 4, 6, 8; 512: 4, 8)");
   }

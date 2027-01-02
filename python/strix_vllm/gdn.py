@@ -456,7 +456,7 @@ def mtp_decode_unsupported(
             f"{num_accepted_tokens.dtype} (needs int32)"
         )
     n = state_indices.shape[0]
-    if cu_seqlens.numel() != n + 1 or num_accepted_tokens.numel() != n:
+    if cu_seqlens.numel() < n + 1 or num_accepted_tokens.numel() < n:
         return "request counts differ"
     tokens = mixed_qkv.shape[0] if mixed_qkv.dim() == 2 else 0
     if tokens == 0:
@@ -590,6 +590,8 @@ def _wrap_recoverssm_verify(verify):
             or A_log.dtype != torch.float32
             or not dt_bias.is_contiguous()
             or state_indices.ndim != 1
+            or query_start_loc.ndim != 1
+            or query_start_loc.numel() < state_indices.shape[0] + 1
             or any(t.stride()[2:] != (128, 1) for t in (q, k, v))
             or checkpoint_state.stride()[1:] != (128 * 128, 128, 1)
             or checkpoint_state.data_ptr() % 16
@@ -608,16 +610,174 @@ def _wrap_recoverssm_verify(verify):
         out = torch.empty_like(v)
         if tokens == 0 or state_indices.shape[0] == 0:
             return out
+        qsl = query_start_loc
+        if qsl.dtype != torch.int32:
+            qsl = qsl.to(torch.int32)
+        if not qsl.is_contiguous():
+            qsl = qsl.contiguous()
+        si = state_indices
+        if si.dtype not in (torch.int32, torch.int64):
+            si = si.to(torch.int64)
         torch.ops.strix.gdn_recoverssm_verify_bf16(
             q[0], k[0], v[0], a, b, A_log, dt_bias, checkpoint_state,
             correction_cache, key_cache, decay_cache,
-            query_start_loc.to(torch.int32).contiguous(),
-            state_indices.to(torch.int64).contiguous(), out[0],
+            qsl, si, out[0],
             key_dim**-0.5 if scale is None else scale, NULL_BLOCK_ID,
         )
         return out
 
     return gdn_recoverssm_verify
+
+
+def _wrap_conv_update(orig):
+    """GDN decode / varlen speculative-verify causal_conv1d_update on
+    strix::causal_conv1d_update_bf16 (zero-copy CUDA-graph safe for int32
+    metadata, supporting per-request variable q_len via query_start_loc)."""
+
+    def causal_conv1d_update(
+        x,
+        conv_state,
+        weight,
+        bias=None,
+        activation=None,
+        conv_state_indices=None,
+        num_accepted_tokens=None,
+        query_start_loc=None,
+        max_query_len=-1,
+        null_block_id=0,
+        validate_data=False,
+        out=None,
+        enable_pdl=False,
+    ):
+        compiling = torch.compiler.is_compiling()
+        if isinstance(activation, bool):
+            silu = activation
+            act_ok = True
+        elif activation is None:
+            silu = False
+            act_ok = True
+        else:
+            silu = activation in ("silu", "swish")
+            act_ok = silu
+        width = weight.shape[1] if weight.dim() == 2 else -1
+        dim = weight.shape[0] if weight.dim() == 2 else -1
+        x_ok = (
+            x.is_cuda
+            and x.dtype == torch.bfloat16
+            and conv_state is not None
+            and conv_state.dtype == x.dtype
+            and x.dim() in (2, 3)
+            and (x.dim() == 2 or query_start_loc is None)
+            and x.size(1) == dim
+            and x.stride(1) == 1
+            and x.stride(0) % 8 == 0
+            and (x.dim() == 2 or x.size(2) == 1 or x.stride(2) % 8 == 0)
+        )
+        out_ok = out is None or (
+            out.is_cuda
+            and out.dtype == x.dtype
+            and out.shape == x.shape
+            and out.stride(1) == 1
+            and out.stride(0) % 8 == 0
+            and (out.dim() == 2 or out.size(2) == 1 or out.stride(2) % 8 == 0)
+        )
+        csi_ok = conv_state_indices is None or (
+            conv_state_indices.is_cuda
+            and conv_state_indices.dtype in (torch.int32, torch.int64)
+            and (
+                conv_state_indices.dim() == 1
+                or (conv_state_indices.dim() == 2 and conv_state_indices.size(1) >= 1)
+            )
+        )
+        nat_ok = num_accepted_tokens is None or (
+            num_accepted_tokens.is_cuda
+            and num_accepted_tokens.dtype in (torch.int32, torch.int64)
+            and num_accepted_tokens.dim() == 1
+        )
+        qsl_ok = query_start_loc is None or (
+            query_start_loc.is_cuda
+            and query_start_loc.dtype in (torch.int32, torch.int64)
+            and query_start_loc.dim() == 1
+            and conv_state_indices is not None
+            and query_start_loc.numel() >= conv_state_indices.size(0) + 1
+        )
+        supported = (
+            act_ok
+            and x_ok
+            and out_ok
+            and 2 <= width <= 4
+            and dim % 8 == 0
+            and weight.is_cuda
+            and weight.dtype == torch.bfloat16
+            and weight.is_contiguous()
+            and (compiling or weight.data_ptr() % 16 == 0)
+            and (
+                bias is None
+                or (
+                    bias.is_cuda
+                    and bias.dtype == torch.bfloat16
+                    and bias.is_contiguous()
+                    and bias.numel() == dim
+                )
+            )
+            and conv_state is not None
+            and conv_state.is_cuda
+            and conv_state.dtype == torch.bfloat16
+            and conv_state.dim() == 3
+            and conv_state.size(1) == dim
+            and conv_state.size(2) >= width - 1
+            and csi_ok
+            and nat_ok
+            and qsl_ok
+        )
+        if not supported:
+            _log_once(
+                "libstrix: GDN causal_conv1d_update -> vLLM Triton "
+                "(x %s %s %s, w %s, qsl %s)",
+                tuple(x.shape),
+                x.stride(),
+                x.dtype,
+                tuple(weight.shape),
+                None if query_start_loc is None else tuple(query_start_loc.shape),
+            )
+            return orig(
+                x,
+                conv_state,
+                weight,
+                bias=bias,
+                activation=activation,
+                conv_state_indices=conv_state_indices,
+                num_accepted_tokens=num_accepted_tokens,
+                query_start_loc=query_start_loc,
+                max_query_len=max_query_len,
+                null_block_id=null_block_id,
+                validate_data=validate_data,
+                out=out,
+                enable_pdl=enable_pdl,
+            )
+        csi = conv_state_indices
+        if csi is not None and csi.dtype != torch.int32:
+            csi = csi.to(torch.int32)
+        nat = num_accepted_tokens
+        if nat is not None and nat.dtype != torch.int32:
+            nat = nat.to(torch.int32)
+        qsl = query_start_loc
+        if qsl is not None:
+            if qsl.dtype != torch.int32:
+                qsl = qsl.to(torch.int32)
+            if not qsl.is_contiguous():
+                qsl = qsl.contiguous()
+        dst = x if out is None else out
+        has_null = null_block_id is not None
+        nbid = 0 if null_block_id is None else int(null_block_id)
+        _log_once("libstrix: GDN causal_conv1d_update -> strix causal_conv1d_update_bf16")
+        torch.ops.strix.causal_conv1d_update_bf16(
+            dst, x, weight, bias, conv_state, csi, nat, qsl, nbid, has_null, silu
+        )
+        return dst
+
+    causal_conv1d_update.strix_wrapped = True
+    return causal_conv1d_update
 
 
 def _wrap_packed_decode(orig):
@@ -753,6 +913,15 @@ def register() -> None:
 
     if not disabled("gdn_conv"):
         gdn_layer.causal_conv1d_fn = _wrap_conv(gdn_layer.causal_conv1d_fn)
+        if (
+            not disabled("gdn_conv_update")
+            and hasattr(torch.ops.strix, "causal_conv1d_update_bf16")
+            and hasattr(gdn_layer, "causal_conv1d_update")
+            and not getattr(gdn_layer.causal_conv1d_update, "strix_wrapped", False)
+        ):
+            gdn_layer.causal_conv1d_update = _wrap_conv_update(
+                gdn_layer.causal_conv1d_update
+            )
         gdn_layer.fused_post_conv_prep = _wrap_post_conv(gdn_layer.fused_post_conv_prep)
         if (
             not disabled("gdn_conv_post_fused")

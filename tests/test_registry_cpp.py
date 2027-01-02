@@ -39,6 +39,8 @@ ADDED = (
     "inkling2_qr_rel_bf16",
     "moe_gemm_i8_w8a16",
     "moe_gemm_i8_w8a16",
+    "moe_gemm_u8_w8a16",
+    "moe_gemm_u8_w8a16",
     "moe_gemm_w4a16_lut16",
     "hadamard128",
     "gdn_chunk_fwd_ckpt_k128_v128_c64_bf16",
@@ -57,6 +59,7 @@ ADDED = (
     "attn_rows_q8",
     "attn_rows_q8",
     "kv_cache_write_i8",
+    "kv_cache_write_k8v4",
     "inkling_moe_route",
     "inkling_moe_combine",
     "inkling_moe_gemv",
@@ -89,6 +92,8 @@ ADDED = (
     "w8a16_dequant",
     "moe_w4a8_pair",
     "moe_w8a8_pair",
+    "qsa_decode_i8",
+    "qsa_decode_k8v4",
     "qsa_expand_indices",
     "qsa_prepare_bf16",
     "hc_combine_norm_bf16",
@@ -145,6 +150,7 @@ ADDED_ROWS = (
     ("moe_gemm_bf16", "moe_gemm", "activation", "relu2_no_mul"),
     ("moe_gemm_bf16", "moe_gemm", "activation", "none"),
     ("moe_decode", "moe_i8_w8a16", "quant", "int8_w8a16"),
+    ("moe_decode", "moe_u8_w8a16", "quant", "u8_w8a16"),
     ("moe_decode", "moe_relu2_bf16_decode", "activation", "relu2_no_mul"),
     ("moe_decode", "moe_relu2_bf16_decode", "activation", "none"),
     ("moe_decode", "moe_w4a16_decode", "k", (2048,)),
@@ -156,11 +162,33 @@ ADDED_ROWS = (
     ("moe_decode", "moe_w4a16_decode", "k", (1536,)),
     ("moe_decode", "moe_w4a16_decode", {"k": (2560,), "group_size": (32,)}),
     ("moe_decode", "moe_w4a16_decode", {"k": (640,), "group_size": (32,)}),
-    ("attn_prefill_bf16", "attn_prefill", {"head_dim": 256, "gqa": 4}),
-    ("attn_prefill_bf16", "attn_prefill", {"head_dim": 512, "gqa": 4}),
-    ("attn_decode_bf16", "attn_decode", {"head_dim": 128, "gqa": 4}),
-    ("attn_decode_bf16", "attn_decode", {"head_dim": 256, "gqa": 4}),
-    ("attn_decode_bf16", "attn_decode", {"head_dim": 512, "gqa": 4}),
+    ("moe_decode", "moe_w4a16_decode", {"k": (2560,), "group_size": (64,)}),
+    ("moe_decode", "moe_w4a16_decode", {"k": (640,), "group_size": (64,)}),
+    ("attn_prefill_bf16", "attn_prefill", {"head_dim": 256, "gqa": 4, "kv_dtype": ("bf16", "int8")}),
+    ("attn_prefill_bf16", "attn_prefill", {"head_dim": 512, "gqa": 4, "kv_dtype": ("bf16", "int8")}),
+    ("attn_prefill_bf16", "attn_prefill", {"head_dim": 256, "gqa": 6, "kv_dtype": "k8v4"}),
+    ("attn_prefill_bf16", "attn_prefill", {"head_dim": 256, "gqa": 8, "kv_dtype": "k8v4"}),
+    ("attn_prefill_bf16", "attn_prefill", {"head_dim": 256, "gqa": 2, "kv_dtype": "k8v4"}),
+    ("attn_prefill_bf16", "attn_prefill", {"head_dim": 512, "gqa": 8, "kv_dtype": "k8v4"}),
+    ("attn_prefill_bf16", "attn_prefill", {"head_dim": 64, "gqa": 4, "kv_dtype": "k8v4"}),
+    ("attn_prefill_bf16", "attn_prefill", {"head_dim": 128, "gqa": 4, "kv_dtype": "k8v4"}),
+    ("attn_prefill_bf16", "attn_prefill", {"head_dim": 128, "gqa": 8, "kv_dtype": "k8v4"}),
+    ("attn_prefill_bf16", "attn_prefill", {"head_dim": 128, "gqa": 16, "kv_dtype": "k8v4"}),
+    ("attn_prefill_bf16", "attn_prefill", {"head_dim": 256, "gqa": 4, "kv_dtype": "k8v4"}),
+    ("attn_prefill_bf16", "attn_prefill", {"head_dim": 512, "gqa": 4, "kv_dtype": "k8v4"}),
+    ("attn_decode_bf16", "attn_decode", {"head_dim": 128, "gqa": 4, "kv_dtype": ("bf16", "int8")}),
+    ("attn_decode_bf16", "attn_decode", {"head_dim": 256, "gqa": 4, "kv_dtype": ("bf16", "int8")}),
+    ("attn_decode_bf16", "attn_decode", {"head_dim": 512, "gqa": 4, "kv_dtype": ("bf16", "int8")}),
+    ("attn_decode_bf16", "attn_decode", {"head_dim": 256, "gqa": 2, "kv_dtype": "k8v4"}),
+    ("attn_decode_bf16", "attn_decode", {"head_dim": 512, "gqa": 8, "kv_dtype": "k8v4"}),
+    ("attn_decode_bf16", "attn_decode", {"head_dim": 256, "gqa": 8, "kv_dtype": "k8v4"}),
+    ("attn_decode_bf16", "attn_decode", {"head_dim": 256, "gqa": 6, "kv_dtype": "k8v4"}),
+    ("attn_decode_bf16", "attn_decode", {"head_dim": 64, "gqa": 4, "kv_dtype": "k8v4"}),
+    ("attn_decode_bf16", "attn_decode", {"head_dim": 128, "gqa": 8, "kv_dtype": "k8v4"}),
+    ("attn_decode_bf16", "attn_decode", {"head_dim": 128, "gqa": 16, "kv_dtype": "k8v4"}),
+    ("attn_decode_bf16", "attn_decode", {"head_dim": 128, "gqa": 4, "kv_dtype": "k8v4"}),
+    ("attn_decode_bf16", "attn_decode", {"head_dim": 256, "gqa": 4, "kv_dtype": "k8v4"}),
+    ("attn_decode_bf16", "attn_decode", {"head_dim": 512, "gqa": 4, "kv_dtype": "k8v4"}),
     ("hc_prefill_mix_bf16", "hc_prefill_mix_bf16", "low_rank", (320,)),
     ("hc_prefill_mix_bf16", "hc_prefill_mix_bf16", "injection_out", (False,)),
     ("hc_dec_mix", "hc_dec_mix", "low_rank", (320,)),
@@ -300,8 +328,9 @@ def test_kernels_return_fresh_objects():
 
 def test_ops_match_legacy():
     table = strix.kernels()
+    added_on_existing_op = {"qsa_decode_i8", "qsa_decode_k8v4"}
     ops = {
-        op: names
+        op: [name for name in names if name not in added_on_existing_op]
         for op, names in strix.ops().items()
         if not all(
             is_added(k["name"], k["op"], k["constraints"])
@@ -612,14 +641,14 @@ def test_geometries_match_legacy(op):
             # dc1bdc1 expanded moe_gemm_w4a16 group_size from (32,64,128) to (16,32,64,128).
             gi = keys.index("group_size")
             want = want | {(*t[:gi], 16, *t[gi + 1:]) for t in want if t[gi] == 32}
-        elif op in ("attn_prefill", "attn_decode", "moe_gemm"):
+        elif op in ("attn_prefill", "attn_decode", "moe_gemm", "qsa_decode"):
             assert want <= got
             want = DATA.geometries(op, *keys, **where)
         assert got == want and sorted(map(repr, got)) == sorted(map(repr, want)), (op, keys, where)
         assert isinstance(got, set)
         if not (
             (op == "moe_gemm_w4a16" and "group_size" in keys)
-            or op in ("attn_prefill", "attn_decode", "moe_gemm")
+            or op in ("attn_prefill", "attn_decode", "moe_gemm", "qsa_decode")
         ):
             assert DATA.geometries(op, *keys, **where) == want
         else:

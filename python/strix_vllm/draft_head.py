@@ -313,6 +313,189 @@ def pack_w2(w: torch.Tensor, group: int = 64, chunk_rows: int = _CHUNK_ROWS):
     return out_p, out_sm
 
 
+def _dequant_w8_chunk(
+    w_q8: torch.Tensor,
+    w_s8: torch.Tensor,
+    group8: int,
+    r0: int,
+    r1: int,
+    token_ids: torch.Tensor | None = None,
+) -> torch.Tensor:
+    """Dequantize rows `[r0, r1)` of an excess-128 uint8 weight `(w_q8, w_s8)`
+    back to `w_s8.dtype` without materializing the full vocab matrix."""
+    if token_ids is None:
+        q = w_q8[r0:r1]
+        s = w_s8[r0:r1]
+    else:
+        idx = token_ids[r0:r1]
+        q = w_q8.index_select(0, idx)
+        s = w_s8.index_select(0, idx)
+    rows, k = int(q.size(0)), int(q.size(1))
+    g = k // group8
+    return (
+        ((q.to(torch.float32) - 128.0).view(rows, g, group8) * s.to(torch.float32).unsqueeze(-1))
+        .view(rows, k)
+        .to(w_s8.dtype)
+    )
+
+
+@torch.no_grad()
+def pack_w4_from_w8(
+    w_q8: torch.Tensor,
+    w_s8: torch.Tensor,
+    group8: int,
+    group: int = 128,
+    token_ids: torch.Tensor | None = None,
+    n_valid: int | None = None,
+    pad64: bool = False,
+    chunk_rows: int = _CHUNK_ROWS,
+):
+    """Pack `(w_q8, w_s8)` into `w4a16_skinny_gemm` layout in `chunk_rows`
+    strips (optional `token_ids` subset and 64-row zero padding)."""
+    from strix_vllm.linear import pack_skinny_int4
+
+    n_src = len(token_ids) if token_ids is not None else (
+        int(n_valid) if n_valid is not None else int(w_q8.size(0))
+    )
+    n_out = ((n_src + 63) // 64) * 64 if pad64 else n_src
+    out_p = None
+    out_s = None
+    for r0 in range(0, n_src, chunk_rows):
+        r1 = min(n_src, r0 + chunk_rows)
+        w_chunk = _dequant_w8_chunk(w_q8, w_s8, group8, r0, r1, token_ids)
+        q, s = quantize_w4(w_chunk, group)
+        p = pack_skinny_int4(q)
+        if out_p is None:
+            stride0 = p.stride(0)
+            p_buf = torch.zeros((n_out, stride0), dtype=p.dtype, device=p.device)
+            out_p = p_buf[:, : p.size(1)]
+            out_s = torch.ones((n_out, s.size(1)), dtype=s.dtype, device=s.device)
+        out_p[r0:r1].copy_(p)
+        out_s[r0:r1].copy_(s)
+    if out_p is not None and n_out > n_src:
+        # Zero-pad rows as q=8 (value 0) with unit scale.
+        pad_w = torch.zeros((n_out - n_src, w_q8.size(1)), dtype=w_s8.dtype, device=w_q8.device)
+        qp, sp = quantize_w4(pad_w, group)
+        out_p[n_src:n_out].copy_(pack_skinny_int4(qp))
+        out_s[n_src:n_out].copy_(sp)
+    return out_p, out_s
+
+
+@torch.no_grad()
+def pack_w2_from_w8(
+    w_q8: torch.Tensor,
+    w_s8: torch.Tensor,
+    group8: int,
+    group: int = 64,
+    token_ids: torch.Tensor | None = None,
+    n_valid: int | None = None,
+    pad64: bool = False,
+    chunk_rows: int = _CHUNK_ROWS,
+):
+    """Pack `(w_q8, w_s8)` into `w2a16_skinny_gemm` layout in `chunk_rows`
+    strips (optional `token_ids` subset and 64-row zero padding)."""
+    k = int(w_q8.size(1))
+    if k % 64 != 0 or group not in (64, 128) or k % group != 0:
+        raise ValueError(f"K={k} must be a multiple of 64 and group={group} (64 or 128)")
+    n_src = len(token_ids) if token_ids is not None else (
+        int(n_valid) if n_valid is not None else int(w_q8.size(0))
+    )
+    n_out = ((n_src + 63) // 64) * 64 if pad64 else n_src
+    out_p = torch.zeros((n_out, k // 4), dtype=torch.uint8, device=w_q8.device)
+    out_sm = torch.zeros((n_out, k // group), dtype=torch.int32, device=w_q8.device)
+    for r0 in range(0, n_src, chunk_rows):
+        r1 = min(n_src, r0 + chunk_rows)
+        w_chunk = _dequant_w8_chunk(w_q8, w_s8, group8, r0, r1, token_ids)
+        q, s, m = quantize_w2(w_chunk, group)
+        qv = q.view(r1 - r0, k // 16, 16)
+        b = [
+            qv[..., 2 * i]
+            | (qv[..., 2 * i + 1] << 2)
+            | (qv[..., 8 + 2 * i] << 4)
+            | (qv[..., 9 + 2 * i] << 6)
+            for i in range(4)
+        ]
+        out_p[r0:r1].copy_(torch.stack(b, dim=-1).view(r1 - r0, k // 4))
+        s_u = s.view(torch.uint16).to(torch.int32)
+        m_u = m.view(torch.uint16).to(torch.int32)
+        out_sm[r0:r1].copy_(s_u | (m_u << 16))
+    return out_p, out_sm
+
+
+def shortlist_topk_w8(
+    x: torch.Tensor,
+    approx_logits,
+    w_q8: torch.Tensor,
+    w_s8: torch.Tensor,
+    group8: int,
+    vocab: int,
+    k_short: int,
+    k_out: int,
+    scale: float = 1.0,
+    soft_cap: float | None = None,
+    rescore: bool = True,
+) -> tuple[torch.Tensor, torch.Tensor]:
+    """Same contract as `shortlist_topk`, rescoring the top `k_short` candidates
+    from an excess-128 uint8 head `(w_q8, w_s8)` instead of BF16 rows.
+    CUDA-graph safe: fixed shapes, zero host syncs."""
+    approx = approx_logits(x)
+    if approx.shape[-1] > vocab:
+        approx = approx[..., :vocab]
+    if not rescore:
+        values, ids = torch.topk(approx, k_out, dim=-1)
+        values = values.float()
+    else:
+        _, cand = torch.topk(approx, k_short, dim=-1)
+        r, h = int(x.shape[0]), int(x.shape[1])
+        g = h // group8
+        flat_cand = cand.reshape(-1)
+        q_rows = w_q8.index_select(0, flat_cand).view(r, k_short, g, group8)
+        s_rows = w_s8.index_select(0, flat_cand).view(r, k_short, g, 1)
+        w_rows = (
+            (q_rows.to(torch.float32) - 128.0) * s_rows.to(torch.float32)
+        ).view(r, k_short, h)
+        exact = (w_rows * x.to(torch.float32).unsqueeze(1)).sum(-1).to(x.dtype)
+        values, pos = torch.topk(exact.float(), k_out, dim=-1)
+        ids = cand.gather(-1, pos)
+    ids = ids.to(torch.int64)
+    if scale != 1.0:
+        values = values * scale
+    if soft_cap is not None:
+        values = torch.tanh(values / soft_cap) * soft_cap
+    return ids, values
+
+
+def _rescore_logits_w8(
+    logits: torch.Tensor,
+    x_2d: torch.Tensor,
+    w_q8: torch.Tensor,
+    w_s8: torch.Tensor,
+    group8: int,
+    k: int,
+) -> torch.Tensor:
+    """Chunked deterministic top-`k` INT8 rescore via `lm_head_w8.rescore_apply_w8`."""
+    import strix
+    from strix_vllm import lm_head_w8
+
+    m, n = int(x_2d.size(0)), int(logits.size(-1))
+    k = min(int(k), n)
+    if m == 0 or k == 0:
+        return logits
+    chunk_rows = int(getattr(strix._C, "LM_HEAD_W8_RESCORE_ROWS", 64))
+    if m <= chunk_rows:
+        top = lm_head_w8.select_top(logits, k)
+        return lm_head_w8.rescore_apply_w8(logits, top, w_q8, w_s8, x_2d, None, group8)
+    out = torch.empty_like(logits)
+    for r0 in range(0, m, chunk_rows):
+        r1 = min(r0 + chunk_rows, m)
+        l_sl = logits[r0:r1]
+        t_sl = lm_head_w8.select_top(l_sl, k)
+        out[r0:r1] = lm_head_w8.rescore_apply_w8(
+            l_sl, t_sl, w_q8, w_s8, x_2d[r0:r1], None, group8
+        )
+    return out
+
+
 def shortlist_topk(
     x: torch.Tensor,
     approx_logits,
@@ -357,8 +540,9 @@ def _aligned_rows(x: torch.Tensor) -> torch.Tensor:
 
 def install_w4_head(model, head, group: int, k_short: int, rescore: bool = True):
     """Points the DFlash 2 draft `model`'s compute_candidates at an int4
-    shortlist of `head` (the target's LM head, bf16 weight). Returns an undo
-    function, or None (logged) when the head or the draft does not qualify."""
+    shortlist of `head` (the target's LM head, bf16 or `w4w8rescore` uint8).
+    Returns an undo function, or None (logged) when the head or the draft
+    does not qualify."""
     log = _log()
     w = getattr(head, "weight", None)
     orig = getattr(model, "compute_candidates", None)
@@ -367,9 +551,17 @@ def install_w4_head(model, head, group: int, k_short: int, rescore: bool = True)
     if orig is None or lp is None or selector is None:
         log.info("libstrix: draft head int4 skipped (not a DFlash 2 draft)")
         return None
+    st = getattr(head, "_strix_lm_w8", None)
+    is_w4w8 = (
+        w is not None
+        and w.dtype == torch.uint8
+        and st is not None
+        and len(st) > 6
+        and st[6] == "w4w8"
+    )
     if (
         w is None
-        or w.dtype not in (torch.bfloat16, torch.float16)
+        or (not is_w4w8 and w.dtype not in (torch.bfloat16, torch.float16))
         or w.dim() != 2
         or not w.is_cuda
         or w.size(1) % group
@@ -381,12 +573,27 @@ def install_w4_head(model, head, group: int, k_short: int, rescore: bool = True)
     top_k = int(selector.top_k)
     vocab = int(lp.org_vocab_size)
     k_short = min(max(int(k_short), top_k), vocab)
-    st = getattr(head, "_strix_lm_w8", None)
-    if st is not None and len(st) > 6 and st[6] == "w4" and st[3] == group:
-        # STRIX_LM_HEAD_W8=w4rescore made this copy for the target already.
-        packed, scales = st[0], st[1]
+    reused = False
+    w_q8 = w_s8 = None
+    group8 = 128
+    if is_w4w8:
+        w_q8, w_s8, _ = st[2]
+        group8 = int(st[3])
+        in_dtype = w_s8.dtype
+        if group8 == group:
+            # STRIX_LM_HEAD_W8=w4w8rescore made this copy for the target already.
+            packed, scales = st[0], st[1]
+            reused = True
+        else:
+            packed, scales = pack_w4_from_w8(w_q8, w_s8, group8, group)
     else:
-        packed, scales = pack_w4(w.data, group)
+        in_dtype = w.dtype
+        if st is not None and len(st) > 6 and st[6] == "w4" and st[3] == group:
+            # STRIX_LM_HEAD_W8=w4rescore made this copy for the target already.
+            packed, scales = st[0], st[1]
+            reused = True
+        else:
+            packed, scales = pack_w4(w.data, group)
 
     can_stream = (w.size(1) % 256 == 0) and hasattr(
         torch.ops.strix, "w4a16_stream_gemm"
@@ -405,23 +612,43 @@ def install_w4_head(model, head, group: int, k_short: int, rescore: bool = True)
 
     # One random row against the dequantized int4 weights.
     g = torch.Generator(device=w.device).manual_seed(0)
-    x = torch.randn(1, w.size(1), device=w.device, dtype=w.dtype, generator=g)
+    x = torch.randn(1, w.size(1), device=w.device, dtype=in_dtype, generator=g)
     try:
         got = approx(x).float()[0]
     except RuntimeError as e:
         log.warning("libstrix: draft head int4 skipped: %s", e)
         return None
-    want = torch.empty(w.size(0), device=w.device)
-    for r0 in range(0, w.size(0), _CHUNK_ROWS):
-        q, s = quantize_w4(w.data[r0 : r0 + _CHUNK_ROWS], group)
-        want[r0 : r0 + q.size(0)] = dequantize_w4(q, s, group) @ x.float()[0]
-    err = float((got - want).norm() / want.norm().clamp_min(1e-6))
-    if not err < _MAX_ERR_W4:
-        log.warning("libstrix: draft head int4 skipped: check error %.3g", err)
-        return None
+    if is_w4w8 and reused:
+        # Target lm_head_w8.check_w4w8 already validated (packed, scales)
+        # against the original BF16 weight; verify finite output and use it
+        # as the exact reference for the stream-kernel parity check below.
+        if not bool(torch.isfinite(got).all()):
+            log.warning("libstrix: draft head int4 skipped: non-finite output")
+            return None
+        want = got
+    elif is_w4w8:
+        want = torch.empty(w.size(0), device=w.device)
+        for r0 in range(0, w.size(0), _CHUNK_ROWS):
+            r1 = min(w.size(0), r0 + _CHUNK_ROWS)
+            wc = _dequant_w8_chunk(w_q8, w_s8, group8, r0, r1)
+            q, s = quantize_w4(wc, group)
+            want[r0:r1] = dequantize_w4(q, s, group) @ x.float()[0]
+        err = float((got - want).norm() / want.norm().clamp_min(1e-6))
+        if not err < _MAX_ERR_W4:
+            log.warning("libstrix: draft head int4 skipped: check error %.3g", err)
+            return None
+    else:
+        want = torch.empty(w.size(0), device=w.device)
+        for r0 in range(0, w.size(0), _CHUNK_ROWS):
+            q, s = quantize_w4(w.data[r0 : r0 + _CHUNK_ROWS], group)
+            want[r0 : r0 + q.size(0)] = dequantize_w4(q, s, group) @ x.float()[0]
+        err = float((got - want).norm() / want.norm().clamp_min(1e-6))
+        if not err < _MAX_ERR_W4:
+            log.warning("libstrix: draft head int4 skipped: check error %.3g", err)
+            return None
     if can_stream:
         xs = torch.zeros(
-            (W4_STREAM_MIN_ROWS + 7, w.size(1)), device=w.device, dtype=w.dtype
+            (W4_STREAM_MIN_ROWS + 7, w.size(1)), device=w.device, dtype=in_dtype
         )
         xs[0].copy_(x[0])
         try:
@@ -443,6 +670,11 @@ def install_w4_head(model, head, group: int, k_short: int, rescore: bool = True)
     def compute_candidates(hidden_states):
         if hidden_states.shape[0] == 0 or hidden_states.shape[0] > max_rows:
             return orig(hidden_states)
+        if is_w4w8:
+            return shortlist_topk_w8(
+                hidden_states, approx, w_q8, w_s8, group8, vocab, k_short, top_k,
+                lp.scale, lp.soft_cap, rescore=rescore,
+            )
         return shortlist_topk(
             hidden_states, approx, w, vocab, k_short, top_k, lp.scale, lp.soft_cap,
             rescore=rescore,
@@ -451,12 +683,22 @@ def install_w4_head(model, head, group: int, k_short: int, rescore: bool = True)
     had_own = "compute_candidates" in vars(model)
     model.compute_candidates = compute_candidates
     model._strix_draft_head_w4 = (packed, scales)
+    rescore_lbl = (
+        ("int8 rescore of the" if is_w4w8 else "bf16 rescore of the")
+        if rescore
+        else "no rescore,"
+    )
+    mem_lbl = (
+        "reused target copy"
+        if reused
+        else f"{(packed.numel() + scales.numel() * scales.element_size()) / 2**20:.0f} MB"
+    )
     log.info(
-        "libstrix: draft LM head int4 group %d, %s top %d (%.0f MB, max %d rows%s)",
+        "libstrix: draft LM head int4 group %d, %s top %d (%s, max %d rows%s)",
         group,
-        "bf16 rescore of the" if rescore else "no rescore,",
+        rescore_lbl,
         k_short,
-        (packed.numel() + scales.numel() * scales.element_size()) / 2**20,
+        mem_lbl,
         max_rows,
         f", stream from {W4_STREAM_MIN_ROWS}" if can_stream else "",
     )
@@ -795,10 +1037,18 @@ def install_mtp_draft_head(
     head = getattr(model, "lm_head", None)
     lp = getattr(model, "logits_processor", None)
     w = getattr(head, "weight", None)
+    st = getattr(head, "_strix_lm_w8", None)
+    is_w4w8 = (
+        w is not None
+        and w.dtype == torch.uint8
+        and st is not None
+        and len(st) > 6
+        and st[6] == "w4w8"
+    )
     if (
         head is None
         or w is None
-        or w.dtype not in (torch.bfloat16, torch.float16)
+        or (not is_w4w8 and w.dtype not in (torch.bfloat16, torch.float16))
         or w.dim() != 2
         or not w.is_cuda
         or getattr(head, "tp_size", 1) != 1
@@ -828,42 +1078,71 @@ def install_mtp_draft_head(
     if token_ids is not None:
         draft_token_ids = torch.tensor(token_ids, dtype=torch.int64, device=w.device)
 
-    st = getattr(head, "_strix_lm_w8", None)
     reused = False
     added_bytes = 0
     keep_state: tuple = ()
+    w_q8_t = w_s8_t = w_s32_t = None
+    group8 = 128
+    if is_w4w8:
+        w_q8_t, w_s8_t, w_s32_t = st[2]
+        group8 = int(st[3])
 
     def _subset_bf16() -> torch.Tensor:
         if draft_token_ids is None:
             return w[:n_valid]
         return w.index_select(0, draft_token_ids).contiguous()
 
+    def _subset_w8() -> tuple[torch.Tensor, torch.Tensor, int]:
+        if draft_token_ids is None:
+            return w_q8_t[:n_valid], w_s8_t[:n_valid], 0
+        q_sub = w_q8_t.index_select(0, draft_token_ids).contiguous()
+        s_sub = w_s8_t.index_select(0, draft_token_ids).contiguous()
+        return q_sub, s_sub, q_sub.numel() + s_sub.numel() * s_sub.element_size()
+
     if quant_mode in ("w4", "w4rescore"):
         if (
             draft_token_ids is None
             and st is not None
             and len(st) > 6
-            and st[6] == "w4"
+            and st[6] in ("w4", "w4w8")
             and st[3] == 128
             and n_pad <= st[0].size(0)
         ):
             packed, scales = st[0][:n_pad], st[1][:n_pad]
             reused = True
+        elif is_w4w8:
+            packed, scales = pack_w4_from_w8(
+                w_q8_t, w_s8_t, group8, 128, draft_token_ids, n_valid, pad64=True
+            )
+            added_bytes = packed.numel() + scales.numel() * scales.element_size()
         else:
             w_sub = _subset_bf16()
             packed, scales = pack_w4(_pad_rows_64(w_sub), 128)
             added_bytes = packed.numel() + scales.numel() * scales.element_size()
         if quant_mode == "w4rescore":
-            w_ref = _subset_bf16()
-            if draft_token_ids is not None:
-                added_bytes += w_ref.numel() * w_ref.element_size()
-            keep_state = (packed, scales, w_ref)
+            if is_w4w8:
+                from strix_vllm import lm_head_w8
 
-            def _logits_2d(x_2d: torch.Tensor) -> torch.Tensor:
-                out, _ = torch.ops.strix.lm_head_w4_rescore_top(
-                    x_2d, packed, scales, w_ref, None, 128, rescore_k, False, None
-                )
-                return out
+                wq8_sub, ws8_sub, extra_b = _subset_w8()
+                added_bytes += extra_b
+                keep_state = (packed, scales, wq8_sub, ws8_sub)
+
+                def _logits_2d(x_2d: torch.Tensor) -> torch.Tensor:
+                    out, _ = lm_head_w8.w4w8_rescore_with_top(
+                        x_2d, packed, scales, wq8_sub, ws8_sub, None, 128, group8, rescore_k, False
+                    )
+                    return out
+            else:
+                w_ref = _subset_bf16()
+                if draft_token_ids is not None:
+                    added_bytes += w_ref.numel() * w_ref.element_size()
+                keep_state = (packed, scales, w_ref)
+
+                def _logits_2d(x_2d: torch.Tensor) -> torch.Tensor:
+                    out, _ = torch.ops.strix.lm_head_w4_rescore_top(
+                        x_2d, packed, scales, w_ref, None, 128, rescore_k, False, None
+                    )
+                    return out
         else:
             keep_state = (packed, scales)
 
@@ -882,21 +1161,37 @@ def install_mtp_draft_head(
         ):
             packed, sm = st[0][:n_pad], st[1][:n_pad]
             reused = True
+        elif is_w4w8:
+            packed, sm = pack_w2_from_w8(
+                w_q8_t, w_s8_t, group8, 64, draft_token_ids, n_valid, pad64=True
+            )
+            added_bytes = packed.numel() + sm.numel() * sm.element_size()
         else:
             w_sub = _subset_bf16()
             packed, sm = pack_w2(_pad_rows_64(w_sub), 64)
             added_bytes = packed.numel() + sm.numel() * sm.element_size()
         if quant_mode == "w2rescore":
-            w_ref = _subset_bf16()
-            if draft_token_ids is not None:
-                added_bytes += w_ref.numel() * w_ref.element_size()
-            keep_state = (packed, sm, w_ref)
+            if is_w4w8:
+                wq8_sub, ws8_sub, extra_b = _subset_w8()
+                added_bytes += extra_b
+                keep_state = (packed, sm, wq8_sub, ws8_sub)
 
-            def _logits_2d(x_2d: torch.Tensor) -> torch.Tensor:
-                out, _ = torch.ops.strix.lm_head_w2_rescore_top(
-                    x_2d, packed, sm, w_ref, None, 64, rescore_k, False, None
-                )
-                return out
+                def _logits_2d(x_2d: torch.Tensor) -> torch.Tensor:
+                    logits = torch.ops.strix.lm_head_w2(
+                        x_2d, packed, sm, None, 64, n_valid
+                    )
+                    return _rescore_logits_w8(logits, x_2d, wq8_sub, ws8_sub, group8, rescore_k)
+            else:
+                w_ref = _subset_bf16()
+                if draft_token_ids is not None:
+                    added_bytes += w_ref.numel() * w_ref.element_size()
+                keep_state = (packed, sm, w_ref)
+
+                def _logits_2d(x_2d: torch.Tensor) -> torch.Tensor:
+                    out, _ = torch.ops.strix.lm_head_w2_rescore_top(
+                        x_2d, packed, sm, w_ref, None, 64, rescore_k, False, None
+                    )
+                    return out
         else:
             keep_state = (packed, sm)
 
@@ -904,22 +1199,30 @@ def install_mtp_draft_head(
                 return torch.ops.strix.lm_head_w2(
                     x_2d, packed, sm, None, 64, n_valid
                 )
-    elif quant_mode == "w8":
+    elif quant_mode == "w8" or is_w4w8:
         from vllm.utils.platform_utils import num_compute_units
 
         cu = num_compute_units()
-        w_sub = _subset_bf16()
-        w_q, w_s, w_s32 = torch.ops.strix.lm_head_w8_quantize(w_sub, 128)
-        added_bytes = (
-            w_q.numel()
-            + w_s.numel() * w_s.element_size()
-            + w_s32.numel() * w_s32.element_size()
-        )
+        if is_w4w8 and draft_token_ids is None and group8 == 128 and n_valid == w_q8_t.size(0):
+            w_q, w_s, w_s32 = w_q8_t, w_s8_t, w_s32_t
+            reused = True
+        elif is_w4w8:
+            w_q, w_s, extra_b = _subset_w8()
+            w_s32 = w_s.float().t().contiguous()
+            added_bytes = extra_b + w_s32.numel() * w_s32.element_size()
+        else:
+            w_sub = _subset_bf16()
+            w_q, w_s, w_s32 = torch.ops.strix.lm_head_w8_quantize(w_sub, 128)
+            added_bytes = (
+                w_q.numel()
+                + w_s.numel() * w_s.element_size()
+                + w_s32.numel() * w_s32.element_size()
+            )
         keep_state = (w_q, w_s, w_s32)
 
         def _logits_2d(x_2d: torch.Tensor) -> torch.Tensor:
             return torch.ops.strix.lm_head_w8(
-                x_2d, w_q, w_s, w_s32, None, cu, 128
+                x_2d, w_q, w_s, w_s32, None, cu, group8 if is_w4w8 else 128
             )
     else:  # bf16
         w_ref = _subset_bf16()
@@ -932,7 +1235,7 @@ def install_mtp_draft_head(
 
     scale = float(getattr(lp, "scale", 1.0)) if lp is not None else 1.0
     soft_cap = getattr(lp, "soft_cap", None) if lp is not None else None
-    in_dtype = w.dtype
+    in_dtype = w_s8_t.dtype if is_w4w8 else w.dtype
 
     def get_top_tokens(hidden_states: torch.Tensor, *args, **kwargs) -> torch.Tensor:
         x_2d = hidden_states.reshape(-1, hidden_states.shape[-1])
@@ -1156,7 +1459,7 @@ def _wrap_skip_rescore_load(cls) -> None:
                     lp is not None
                     and all(lp is not t for t in target_lps)
                     and st is not None
-                    and ((len(st) > 6 and st[6] == "w4") or st[5] > 0)
+                    and ((len(st) > 6 and st[6] in ("w4", "w4w8")) or st[5] > 0)
                 ):
                     lp._strix_skip_rescore = True
                     _log().info("libstrix: draft LM head skips bf16 rescore (target verifies)")

@@ -1,11 +1,12 @@
 # SPDX-License-Identifier: GPL-3.0-only
 """Flint (`FlintForCausalLM`) prefill on the XDNA2 NPU.
 
-Opt-in via ``STRIX_ENABLE=npu`` during hardware bring-up (``STRIX_DISABLE=npu``
-or ``STRIX_DISABLE=all`` always wins). Prefill steps with
-``rows >= STRIX_NPU_MIN_TOKENS`` (default 1,024) outside CUDA-graph capture run
-eagerly through this module's layer loop, leaving ``forward_ll`` decode and
-decode/verify CUDA graphs 100% untouched (0% decode overhead).
+Auto-enabled when ``/dev/accel/accel0`` is usable and ``GPU_UTIL <= 0.82`` (or
+forced with ``STRIX_ENABLE=npu``); ``STRIX_DISABLE=npu`` or ``STRIX_DISABLE=all``
+always wins. Prefill steps with ``rows >= STRIX_NPU_MIN_TOKENS`` (default 1,024)
+outside CUDA-graph capture run eagerly through this module's layer loop, leaving
+``forward_ll`` decode and decode/verify CUDA graphs 100% untouched (0% decode
+overhead).
 
 Flint-1.1's hidden width ``K = 2,048`` (16 * 128) is a native single-chunk width
 of the embedded AIE2P chain-GEMM ELFs (512..3200 in steps of 128, zero padding).
@@ -149,10 +150,11 @@ def hadamard_mode(raw: str | None = None) -> int:
 
 
 def enabled() -> bool:
-    """Opt-in via ``STRIX_ENABLE=npu`` (modest +4–8% prefill gain with
-    elevated W8A8 routing-flip sensitivity on 49-layer 256-expert Flint);
-    ``STRIX_DISABLE=npu`` (or ``all``) always wins."""
-    return not disabled("npu") and npu.forced()
+    """On where the NPU is usable (``npu.unavailable() is None``) or forced
+    with ``STRIX_ENABLE=npu``; ``STRIX_DISABLE=npu`` (or ``all``) always wins.
+    ``_open()`` additionally enforces ``GPU_UTIL <= 0.82`` via
+    ``npu.util_blocks()``."""
+    return not disabled("npu") and (npu.forced() or npu.unavailable() is None)
 
 
 def _cold_after() -> float:

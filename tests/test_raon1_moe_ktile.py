@@ -172,6 +172,9 @@ def test_load_weights_restores_then_repacks(swaps, monkeypatch):
         ex.w13_weight.view(torch.uint8)[0, 0, :4] = torch.tensor([1, 2, 3, 4], dtype=torch.uint8)
         return {"loaded"}
 
+    from strix_vllm.models.raon1 import npu as raon_npu
+
+    monkeypatch.setattr(raon_npu, "enabled", lambda: False)
     monkeypatch.setitem(raon1_mini._FORK, "load_weights", fork_load)
     monkeypatch.setattr(layout, "find_experts", lambda root=None: [ex])
     model = object()

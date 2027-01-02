@@ -2,8 +2,8 @@
 # pack-quantized W4A16-g32 + W8A16-g128, 20.9 GiB packed) + speculative
 # decoding with the DFlash draft (z-lab/gemma-4-31B-it-DFlash, mounted under
 # /models). SPEC_TOKENS sets the draft tokens per step (7 measured best; the
-# draft's block size of 16 minus one at most). Defaults to bf16 KV
-# (KV_CACHE_DTYPE=auto) to match gemma-4-31b-fp8-df.yaml.
+# draft's block size of 16 minus one at most). Uses int8_per_token_head KV
+# (~2x KV capacity and faster long/batched decode; set KV_CACHE_DTYPE=auto for bf16 KV).
 #
 #   docker compose -f gemma-4-31b-gsq-df.yaml up -d
 #
@@ -23,7 +23,7 @@ services:
       - '--speculative-config={"method": "dflash", "model": "/models/gemma-4-31B-it-DFlash", "num_speculative_tokens": ${SPEC_TOKENS:-7}, "quantization": "fp8_per_channel", "enable_adaptive_verification": true}'
       - --mm-encoder-attn-backend=TRITON_ATTN
       - --attention-backend=TRITON_ATTN
-      - --kv-cache-dtype=${KV_CACHE_DTYPE:-auto}
+      - --kv-cache-dtype=${KV_CACHE_DTYPE:-int8_per_token_head}
       - --gpu-memory-utilization=${GPU_UTIL:-0.80}
       - --max-model-len=${MAX_MODEL_LEN:-131072}
       - --max-num-batched-tokens=${MAX_BATCHED_TOKENS:-8192}

@@ -124,6 +124,7 @@ def test_recipe_spec_extra_keys():
         "model": "/models/Qwen3.6-35B-A3B-DFlash2",
         "num_speculative_tokens": 7,
         "quantization": "fp8_per_channel",
+        "enable_adaptive_verification": True,
     }
     flash = recipe_spec.speculative_config("flashnext-gsq-df2.yaml")
     assert flash["attention_backend"] == "TRITON_ATTN"

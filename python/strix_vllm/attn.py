@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""Prefill, decode and verify attention (bf16 or int8 KV) inside TRITON_ATTN.
+"""Prefill, decode and verify attention (bf16, int8 or k8v4 KV) inside TRITON_ATTN.
 
 The plugin overrides the TRITON_ATTN backend with a subclass, so no
 --attention-backend change is needed. `route` picks the kernel of a batch:
@@ -7,9 +7,9 @@ The plugin overrides the TRITON_ATTN backend with a subclass, so no
   prefill  strix.attn_prefill, 16-query tiles
   verify   strix.attn_prefill split-KV, for speculative-verify batches
   decode   strix.attn_decode, one query per sequence, split-KV
-  rows     strix.attn_rows, int8 KV: decode and causal verify batches with
-           the query counts of ROWS_QUERIES (every (row, head) pair of a KV
-           head in one block, keys read once)
+  rows     strix.attn_rows, int8 / k8v4 KV: decode and causal verify batches
+           with the query counts of ROWS_QUERIES (every (row, head) pair of a
+           KV head in one block, keys read once)
   triton   the parent's kernel, for every other batch
 
 The (head_dim, GQA, sinks, window, KV dtype) each kernel takes come from the
@@ -22,6 +22,12 @@ the op, which folds the per-key scales into the scores (K) and the softmax
 weights (V). The cache write of such a layer (`do_kv_cache_update`, every
 layer at every step) runs strix.kv_cache_write_i8, bit for bit the fork's
 Triton `_reshape_cache_per_token_head` (STRIX_DISABLE=kv_write keeps it).
+
+On k8v4 KV (`k8v4_per_token_head`), K keeps the identical int8 + fp32 scale
+layout while V packs 2 uint4 nibbles/byte (`D // 2` uint8 bytes) with group-64
+packed fp16 `(scale, zero)` (`(D // 64) * 4` bytes): `strix.kv_cache_write_k8v4`
+writes the packed row and `attn_decode` / `attn_rows` / `attn_prefill` dequant
+V inline in registers.
 
 Verify batches on full-attention layers (causal, no window) of one sequence
 take the launch measured fastest for their geometry, KV dtype and query count
@@ -191,7 +197,7 @@ def layer_kernels(head_dim: int, gqa: int, sinks: bool, window: bool) -> Kernels
     # STRIX_DISABLE=attn_decode keeps the vendored Triton kernel out and must
     # keep this one off with it; STRIX_DISABLE=attn_prefill disables prefill
     # and verify while still allowing decode, rows and kv_write to run.
-    kvs = ("bf16", "int8")
+    kvs = ("bf16", "int8", "k8v4")
     prefill_on = not disabled("attn_prefill")
     decode = () if disabled("attn_decode") else kvs
     return Kernels(
@@ -236,7 +242,7 @@ def route(
                 return mid
         return "triton", 0
     keys = visible_keys(max_seq_len, window_left, max(1, max_query_len))
-    if kernels.rows and kv_dtype == "int8" and causal:
+    if kernels.rows and kv_dtype in ("int8", "k8v4") and causal:
         lo, hi = ROWS_QUERIES.get((kernels.head_dim, kernels.gqa), (1, 0))
         if lo <= max_query_len <= hi:
             return "rows", rows_splits(blocks)
@@ -307,12 +313,13 @@ def decode_splits(kernels: Kernels, kv_dtype: str, keys: int, blocks: int) -> in
     Decode CUDA graphs are captured with max_seq_len = max_model_len, so in
     practice `keys` matters on windowed layers only.
     """
-    key = (kernels.head_dim, kernels.gqa, kv_dtype)
+    lookup_kv = "int8" if kv_dtype == "k8v4" else kv_dtype
+    key = (kernels.head_dim, kernels.gqa, lookup_kv)
     splits = min(
         DECODE_SPLIT_CAP.get(key, DECODE_MAX_SPLITS),
         DECODE_BLOCKS.get(key, 80) // max(1, blocks),
     )
-    if kv_dtype == "int8" and kernels.head_dim >= 128 and not kernels.window and splits < 3:
+    if lookup_kv == "int8" and kernels.head_dim >= 128 and not kernels.window and splits < 3:
         # Too many blocks for the grid: many short segments measured faster
         # than one or two long ones.
         splits = 7 if kernels.head_dim >= 256 else 10
@@ -343,7 +350,8 @@ def verify_launch(
         return None
     entry = None
     if num_seqs == 1:
-        rows = VERIFY_TABLE.get((kernels.head_dim, kernels.gqa, kv_dtype, num_kv_heads), ())
+        lookup_kv = "int8" if kv_dtype == "k8v4" else kv_dtype
+        rows = VERIFY_TABLE.get((kernels.head_dim, kernels.gqa, lookup_kv, num_kv_heads), ())
         entry = next(((n, t) for lo, hi, n, t in rows if lo <= queries <= hi), None)
     if VERIFY_FIXED_SPLITS <= 0 and VERIFY_FIXED_TILES < 0:
         return entry
@@ -389,9 +397,74 @@ def verify_args(
     return args
 
 
-# Head sizes strix.kv_cache_write_i8 is built for (one wave per head row).
+# Head sizes strix.kv_cache_write_i8 / kv_cache_write_k8v4 are built for.
 KV_WRITE_HEADS = (64, 128, 256, 512)
+K8V4_V_GROUP_SIZE = 64
 _kv_write_logged = False
+_kv_write_k8v4_logged = False
+
+
+def k8v4_content_bytes(head_size: int) -> int:
+    """Packed byte width of one (slot, head) row for k8v4_per_token_head:
+    [K (D B int8) | K_scale (4 B fp32) | V (D/2 B uint8) | V_meta ((D/64)*4 B fp16x2)].
+    """
+    if head_size not in KV_WRITE_HEADS:
+        raise ValueError(f"k8v4_per_token_head unsupported head_size={head_size}")
+    return head_size + 4 + (head_size // 2) + (head_size // K8V4_V_GROUP_SIZE) * 4
+
+
+def k8v4_kv_views(
+    kv_cache: torch.Tensor, head_size: int
+) -> tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
+    """Carve (key_cache, value_cache, k_scale, v_scale) views from a logical
+    [num_blocks, num_kv_heads, block_size, content] byte k8v4 cache tensor
+    (either HND or NHD physical strides).
+    """
+    num_blocks, nkv, block_size, content = kv_cache.shape
+    v_bytes = head_size // 2
+    gv = head_size // K8V4_V_GROUP_SIZE
+    need = k8v4_content_bytes(head_size)
+    if content < need or kv_cache.element_size() != 1:
+        raise ValueError(
+            f"k8v4_kv_views: expected byte cache with content >= {need}, "
+            f"got shape={tuple(kv_cache.shape)} dtype={kv_cache.dtype}"
+        )
+    s_blk, s_head, s_slot, s_c = kv_cache.stride()
+    base_off = kv_cache.storage_offset()
+    if s_c != 1 or (s_blk | s_head | s_slot | base_off) % 4 != 0:
+        raise ValueError(
+            f"k8v4_kv_views: cache strides/offset must be 4-byte aligned, "
+            f"got stride={(s_blk, s_head, s_slot, s_c)} offset={base_off}"
+        )
+    raw = kv_cache.untyped_storage()
+    dev = kv_cache.device
+    base_i8 = torch.tensor([], dtype=torch.int8, device=dev).set_(raw)
+    base_u8 = torch.tensor([], dtype=torch.uint8, device=dev).set_(raw)
+    base_f32 = torch.tensor([], dtype=torch.float32, device=dev).set_(raw)
+    base_f16 = torch.tensor([], dtype=torch.float16, device=dev).set_(raw)
+
+    key_cache = torch.as_strided(
+        base_i8, (num_blocks, block_size, nkv, head_size), (s_blk, s_slot, s_head, 1), base_off
+    )
+    k_scale = torch.as_strided(
+        base_f32,
+        (num_blocks, block_size, nkv),
+        (s_blk // 4, s_slot // 4, s_head // 4),
+        (base_off + head_size) // 4,
+    )
+    value_cache = torch.as_strided(
+        base_u8,
+        (num_blocks, block_size, nkv, v_bytes),
+        (s_blk, s_slot, s_head, 1),
+        base_off + head_size + 4,
+    )
+    v_scale = torch.as_strided(
+        base_f16,
+        (num_blocks, block_size, nkv, gv, 2),
+        (s_blk // 2, s_slot // 2, s_head // 2, 2, 1),
+        (base_off + head_size + 4 + v_bytes) // 2,
+    )
+    return key_cache, value_cache, k_scale, v_scale
 
 
 def _log_kv_write() -> None:
@@ -406,6 +479,18 @@ def _log_kv_write() -> None:
     )
 
 
+def _log_kv_write_k8v4() -> None:
+    global _kv_write_k8v4_logged
+    if _kv_write_k8v4_logged:
+        return
+    _kv_write_k8v4_logged = True
+    from vllm.logger import init_logger
+
+    init_logger(f"vllm.{__name__}").info(
+        "libstrix: k8v4 KV cache write -> strix kv_cache_write_k8v4"
+    )
+
+
 def kv_write_ok(int8_per_token_head: bool, writes_cache: bool, head_size: int) -> bool:
     """Whether a layer's KV cache writes go to strix.kv_cache_write_i8: an
     int8_per_token_head cache, a layer that writes one (not encoder
@@ -413,6 +498,16 @@ def kv_write_ok(int8_per_token_head: bool, writes_cache: bool, head_size: int) -
     Triton _reshape_cache_per_token_head."""
     return (
         int8_per_token_head
+        and writes_cache
+        and head_size in KV_WRITE_HEADS
+        and not disabled("kv_write")
+    )
+
+
+def kv_write_k8v4_ok(k8v4_per_token_head: bool, writes_cache: bool, head_size: int) -> bool:
+    """Whether a layer's KV cache writes go to strix.kv_cache_write_k8v4."""
+    return (
+        k8v4_per_token_head
         and writes_cache
         and head_size in KV_WRITE_HEADS
         and not disabled("kv_write")
@@ -438,8 +533,30 @@ def kv_write_call_ok(key, value, kv_cache, slot_mapping) -> bool:
     )
 
 
+def kv_write_k8v4_call_ok(key, value, kv_cache, slot_mapping) -> bool:
+    """The per-call checks of strix.kv_cache_write_k8v4."""
+    return (
+        key.dtype == value.dtype == torch.bfloat16
+        and kv_cache.dtype in (torch.uint8, torch.int8)
+        and key.dim() == 3
+        and key.shape == value.shape
+        and key.shape[2] in KV_WRITE_HEADS
+        and key.stride(2) == value.stride(2) == 1
+        and slot_mapping.dtype in (torch.int64, torch.int32)
+        and slot_mapping.dim() == 1
+        and slot_mapping.stride(0) == 1
+        and slot_mapping.shape[0] >= key.shape[0]
+    )
+
+
 def kv_write(key, value, key_cache, value_cache, k_scale, v_scale, slot_mapping) -> None:
     torch.ops.strix.kv_cache_write_i8(
+        key, value, key_cache, value_cache, k_scale, v_scale, slot_mapping
+    )
+
+
+def kv_write_k8v4(key, value, key_cache, value_cache, k_scale, v_scale, slot_mapping) -> None:
+    torch.ops.strix.kv_cache_write_k8v4(
         key, value, key_cache, value_cache, k_scale, v_scale, slot_mapping
     )
 
@@ -507,6 +624,7 @@ def register() -> None:
 
 def _classes():
     from vllm.v1.attention.backend import AttentionType
+    from vllm.v1.attention.backends import triton_attn
     from vllm.v1.attention.backends.triton_attn import (
         TritonAttentionBackend,
         TritonAttentionImpl,
@@ -514,9 +632,14 @@ def _classes():
     )
     from vllm.v1.kv_cache_interface import KVQuantMode
 
+    k8v4_mode = getattr(KVQuantMode, "K8V4_PER_TOKEN_HEAD", None)
+
     class StrixTritonAttentionImpl(TritonAttentionImpl):
         def __init__(self, *args, **kwargs) -> None:
             super().__init__(*args, **kwargs)
+            self._is_k8v4 = k8v4_mode is not None and self._kv_quant_mode == k8v4_mode
+            self._k8v4_views_key = None
+            self._k8v4_views_val = None
             # Which kernel a batch gets depends on the batch (`route`); what
             # this layer's geometry allows is resolved once.
             self._kernels = layer_kernels(
@@ -525,10 +648,14 @@ def _classes():
                 sinks=self.sinks is not None,
                 window=self.sliding_window[0] >= 0,
             )
+            allowed_modes = (
+                (KVQuantMode.NONE, KVQuantMode.INT8_PER_TOKEN_HEAD, k8v4_mode)
+                if k8v4_mode is not None
+                else (KVQuantMode.NONE, KVQuantMode.INT8_PER_TOKEN_HEAD)
+            )
             self._strix_ok = (
                 self.attn_type == AttentionType.DECODER
-                and self._kv_quant_mode
-                in (KVQuantMode.NONE, KVQuantMode.INT8_PER_TOKEN_HEAD)
+                and self._kv_quant_mode in allowed_modes
                 and (self._kernels.prefill or bool(self._kernels.decode) or self._kernels.rows)
                 and self.alibi_slopes is None
                 # No window, or vLLM's decoder window (window - 1, 0).
@@ -539,21 +666,130 @@ def _classes():
                 and not self.logits_soft_cap
                 and self.chunk_lookback == -1
             )
+            writes_cache = self.attn_type not in (
+                AttentionType.ENCODER_ONLY,
+                AttentionType.ENCODER,
+            )
             self._kv_write_ok = kv_write_ok(
                 self._kv_quant_mode == KVQuantMode.INT8_PER_TOKEN_HEAD,
-                self.attn_type not in (AttentionType.ENCODER_ONLY, AttentionType.ENCODER),
+                writes_cache,
+                self.head_size,
+            )
+            self._kv_write_k8v4_ok = kv_write_k8v4_ok(
+                self._is_k8v4,
+                writes_cache,
                 self.head_size,
             )
             if self._kv_write_ok:
                 _log_kv_write()
+            if self._kv_write_k8v4_ok:
+                _log_kv_write_k8v4()
 
         def do_kv_cache_update(self, layer, key, value, kv_cache, slot_mapping):
+            # k8v4_per_token_head: strix.kv_cache_write_k8v4 writes int8 K +
+            # fp32 k_scale + group-64 packed uint4 V + fp16 (scale, zero).
+            if getattr(self, "_kv_write_k8v4_ok", False) and kv_write_k8v4_call_ok(
+                key, value, kv_cache, slot_mapping
+            ):
+                kv_write_k8v4(key, value, *self._k8v4_kv_views(kv_cache), slot_mapping)
+                return
             # int8_per_token_head: strix.kv_cache_write_i8 writes the codes
             # and scales the parent's Triton kernel would, bit for bit.
             if self._kv_write_ok and kv_write_call_ok(key, value, kv_cache, slot_mapping):
                 kv_write(key, value, *self._int8_kv_views(kv_cache), slot_mapping)
                 return
             super().do_kv_cache_update(layer, key, value, kv_cache, slot_mapping)
+
+        def _k8v4_kv_views(self, kv_cache):
+            """Cached (key_cache, value_cache, k_scale, v_scale) views of the
+            packed k8v4 cache, invalidated when shape/strides/storage change."""
+            key = (
+                kv_cache.shape,
+                kv_cache.stride(),
+                kv_cache.storage_offset(),
+                kv_cache.untyped_storage().data_ptr(),
+            )
+            if getattr(self, "_k8v4_views_key", None) != key:
+                self._k8v4_views_val = k8v4_kv_views(kv_cache, self.head_size)
+                self._k8v4_views_key = key
+            return self._k8v4_views_val
+
+        def _k8v4_triton_fallback(
+            self, layer, query, kv_cache, attn_metadata, output, output_scale
+        ):
+            """Rare fallback for k8v4_per_token_head batches that cannot use
+            the HIP kernels (e.g. Gemma-4 multimodal mm_prefix bidirectional
+            prefill or RSWA): dequantize only the active blocks referenced by
+            this batch's block_table and run Triton unified_attention."""
+            n = attn_metadata.num_actual_tokens
+            if n == 0:
+                return output
+            key_cache, value_cache, k_scale, v_scale = self._k8v4_kv_views(kv_cache)
+            nseq = attn_metadata.query_start_loc.shape[0] - 1
+            bs = key_cache.shape[1]
+            hkv = key_cache.shape[2]
+            nblk = max(1, (int(attn_metadata.max_seq_len) + bs - 1) // bs)
+            bt = attn_metadata.block_table[:nseq, :nblk]
+            uniq, inv = torch.unique(bt.clamp_min(0), return_inverse=True)
+            new_bt = inv.to(torch.int32).reshape(bt.shape)
+            u = uniq.shape[0]
+
+            k_dq = (key_cache[uniq].float() * k_scale[uniq].unsqueeze(-1)).to(query.dtype)
+            vc_u = value_cache[uniq]
+            vs_u = v_scale[uniq]  # [U, bs, Hkv, gv, 2] fp16
+            q_v = torch.stack(
+                ((vc_u & 0xF).to(torch.float16), (vc_u >> 4).to(torch.float16)),
+                dim=-1,
+            ).reshape(u, bs, hkv, -1, K8V4_V_GROUP_SIZE)
+            v_dq = (
+                (q_v * vs_u[..., 0:1] + vs_u[..., 1:2])
+                .reshape(u, bs, hkv, self.head_size)
+                .to(query.dtype)
+            )
+
+            mm_prefix = attn_metadata.mm_prefix_range_tensor
+            if mm_prefix is not None and not getattr(layer, "use_mm_prefix", False):
+                mm_prefix = None
+
+            triton_attn.unified_attention(
+                q=query[:n],
+                k=k_dq,
+                v=v_dq,
+                out=output[:n],
+                cu_seqlens_q=attn_metadata.query_start_loc,
+                max_seqlen_q=attn_metadata.max_query_len,
+                seqused_k=attn_metadata.seq_lens,
+                max_seqlen_k=attn_metadata.max_seq_len,
+                softmax_scale=self.scale,
+                causal=attn_metadata.causal,
+                alibi_slopes=self.alibi_slopes,
+                use_alibi_sqrt=self.use_alibi_sqrt,
+                window_size=self.sliding_window,
+                block_table=new_bt,
+                softcap=self.logits_soft_cap,
+                q_descale=None,
+                k_descale=None,
+                v_descale=None,
+                seq_threshold_3D=attn_metadata.seq_threshold_3D,
+                num_par_softmax_segments=attn_metadata.num_par_softmax_segments,
+                softmax_segm_output=attn_metadata.softmax_segm_output,
+                softmax_segm_max=attn_metadata.softmax_segm_max,
+                softmax_segm_expsum=attn_metadata.softmax_segm_expsum,
+                sinks=self.sinks,
+                output_scale=output_scale,
+                mm_prefix_range=mm_prefix,
+                rswa_prefix_lens=attn_metadata.rswa_prefix_lens,
+                rswa_window=attn_metadata.rswa_window,
+                kv_quant_mode=KVQuantMode.NONE,
+                k_scale_cache=None,
+                v_scale_cache=None,
+                chunk_lookback=self.chunk_lookback,
+                use_td=self.use_td,
+                mm_prefix_clamp_sliding_window=getattr(
+                    layer, "mm_prefix_clamp_sliding_window", False
+                ),
+            )
+            return output
 
         def _int8_kv_views(self, kv_cache):
             """Byte and fp32 scale views of the packed int8 cache.
@@ -589,6 +825,19 @@ def _classes():
         ):
             kernel, splits = "triton", 0
             window_left = self.sliding_window[0]
+            is_k8v4 = getattr(self, "_is_k8v4", False)
+            if is_k8v4:
+                kv_dtype = "k8v4"
+                kv_ok = kv_cache.dtype in (torch.uint8, torch.int8)
+            elif kv_cache.dtype == torch.bfloat16:
+                kv_dtype = "bf16"
+                kv_ok = True
+            elif kv_cache.dtype == torch.int8:
+                kv_dtype = "int8"
+                kv_ok = True
+            else:
+                kv_dtype = ""
+                kv_ok = False
             if (
                 self._strix_ok
                 and attn_metadata is not None
@@ -598,19 +847,27 @@ def _classes():
                 and attn_metadata.mm_prefix_range_tensor is None
                 and attn_metadata.rswa_prefix_lens is None
                 and query.dtype == torch.bfloat16
-                and kv_cache.dtype in (torch.bfloat16, torch.int8)
+                and kv_ok
             ):
                 kernel, splits = route(
                     self._kernels,
                     attn_metadata.max_query_len,
                     attn_metadata.query_start_loc.shape[0] - 1,
-                    "bf16" if kv_cache.dtype == torch.bfloat16 else "int8",
+                    kv_dtype,
                     attn_metadata.max_seq_len,
                     window_left,
                     self.num_kv_heads,
                     causal=attn_metadata.causal,
                 )
             if kernel == "triton":
+                if (
+                    is_k8v4
+                    and self.attn_type == AttentionType.DECODER
+                    and attn_metadata is not None
+                ):
+                    return self._k8v4_triton_fallback(
+                        layer, query, kv_cache, attn_metadata, output, output_scale
+                    )
                 return super().forward(
                     layer,
                     query,
@@ -625,12 +882,14 @@ def _classes():
             import strix
 
             n = attn_metadata.num_actual_tokens
-            if kv_cache.dtype == torch.bfloat16:
+            if kv_dtype == "bf16":
                 # Same cache views as the parent's unquantized path.
                 key_cache, value_cache = kv_cache.transpose(1, 2).split(
                     self.head_size, dim=-1
                 )
                 k_scale = v_scale = None
+            elif kv_dtype == "k8v4":
+                key_cache, value_cache, k_scale, v_scale = self._k8v4_kv_views(kv_cache)
             else:
                 # Packed int8 cache: [K | K_scale | V | V_scale] per slot, and
                 # the parent already carves the byte and fp32 scale views for
@@ -687,7 +946,7 @@ def _classes():
                     **verify_args(
                         self._kernels,
                         kernel,
-                        "bf16" if kv_cache.dtype == torch.bfloat16 else "int8",
+                        kv_dtype,
                         attn_metadata.max_query_len,
                         attn_metadata.query_start_loc.shape[0] - 1,
                         self.num_kv_heads,

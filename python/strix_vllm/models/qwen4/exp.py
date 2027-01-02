@@ -102,8 +102,11 @@ _UNION_MAX_TOKENS = int(os.environ.get("STRIX_QSA_UNION_MAX_TOKENS") or "49152")
 # against 25.5 ms per layer at 8k rows in a served prefill.
 _UNION_BATCH = "qsa_union_batch" in _env_names("STRIX_ENABLE")
 _UNION_REQ_ROWS = int(os.environ.get("STRIX_QSA_UNION_REQ_ROWS") or "64")
-# fp8 batches below _MIN_ROWS (decode, verify) on strix::qsa_decode_fp8.
+# fp8 / int8_per_token_head / k8v4_per_token_head batches below _MIN_ROWS
+# (decode, verify) on strix::qsa_decode_{fp8,i8,k8v4}.
 _decode_ok = False
+_decode_i8_ok = False
+_decode_k8v4_ok = False
 # Query heads per KV head the QSA kernels take: Flash-Next 12, Qwen4-35B-A3B 8.
 _GROUPS = (12, 8)
 # vLLM's fp8 QSA cache (--kv-cache-dtype=fp8), viewed in the platform's flavor.
@@ -112,13 +115,19 @@ _FP8 = (torch.float8_e4m3fn, torch.float8_e4m3fnuz)
 
 def _rows_shape_ok(q, k_cache, v_cache, logical_indices, block_table) -> bool:
     """Shapes the strix QSA kernels take (dtype of the cache aside)."""
+    k8v4 = k_cache.dtype == torch.int8 and v_cache.dtype == torch.uint8
     return (
         block_table.dim() == 2
         and block_table.stride(1) == 1
         and block_table.dtype == torch.int32
         and q.dtype == torch.bfloat16
-        and k_cache.dtype == v_cache.dtype
-        and k_cache.dtype in (torch.bfloat16, torch.int8, *_FP8)
+        and (
+            k8v4
+            or (
+                k_cache.dtype == v_cache.dtype
+                and k_cache.dtype in (torch.bfloat16, torch.int8, *_FP8)
+            )
+        )
         and q.dim() == 3
         and q.shape[2] == 256
         and q.stride(2) == 1
@@ -183,11 +192,18 @@ def _bf16_pages(cache, scale, block_table, tokens):
     [reqs * pages, block, Hkv, 256] and its block table [reqs, pages]. fp8:
     vLLM's fp8 QSA cache has unit scales (its layer refuses others), so
     e4m3 -> bf16 is an exact cast; scaled fp8 / int8_per_token_head: scaled
-    in fp32."""
+    in fp32; k8v4 uint8 V cache: unpacks group-64 uint4 nibbles with fp16
+    (scale, zero) metadata."""
     npages = -(-tokens // cache.shape[1])
     pages = block_table[:, :npages].reshape(-1).long()
     x = cache[pages]
-    if scale is not None:
+    if cache.dtype == torch.uint8 and scale is not None and scale.ndim == 5:
+        lo = (x & 0x0F).to(torch.float16)
+        hi = ((x >> 4) & 0x0F).to(torch.float16)
+        q = torch.stack((lo, hi), dim=-1).reshape(*x.shape[:3], 4, 64)
+        sm = scale[pages]
+        x = (q * sm[..., 0:1] + sm[..., 1:2]).reshape(*x.shape[:3], 256).to(torch.bfloat16)
+    elif scale is not None:
         if scale.ndim == 3:
             s = scale[pages][..., None]
         elif scale.ndim == 1 and scale.numel() > 1:
@@ -846,7 +862,14 @@ def _qsa_prepare_hip_ok(
         return False
     if main_kv_cache.shape[3] % 2 != 0:
         return False
-    main_d = main_kv_cache.shape[3] // 2
+    main_is_i8 = main_kv_cache.dtype == torch.int8
+    main_is_k8v4 = main_kv_cache.dtype == torch.uint8
+    if main_is_i8:
+        main_d = main_kv_cache.shape[3] // 2 - 4
+    elif main_is_k8v4:
+        main_d = {104: 64, 204: 128, 404: 256, 804: 512}.get(main_kv_cache.shape[3], -1)
+    else:
+        main_d = main_kv_cache.shape[3] // 2
     if main_d not in (64, 128, 256, 512):
         return False
     main_hk = main_kv_cache.shape[2]
@@ -858,6 +881,7 @@ def _qsa_prepare_hip_ok(
     if main_hq <= 0:
         return False
     cache_dtypes = (torch.bfloat16, *_FP8)
+    main_cache_dtypes = (*cache_dtypes, torch.int8, torch.uint8)
     int_dtypes = (torch.int64, torch.int32)
     if not (
         q.dtype == k.dtype == state_cache.dtype == main_qkv.dtype == torch.bfloat16
@@ -866,7 +890,7 @@ def _qsa_prepare_hip_ok(
         and cos_sin_cache.dtype in (torch.float32, torch.bfloat16)
         and q_out.dtype in cache_dtypes
         and compressed_cache.dtype in cache_dtypes
-        and main_kv_cache.dtype in cache_dtypes
+        and main_kv_cache.dtype in main_cache_dtypes
         and positions.dtype in int_dtypes
         and state_slots.dtype in int_dtypes
         and compressed_slots.dtype in int_dtypes
@@ -930,10 +954,14 @@ def _qsa_prepare_hip_ok(
     elif positions.ndim != 1 or positions.shape != (num_tokens,):
         return False
     main_vec = main_d // 32
+    main_packed_pth = main_is_i8 or main_is_k8v4
     main_bf16_align = min(16, main_vec * 2)
-    main_cache_align = min(
-        16, main_vec * (2 if main_kv_cache.dtype == torch.bfloat16 else 1)
+    main_cache_align = (
+        4
+        if main_packed_pth
+        else min(16, main_vec * (2 if main_kv_cache.dtype == torch.bfloat16 else 1))
     )
+    main_stride_align = 4 if main_packed_pth else main_vec
     q_out_align = 8 if q_out.dtype == torch.bfloat16 else 4
     comp_align = 8 if compressed_cache.dtype == torch.bfloat16 else 4
     if not (
@@ -955,9 +983,9 @@ def _qsa_prepare_hip_ok(
         and main_qkv.data_ptr() % main_bf16_align == 0
         and main_q_norm_weight.data_ptr() % main_bf16_align == 0
         and main_k_norm_weight.data_ptr() % main_bf16_align == 0
-        and main_kv_cache.stride(0) % main_vec == 0
-        and main_kv_cache.stride(1) % main_vec == 0
-        and main_kv_cache.stride(2) % main_vec == 0
+        and main_kv_cache.stride(0) % main_stride_align == 0
+        and main_kv_cache.stride(1) % main_stride_align == 0
+        and main_kv_cache.stride(2) % main_stride_align == 0
         and main_kv_cache.data_ptr() % main_cache_align == 0
     ):
         return False
@@ -1075,7 +1103,12 @@ def _register_qsa_prepare() -> None:
                 main_gate_out=main_gate_out,
             )
         num_tokens = q.shape[0]
-        main_head_dim = main_kv_cache.shape[-1] // 2
+        if main_kv_cache.dtype == torch.int8:
+            main_head_dim = main_kv_cache.shape[-1] // 2 - 4
+        elif main_kv_cache.dtype == torch.uint8:
+            main_head_dim = {104: 64, 204: 128, 404: 256, 804: 512}[main_kv_cache.shape[-1]]
+        else:
+            main_head_dim = main_kv_cache.shape[-1] // 2
         num_main_kv_heads = main_kv_cache.shape[2]
         num_main_q_heads = main_qkv.shape[1] // (2 * main_head_dim) - num_main_kv_heads
         main_q_out = main_qkv.new_empty(num_tokens, num_main_q_heads, main_head_dim)
@@ -1429,8 +1462,18 @@ def _union_batched(out, q, k_cache, v_cache, indices, block_table, token_to_req)
 def _register_qsa_rows() -> None:
     if disabled("qsa_rows"):
         return
-    global _decode_ok
+    global _decode_ok, _decode_i8_ok, _decode_k8v4_ok
     _decode_ok = not disabled("qsa_decode") and hasattr(torch.ops.strix, "qsa_decode_fp8")
+    _decode_i8_ok = (
+        not disabled("qsa_decode")
+        and not disabled("qsa_decode_i8")
+        and hasattr(torch.ops.strix, "qsa_decode_i8")
+    )
+    _decode_k8v4_ok = (
+        not disabled("qsa_decode")
+        and not disabled("qsa_decode_k8v4")
+        and hasattr(torch.ops.strix, "qsa_decode_k8v4")
+    )
     try:
         from vllm.models.qwen4_exp.amd.ops import qsa as ops
     except ImportError:
@@ -1441,10 +1484,56 @@ def _register_qsa_rows() -> None:
         q, k_cache, v_cache, logical_indices, block_table, token_to_req, out=None,
         k_scale=None, v_scale=None,
     ):
-        int8 = k_cache.dtype == torch.int8
-        converted = int8 or k_cache.dtype in _FP8
+        k8v4 = k_cache.dtype == torch.int8 and v_cache.dtype == torch.uint8
+        int8 = k_cache.dtype == torch.int8 and v_cache.dtype == torch.int8
+        converted = k8v4 or int8 or k_cache.dtype in _FP8
         rows = q.shape[0]
         scales = {} if k_scale is None else {"k_scale": k_scale, "v_scale": v_scale}
+        if (
+            int8
+            and k_cache.ndim == 4
+            and v_cache.ndim == 4
+            and k_cache.shape[3] > 256
+            and v_cache.shape[3] > 256
+        ):
+            # vLLM's packed int8_per_token_head half-views carry 4 trailing
+            # scale bytes (260 bytes for head_dim 256); trim to head_dim 256.
+            k_cache = k_cache[..., :256]
+            v_cache = v_cache[..., :256]
+        if (
+            k8v4
+            and k_scale is not None
+            and v_scale is not None
+            and rows < _MIN_ROWS
+            and _decode_k8v4_ok
+            and _rows_shape_ok(q, k_cache, v_cache, logical_indices, block_table)
+            and k_cache.shape[3] == 256
+            and v_cache.shape[3] == 128
+            and k_scale.dtype == torch.float32
+            and k_scale.shape == k_cache.shape[:3]
+            and v_scale.dtype == torch.float16
+            and v_scale.shape == (*k_cache.shape[:3], 4, 2)
+            and v_scale.stride(4) == 1
+            and v_scale.stride(3) == 2
+            and all(v_scale.stride(i) % 2 == 0 for i in range(3))
+            and v_scale.data_ptr() % 4 == 0
+            and all(x.stride(i) % 4 == 0 for x in (k_cache, v_cache) for i in range(3))
+            and all(x.data_ptr() % 4 == 0 for x in (k_cache, v_cache))
+            and q.stride(0) % 8 == 0
+            and q.stride(1) % 8 == 0
+            and q.data_ptr() % 16 == 0
+            and (
+                out is None
+                or out.untyped_storage().data_ptr() != q.untyped_storage().data_ptr()
+            )
+        ):
+            if out is None:
+                out = torch.empty_like(q)
+            torch.ops.strix.qsa_decode_k8v4(
+                out, q, k_cache, v_cache, k_scale, v_scale, logical_indices, block_table,
+                token_to_req.to(torch.int32) if block_table.shape[0] > 1 else None,
+            )
+            return out
         if (
             k_cache.dtype in _FP8
             and rows < _MIN_ROWS
@@ -1463,7 +1552,38 @@ def _register_qsa_rows() -> None:
             )
             return out
         if (
-            (int8 and k_scale is None)
+            int8
+            and k_scale is not None
+            and v_scale is not None
+            and rows < _MIN_ROWS
+            and _decode_i8_ok
+            and _rows_shape_ok(q, k_cache, v_cache, logical_indices, block_table)
+            and k_cache.shape[3] == 256
+            and v_cache.shape[3] == 256
+            and k_scale.dtype == v_scale.dtype == torch.float32
+            and k_scale.shape == v_scale.shape == k_cache.shape[:3]
+            and all(x.stride(i) % 4 == 0 for x in (k_cache, v_cache) for i in range(3))
+            and all(x.data_ptr() % 4 == 0 for x in (k_cache, v_cache))
+            and q.stride(0) % 8 == 0
+            and q.stride(1) % 8 == 0
+            and q.data_ptr() % 16 == 0
+            and (
+                out is None
+                or out.untyped_storage().data_ptr() != q.untyped_storage().data_ptr()
+            )
+        ):
+            # Decode / verify / small chunks on int8_per_token_head: fp16 WMMA
+            # reading the packed int8 cache and per-(token, head) fp32 scales
+            # directly, split across blocks.
+            if out is None:
+                out = torch.empty_like(q)
+            torch.ops.strix.qsa_decode_i8(
+                out, q, k_cache, v_cache, k_scale, v_scale, logical_indices, block_table,
+                token_to_req.to(torch.int32) if block_table.shape[0] > 1 else None,
+            )
+            return out
+        if (
+            ((int8 or k8v4) and k_scale is None)
             or rows < (_MIN_ROWS if converted else _BF16_MIN_ROWS)
             or not _rows_shape_ok(q, k_cache, v_cache, logical_indices, block_table)
         ):

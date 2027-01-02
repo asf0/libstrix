@@ -39,24 +39,36 @@ __device__ __forceinline__ float softplus_fast(float x) {
   return x > 20.f ? x : log1pf(__expf(x));
 }
 
-template <typename StateT, int VPK>
+template <typename StateT, int VPK, typename IdxT>
 __global__ __launch_bounds__(kThreads, 2) void gdn_recoverssm_verify_kernel(
     const uint16_t* __restrict__ q, const uint16_t* __restrict__ k,
     const uint16_t* __restrict__ v, const uint16_t* __restrict__ a,
     const uint16_t* __restrict__ b, const float* __restrict__ a_log,
     const void* __restrict__ dt_bias, const int* __restrict__ cu_seqlens,
-    const int64_t* __restrict__ state_indices, const StateT* __restrict__ state,
+    const IdxT* __restrict__ state_indices, const StateT* __restrict__ state,
     float* __restrict__ correction, float* __restrict__ keys,
-    float* __restrict__ decays, uint16_t* __restrict__ out, int dt_type,
-    int64_t null_block, float scale, int cpb, int rec_len, VerifyStrides st) {
+    float* __restrict__ decays, uint16_t* __restrict__ out, int total_tokens,
+    int num_requests, int dt_type, int64_t null_block, float scale, int cpb,
+    int rec_len, VerifyStrides st) {
   // Block z of a head runs its 32-row slices z * cpb .. z * cpb + cpb - 1:
   // cpb = 1 spreads a head over 4 blocks (few requests), cpb = 4 keeps it in one.
   const int request = blockIdx.x, vh = blockIdx.y, chunk0 = blockIdx.z * cpb;
   const int tid = threadIdx.x, lane = tid % kWave, warp = tid / kWave;
-  const int bos = cu_seqlens[request], eos = cu_seqlens[request + 1];
+  // Zero trailing CUDA-graph padding rows [cu_seqlens[num_requests], total_tokens)
+  // before any early return; no-op on uniform batches where covered == total_tokens.
+  if (request == num_requests - 1) {
+    const int covered = min(max(cu_seqlens[num_requests], 0), total_tokens);
+    const int rem = total_tokens - covered;
+    const int span = kChunkV * cpb;
+    for (int i = tid; i < rem * span; i += kThreads)
+      out[int64_t(covered + i / span) * st.out_tok + vh * kDimV + chunk0 * kChunkV +
+          i % span] = 0;
+  }
+  const int bos = cu_seqlens[request];
+  const int eos = min(cu_seqlens[request + 1], total_tokens);
   const int num_tokens = eos - bos;
-  if (num_tokens <= 0) return;
-  const int64_t slot = state_indices[int64_t(request) * st.si];
+  if (bos < 0 || bos >= total_tokens || num_tokens <= 0) return;
+  const int64_t slot = static_cast<int64_t>(state_indices[int64_t(request) * st.si]);
   if (slot <= null_block || num_tokens > rec_len) {
     for (int i = tid; i < num_tokens * kChunkV * cpb; i += kThreads)
       out[int64_t(bos + i / (kChunkV * cpb)) * st.out_tok + vh * kDimV + chunk0 * kChunkV +
@@ -70,8 +82,8 @@ __global__ __launch_bounds__(kThreads, 2) void gdn_recoverssm_verify_kernel(
   __shared__ float s_decay[kMaxTokens], s_beta[kMaxTokens];
   const StateT* src = state + slot * st.state_block + vh * kDimV * kDimK;
 
-  if (warp < num_tokens) {
-    const int t = warp, token = bos + t;
+  for (int t = warp; t < num_tokens; t += kWarps) {
+    const int token = bos + t;
     float qv[4], kv[4], qsq = 0.f, ksq = 0.f;
 #pragma unroll
     for (int i = 0; i < 4; ++i) {
@@ -191,12 +203,19 @@ void gdn_recoverssm_verify_bf16(
   for (const auto* t : {&correction, &keys, &decays})
     TORCH_CHECK(t->scalar_type() == ScalarType::Float && t->stride(-1) == 1,
                 "records must be fp32 with contiguous rows");
+  const auto sit = state_indices.scalar_type();
   TORCH_CHECK(cu_seqlens.scalar_type() == ScalarType::Int && cu_seqlens.is_contiguous() &&
-                  state_indices.scalar_type() == ScalarType::Long,
-              "cu_seqlens int32, state_indices int64");
+                  state_indices.dim() == 1 &&
+                  (sit == ScalarType::Int || sit == ScalarType::Long),
+              "cu_seqlens int32, state_indices 1D int32 or int64");
   TORCH_CHECK(out.scalar_type() == ScalarType::BFloat16 && out.dim() == 3 &&
                   out.size(2) == kDimV && out.stride(1) == kDimV && out.stride(2) == 1,
               "out bf16 [T, HV, 128] with contiguous heads");
+  const int total_tokens = q.size(0);
+  TORCH_CHECK(k.size(0) == total_tokens && v.size(0) == total_tokens &&
+                  a.size(0) == total_tokens && b.size(0) == total_tokens &&
+                  out.size(0) == total_tokens,
+              "token count mismatch");
   const int hv = state.size(1), hk = q.size(1), vpk = hv / hk;
   TORCH_CHECK(hk > 0 && hv % hk == 0 && ((vpk >= 1 && vpk <= 4) || vpk == 8), "HV/H in {1,2,3,4,8}");
   TORCH_CHECK(v.size(1) == hv && k.size(1) == hk && a.size(1) == hv && b.size(1) == hv &&
@@ -206,8 +225,8 @@ void gdn_recoverssm_verify_bf16(
                   decays.size(2) >= correction.size(2),
               "shape mismatch");
   const int n = state_indices.size(0);
-  TORCH_CHECK(cu_seqlens.numel() == n + 1, "N mismatch");
-  if (n == 0) return;
+  TORCH_CHECK(cu_seqlens.numel() >= n + 1, "N mismatch");
+  if (n == 0 || total_tokens == 0) return;
   const VerifyStrides st{q.stride(0),          k.stride(0),         v.stride(0),
                          a.stride(0),          b.stride(0),         state.stride(0),
                          correction.stride(0), correction.stride(1), correction.stride(2),
@@ -220,25 +239,32 @@ void gdn_recoverssm_verify_bf16(
   // more: one block per head, which measured faster from 2 requests on.
   const int cpb = int64_t(n) * hv < 64 ? 1 : kNumChunks;
   const dim3 grid(n, hv, kNumChunks / cpb);
-#define STRIX_GDN_VERIFY(ST, VPK)                                                          \
-  gdn_recoverssm_verify_kernel<ST, VPK><<<grid, kThreads, 0, stream>>>(                    \
+#define STRIX_GDN_VERIFY(ST, VPK, IT)                                                      \
+  gdn_recoverssm_verify_kernel<ST, VPK, IT><<<grid, kThreads, 0, stream>>>(                \
       reinterpret_cast<const uint16_t*>(q.data_ptr()),                                     \
       reinterpret_cast<const uint16_t*>(k.data_ptr()),                                     \
       reinterpret_cast<const uint16_t*>(v.data_ptr()),                                     \
       reinterpret_cast<const uint16_t*>(a.data_ptr()),                                     \
       reinterpret_cast<const uint16_t*>(b.data_ptr()), a_log.data_ptr<float>(),            \
-      dt_bias.data_ptr(), cu_seqlens.data_ptr<int>(), state_indices.data_ptr<int64_t>(),   \
+      dt_bias.data_ptr(), cu_seqlens.data_ptr<int>(), state_indices.data_ptr<IT>(),        \
       reinterpret_cast<const ST*>(state.data_ptr()), correction.data_ptr<float>(),         \
       keys.data_ptr<float>(), decays.data_ptr<float>(),                                    \
-      reinterpret_cast<uint16_t*>(out.data_ptr()), dt_type, null_block,                    \
+      reinterpret_cast<uint16_t*>(out.data_ptr()), total_tokens, n, dt_type, null_block,   \
       static_cast<float>(scale), cpb, int(correction.size(2)), st)
-#define STRIX_GDN_VERIFY_VPK(ST)                      \
-  switch (vpk) {                                      \
-    case 1: STRIX_GDN_VERIFY(ST, 1); break;           \
-    case 2: STRIX_GDN_VERIFY(ST, 2); break;           \
-    case 3: STRIX_GDN_VERIFY(ST, 3); break;           \
-    case 4: STRIX_GDN_VERIFY(ST, 4); break;           \
-    default: STRIX_GDN_VERIFY(ST, 8); break;          \
+#define STRIX_GDN_VERIFY_IDX(ST, VPK)                  \
+  do {                                                 \
+    if (sit == ScalarType::Int)                        \
+      STRIX_GDN_VERIFY(ST, VPK, int32_t);              \
+    else                                               \
+      STRIX_GDN_VERIFY(ST, VPK, int64_t);              \
+  } while (0)
+#define STRIX_GDN_VERIFY_VPK(ST)                       \
+  switch (vpk) {                                       \
+    case 1: STRIX_GDN_VERIFY_IDX(ST, 1); break;        \
+    case 2: STRIX_GDN_VERIFY_IDX(ST, 2); break;        \
+    case 3: STRIX_GDN_VERIFY_IDX(ST, 3); break;        \
+    case 4: STRIX_GDN_VERIFY_IDX(ST, 4); break;        \
+    default: STRIX_GDN_VERIFY_IDX(ST, 8); break;       \
   }
   if (stt == ScalarType::Float) {
     STRIX_GDN_VERIFY_VPK(float)
@@ -246,6 +272,7 @@ void gdn_recoverssm_verify_bf16(
     STRIX_GDN_VERIFY_VPK(uint16_t)
   }
 #undef STRIX_GDN_VERIFY_VPK
+#undef STRIX_GDN_VERIFY_IDX
 #undef STRIX_GDN_VERIFY
 }
 

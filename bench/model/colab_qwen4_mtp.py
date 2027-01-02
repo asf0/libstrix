@@ -1,21 +1,25 @@
 # SPDX-License-Identifier: GPL-3.0-only
-"""Clean-room Depth-5 MTP distillation for Qwen4-35B-A3B on a single 96 GB GPU.
+"""Clean-room Depth-5 MTP distillation for Qwen4-35B-A3B / Agent-Venus-35B / Agent-Venus-125B
+on a single 96 GB GPU.
 
-Produces a compact (~120 MiB) BF16 MTP overlay (`strix_qwen4_mtp_overlay_v1`)
-holding the 29 non-expert MTP tensors (fc_embedding, fc_hidden, pre_fc_norms,
-attn/mlp/final HyperConnection mixers, QSA full-attention q/k/v/o + qk_norm,
-router gate, and shared_expert) so it loads identically across ALL 5 Qwen4
-recipes (`bf16`, `fp8`, `Strix-W8`, `Strix-Mixed16`, `Strix-W4-G16`) without
-touching checkpoint-specific expert quantization formats.
+Produces a compact (~100–160 MiB) BF16 MTP overlay (`strix_qwen4_mtp_overlay_v1`)
+holding the 26 non-expert, non-indexer MTP tensors (fc_embedding, fc_hidden,
+pre_fc_norms, attn/mlp/final HyperConnection mixers, QSA full-attention
+q/k/v/o + qk_norm, router gate, and shared_expert) so it loads identically
+across all quantized & BF16 Qwen4 / Agent-Venus recipes without touching
+checkpoint-specific expert quantization formats.
 
 Matches `libstrix` serving arithmetic:
   - Simulates `dense_w8` group-128 symmetric int8 fake-quant on MTP dense
     linears during training (`--dense-w8-sim`, default on).
-  - Pre-dequantizes the 256 frozen MTP routed experts to BF16 on GPU (~1.6 GiB)
+  - Pre-loads/dequantizes the frozen MTP routed experts to BF16 on GPU
+    (~1.5 GiB for 35B / ~4.7 GiB for 125B) with fast `torch._grouped_mm`
     for fast 5-depth rollout epochs.
   - Captures exact 4-stream pre-final-mixer `multi_hidden` + top-64 target
-    logits from `Qwen4-35B-A3B-FP8` (exact PLE n-gram + dilated conv1d, GDN
-    with sigmoid output gate, QSA causal GQA for T <= 2048, 256-expert MoE).
+    logits from either a local checkpoint directory OR an on-demand streamed
+    Hugging Face Hub repository (`--max-cache-gb 40`), supporting both FP8
+    and BF16 checkpoints, both FP8 and BF16 PLE n-gram tables, and both
+    `Qwen4Moe` (40L H=2048 E=256) and `Qwen4Exp` (48L H=2560 E=512).
 """
 
 from __future__ import annotations
@@ -27,7 +31,10 @@ import json
 import math
 import os
 import sys
+import threading
 import time
+from collections import OrderedDict
+from concurrent.futures import Future, ThreadPoolExecutor
 from pathlib import Path
 from typing import Iterator
 
@@ -38,7 +45,7 @@ from safetensors import safe_open
 from safetensors.torch import save_file
 
 # ---------------------------------------------------------------------------
-# Helpers & checkpoint index
+# Helpers & checkpoint index (local dir OR streaming HF Hub LRU cache)
 # ---------------------------------------------------------------------------
 
 
@@ -48,22 +55,127 @@ def _log(msg: str) -> None:
 
 
 class ShardedSafetensorsIndex:
-    """Lazy tensor reader over HF sharded safetensors (`model.safetensors.index.json`)."""
+    """Lazy tensor reader over HF sharded safetensors (`model.safetensors.index.json`).
 
-    def __init__(self, model_dir: str | Path) -> None:
-        self.model_dir = Path(model_dir)
+    Accepts either a local model directory or a Hugging Face Hub repo ID
+    (streaming shards on demand under an LRU local SSD cache budget).
+    """
+
+    def __init__(
+        self,
+        model_dir: str | Path,
+        cache_dir: str | Path | None = None,
+        max_cache_gb: float = 40.0,
+    ) -> None:
+        self.repo_or_dir = str(model_dir)
+        p = Path(model_dir)
+        self.local_root: Path | None = p if p.is_dir() else None
+        self.max_cache_bytes = int(max_cache_gb * (1024**3))
+        self._lock = threading.Lock()
+        self._dl_locks: dict[str, threading.Lock] = {}
+        self._handles: OrderedDict[str, object] = OrderedDict()
+        self._downloaded: OrderedDict[str, int] = OrderedDict()
+
+        if self.local_root is not None:
+            self.model_dir = self.local_root
+            self.cache_dir: Path | None = None
+        else:
+            from huggingface_hub import HfApi, hf_hub_download
+
+            self.cache_dir = Path(cache_dir) if cache_dir is not None else Path("/tmp/qwen4_mtp_hf_cache")
+            self.model_dir = self.cache_dir / "meta"
+            self.model_dir.mkdir(parents=True, exist_ok=True)
+            api = HfApi()
+            files = api.list_repo_files(self.repo_or_dir)
+            for fn in files:
+                if fn.endswith(".safetensors") or "/" in fn:
+                    continue
+                dst = self.model_dir / fn
+                if not dst.exists():
+                    hf_hub_download(self.repo_or_dir, filename=fn, local_dir=str(self.model_dir))
+            shards_dir = self.cache_dir / "shards"
+            if shards_dir.is_dir():
+                for existing in sorted(shards_dir.glob("*.safetensors"), key=lambda x: x.stat().st_mtime):
+                    self._downloaded[existing.name] = existing.stat().st_size
+
         idx_path = self.model_dir / "model.safetensors.index.json"
         if not idx_path.exists():
             raise FileNotFoundError(f"Missing {idx_path}")
         self.weight_map: dict[str, str] = json.loads(idx_path.read_text())["weight_map"]
-        self._handles: dict[str, object] = {}
+        self.shard_to_keys: dict[str, list[str]] = {}
+        for k, sf in self.weight_map.items():
+            self.shard_to_keys.setdefault(sf, []).append(k)
+
+    def _get_dl_lock(self, fname: str) -> threading.Lock:
+        with self._lock:
+            lk = self._dl_locks.get(fname)
+            if lk is None:
+                lk = threading.Lock()
+                self._dl_locks[fname] = lk
+            return lk
+
+    def _ensure_shard(self, fname: str) -> Path:
+        if self.local_root is not None:
+            return self.local_root / fname
+        assert self.cache_dir is not None
+        p = self.cache_dir / "shards" / fname
+        with self._lock:
+            if p.exists():
+                if fname in self._downloaded:
+                    self._downloaded.move_to_end(fname, last=True)
+                else:
+                    self._downloaded[fname] = p.stat().st_size
+                return p
+        dl_lk = self._get_dl_lock(fname)
+        with dl_lk:
+            if p.exists():
+                with self._lock:
+                    self._downloaded[fname] = p.stat().st_size
+                    self._downloaded.move_to_end(fname, last=True)
+                return p
+            p.parent.mkdir(parents=True, exist_ok=True)
+            with self._lock:
+                while self._downloaded and sum(self._downloaded.values()) > self.max_cache_bytes:
+                    old_fn, _ = self._downloaded.popitem(last=False)
+                    self._handles.pop(old_fn, None)
+                    old_p = self.cache_dir / "shards" / old_fn
+                    if old_p.exists():
+                        old_p.unlink()
+            from huggingface_hub import hf_hub_download
+
+            hf_hub_download(self.repo_or_dir, filename=fname, local_dir=str(self.cache_dir / "shards"))
+            sz = p.stat().st_size if p.exists() else 0
+            with self._lock:
+                self._downloaded[fname] = sz
+                self._downloaded.move_to_end(fname, last=True)
+            return p
+
+    def prefetch_shards(self, fnames: list[str]) -> None:
+        if self.local_root is not None:
+            return
+        for fn in fnames:
+            self._ensure_shard(fn)
+
+    def evict_shard(self, fname: str) -> None:
+        with self._lock:
+            self._handles.pop(fname, None)
+            if self.local_root is None and self.cache_dir is not None:
+                self._downloaded.pop(fname, None)
+                p = self.cache_dir / "shards" / fname
+                if p.exists():
+                    p.unlink()
 
     def _open(self, fname: str):
-        h = self._handles.get(fname)
-        if h is None:
-            if len(self._handles) >= 16:
-                self._handles.clear()
-            h = safe_open(str(self.model_dir / fname), framework="pt", device="cpu")
+        with self._lock:
+            h = self._handles.get(fname)
+            if h is not None:
+                self._handles.move_to_end(fname)
+                return h
+        p = self._ensure_shard(fname)
+        h = safe_open(str(p), framework="pt", device="cpu")
+        with self._lock:
+            if len(self._handles) >= 12:
+                self._handles.popitem(last=False)
             self._handles[fname] = h
         return h
 
@@ -72,6 +184,19 @@ class ShardedSafetensorsIndex:
 
     def keys(self) -> list[str]:
         return list(self.weight_map.keys())
+
+    def shards_for_prefix(self, prefix: str, exclude_substr: str = "ngram_embedding") -> list[str]:
+        out: list[str] = []
+        seen: set[str] = set()
+        for k, sf in self.weight_map.items():
+            if not k.startswith(prefix):
+                continue
+            if exclude_substr and exclude_substr in k:
+                continue
+            if sf not in seen:
+                seen.add(sf)
+                out.append(sf)
+        return out
 
     def get(self, key: str, device: str | torch.device = "cpu") -> torch.Tensor:
         fname = self.weight_map[key]
@@ -82,7 +207,8 @@ class ShardedSafetensorsIndex:
         return self.get(key, device=device).to(torch.bfloat16)
 
     def close(self) -> None:
-        self._handles.clear()
+        with self._lock:
+            self._handles.clear()
 
 
 def dequant_fp8_block128(
@@ -302,6 +428,55 @@ def chunk_gated_delta_rule(
     return out.to(v.dtype)
 
 
+_GROUPED_MM_OK: bool | None = None
+
+
+class _GroupedMMFrozenW(torch.autograd.Function):
+    @staticmethod
+    def forward(ctx, x: torch.Tensor, w: torch.Tensor, offs: torch.Tensor) -> torch.Tensor:
+        ctx.save_for_backward(w, offs)
+        return torch._grouped_mm(x.contiguous(), w.transpose(-2, -1), offs=offs)
+
+    @staticmethod
+    def backward(ctx, grad_out: torch.Tensor):
+        w, offs = ctx.saved_tensors
+        return torch._grouped_mm(grad_out.contiguous(), w, offs=offs), None, None
+
+
+def _check_grouped_mm(device: torch.device) -> bool:
+    global _GROUPED_MM_OK
+    if _GROUPED_MM_OK is not None:
+        return _GROUPED_MM_OK
+    if device.type != "cuda" or not hasattr(torch, "_grouped_mm"):
+        _GROUPED_MM_OK = False
+        return False
+    try:
+        with torch.enable_grad():
+            x = torch.randn(16, 64, device=device, dtype=torch.bfloat16, requires_grad=True)
+            w = torch.randn(4, 128, 64, device=device, dtype=torch.bfloat16)
+            offs = torch.tensor([5, 5, 11, 16], device=device, dtype=torch.int32)
+            y = _GroupedMMFrozenW.apply(x, w, offs)
+            y.sum().backward()
+            x_ref = x.detach().clone().requires_grad_(True)
+            chunks = [
+                F.linear(x_ref[a:b], w[e])
+                for e, (a, b) in enumerate([(0, 5), (5, 5), (5, 11), (11, 16)])
+                if b > a
+            ]
+            y_ref = torch.cat(chunks, dim=0)
+            y_ref.sum().backward()
+            ok = (
+                (y.detach() - y_ref.detach()).abs().max().item() < 5e-2
+                and (x.grad - x_ref.grad).abs().max().item() < 5e-2
+            )
+        _GROUPED_MM_OK = bool(ok)
+        _log(f"torch._grouped_mm self-test {'PASSED (fast path enabled)' if ok else 'FAILED'}")
+    except Exception as exc:
+        _log(f"torch._grouped_mm unavailable ({exc!r}), using per-expert loop fallback")
+        _GROUPED_MM_OK = False
+    return _GROUPED_MM_OK
+
+
 def run_moe_bf16(
     x: torch.Tensor,
     w_router: torch.Tensor,
@@ -314,7 +489,7 @@ def run_moe_bf16(
     top_k: int = 8,
     dense_w8_sim: bool = False,
 ) -> torch.Tensor:
-    """Run Qwen4 256-expert top-8 MoE + gated shared expert.
+    """Run Qwen4 256/512-expert top-k MoE + gated shared expert.
 
     w_gate_up_exp: [E, 2*I, H] (bf16), w_down_exp: [E, H, I] (bf16).
     """
@@ -340,21 +515,32 @@ def run_moe_bf16(
     sorted_tok = tok_ids[order]
     sorted_w = flat_w[order]
 
-    counts = torch.bincount(sorted_exp, minlength=E).tolist()
-    out = torch.zeros_like(xf)
-    pos = 0
-    for e, cnt in enumerate(counts):
-        if cnt == 0:
-            continue
-        t_sel = sorted_tok[pos : pos + cnt]
-        w_sel = sorted_w[pos : pos + cnt]
-        xe = xf[t_sel]
-        gu = F.linear(xe, w_gate_up_exp[e])
+    counts_t = torch.bincount(sorted_exp, minlength=E)
+    if _check_grouped_mm(xf.device):
+        offs = counts_t.cumsum(0, dtype=torch.int32)
+        x_sorted = xf[sorted_tok]
+        gu = _GroupedMMFrozenW.apply(x_sorted, w_gate_up_exp, offs)
         g_part, u_part = gu.chunk(2, dim=-1)
         act = F.silu(g_part) * u_part
-        ye = F.linear(act, w_down_exp[e])
-        out.index_add_(0, t_sel, ye * w_sel.unsqueeze(-1))
-        pos += cnt
+        y_sorted = _GroupedMMFrozenW.apply(act, w_down_exp, offs)
+        out = torch.zeros_like(xf)
+        out.index_add_(0, sorted_tok, (y_sorted * sorted_w.unsqueeze(-1)).to(xf.dtype))
+    else:
+        counts = counts_t.tolist()
+        out = torch.zeros_like(xf)
+        pos = 0
+        for e, cnt in enumerate(counts):
+            if cnt == 0:
+                continue
+            t_sel = sorted_tok[pos : pos + cnt]
+            w_sel = sorted_w[pos : pos + cnt]
+            xe = xf[t_sel]
+            gu = F.linear(xe, w_gate_up_exp[e])
+            g_part, u_part = gu.chunk(2, dim=-1)
+            act = F.silu(g_part) * u_part
+            ye = F.linear(act, w_down_exp[e])
+            out.index_add_(0, t_sel, ye * w_sel.unsqueeze(-1))
+            pos += cnt
 
     # Shared expert with sigmoid gating
     wsg = fake_quant_w8_g128(w_shared_gate) if dense_w8_sim else w_shared_gate
@@ -409,39 +595,83 @@ def compute_ple_ngram_ids_cpu(
     return rem + offsets
 
 
-def lookup_ple_embeddings_fp8(
+def lookup_ple_embeddings(
     idx: ShardedSafetensorsIndex,
     prefix: str,
     ngram_ids: torch.Tensor,
     split_ngram_parts: int = 128,
+    prefetch_workers: int = 4,
 ) -> torch.Tensor:
-    """Stream over the 128 FP8 PLE shards on CPU and gather exact BF16 rows.
+    """Stream over the 128 FP8 or BF16 PLE shards on CPU and gather exact BF16 rows.
 
-    Peak RAM: < 300 MiB (never holds the 20 GB table in RAM!).
-    Returns: [N, T, 2048] bf16 on CPU.
+    Groups parts by safetensors file, prefetches upcoming shards in parallel
+    when streaming from HF Hub, and immediately evicts PLE-only shards.
+    Returns: [N, T, H_ple] bf16 on CPU.
     """
     N, T, H_ng = ngram_ids.shape
     flat_ids = ngram_ids.reshape(-1)
-    scale = idx.get(f"{prefix}.ple_embedding.ngram_embedding.weight_scale").float().item()
-    # Compute shard boundaries from shard_0 size
+    scale_key = f"{prefix}.ple_embedding.ngram_embedding.weight_scale"
+    scale = idx.get(scale_key).float().item() if idx.has(scale_key) else 1.0
+
+    # Group PLE shard indices by safetensors file so each file is downloaded & read once
+    file_to_parts: dict[str, list[int]] = {}
+    for s in range(split_ngram_parts):
+        k = f"{prefix}.ple_embedding.ngram_embedding.shard_{s}.weight"
+        file_to_parts.setdefault(idx.weight_map[k], []).append(s)
+
+    ordered_files = sorted(file_to_parts.keys())
     s0 = idx.get(f"{prefix}.ple_embedding.ngram_embedding.shard_0.weight")
-    shard_rows, head_dim = s0.shape
+    shard_rows, head_dim = int(s0.shape[0]), int(s0.shape[1])
+    del s0
     out = torch.empty((flat_ids.numel(), head_dim), dtype=torch.bfloat16)
 
-    for s in range(split_ngram_parts):
-        lo = s * shard_rows
-        hi = lo + shard_rows
-        mask = (flat_ids >= lo) & (flat_ids < hi)
-        if not mask.any():
-            continue
-        w = s0 if s == 0 else idx.get(f"{prefix}.ple_embedding.ngram_embedding.shard_{s}.weight")
-        local_idx = flat_ids[mask] - lo
-        gathered = w[local_idx].to(torch.float32) * scale
-        out[mask] = gathered.to(torch.bfloat16)
-        if s > 0:
+    def _process_file(sf_name: str, parts: list[int]) -> None:
+        for s in parts:
+            lo = s * shard_rows
+            hi = lo + shard_rows
+            mask = (flat_ids >= lo) & (flat_ids < hi)
+            if not mask.any():
+                continue
+            w = idx.get(f"{prefix}.ple_embedding.ngram_embedding.shard_{s}.weight")
+            local_idx = flat_ids[mask] - lo
+            if scale != 1.0 or w.dtype != torch.bfloat16:
+                gathered = (w[local_idx].to(torch.float32) * scale).to(torch.bfloat16)
+            else:
+                gathered = w[local_idx]
+            out[mask] = gathered
             del w
-    del s0
+        non_ple = [k for k in idx.shard_to_keys.get(sf_name, []) if "ngram_embedding" not in k]
+        if not non_ple:
+            idx.evict_shard(sf_name)
+
+    if idx.local_root is None and prefetch_workers > 1:
+        # Pipeline downloads up to `prefetch_workers` files ahead of CPU gather
+        with ThreadPoolExecutor(max_workers=prefetch_workers) as pool:
+            inflight: OrderedDict[str, Future] = OrderedDict()
+            next_i = 0
+            while next_i < min(prefetch_workers, len(ordered_files)):
+                fn = ordered_files[next_i]
+                inflight[fn] = pool.submit(idx._ensure_shard, fn)
+                next_i += 1
+            for done_cnt, sf_name in enumerate(ordered_files, start=1):
+                fut = inflight.pop(sf_name)
+                fut.result()
+                if next_i < len(ordered_files):
+                    fn = ordered_files[next_i]
+                    inflight[fn] = pool.submit(idx._ensure_shard, fn)
+                    next_i += 1
+                _process_file(sf_name, file_to_parts[sf_name])
+                if done_cnt % 32 == 0 or done_cnt == len(ordered_files):
+                    _log(f"  PLE shard files processed: {done_cnt}/{len(ordered_files)}")
+    else:
+        for sf_name in ordered_files:
+            _process_file(sf_name, file_to_parts[sf_name])
+
     return out.view(N, T, H_ng * head_dim)
+
+
+# Backward-compatible alias
+lookup_ple_embeddings_fp8 = lookup_ple_embeddings
 
 
 def apply_ple_layer(
@@ -597,7 +827,7 @@ def _load_layer_experts_bf16(
 
 @torch.no_grad()
 def capture_target_rollouts(
-    model_dir: Path,
+    idx: ShardedSafetensorsIndex,
     work_dir: Path,
     n_seqs: int,
     seq_len: int,
@@ -605,17 +835,18 @@ def capture_target_rollouts(
     topk: int = 64,
 ) -> Path:
     out_pt = work_dir / "target_rollouts.pt"
+    cfg = json.loads((idx.model_dir / "config.json").read_text())["text_config"]
+    hc_count = int(cfg["hc_count"])
+    H = int(cfg["hidden_size"])
+
     if out_pt.exists():
         _log(f"reusing cached rollout dataset {out_pt}")
         return out_pt
 
     from transformers import AutoTokenizer
 
-    cfg = json.loads((model_dir / "config.json").read_text())["text_config"]
     n_layers = int(cfg["num_hidden_layers"])
     layer_types: list[str] = cfg["layer_types"]
-    H = int(cfg["hidden_size"])
-    hc_count = int(cfg["hc_count"])
     eps = float(cfg["rms_norm_eps"])
     n_experts = int(cfg["num_experts"])
     top_k_exp = int(cfg["num_experts_per_tok"])
@@ -631,15 +862,14 @@ def capture_target_rollouts(
     head_v_dim = int(cfg["linear_value_head_dim"])
     ple_layer_ids = set(cfg["ple_layer_ids"])
 
-    tokenizer = AutoTokenizer.from_pretrained(str(model_dir), trust_remote_code=True)
+    tokenizer = AutoTokenizer.from_pretrained(str(idx.model_dir), trust_remote_code=True)
     seqs = build_diverse_corpus(tokenizer, n_seqs, seq_len)  # [N, seq_len+1]
     inp_ids = seqs[:, :seq_len]  # [N, T]
     N, T = inp_ids.shape
 
     dev = torch.device("cuda")
-    idx = ShardedSafetensorsIndex(model_dir)
 
-    # Pre-compute PLE embeddings on CPU once (streams 128 FP8 shards, <300 MB peak)
+    # Pre-compute PLE embeddings on CPU once (streams 128 FP8/BF16 shards, evicting PLE-only files)
     ple_embs_cpu: dict[int, torch.Tensor] = {}
     for l in range(n_layers):
         if (l + 1) in ple_layer_ids:
@@ -649,12 +879,30 @@ def capture_target_rollouts(
             vsizes = idx.get(f"{pp}.ple_embedding.ngram_heads_vocab_sizes")
             offs = idx.get(f"{pp}.ple_embedding.ngram_heads_offsets")
             ng_ids = compute_ple_ngram_ids_cpu(inp_ids, mult, vsizes, offs, eos_id)
-            ple_embs_cpu[l] = lookup_ple_embeddings_fp8(
+            ple_embs_cpu[l] = lookup_ple_embeddings(
                 idx, pp, ng_ids, split_ngram_parts=int(cfg["split_ngram_parts"])
             )
             _log(f"layer {l} PLE lookup complete in {time.time() - t0:.1f}s ({ple_embs_cpu[l].shape})")
 
-    # Initial embedding -> [N, T, 4*H] on CPU
+    # Compute shard lifetime across layers so streamed shards can be prefetched & evicted cleanly
+    keep_shards: set[str] = set()
+    for k, sf in idx.weight_map.items():
+        if (
+            k.startswith("mtp.")
+            or k == "lm_head.weight"
+            or k == "model.language_model.embed_tokens.weight"
+            or k.startswith("model.language_model.hyper_connection_mixer.")
+        ):
+            keep_shards.add(sf)
+    layer_shards: list[list[str]] = [
+        idx.shards_for_prefix(f"model.language_model.layers.{l}.") for l in range(n_layers)
+    ]
+    last_use_layer: dict[str, int] = {}
+    for l, sfs in enumerate(layer_shards):
+        for sf in sfs:
+            last_use_layer[sf] = l
+
+    # Initial embedding -> [N, T, hc_count*H] on CPU
     embed_w = idx.get_bf16("model.language_model.embed_tokens.weight", dev)
     hidden_cpu = torch.empty((N, T, hc_count * H), dtype=torch.bfloat16)
     for b0 in range(0, N, capture_batch):
@@ -667,125 +915,143 @@ def capture_target_rollouts(
     positions = torch.arange(T, device=dev, dtype=torch.long)
     t_start = time.time()
 
-    for l in range(n_layers):
-        lp = f"model.language_model.layers.{l}"
-        ltype = layer_types[l]
+    prefetch_pool = ThreadPoolExecutor(max_workers=2) if idx.local_root is None else None
+    prefetch_fut: Future | None = None
+    if prefetch_pool is not None and n_layers > 0:
+        prefetch_fut = prefetch_pool.submit(idx.prefetch_shards, layer_shards[0])
 
-        # Load HC weights
-        ah_norm = idx.get_bf16(f"{lp}.attn_hyper_connection.hc_norm.weight", dev)
-        ah_down = idx.get_bf16(f"{lp}.attn_hyper_connection.input_mix_weight_down.weight", dev)
-        ah_up = idx.get_bf16(f"{lp}.attn_hyper_connection.input_mix_weight_up.weight", dev)
-        ah_inj = idx.get_bf16(f"{lp}.attn_hyper_connection.block_inject_weight.weight", dev)
+    try:
+        for l in range(n_layers):
+            if prefetch_fut is not None:
+                prefetch_fut.result()
+                prefetch_fut = None
+            if prefetch_pool is not None and l + 1 < n_layers:
+                prefetch_fut = prefetch_pool.submit(idx.prefetch_shards, layer_shards[l + 1])
 
-        mh_norm = idx.get_bf16(f"{lp}.mlp_hyper_connection.hc_norm.weight", dev)
-        mh_down = idx.get_bf16(f"{lp}.mlp_hyper_connection.input_mix_weight_down.weight", dev)
-        mh_up = idx.get_bf16(f"{lp}.mlp_hyper_connection.input_mix_weight_up.weight", dev)
-        mh_inj = idx.get_bf16(f"{lp}.mlp_hyper_connection.block_inject_weight.weight", dev)
+            lp = f"model.language_model.layers.{l}"
+            ltype = layer_types[l]
 
-        # Load attention weights
-        if ltype == "linear_attention":
-            ap = f"{lp}.linear_attn"
-            w_qkv = idx.get_bf16(f"{ap}.in_proj_qkv.weight", dev)
-            w_z = idx.get_bf16(f"{ap}.in_proj_z.weight", dev)
-            w_a = idx.get_bf16(f"{ap}.in_proj_a.weight", dev)
-            w_b = idx.get_bf16(f"{ap}.in_proj_b.weight", dev)
-            w_conv = idx.get_bf16(f"{ap}.conv1d.weight", dev)
-            a_log = idx.get(f"{ap}.A_log", dev).float()
-            dt_bias = idx.get(f"{ap}.dt_bias", dev).float()
-            w_norm = idx.get_bf16(f"{ap}.norm.weight", dev)
-            w_out = idx.get_bf16(f"{ap}.out_proj.weight", dev)
-        else:
-            ap = f"{lp}.self_attn"
-            w_q = idx.get_bf16(f"{ap}.q_proj.weight", dev)
-            w_k = idx.get_bf16(f"{ap}.k_proj.weight", dev)
-            w_v = idx.get_bf16(f"{ap}.v_proj.weight", dev)
-            w_o = idx.get_bf16(f"{ap}.o_proj.weight", dev)
-            w_qn = idx.get_bf16(f"{ap}.q_norm.weight", dev)
-            w_kn = idx.get_bf16(f"{ap}.k_norm.weight", dev)
+            # Load HC weights
+            ah_norm = idx.get_bf16(f"{lp}.attn_hyper_connection.hc_norm.weight", dev)
+            ah_down = idx.get_bf16(f"{lp}.attn_hyper_connection.input_mix_weight_down.weight", dev)
+            ah_up = idx.get_bf16(f"{lp}.attn_hyper_connection.input_mix_weight_up.weight", dev)
+            ah_inj = idx.get_bf16(f"{lp}.attn_hyper_connection.block_inject_weight.weight", dev)
 
-        # Load MoE weights (dequant FP8 block-128 experts once per layer)
-        mp = f"{lp}.mlp"
-        w_router = idx.get_bf16(f"{mp}.gate.weight", dev)
-        w_gu_exp, w_dn_exp = _load_layer_experts_bf16(idx, mp, n_experts, dev)
-        w_sg = idx.get_bf16(f"{mp}.shared_expert.gate_proj.weight", dev)
-        w_su = idx.get_bf16(f"{mp}.shared_expert.up_proj.weight", dev)
-        w_sd = idx.get_bf16(f"{mp}.shared_expert.down_proj.weight", dev)
-        w_sgate = idx.get_bf16(f"{mp}.shared_expert_gate.weight", dev)
+            mh_norm = idx.get_bf16(f"{lp}.mlp_hyper_connection.hc_norm.weight", dev)
+            mh_down = idx.get_bf16(f"{lp}.mlp_hyper_connection.input_mix_weight_down.weight", dev)
+            mh_up = idx.get_bf16(f"{lp}.mlp_hyper_connection.input_mix_weight_up.weight", dev)
+            mh_inj = idx.get_bf16(f"{lp}.mlp_hyper_connection.block_inject_weight.weight", dev)
 
-        for b0 in range(0, N, capture_batch):
-            b1 = min(N, b0 + capture_batch)
-            h = hidden_cpu[b0:b1].to(dev)
-            B = h.shape[0]
+            # Load attention weights
+            if ltype == "linear_attention":
+                ap = f"{lp}.linear_attn"
+                w_qkv = idx.get_bf16(f"{ap}.in_proj_qkv.weight", dev)
+                w_z = idx.get_bf16(f"{ap}.in_proj_z.weight", dev)
+                w_a = idx.get_bf16(f"{ap}.in_proj_a.weight", dev)
+                w_b = idx.get_bf16(f"{ap}.in_proj_b.weight", dev)
+                w_conv = idx.get_bf16(f"{ap}.conv1d.weight", dev)
+                a_log = idx.get(f"{ap}.A_log", dev).float()
+                dt_bias = idx.get(f"{ap}.dt_bias", dev).float()
+                w_norm = idx.get_bf16(f"{ap}.norm.weight", dev)
+                w_out = idx.get_bf16(f"{ap}.out_proj.weight", dev)
+            else:
+                ap = f"{lp}.self_attn"
+                w_q = idx.get_bf16(f"{ap}.q_proj.weight", dev)
+                w_k = idx.get_bf16(f"{ap}.k_proj.weight", dev)
+                w_v = idx.get_bf16(f"{ap}.v_proj.weight", dev)
+                w_o = idx.get_bf16(f"{ap}.o_proj.weight", dev)
+                w_qn = idx.get_bf16(f"{ap}.q_norm.weight", dev)
+                w_kn = idx.get_bf16(f"{ap}.k_norm.weight", dev)
+
+            # Load MoE weights (dequant FP8 block-128 or load BF16 experts once per layer)
+            mp = f"{lp}.mlp"
+            w_router = idx.get_bf16(f"{mp}.gate.weight", dev)
+            w_gu_exp, w_dn_exp = _load_layer_experts_bf16(idx, mp, n_experts, dev)
+            w_sg = idx.get_bf16(f"{mp}.shared_expert.gate_proj.weight", dev)
+            w_su = idx.get_bf16(f"{mp}.shared_expert.up_proj.weight", dev)
+            w_sd = idx.get_bf16(f"{mp}.shared_expert.down_proj.weight", dev)
+            w_sgate = idx.get_bf16(f"{mp}.shared_expert_gate.weight", dev)
+
+            for b0 in range(0, N, capture_batch):
+                b1 = min(N, b0 + capture_batch)
+                h = hidden_cpu[b0:b1].to(dev)
+                B = h.shape[0]
+
+                if l in ple_embs_cpu:
+                    h = apply_ple_layer(
+                        h, ple_embs_cpu[l][b0:b1].to(dev), idx, f"{lp}.ple", eps=eps, hc_count=hc_count
+                    )
+
+                x_attn, inj_attn = hc_mix_fn(h, ah_norm, ah_down, ah_up, ah_inj, hc_count=hc_count, eps=eps)
+                if ltype == "linear_attention":
+                    qkv = F.linear(x_attn, w_qkv)
+                    z = F.linear(x_attn, w_z).view(B, T, num_v_heads, head_v_dim)
+                    a = F.linear(x_attn, w_a).float()
+                    b = F.linear(x_attn, w_b).float()
+                    k_sz = w_conv.shape[-1]
+                    qkv_c = F.conv1d(
+                        F.pad(qkv.transpose(1, 2), (k_sz - 1, 0)),
+                        w_conv,
+                        groups=qkv.shape[-1],
+                    ).transpose(1, 2)
+                    qkv_c = F.silu(qkv_c)
+                    kd = num_k_heads * head_k_dim
+                    vd = num_v_heads * head_v_dim
+                    q, k, v = qkv_c.split([kd, kd, vd], dim=-1)
+                    q = q.view(B, T, num_k_heads, head_k_dim)
+                    k = k.view(B, T, num_k_heads, head_k_dim)
+                    v = v.view(B, T, num_v_heads, head_v_dim)
+                    q = F.normalize(q.float(), p=2, dim=-1, eps=1e-6).to(x_attn.dtype)
+                    k = F.normalize(k.float(), p=2, dim=-1, eps=1e-6).to(x_attn.dtype)
+                    rep = num_v_heads // num_k_heads
+                    if rep > 1:
+                        q = q.repeat_interleave(rep, dim=2)
+                        k = k.repeat_interleave(rep, dim=2)
+                    g = -a_log.exp() * F.softplus(a + dt_bias)
+                    beta = torch.sigmoid(b)
+                    y = chunk_gated_delta_rule(q, k, v, g, beta)
+                    y = rms_norm_gated_sigmoid(y, z, w_norm, eps=eps).reshape(B, T, vd)
+                    attn_out = F.linear(y, w_out)
+                else:
+                    q_gate = F.linear(x_attn, w_q).view(B, T, n_heads, 2 * head_dim)
+                    q, gate = q_gate.chunk(2, dim=-1)
+                    k = F.linear(x_attn, w_k).view(B, T, n_kv_heads, head_dim)
+                    v = F.linear(x_attn, w_v).view(B, T, n_kv_heads, head_dim)
+                    q = gemma_rms_norm(q, w_qn, eps=eps)
+                    k = gemma_rms_norm(k, w_kn, eps=eps)
+                    q, k = apply_partial_neox_rope(q, k, positions, rotary_dim=rotary_dim, theta=rope_theta)
+                    y = F.scaled_dot_product_attention(
+                        q.transpose(1, 2),
+                        k.transpose(1, 2),
+                        v.transpose(1, 2),
+                        is_causal=True,
+                        enable_gqa=True,
+                    ).transpose(1, 2)
+                    y = (y * torch.sigmoid(gate.float()).to(y.dtype)).reshape(B, T, n_heads * head_dim)
+                    attn_out = F.linear(y, w_o)
+
+                h = hc_combine_fn(h, attn_out, inj_attn, hc_count=hc_count)
+                x_mlp, inj_mlp = hc_mix_fn(h, mh_norm, mh_down, mh_up, mh_inj, hc_count=hc_count, eps=eps)
+                mlp_out = run_moe_bf16(
+                    x_mlp, w_router, w_gu_exp, w_dn_exp, w_sg, w_su, w_sd, w_sgate, top_k=top_k_exp
+                )
+                h = hc_combine_fn(h, mlp_out, inj_mlp, hc_count=hc_count)
+                hidden_cpu[b0:b1] = h.cpu()
 
             if l in ple_embs_cpu:
-                h = apply_ple_layer(
-                    h, ple_embs_cpu[l][b0:b1].to(dev), idx, f"{lp}.ple", eps=eps, hc_count=hc_count
-                )
-
-            x_attn, inj_attn = hc_mix_fn(h, ah_norm, ah_down, ah_up, ah_inj, hc_count=hc_count, eps=eps)
-            if ltype == "linear_attention":
-                qkv = F.linear(x_attn, w_qkv)  # [B, T, 8192]
-                z = F.linear(x_attn, w_z).view(B, T, num_v_heads, head_v_dim)
-                a = F.linear(x_attn, w_a).float()
-                b = F.linear(x_attn, w_b).float()
-                # Causal conv1d + SiLU
-                k_sz = w_conv.shape[-1]
-                qkv_c = F.conv1d(
-                    F.pad(qkv.transpose(1, 2), (k_sz - 1, 0)),
-                    w_conv,
-                    groups=qkv.shape[-1],
-                ).transpose(1, 2)
-                qkv_c = F.silu(qkv_c)
-                kd = num_k_heads * head_k_dim
-                vd = num_v_heads * head_v_dim
-                q, k, v = qkv_c.split([kd, kd, vd], dim=-1)
-                q = q.view(B, T, num_k_heads, head_k_dim)
-                k = k.view(B, T, num_k_heads, head_k_dim)
-                v = v.view(B, T, num_v_heads, head_v_dim)
-                q = F.normalize(q.float(), p=2, dim=-1, eps=1e-6).to(x_attn.dtype)
-                k = F.normalize(k.float(), p=2, dim=-1, eps=1e-6).to(x_attn.dtype)
-                rep = num_v_heads // num_k_heads
-                if rep > 1:
-                    q = q.repeat_interleave(rep, dim=2)
-                    k = k.repeat_interleave(rep, dim=2)
-                g = -a_log.exp() * F.softplus(a + dt_bias)
-                beta = torch.sigmoid(b)
-                y = chunk_gated_delta_rule(q, k, v, g, beta)
-                y = rms_norm_gated_sigmoid(y, z, w_norm, eps=eps).reshape(B, T, vd)
-                attn_out = F.linear(y, w_out)
-            else:
-                q_gate = F.linear(x_attn, w_q).view(B, T, n_heads, 2 * head_dim)
-                q, gate = q_gate.chunk(2, dim=-1)
-                k = F.linear(x_attn, w_k).view(B, T, n_kv_heads, head_dim)
-                v = F.linear(x_attn, w_v).view(B, T, n_kv_heads, head_dim)
-                q = gemma_rms_norm(q, w_qn, eps=eps)
-                k = gemma_rms_norm(k, w_kn, eps=eps)
-                q, k = apply_partial_neox_rope(q, k, positions, rotary_dim=rotary_dim, theta=rope_theta)
-                # Causal GQA (exact QSA since T <= 2048 = indexer_budget)
-                y = F.scaled_dot_product_attention(
-                    q.transpose(1, 2),
-                    k.transpose(1, 2),
-                    v.transpose(1, 2),
-                    is_causal=True,
-                    enable_gqa=True,
-                ).transpose(1, 2)
-                y = (y * torch.sigmoid(gate.float()).to(y.dtype)).reshape(B, T, n_heads * head_dim)
-                attn_out = F.linear(y, w_o)
-
-            h = hc_combine_fn(h, attn_out, inj_attn, hc_count=hc_count)
-            x_mlp, inj_mlp = hc_mix_fn(h, mh_norm, mh_down, mh_up, mh_inj, hc_count=hc_count, eps=eps)
-            mlp_out = run_moe_bf16(
-                x_mlp, w_router, w_gu_exp, w_dn_exp, w_sg, w_su, w_sd, w_sgate, top_k=top_k_exp
-            )
-            h = hc_combine_fn(h, mlp_out, inj_mlp, hc_count=hc_count)
-            hidden_cpu[b0:b1] = h.cpu()
-
-        if l in ple_embs_cpu:
-            del ple_embs_cpu[l]
-        del w_gu_exp, w_dn_exp
-        torch.cuda.empty_cache()
-        if (l + 1) % 5 == 0 or l == n_layers - 1:
-            _log(f"rollout target layer {l + 1}/{n_layers} ({time.time() - t_start:.0f}s)")
+                del ple_embs_cpu[l]
+            del w_gu_exp, w_dn_exp
+            # Evict shards whose last needed layer is l (unless needed later by lm_head / MTP)
+            if idx.local_root is None:
+                for sf in layer_shards[l]:
+                    if sf not in keep_shards and last_use_layer.get(sf, n_layers) <= l:
+                        idx.evict_shard(sf)
+            torch.cuda.empty_cache()
+            if (l + 1) % 5 == 0 or l == n_layers - 1:
+                _log(f"rollout target layer {l + 1}/{n_layers} ({time.time() - t_start:.0f}s)")
+    finally:
+        if prefetch_pool is not None:
+            prefetch_pool.shutdown(wait=True)
 
     # Final HC mixer -> sample_hidden -> lm_head -> top-64 target logits + PPL sanity check
     fm_norm = idx.get_bf16("model.language_model.hyper_connection_mixer.hc_norm.weight", dev)
@@ -813,14 +1079,13 @@ def capture_target_rollouts(
         top_logprobs[b0:b1] = vals.to(torch.float16).cpu()
 
     del fm_norm, fm_down, fm_up, lm_head_w
-    idx.close()
     torch.cuda.empty_cache()
 
     work_dir.mkdir(parents=True, exist_ok=True)
     torch.save(
         {
             "seqs": seqs,  # [N, T+1] int32
-            "multi_hidden": hidden_cpu,  # [N, T, 8192] bf16
+            "multi_hidden": hidden_cpu,  # [N, T, hc_count*H] bf16
             "top_ids": top_ids,  # [N, T, 64] int32
             "top_logprobs": top_logprobs,  # [N, T, 64] fp16
         },
@@ -872,7 +1137,7 @@ class TrainableQwen4MTP(nn.Module):
 
     def __init__(
         self,
-        model_dir: Path,
+        idx: ShardedSafetensorsIndex,
         cfg: dict,
         device: torch.device,
         dense_w8_sim: bool = True,
@@ -889,14 +1154,13 @@ class TrainableQwen4MTP(nn.Module):
         self.top_k = int(cfg["num_experts_per_tok"])
         self.dense_w8_sim = dense_w8_sim
 
-        idx = ShardedSafetensorsIndex(model_dir)
         self.params = nn.ParameterDict()
         for k in DENSE_MTP_KEYS:
             w = idx.get_bf16(k, device)
             # Store in fp32 for stable AdamW updates, cast to bf16 in forward
             self.params[k.replace(".", "__")] = nn.Parameter(w.float())
 
-        # Frozen pre-dequantized BF16 experts on GPU (~1.6 GiB)
+        # Frozen pre-loaded/dequantized BF16 experts on GPU (~1.5 GiB 35B / ~4.7 GiB 125B)
         gu_exp, dn_exp = _load_layer_experts_bf16(
             idx, "mtp.layers.0.mlp", int(cfg["num_experts"]), device
         )
@@ -906,7 +1170,6 @@ class TrainableQwen4MTP(nn.Module):
             "embed_w", idx.get_bf16("model.language_model.embed_tokens.weight", device), persistent=False
         )
         self.register_buffer("lm_head_w", idx.get_bf16("lm_head.weight", device), persistent=False)
-        idx.close()
 
     def _p(self, key: str) -> torch.Tensor:
         return self.params[key.replace(".", "__")].to(torch.bfloat16)
@@ -1122,19 +1385,26 @@ def evaluate_mtp(
 
 
 def train_depth5_mtp(args: argparse.Namespace) -> None:
-    model_dir = Path(args.model)
     work_dir = Path(args.work_dir)
     out_path = Path(args.out)
     work_dir.mkdir(parents=True, exist_ok=True)
     out_path.parent.mkdir(parents=True, exist_ok=True)
 
-    cfg = json.loads((model_dir / "config.json").read_text())["text_config"]
+    cache_dir = Path(args.cache_dir) if args.cache_dir else (work_dir / "hf_cache")
+    idx = ShardedSafetensorsIndex(args.model, cache_dir=cache_dir, max_cache_gb=args.max_cache_gb)
+    base_name = args.base_model_name or (Path(args.model).name if idx.local_root else args.model)
+
+    cfg = json.loads((idx.model_dir / "config.json").read_text())["text_config"]
     dev = torch.device("cuda")
     props = torch.cuda.get_device_properties(dev)
-    _log(f"GPU: {props.name} ({props.total_memory / 1024**3:.1f} GiB)")
+    _log(
+        f"GPU: {props.name} ({props.total_memory / 1024**3:.1f} GiB) | "
+        f"model={base_name} (L={cfg['num_hidden_layers']}, H={cfg['hidden_size']}, "
+        f"E={cfg['num_experts']}, topk={cfg['num_experts_per_tok']})"
+    )
 
     rollout_pt = capture_target_rollouts(
-        model_dir=model_dir,
+        idx=idx,
         work_dir=work_dir,
         n_seqs=args.n_seqs,
         seq_len=args.seq_len,
@@ -1156,7 +1426,8 @@ def train_depth5_mtp(args: argparse.Namespace) -> None:
     tr_ids, va_ids = top_ids[:n_train], top_ids[n_train:]
     tr_lp, va_lp = top_logprobs[:n_train], top_logprobs[n_train:]
 
-    mtp = TrainableQwen4MTP(model_dir, cfg, dev, dense_w8_sim=not args.no_dense_w8_sim)
+    mtp = TrainableQwen4MTP(idx, cfg, dev, dense_w8_sim=not args.no_dense_w8_sim)
+    idx.close()
     n_trainable = sum(p.numel() for p in mtp.parameters())
     _log(
         f"trainable MTP dense params: {n_trainable / 1e6:.2f}M "
@@ -1167,6 +1438,7 @@ def train_depth5_mtp(args: argparse.Namespace) -> None:
     _log(f"baseline stock MTP: {json.dumps(base_metrics)}")
 
     best_score = base_metrics["expected_tok_per_step"]
+    best_metrics = dict(base_metrics)
     best_state = mtp.export_state_dict()
 
     opt = torch.optim.AdamW(mtp.parameters(), lr=args.lr, weight_decay=0.01)
@@ -1203,8 +1475,8 @@ def train_depth5_mtp(args: argparse.Namespace) -> None:
             opt.zero_grad(set_to_none=True)
             loss_total = 0.0
 
-            # Autoregressive K-step rollout with teacher-forced tokens (and detached multi_hidden
-            # across depths? NO — keep gradient flowing through multi_hidden for multi-step stability!)
+            # Autoregressive K-step rollout with teacher-forced tokens and gradient
+            # flowing through multi_hidden for multi-step stability.
             h_state = cur_h
             for d in range(args.depths):
                 L = T - 1 - d
@@ -1235,16 +1507,18 @@ def train_depth5_mtp(args: argparse.Namespace) -> None:
         dt = time.time() - t0
         avg_loss = running_loss / max(1, n_batches)
         score = val_metrics["expected_tok_per_step"]
+        peak_gb = torch.cuda.max_memory_allocated() / (1024**3)
         mark = ""
         if score > best_score:
             best_score = score
+            best_metrics = dict(val_metrics)
             best_state = mtp.export_state_dict()
             save_file(
                 best_state,
                 str(work_dir / f"qwen4_mtp_epoch{ep}.safetensors"),
                 metadata={
                     "format": "strix_qwen4_mtp_overlay_v1",
-                    "base_model": str(model_dir.name),
+                    "base_model": base_name,
                     "depths": str(args.depths),
                     "expected_tok_per_step": f"{score:.4f}",
                     "val_metrics": json.dumps(val_metrics),
@@ -1252,29 +1526,39 @@ def train_depth5_mtp(args: argparse.Namespace) -> None:
             )
             mark = " *BEST*"
         _log(
-            f"epoch {ep}/{args.epochs} ({dt:.1f}s) loss={avg_loss:.4f} "
-            f"val={json.dumps(val_metrics)}{mark}"
+            f"epoch {ep}/{args.epochs} ({dt:.1f}s, peak_vram={peak_gb:.1f}GiB) "
+            f"loss={avg_loss:.4f} val={json.dumps(val_metrics)}{mark}"
         )
 
     meta = {
         "format": "strix_qwen4_mtp_overlay_v1",
-        "base_model": str(model_dir.name),
+        "base_model": base_name,
         "depths": str(args.depths),
         "expected_tok_per_step": f"{best_score:.4f}",
         "baseline_tok_per_step": f"{base_metrics['expected_tok_per_step']:.4f}",
+        "baseline_metrics": json.dumps(base_metrics),
+        "val_metrics": json.dumps(best_metrics),
         "dense_w8_sim": str(mtp.dense_w8_sim),
     }
     save_file(best_state, str(out_path), metadata=meta)
-    sha = hashlib.sha256(out_path.read_bytes()).hexdigest()[:16]
+    sha = hashlib.sha256(out_path.read_bytes()).hexdigest()
     mb = out_path.stat().st_size / (1024**2)
-    _log(f"wrote {out_path} ({mb:.1f} MiB, expected_tok_per_step={best_score:.4f}, sha256={sha}...)")
+    _log(
+        f"wrote {out_path} ({mb:.1f} MiB, expected_tok_per_step={best_score:.4f}, "
+        f"baseline={base_metrics['expected_tok_per_step']:.4f}, sha256={sha})"
+    )
 
 
 def main() -> None:
-    p = argparse.ArgumentParser(description="Clean-room Depth-5 MTP distillation for Qwen4-35B-A3B")
-    p.add_argument("--model", required=True, help="Local path to Qwen4-35B-A3B-FP8")
+    p = argparse.ArgumentParser(
+        description="Clean-room Depth-5 MTP distillation for Qwen4-35B-A3B / Agent-Venus-35B / Agent-Venus-125B"
+    )
+    p.add_argument("--model", required=True, help="Local model dir OR Hugging Face repo ID")
     p.add_argument("--work-dir", required=True, help="Cache & checkpoint working directory")
     p.add_argument("--out", required=True, help="Output overlay .safetensors path")
+    p.add_argument("--cache-dir", default="", help="Local SSD dir for streamed HF shards (default: <work-dir>/hf_cache)")
+    p.add_argument("--max-cache-gb", type=float, default=40.0, help="LRU local SSD budget for streamed HF shards")
+    p.add_argument("--base-model-name", default="", help="Optional metadata override for base_model")
     p.add_argument("--n-seqs", type=int, default=1536)
     p.add_argument("--seq-len", type=int, default=512)
     p.add_argument("--capture-batch", type=int, default=16)

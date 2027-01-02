@@ -680,6 +680,64 @@ KERNELS: list[Kernel] = [
         {"threads": "64 (<= 4 tokens) / 128", "rows_per_wave": 32, "load": "512 B per wave"},
     ),
     Kernel(
+        "moe_gemm_u8_w8a16",
+        "moe_u8_w8a16",
+        "prefill- and batched-sized expert w13 GEMM over compressed-tensors "
+        "excess-128 uint8 experts [E, N, K] with per-group scales [E, N, K/g] "
+        "(group 16/32/64/128) and bf16 activations (W8A16): V2 live-row-"
+        "skipping BF16 WMMA with fused gate-and-mul epilogue. k % 64 == 0, "
+        "n % block_n == 0",
+        {
+            "silu_mul": True,
+            **_BF16,
+            "weight_dtype": "uint8",
+            "weight_bits": 8,
+            "quant": "u8_w8a16",
+            "group_size": (16, 32, 64, 128),
+            "activation": ("silu", "gelu_tanh"),
+        },
+        {"block_m": (16, 32, 64, 128), "block_n": (64, 128, 256)},
+    ),
+    Kernel(
+        "moe_gemm_u8_w8a16",
+        "moe_u8_w8a16",
+        "prefill- and batched-sized expert w2 GEMM over compressed-tensors "
+        "excess-128 uint8 experts [E, N, K] with per-group scales and bf16 "
+        "activations (W8A16), unweighted or with topk weights. k % 64 == 0, "
+        "n % block_n == 0",
+        {
+            "silu_mul": False,
+            **_BF16,
+            "weight_dtype": "uint8",
+            "weight_bits": 8,
+            "quant": "u8_w8a16",
+            "group_size": (16, 32, 64, 128),
+            "activation": ("silu", "gelu_tanh"),
+        },
+        {"block_m": (16, 32, 64, 128), "block_n": (64, 128, 256)},
+    ),
+    Kernel(
+        "moe_decode",
+        "moe_u8_w8a16",
+        "decode-sized (<= 16 tokens) expert GEMM over compressed-tensors "
+        "excess-128 uint8 experts [E, N, K] with per-group scales [E, N, K/g] "
+        "(group 16/32/64/128) and bf16 activations (W8A16, mode u8_w8a16): "
+        "v_dot2_f32_bf16 with exact (b - 128) -> bf16 decode, per-group scale "
+        "fma, and strix epilogue. K % 16 == 0, N % 128 == 0",
+        {
+            **_BF16,
+            "weight_dtype": "uint8",
+            "weight_bits": 8,
+            "quant": "u8_w8a16",
+            "group_size": (16, 32, 64, 128),
+            "activation": ("silu", "gelu_tanh", "none"),
+            "tokens": Range(lo=1, hi=16),
+            "k": Range(lo=16, multiple=16),
+            "n": Range(lo=128, multiple=128),
+        },
+        {"threads": "64 (<= 4 tokens) / 128", "rows_per_wave": 32, "load": "512 B per wave"},
+    ),
+    Kernel(
         "moe_act_quant_tok_i8",
         "moe_w8a8_prefill",
         "per-token int8 quantization for moe_gemm_w8a8, vLLM's "
@@ -1039,6 +1097,46 @@ KERNELS: list[Kernel] = [
             "weight_bits": 4,
             "quant": "wna16",
             "group_size": (32,),
+            "activation": ("silu",),
+            "tokens": Range(lo=1, hi=64),
+            "k": (640,),
+            "n": Range(lo=128, multiple=128),
+        },
+        {"threads": 128, "rows_per_wave": 16, "load": "512 B per wave"},
+    ),
+    Kernel(
+        "moe_decode",
+        "moe_w4a16_decode",
+        "decode- and verify-sized expert w13 GEMM over group-64 int4 experts; "
+        "K = 2560 with SiLU (Agent-Venus-125B-A6B GSQ-W4A16, 1-64 tokens). "
+        "n % 128 == 0",
+        {
+            "silu_mul": True,
+            **_BF16,
+            "weight_dtype": "uint8",
+            "weight_bits": 4,
+            "quant": "wna16",
+            "group_size": (64,),
+            "activation": ("silu",),
+            "tokens": Range(lo=1, hi=64),
+            "k": (2560,),
+            "n": Range(lo=128, multiple=128),
+        },
+        {"threads": 128, "rows_per_wave": 16, "load": "512 B per wave"},
+    ),
+    Kernel(
+        "moe_decode",
+        "moe_w4a16_decode",
+        "decode- and verify-sized expert w2 GEMM over group-64 int4 experts, "
+        "topk weights applied on the output; K = 640 (Agent-Venus-125B-A6B "
+        "GSQ-W4A16, 1-64 tokens). n % 128 == 0",
+        {
+            "silu_mul": False,
+            **_BF16,
+            "weight_dtype": "uint8",
+            "weight_bits": 4,
+            "quant": "wna16",
+            "group_size": (64,),
             "activation": ("silu",),
             "tokens": Range(lo=1, hi=64),
             "k": (640,),
@@ -1581,6 +1679,167 @@ KERNELS: list[Kernel] = [
         {"hpb": 4, "bn": 16},
     ),
     Kernel(
+        "attn_prefill_bf16",
+        "attn_prefill",
+        "k8v4_per_token_head prefill/verify (int8 K + group-64 uint4 V with "
+        "fp16 scale/zero): head 256 GQA 6",
+        {
+            "head_dim": 256,
+            "gqa": 6,
+            **_BF16,
+            "kv_dtype": "k8v4",
+            "split_kv": True,
+            "window": (True, False),
+            "causal": (True, False),
+            "sinks": False,
+        },
+        {"hpb": 6, "bn": 32},
+    ),
+    Kernel(
+        "attn_prefill_bf16",
+        "attn_prefill",
+        "k8v4_per_token_head prefill/verify: head 256 GQA 8",
+        {
+            "head_dim": 256,
+            "gqa": 8,
+            **_BF16,
+            "kv_dtype": "k8v4",
+            "split_kv": True,
+            "window": (True, False),
+            "causal": (True, False),
+            "sinks": False,
+        },
+        {"hpb": 8, "bn": 16},
+    ),
+    Kernel(
+        "attn_prefill_bf16",
+        "attn_prefill",
+        "k8v4_per_token_head prefill/verify: head 256 GQA 2",
+        {
+            "head_dim": 256,
+            "gqa": 2,
+            **_BF16,
+            "kv_dtype": "k8v4",
+            "split_kv": True,
+            "window": (True, False),
+            "causal": (True, False),
+            "sinks": False,
+        },
+        {"hpb": 2, "bn": 16, "q_tiles": 4},
+    ),
+    Kernel(
+        "attn_prefill_bf16",
+        "attn_prefill",
+        "k8v4_per_token_head prefill/verify: head 512 GQA 8",
+        {
+            "head_dim": 512,
+            "gqa": 8,
+            **_BF16,
+            "kv_dtype": "k8v4",
+            "split_kv": True,
+            "window": (True, False),
+            "causal": (True, False),
+            "sinks": False,
+        },
+        {"hpb": 8, "bn": 16},
+    ),
+    Kernel(
+        "attn_prefill_bf16",
+        "attn_prefill",
+        "k8v4_per_token_head prefill/verify: head 64 GQA 4",
+        {
+            "head_dim": 64,
+            "gqa": 4,
+            **_BF16,
+            "kv_dtype": "k8v4",
+            "split_kv": True,
+            "window": (True, False),
+            "causal": (True, False),
+            "sinks": False,
+        },
+        {"hpb": 4, "bn": 64, "q_tiles": 4},
+    ),
+    Kernel(
+        "attn_prefill_bf16",
+        "attn_prefill",
+        "k8v4_per_token_head prefill/verify: head 128 GQA 4",
+        {
+            "head_dim": 128,
+            "gqa": 4,
+            **_BF16,
+            "kv_dtype": "k8v4",
+            "split_kv": True,
+            "window": (True, False),
+            "causal": (True, False),
+            "sinks": False,
+        },
+        {"hpb": 4, "bn": 32},
+    ),
+    Kernel(
+        "attn_prefill_bf16",
+        "attn_prefill",
+        "k8v4_per_token_head prefill/verify: head 128 GQA 8 (with optional sinks)",
+        {
+            "head_dim": 128,
+            "gqa": 8,
+            **_BF16,
+            "kv_dtype": "k8v4",
+            "split_kv": True,
+            "window": (True, False),
+            "causal": (True, False),
+            "sinks": (True, False),
+        },
+        {"hpb": 8, "bn": 32},
+    ),
+    Kernel(
+        "attn_prefill_bf16",
+        "attn_prefill",
+        "k8v4_per_token_head prefill/verify: head 128 GQA 16",
+        {
+            "head_dim": 128,
+            "gqa": 16,
+            **_BF16,
+            "kv_dtype": "k8v4",
+            "split_kv": True,
+            "window": (True, False),
+            "causal": (True, False),
+            "sinks": False,
+        },
+        {"hpb": 16, "bn": 16},
+    ),
+    Kernel(
+        "attn_prefill_bf16",
+        "attn_prefill",
+        "k8v4_per_token_head prefill/verify: head 256 GQA 4",
+        {
+            "head_dim": 256,
+            "gqa": 4,
+            **_BF16,
+            "kv_dtype": "k8v4",
+            "split_kv": True,
+            "window": (True, False),
+            "causal": (True, False),
+            "sinks": False,
+        },
+        {"hpb": 4, "bn": 16, "q_tiles": 2},
+    ),
+    Kernel(
+        "attn_prefill_bf16",
+        "attn_prefill",
+        "k8v4_per_token_head prefill/verify: head 512 GQA 4",
+        {
+            "head_dim": 512,
+            "gqa": 4,
+            **_BF16,
+            "kv_dtype": "k8v4",
+            "split_kv": True,
+            "window": (True, False),
+            "causal": (True, False),
+            "sinks": False,
+        },
+        {"hpb": 4, "bn": 16},
+    ),
+    Kernel(
         "attn_prefill32_bf16",
         "attn_prefill32",
         "NOT ROUTED: D=512 prefill with 32 query columns per K/V stage. Warps "
@@ -1603,17 +1862,18 @@ KERNELS: list[Kernel] = [
         "attn_rows_q8",
         "attn_rows",
         "decode and speculative verify (1-8 causal query rows per sequence) on "
-        "an int8_per_token_head cache: the rows x GQA (row, head) pairs of a KV "
-        "head are the fp16 WMMA columns, so each block reads its keys once; "
-        "owner waves run the softmax, split-KV with the segments sized on the "
-        "device. Head 512 GQA 8 (gemma-4 full layers): 1 and 5-8 rows read K "
-        "and V key-major through LDS, 2-4 rows a lane per key",
+        "an int8_per_token_head or k8v4_per_token_head cache: the rows x GQA "
+        "(row, head) pairs of a KV head are the fp16 WMMA columns, so each "
+        "block reads its keys once; owner waves run the softmax, split-KV with "
+        "the segments sized on the device. Head 512 GQA 8 (gemma-4 full "
+        "layers): 1 and 5-8 rows read K and V key-major through LDS, 2-4 rows "
+        "a lane per key",
         {
             "head_dim": 512,
             "gqa": 8,
             "rows": Range(lo=1, hi=8),
             **_BF16,
-            "kv_dtype": "int8",
+            "kv_dtype": ("int8", "k8v4"),
             "window": False,
             "sinks": False,
             "block_size": Range(lo=16),
@@ -1630,7 +1890,7 @@ KERNELS: list[Kernel] = [
             "gqa": 6,
             "rows": Range(lo=1, hi=8),
             **_BF16,
-            "kv_dtype": "int8",
+            "kv_dtype": ("int8", "k8v4"),
             "window": False,
             "sinks": False,
             "block_size": Range(lo=16),
@@ -1648,7 +1908,7 @@ KERNELS: list[Kernel] = [
             "gqa": 8,
             "rows": Range(lo=1, hi=8),
             **_BF16,
-            "kv_dtype": "int8",
+            "kv_dtype": ("int8", "k8v4"),
             "window": False,
             "sinks": False,
             "block_size": Range(lo=16),
@@ -1665,7 +1925,7 @@ KERNELS: list[Kernel] = [
             "gqa": 16,
             "rows": Range(lo=1, hi=8),
             **_BF16,
-            "kv_dtype": "int8",
+            "kv_dtype": ("int8", "k8v4"),
             "window": False,
             "sinks": False,
             "block_size": Range(lo=16),
@@ -1685,6 +1945,17 @@ KERNELS: list[Kernel] = [
         "divisions and the FMA its fp fusion makes of the rounding add)",
         {"head_dim": (64, 128, 256, 512), **_BF16, "kv_dtype": "int8"},
         {"threads": 256, "rows_per_wave": 1, "elements_per_lane": "head_dim / 32"},
+    ),
+    Kernel(
+        "kv_cache_write_k8v4",
+        "kv_cache_write_k8v4",
+        "asymmetric k8v4_per_token_head KV cache write (TRITON_ATTN "
+        "do_kv_cache_update): symmetric per-(token, KV head) int8 K with fp32 "
+        "scale (identical to kv_cache_write_i8) + asymmetric group-64 uint4 V "
+        "packed 2 nibbles/byte in uint8 [B, bs, H, D/2] with packed fp16 "
+        "(scale, zero) in v_scale [B, bs, H, D/64, 2]",
+        {"head_dim": (64, 128, 256, 512), **_BF16, "kv_dtype": "k8v4"},
+        {"threads": 256, "rows_per_wave": 1, "v_group_size": 64},
     ),
     Kernel(
         "attn_decode_bf16",
@@ -1838,6 +2109,156 @@ KERNELS: list[Kernel] = [
             "sinks": False,
         },
         {"block": {"bf16": 16, "int8": 16}},
+    ),
+    Kernel(
+        "attn_decode_bf16",
+        "attn_decode",
+        "k8v4_per_token_head decode (int8 K + group-64 uint4 V): head 256 GQA 2",
+        {
+            "head_dim": 256,
+            "gqa": 2,
+            "queries": 1,
+            **_BF16,
+            "kv_dtype": "k8v4",
+            "window": (True, False),
+            "sinks": False,
+        },
+        {"block": {"k8v4": 16}},
+    ),
+    Kernel(
+        "attn_decode_bf16",
+        "attn_decode",
+        "k8v4_per_token_head decode: head 512 GQA 8",
+        {
+            "head_dim": 512,
+            "gqa": 8,
+            "queries": 1,
+            **_BF16,
+            "kv_dtype": "k8v4",
+            "window": (True, False),
+            "sinks": False,
+        },
+        {"block": {"k8v4": 16}},
+    ),
+    Kernel(
+        "attn_decode_bf16",
+        "attn_decode",
+        "k8v4_per_token_head decode: head 256 GQA 8",
+        {
+            "head_dim": 256,
+            "gqa": 8,
+            "queries": 1,
+            **_BF16,
+            "kv_dtype": "k8v4",
+            "window": (False,),
+            "sinks": False,
+        },
+        {"block": {"k8v4": 32}},
+    ),
+    Kernel(
+        "attn_decode_bf16",
+        "attn_decode",
+        "k8v4_per_token_head decode: head 256 GQA 6",
+        {
+            "head_dim": 256,
+            "gqa": 6,
+            "queries": 1,
+            **_BF16,
+            "kv_dtype": "k8v4",
+            "window": (False,),
+            "sinks": False,
+        },
+        {"block": {"k8v4": 32}},
+    ),
+    Kernel(
+        "attn_decode_bf16",
+        "attn_decode",
+        "k8v4_per_token_head decode: head 64 GQA 4",
+        {
+            "head_dim": 64,
+            "gqa": 4,
+            "queries": 1,
+            **_BF16,
+            "kv_dtype": "k8v4",
+            "window": (False,),
+            "sinks": False,
+        },
+        {"block": {"k8v4": 32}},
+    ),
+    Kernel(
+        "attn_decode_bf16",
+        "attn_decode",
+        "k8v4_per_token_head decode: head 128 GQA 8 (with optional sinks)",
+        {
+            "head_dim": 128,
+            "gqa": 8,
+            "queries": 1,
+            **_BF16,
+            "kv_dtype": "k8v4",
+            "window": (True, False),
+            "sinks": (True, False),
+        },
+        {"block": {"k8v4": 32}},
+    ),
+    Kernel(
+        "attn_decode_bf16",
+        "attn_decode",
+        "k8v4_per_token_head decode: head 128 GQA 16",
+        {
+            "head_dim": 128,
+            "gqa": 16,
+            "queries": 1,
+            **_BF16,
+            "kv_dtype": "k8v4",
+            "window": (True, False),
+            "sinks": False,
+        },
+        {"block": {"k8v4": 32}},
+    ),
+    Kernel(
+        "attn_decode_bf16",
+        "attn_decode",
+        "k8v4_per_token_head decode: head 128 GQA 4",
+        {
+            "head_dim": 128,
+            "gqa": 4,
+            "queries": 1,
+            **_BF16,
+            "kv_dtype": "k8v4",
+            "window": (True, False),
+            "sinks": False,
+        },
+        {"block": {"k8v4": 32}},
+    ),
+    Kernel(
+        "attn_decode_bf16",
+        "attn_decode",
+        "k8v4_per_token_head decode: head 256 GQA 4",
+        {
+            "head_dim": 256,
+            "gqa": 4,
+            "queries": 1,
+            **_BF16,
+            "kv_dtype": "k8v4",
+            "window": (True, False),
+            "sinks": False,
+        },
+        {"block": {"k8v4": 32}},
+    ),
+    Kernel(
+        "attn_decode_bf16",
+        "attn_decode",
+        "k8v4_per_token_head decode: head 512 GQA 4",
+        {
+            "head_dim": 512,
+            "gqa": 4,
+            "queries": 1,
+            **_BF16,
+            "kv_dtype": "k8v4",
+            "window": (True, False),
+            "sinks": False,
+        },
+        {"block": {"k8v4": 16}},
     ),
     # ---------------------------------------------------- Inkling 2 Mini
     Kernel(
@@ -3057,6 +3478,39 @@ KERNELS: list[Kernel] = [
         {"block_n": 16, "kv_heads_per_block": 2},
     ),
     Kernel(
+        "qsa_decode_i8",
+        "qsa_decode",
+        "Qwen4Exp QSA sparse attention at decode / verify / small-chunk batch "
+        "sizes on an int8_per_token_head cache: per-row fp16 WMMA reading int8 "
+        "K/V directly (q8x8_to_f16 exact widening, key-pair 32-bit LDS V^T "
+        "staging, fp32 cross-wave score exchange with per-(token, head) k_scale "
+        "and v_scale folding), split-KV over blocks for small batches and "
+        "direct write when splits == 1",
+        {
+            "head_dim": 256,
+            "gqa": (12, 8),
+            "kv_dtype": "int8",
+            "rows_max": 1023,
+        },
+        {"block_n": 16, "kv_heads_per_block": (1, 2), "wmma": "fp16"},
+    ),
+    Kernel(
+        "qsa_decode_k8v4",
+        "qsa_decode",
+        "Qwen4Exp QSA sparse attention at decode / verify / small-chunk batch "
+        "sizes on an asymmetric k8v4_per_token_head cache: per-row fp16 WMMA "
+        "reading int8 K + packed group-64 uint4 V (exact fp16 FMA dequant into "
+        "32-bit key-pair LDS V^T, fp32 cross-wave score exchange with k_scale), "
+        "split-KV over blocks for small batches and direct write when splits == 1",
+        {
+            "head_dim": 256,
+            "gqa": (12, 8),
+            "kv_dtype": "k8v4",
+            "rows_max": 1023,
+        },
+        {"block_n": 16, "kv_heads_per_block": (1, 2), "wmma": "fp16"},
+    ),
+    Kernel(
         "qsa_union_attn_bf16",
         "qsa_union_attn_bf16",
         "Qwen4Exp QSA sparse attention for a single-request prefill of at "
@@ -3130,7 +3584,7 @@ KERNELS: list[Kernel] = [
             "indexer_head_dim": 128,
             "main_head_dim": (64, 128, 256, 512),
             **_BF16,
-            "cache_dtype": ("bf16", "fp8_e4m3", "float8_e4m3fnuz"),
+            "cache_dtype": ("bf16", "fp8_e4m3", "float8_e4m3fnuz", "int8_per_token_head"),
             "cos_sin_dtype": ("fp32", "bf16"),
         },
         {"waves_per_head": 1, "lds_bytes": 0, "fused_max_tokens": 64},

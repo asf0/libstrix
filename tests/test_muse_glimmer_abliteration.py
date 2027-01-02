@@ -103,6 +103,7 @@ def _fake_muse_module(monkeypatch):
     vllm.model_executor = model_executor
     for name, module in (
         ("vllm", vllm),
+        ("vllm.models.muse_glimmer.common.model", None),
         ("vllm.model_executor", model_executor),
         ("vllm.model_executor.models", models),
         ("vllm.model_executor.models.muse_glimmer", mg),

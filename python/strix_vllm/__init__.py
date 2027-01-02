@@ -442,6 +442,7 @@ _CACHE_SKIP_ENV = {
     "STRIX_MIN_AVAIL_GB",
     "STRIX_MIN_GPU_FREE_GB",
     "STRIX_NPU_DIAG",
+    "STRIX_NPU_BUDGET_GB",
     "STRIX_DENSE_W8_CHECK",
     "STRIX_TRIM_CUDAGRAPHS",
 }
@@ -722,13 +723,20 @@ def register() -> None:
         module.register()
 
     # 2. dense_w8 copies the bf16 dense linears, then the heads on top of them.
-    from strix_vllm import dense_w8, draft_head, lm_head_w8, suffix_cascade
+    from strix_vllm import (
+        dense_w8,
+        draft_head,
+        hybrid_adaptive,
+        lm_head_w8,
+        suffix_cascade,
+    )
 
     dense_w8.register()
     # After dense_w8: its hooks on the unquantized methods run inside these.
     lm_head_w8.register()
     draft_head.register()
     suffix_cascade.register()
+    hybrid_adaptive.register()
 
     # 3. Model plugins: their own ops (the families' forwards hook the methods
     # 2 replaced) and the NPU. By default only the target and draft

@@ -361,11 +361,6 @@ def _make_experts_cls():
             moe_ctx = npu_moe.active()
             if moe_ctx is not None and activation in _FUSED:
                 act_kind = 1 if activation == MoEActivation.GELU_TANH else 0
-                weights_f32 = (
-                    None
-                    if apply_router_weight_on_input
-                    else topk_weights.reshape(-1).to(torch.float32)
-                )
 
                 def _run_gpu(s_ids, e_ids, n_p):
                     torch.ops.strix.moe_bf16_run(
@@ -386,19 +381,22 @@ def _make_experts_cls():
                     )
 
                 def _run_w2(s_ids, e_ids, n_p):
-                    torch.ops.strix.moe_gemm_bf16(
-                        cache3,
+                    torch.ops.strix.moe_bf16_run(
                         cache2,
+                        cache3,
+                        hidden_states,
+                        w1,
                         w2,
                         s_ids,
                         e_ids,
                         n_p,
-                        weights_f32,
-                        1,
+                        topk_weights,
+                        top_k,
                         bm,
                         bn,
-                        False,
-                        "silu",
+                        activation.value,
+                        apply_router_weight_on_input,
+                        True,
                     )
 
                 if npu_moe.run_split(

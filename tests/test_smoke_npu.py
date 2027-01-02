@@ -158,6 +158,22 @@ def test_check_long_image_paths():
     }))
     assert too_short.startswith("FAIL: prompt_tokens=512")
 
+    # Hyphen-whitespace normalization: optional spaces around '-' still match.
+    for variant in ("Red, COBALT - 7429", "red: COBALT- 7429", "red COBALT -7429", "red COBALT\t-\n7429"):
+        spaced_ok = smoke.check_long_image(_StubServer({
+            "choices": [{"message": {"content": variant}}],
+            "usage": {"prompt_tokens": 5600},
+        }))
+        assert spaced_ok == "ok (5600 tok)", (variant, spaced_ok)
+
+    # Exact code still required: missing hyphen or wrong digits must fail.
+    for bad in ("Red, COBALT 7429", "Red, COBALT-7428", "Red, COBALT7429"):
+        bad_res = smoke.check_long_image(_StubServer({
+            "choices": [{"message": {"content": bad}}],
+            "usage": {"prompt_tokens": 5600},
+        }))
+        assert bad_res.startswith("FAIL:"), (bad, bad_res)
+
 
 def test_fast_recipes_all_exist_and_cover_new_families():
     recipes_dir = Path(__file__).resolve().parent.parent / "docker" / "recipes"
